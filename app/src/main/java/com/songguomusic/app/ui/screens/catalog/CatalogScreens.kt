@@ -5,7 +5,6 @@ import com.songguomusic.app.ui.motion.contentArrival
 import com.songguomusic.app.ui.motion.LocalSongMotion
 import com.songguomusic.app.ui.motion.LocalDecorativeMotionAllowed
 
-import com.songguomusic.app.ui.components.glassDismissAction
 import androidx.compose.foundation.layout.only
 import android.net.Uri
 import androidx.compose.animation.core.animateFloatAsState
@@ -86,13 +85,13 @@ import com.songguomusic.app.data.model.CatalogAlbum
 import com.songguomusic.app.data.model.CatalogArtist
 import com.songguomusic.app.data.model.MusicSource
 import com.songguomusic.app.data.model.Song
+import com.songguomusic.app.data.model.platformRowKey
 import com.songguomusic.app.ui.components.AccountPlaylistSongRow
 import com.songguomusic.app.ui.components.PageCardMetrics
 import com.songguomusic.app.ui.components.PageHeaderMetrics
 import com.songguomusic.app.ui.components.MusicListRowMetrics
 import com.songguomusic.app.ui.components.musicListRowHeight
 import com.songguomusic.app.ui.components.ArtworkImage
-import com.songguomusic.app.ui.components.LiquidGlassDialogFrame
 import com.songguomusic.app.ui.components.LiquidGlassDropdownMenu
 import com.songguomusic.app.ui.components.LocalCoverBackdrop
 import com.songguomusic.app.ui.components.LocalGlassBackgroundBackdrop
@@ -110,6 +109,8 @@ import com.songguomusic.app.ui.motion.referenceCardSmoothPhase
 import com.songguomusic.app.ui.motion.rememberSurfaceVisual
 import com.songguomusic.app.ui.motion.surfaceControlSource
 import com.songguomusic.app.ui.screens.home.ListeningCardPalette
+import com.songguomusic.app.ui.screens.player.PlayerPlaylistPicker
+import com.songguomusic.app.ui.screens.player.currentRow
 import com.songguomusic.app.ui.screens.playlist.PlaylistGlassLazyColumn
 import com.songguomusic.app.ui.screens.playlist.LocalGlassListActive
 import com.songguomusic.app.ui.screens.playlist.glassListViewport
@@ -277,6 +278,7 @@ private fun CatalogSectionTabs(labels: List<String>, pager: PagerState, onSelect
 
 @Composable
 internal fun CatalogSongSection(
+    source: MusicSource,
     state: CatalogSectionState<Song>,
     palette: ListeningCardPalette,
     viewModel: CatalogViewModel,
@@ -294,8 +296,10 @@ internal fun CatalogSongSection(
     showPagingHint: Boolean = true,
 ) {
     val busy by viewModel.busyKeys.collectAsStateWithLifecycle()
-    val neteaseLiked by viewModel.neteaseLikedIds.collectAsStateWithLifecycle()
-    val platformLiked by viewModel.platformLikedKeys.collectAsStateWithLifecycle()
+    val favorites = key(viewModel, source) {
+        val states = remember { viewModel.songFavorites(source) }
+        states.collectAsStateWithLifecycle(initialValue = CatalogSongFavorites(source)).value
+    }
     val scroll = rememberLazyListState()
     val query = searchQuery.takeIf { searchActive }.orEmpty()
     val searching = query.isNotBlank()
@@ -321,16 +325,18 @@ internal fun CatalogSongSection(
                 state.items.isEmpty() -> CatalogStatus(state.error ?: emptyMessage,
                     onRetry = onLoadMore.takeIf { state.error != null })
                 else -> PlaylistGlassLazyColumn(Modifier.fillMaxSize().then(arrival), state = scroll, contentPadding = PaddingValues(bottom = 132.dp)) {
-                    itemsIndexed(visible, key = { _, song -> song.stableKey }, contentType = { _, _ -> "catalog_song" }) { index, song ->
+                    itemsIndexed(visible, key = { _, song -> song.platformRowKey() }, contentType = { _, _ -> "catalog_song" }) { index, song ->
+                        val liked = favorites.lookup(song)
                         AccountPlaylistSongRow(
                             song = song,
-                            isFavorite = if (song.source == MusicSource.NETEASE) song.id in neteaseLiked else song.stableKey in platformLiked,
-                            busy = song.stableKey in busy,
+                            isFavorite = liked == true,
+                            favoriteStatusKnown = liked != null,
+                            busy = song.platformRowKey() in busy,
                             canStartPlayback = { !viewModel.playbackBusy.value },
                             canRemoveFromCurrent = false,
                             onPlay = { viewModel.play(song, onOpenPlayer) },
                             onPlayNext = { viewModel.playNext(song) },
-                            onToggleFavorite = { viewModel.toggleFavorite(song) },
+                            onToggleFavorite = { viewModel.toggleFavorite(song, favorites.owner.takeIf { song.source == source }) },
                             onAddToPlaylist = { onAddToPlaylist(song) },
                             onRemoveFromCurrent = {},
                         )
@@ -649,38 +655,53 @@ internal fun CatalogStatus(message: String, modifier: Modifier = Modifier, onRet
 
 @Composable
 internal fun CatalogPlaylistDialog(song: Song, glassColor: Color, viewModel: CatalogViewModel, onDismiss: () -> Unit) {
-    val neteasePlaylists by viewModel.neteasePlaylists.collectAsStateWithLifecycle()
-    val platformPlaylists by viewModel.platformPlaylists.collectAsStateWithLifecycle()
-    val loading by viewModel.playlistsLoading.collectAsStateWithLifecycle()
-    val error by viewModel.playlistsError.collectAsStateWithLifecycle()
-    if (error != null) {
-        LiquidGlassDialogFrame("收藏到歌单", song, glassColor, onDismiss, ambientGlass = true, playbackBarMaterial = true) {
-            Text(error.orEmpty(), Modifier.padding(22.dp), color = MaterialTheme.colorScheme.onSurface, style = MaterialTheme.typography.bodyMedium)
-            Row(Modifier.fillMaxWidth().padding(horizontal = 12.dp), horizontalArrangement = Arrangement.End) {
-                TextButton(onClick = glassDismissAction(onDismiss)) { Text("关闭") }
-                TextButton(onClick = { viewModel.loadWritablePlaylists(song.source, forceRefresh = true) }) { Text("重试") }
+    key(viewModel, song.platformRowKey()) {
+        if (song.source == MusicSource.NETEASE) {
+            PlayerPlaylistPicker(viewModel::writableNeteasePlaylists) { displayed, refresh, current ->
+                val owner = displayed.owner
+                NeteaseAddToPlaylistDialog(
+                    playlists = displayed.rows,
+                    loading = displayed.loading,
+                    onRefresh = refresh,
+                    onAddTo = { id ->
+                        val target = displayed.currentRow(current(), id) { it.id }
+                        if (owner != null && target != null) {
+                            viewModel.addToPlaylist(target, song, owner)
+                            onDismiss()
+                        }
+                    },
+                    onDismiss = onDismiss,
+                    song = song,
+                    glassColor = glassColor,
+                    errorMessage = displayed.errorMessage,
+                    allowCreate = owner != null,
+                    expectedOwner = owner,
+                )
+            }
+        } else {
+            PlayerPlaylistPicker({ viewModel.writablePlatformPlaylists(song, it) }) { displayed, refresh, current ->
+                val owner = displayed.owner
+                PlatformAddToPlaylistDialog(
+                    source = song.source,
+                    playlists = displayed.rows,
+                    loading = displayed.loading,
+                    onAddTo = { selected ->
+                        val target = displayed.currentRow(current(), selected.id) { it.id }
+                        if (owner != null && target != null) {
+                            viewModel.addToPlaylist(target, song, owner)
+                            onDismiss()
+                        }
+                    },
+                    onRefresh = refresh,
+                    onDismiss = onDismiss,
+                    song = song,
+                    glassColor = glassColor,
+                    errorMessage = displayed.errorMessage,
+                    emptyMessage = "没有可写入的歌单",
+                    allowCreate = owner != null,
+                    expectedOwner = owner,
+                )
             }
         }
-    } else if (song.source == MusicSource.NETEASE) {
-        NeteaseAddToPlaylistDialog(
-            playlists = neteasePlaylists,
-            loading = loading,
-            onRefresh = { viewModel.loadWritablePlaylists(song.source, forceRefresh = true) },
-            onAddTo = { id -> neteasePlaylists.firstOrNull { it.id == id }?.let { target -> onDismiss(); viewModel.addToPlaylist(target, song) } },
-            onDismiss = onDismiss,
-            song = song,
-            glassColor = glassColor,
-        )
-    } else {
-        PlatformAddToPlaylistDialog(
-            source = song.source,
-            playlists = platformPlaylists,
-            loading = loading,
-            onAddTo = { target -> onDismiss(); viewModel.addToPlaylist(target, song) },
-            onRefresh = { viewModel.loadWritablePlaylists(song.source, forceRefresh = true) },
-            onDismiss = onDismiss,
-            song = song,
-            glassColor = glassColor,
-        )
     }
 }

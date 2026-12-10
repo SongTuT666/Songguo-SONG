@@ -134,8 +134,13 @@ import com.songguomusic.app.ui.screens.immersive.ImmersiveScreen
 import com.songguomusic.app.ui.screens.home.DailyRecommendationScreen
 import com.songguomusic.app.ui.screens.home.MusicTimeArchiveScreen
 import com.songguomusic.app.data.model.MusicSource
+import com.songguomusic.app.data.remote.PlatformPlaylist
+import com.songguomusic.app.data.remote.QISHUI_DIRECTORY_GENERATION
+import com.songguomusic.app.data.remote.QISHUI_DIRECTORY_OWNER
 import com.songguomusic.app.data.prefs.browsingBuiltinSource
 import com.songguomusic.app.data.model.Song
+import com.songguomusic.app.data.model.platformRowKey
+import com.songguomusic.app.ui.screens.library.LOCAL_CATALOG_KEY
 import com.songguomusic.app.ui.screens.library.LibraryScreen
 import com.songguomusic.app.ui.screens.mine.MineScreen
 import com.songguomusic.app.ui.screens.player.NowPlayingScreen
@@ -171,6 +176,7 @@ import java.time.LocalDate
 object Routes {
     const val ROOT = "root"
     const val LIBRARY = "library"
+    const val LOCAL_LIBRARY_DETAIL = "library/detail/{$LOCAL_CATALOG_KEY}"
     const val SETTINGS = "settings"
     const val SEARCH = "search"
     const val PLAYER = "player"
@@ -180,11 +186,19 @@ object Routes {
     const val LISTENING_HISTORY = "listening_history"
     const val PLAYLIST_PATTERN = "playlist/{playlistId}"
     const val NETEASE_PLAYLIST_PATTERN = "netease_playlist/{playlistId}"
-    const val PLATFORM_PLAYLIST_PATTERN = "platform_playlist/{source}/{playlistId}"
+    const val PLATFORM_PLAYLIST_PATTERN = "platform_playlist/{source}/{playlistId}?qishuiOwner={qishuiOwner}&qishuiGeneration={qishuiGeneration}"
 
+    fun localLibraryDetail(stableKey: String) = "library/detail/${Uri.encode(stableKey)}"
     fun playlist(id: Long) = "playlist/$id"
     fun neteasePlaylist(id: Long) = "netease_playlist/$id"
     fun platformPlaylist(source: String, id: String) = "platform_playlist/$source/${Uri.encode(id)}"
+    fun platformPlaylist(playlist: PlatformPlaylist): String {
+        val route = platformPlaylist(playlist.source.name, playlist.id)
+        if (playlist.source != MusicSource.QISHUI) return route
+        val owner = playlist.platformData[QISHUI_DIRECTORY_OWNER] ?: return route
+        val generation = playlist.platformData[QISHUI_DIRECTORY_GENERATION] ?: return route
+        return "$route?qishuiOwner=${Uri.encode(owner)}&qishuiGeneration=${Uri.encode(generation)}"
+    }
     fun daily(source: MusicSource) = "daily/${source.name}"
     fun recommendation(source: MusicSource, collection: String) = "daily/${source.name}/$collection"
 }
@@ -192,14 +206,14 @@ object Routes {
 private val DailyRecommendationPageRoutes = setOf(Routes.DAILY_PATTERN, Routes.DAILY_COLLECTION_PATTERN)
 
 private val SourceCardPageRoutes = setOf(
-    Routes.LIBRARY, Routes.SETTINGS, Routes.DAILY_PATTERN, Routes.DAILY_COLLECTION_PATTERN, Routes.LISTENING_HISTORY,
+    Routes.LIBRARY, Routes.LOCAL_LIBRARY_DETAIL, Routes.SETTINGS, Routes.DAILY_PATTERN, Routes.DAILY_COLLECTION_PATTERN, Routes.LISTENING_HISTORY,
     Routes.PLAYLIST_PATTERN, Routes.NETEASE_PLAYLIST_PATTERN, Routes.PLATFORM_PLAYLIST_PATTERN,
 )
 private val SourceExpandedPageRoutes = SourceCardPageRoutes + setOf(
     CatalogRoutes.SONG_PATTERN, CatalogRoutes.ARTIST_PATTERN, CatalogRoutes.ALBUM_PATTERN, Routes.IMMERSIVE,
 )
 private val SharedCoverBackgroundRoutes = setOf(
-    Routes.LIBRARY, Routes.SETTINGS, Routes.SEARCH, Routes.LISTENING_HISTORY,
+    Routes.LIBRARY, Routes.LOCAL_LIBRARY_DETAIL, Routes.SETTINGS, Routes.SEARCH, Routes.LISTENING_HISTORY,
     Routes.PLAYLIST_PATTERN, Routes.NETEASE_PLAYLIST_PATTERN, Routes.PLATFORM_PLAYLIST_PATTERN,
     CatalogRoutes.SONG_PATTERN, CatalogRoutes.ARTIST_PATTERN, CatalogRoutes.ALBUM_PATTERN,
 )
@@ -211,7 +225,7 @@ private val CustomBackgroundPageRoutes = setOf(
 )
 
 internal fun usesCoverAmbientRoute(route: String?): Boolean = route in setOf(
-    Routes.ROOT, Routes.LIBRARY, Routes.SETTINGS, Routes.SEARCH, Routes.PLAYER, Routes.IMMERSIVE, Routes.DAILY_PATTERN, Routes.DAILY_COLLECTION_PATTERN, Routes.LISTENING_HISTORY,
+    Routes.ROOT, Routes.LIBRARY, Routes.LOCAL_LIBRARY_DETAIL, Routes.SETTINGS, Routes.SEARCH, Routes.PLAYER, Routes.IMMERSIVE, Routes.DAILY_PATTERN, Routes.DAILY_COLLECTION_PATTERN, Routes.LISTENING_HISTORY,
     Routes.PLAYLIST_PATTERN, Routes.NETEASE_PLAYLIST_PATTERN, Routes.PLATFORM_PLAYLIST_PATTERN,
     CatalogRoutes.ARTIST_PATTERN, CatalogRoutes.ALBUM_PATTERN, CatalogRoutes.SONG_PATTERN,
 )
@@ -657,9 +671,9 @@ private fun AppRootContent(measureHomeStartup: Boolean, motionSettingsReady: Boo
     // here invalidates the navigation/home host for a change to a 1.5 dp progress indicator.
     val positionMs = playerViewModel.positionMs.collectAsStateWithLifecycle()
     val durationMs = playerViewModel.durationMs.collectAsStateWithLifecycle()
-    val isFavorite by playerViewModel.isFavorite.collectAsStateWithLifecycle()
     val paletteColors by playerViewModel.paletteColors.collectAsStateWithLifecycle()
     val queue by playerViewModel.queue.collectAsStateWithLifecycle()
+    val currentQueuePosition by playerViewModel.currentQueuePosition.collectAsStateWithLifecycle()
     PrefetchPlaybackNeighbors(
         neighborsFlow = playerViewModel.playbackPrefetchNeighbors,
         countFlow = playerViewModel.neighborPrefetchCount,
@@ -668,7 +682,7 @@ private fun AppRootContent(measureHomeStartup: Boolean, motionSettingsReady: Boo
         prefetchAudio = playerViewModel::prefetchNeighborAudio,
         prefetchLyrics = playerViewModel::prefetchNeighborLyrics,
     )
-    val favoriteKeys by playerViewModel.favoriteKeys.collectAsStateWithLifecycle()
+    val favoriteFrame = playerViewModel.favoriteFrame.collectAsStateWithLifecycle().value
     val miniBarColor = remember(paletteColors) { deriveBarColor(paletteColors) }
 
     val isTopLevelRoute = currentRoute == Routes.ROOT
@@ -1011,13 +1025,14 @@ private fun AppRootContent(measureHomeStartup: Boolean, motionSettingsReady: Boo
         if (current?.destination?.route != Routes.ROOT || current.id != playerOwner || !isCurrentOwner(expectedOwner)) return
         finishRetiringRootCard()
         val anchor = surfaceSource.returnAnchor(sourceKey)
-        val artworkAnchor = if (sourceKey.startsWith("card-page:playlist:")) {
-            surfaceSource.returnAnchor(playlistArtworkSourceKey(sourceKey))
-        } else null
+        val artworkAnchor = surfaceSource.returnAnchor(playlistArtworkSourceKey(sourceKey))
         navController.navigate(route)
         navController.currentBackStackEntry?.let { entry ->
             if (entry.id != expectedOwner) cardPageOpeners[entry.id] = CardPageOpener(sourceKey, anchor, artworkAnchor)
         }
+    }
+    fun openLocalLibraryDetail(stableKey: String, owner: String?) {
+        openCardPage(Routes.localLibraryDetail(stableKey), "catalog:$stableKey", owner)
     }
     fun openImmersive(fromPlayer: Boolean, expectedOwner: String?) {
         if (!isCurrentOwner(expectedOwner) || expectedOwner != playerOwner) return
@@ -1199,17 +1214,21 @@ private fun AppRootContent(measureHomeStartup: Boolean, motionSettingsReady: Boo
         CompositionLocalProvider(LocalQueueTrackMorph provides queueTrackMorph.takeIf {
             canUseMiniQueueBar && (!queueSurfacePresent || queueInputOwner == miniOwner)
         }) {
+        val miniSong = song
+        val miniFavorite = miniSong?.let { favoriteFrame[it] }
         MiniPlayer(
-            song = song,
+            song = miniSong,
             isPlaying = miniPlayPauseShowsPause.value,
-            isFavorite = isFavorite,
+            isFavorite = miniFavorite?.liked,
             barColor = miniBarColor,
             progressProvider = { miniPlayerProgressFraction(positionMs.value, durationMs.value) },
             onClick = { if (isCurrentOwner(miniOwner)) {
                 pendingSongPlayerOpen = null; songPlayerOrigins.cancelPending(); navigateTo(Routes.PLAYER, miniOwner)
             } },
             onTogglePlay = playerViewModel::toggleMiniPlayback,
-            onToggleFavorite = playerViewModel::toggleFavorite,
+            onToggleFavorite = {
+                if (miniSong != null && miniFavorite != null) playerViewModel.toggleFavorite(miniSong, miniFavorite, requireCurrent = true)
+            },
             onOpenQueue = {
                 openQueueFromBar(miniOwner, if (canUseMiniQueueBar) ({
                     miniQueueBarSource?.takeIf { (owner, anchor) ->
@@ -2079,10 +2098,12 @@ private fun AppRootContent(measureHomeStartup: Boolean, motionSettingsReady: Boo
                                             }
                                         } else null,
                                         onOpenLibrary = { openCardPage(Routes.LIBRARY, LibraryCardSourceKey, bodyOwner) },
+                                        onOpenLocalAlbum = { openLocalLibraryDetail(it.stableKey, bodyOwner) },
+                                        onOpenLocalArtist = { openLocalLibraryDetail(it.stableKey, bodyOwner) },
                                         onOpenPlaylist = { id -> openCardPage(Routes.playlist(id), playlistCardSourceKey("LOCAL", id.toString()), bodyOwner) },
                                         onOpenNeteasePlaylist = { id -> openCardPage(Routes.neteasePlaylist(id), playlistCardSourceKey("NETEASE", id.toString()), bodyOwner) },
                                         onOpenPlatformPlaylist = { playlist ->
-                                            openCardPage(Routes.platformPlaylist(playlist.source.name, playlist.id),
+                                            openCardPage(Routes.platformPlaylist(playlist),
                                                 playlistCardSourceKey(playlist.source.name, playlist.id), bodyOwner)
                                         },
                                         onOpenSettings = {
@@ -2586,21 +2607,36 @@ private fun AppRootContent(measureHomeStartup: Boolean, motionSettingsReady: Boo
                     }
                     }
                 }
-                composable(Routes.LIBRARY,
-                    enterTransition = { slideInVertically(sourceSurfaceSpec(motion, true)) { 0 } },
-                    popExitTransition = { roundedPagePopExit(motion) },
-                ) { entry ->
-                    val opener = cardPageOpeners[entry.id] ?: CardPageOpener(LibraryCardSourceKey, null)
-                    NavigationDestinationSurface(modifier = Modifier.paintOnlyRetiringScene {
-                        allEntries.none { it.id == entry.id } && !nativeBackGesture.dragging
-                    }.then(cardPageMotion(opener,
-                        returning = allEntries.none { it.id == entry.id } || transition.targetState == androidx.compose.animation.EnterExitState.PostExit &&
-                            LocalPageBackGesture.current.dragging,
-                        onProgressProviderChanged = rememberChromeRouteProgressReporter(routeChromeMotion, entry.id, currentChromeBoundary == entry.id)) { surfaceSource.returnAnchor(opener.sourceKey) })) {
-                        LibraryScreen(
-                            onOpenPlayer = { navigateTo(Routes.PLAYER, entry.id) },
-                            playbackGlassColor = miniBarColor,
-                        )
+                for (libraryRoute in listOf(Routes.LIBRARY, Routes.LOCAL_LIBRARY_DETAIL)) {
+                    composable(
+                        route = libraryRoute,
+                        arguments = if (libraryRoute == Routes.LIBRARY) emptyList()
+                            else listOf(navArgument(LOCAL_CATALOG_KEY) { type = NavType.StringType }),
+                        enterTransition = { slideInVertically(sourceSurfaceSpec(motion, true)) { 0 } },
+                        popExitTransition = { roundedPagePopExit(motion) },
+                    ) { entry ->
+                        val sourceKey = rememberSaveable {
+                            cardPageOpeners[entry.id]?.sourceKey ?: entry.arguments?.getString(LOCAL_CATALOG_KEY)
+                                ?.let { "catalog:$it" } ?: LibraryCardSourceKey
+                        }
+                        val opener = cardPageOpeners[entry.id] ?: CardPageOpener(sourceKey, null)
+                        val artworkEntry = rememberPlaylistCoverEntry(opener.artworkAnchor)
+                        NavigationDestinationSurface(ambientContent = true, drawBackground = artworkEntry == null, modifier = Modifier.paintOnlyRetiringScene {
+                            allEntries.none { it.id == entry.id } && !nativeBackGesture.dragging
+                        }.then(cardPageMotion(opener,
+                            artworkEntry = artworkEntry,
+                            returning = allEntries.none { it.id == entry.id } || transition.targetState == androidx.compose.animation.EnterExitState.PostExit &&
+                                LocalPageBackGesture.current.dragging,
+                            onProgressProviderChanged = rememberChromeRouteProgressReporter(routeChromeMotion, entry.id, currentChromeBoundary == entry.id)) { surfaceSource.returnAnchor(opener.sourceKey) })) {
+                            CompositionLocalProvider(LocalPlaylistCoverEntry provides artworkEntry) {
+                                LibraryScreen(
+                                    onBack = { navigateBack(entry.id) },
+                                    onOpenPlayer = { navigateTo(Routes.PLAYER, entry.id) },
+                                    onOpenCollectionPlayer = { navigateTo(Routes.PLAYER, entry.id, prepareCollectionArtwork = true) },
+                                    playbackGlassColor = miniBarColor,
+                                )
+                            }
+                        }
                     }
                 }
                 composable(Routes.SETTINGS) { entry ->
@@ -2726,6 +2762,8 @@ private fun AppRootContent(measureHomeStartup: Boolean, motionSettingsReady: Boo
                     arguments = listOf(
                         navArgument("source") { type = NavType.StringType },
                         navArgument("playlistId") { type = NavType.StringType },
+                        navArgument("qishuiOwner") { type = NavType.StringType; nullable = true; defaultValue = null },
+                        navArgument("qishuiGeneration") { type = NavType.StringType; nullable = true; defaultValue = null },
                     ),
                     enterTransition = { slideInVertically(sourceSurfaceSpec(motion, true)) { 0 } },
                     popExitTransition = { roundedPagePopExit(motion) },
@@ -3113,10 +3151,10 @@ private fun AppRootContent(measureHomeStartup: Boolean, motionSettingsReady: Boo
                 androidx.navigationevent.compose.LocalNavigationEventDispatcherOwner provides queueNavigationEventDispatcherOwner,
             ) {
             // Keep the settled queue layout while its Home shell grows from the whole Mini.
-            LaunchedEffect(queueDrawStart, showQueue, song?.stableKey, queue) {
+            LaunchedEffect(queueDrawStart, showQueue, song?.stableKey, queue, currentQueuePosition) {
                 val draw = queueDrawStart
                 if (showQueue && draw != null && !queueTrackMorph.sharedTransitionDecided()) {
-                    val hasCurrentRow = queueBarMorphActive && findCurrentQueueIndex(queue, song?.stableKey) >= 0
+                    val hasCurrentRow = queueBarMorphActive && song != null && queue.getOrNull(currentQueuePosition)?.platformRowKey() == song?.platformRowKey()
                     val ready = kotlinx.coroutines.withTimeoutOrNull(250L) {
                         draw.await()
                         if (hasCurrentRow) snapshotFlow { queueTrackMorph.readyForSharedTransition() }.first { it }
@@ -3224,12 +3262,13 @@ private fun AppRootContent(measureHomeStartup: Boolean, motionSettingsReady: Boo
                 ) {
                 AnchoredQueueCard(
                     queue = queue,
-                    currentSongKey = song?.stableKey,
+                    currentIndex = currentQueuePosition,
                     isPlaying = isPlaying,
+                    playbackControlShowsPause = miniPlayPauseShowsPause.value,
                     barColor = miniBarColor,
-                    favoriteKeys = favoriteKeys,
+                    favoriteKeys = favoriteFrame.known,
                     onPauseToggle = playerViewModel::togglePlayAt,
-                    onToggleFavorite = playerViewModel::toggleFavorite,
+                    onToggleFavorite = { track -> favoriteFrame[track]?.let { playerViewModel.toggleFavorite(track, it) } },
                     onRemove = { playerViewModel.removeAt(it) },
                     onMove = playerViewModel::moveAt,
                     onDismiss = { showQueue = false },

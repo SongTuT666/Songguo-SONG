@@ -52,6 +52,7 @@ import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.lifecycle.compose.LifecycleResumeEffect
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.songguomusic.app.data.plugins.InstalledMusicPlugin
 import com.songguomusic.app.ui.components.ArtworkImage
@@ -100,6 +101,11 @@ internal fun PluginManagementSection(
     val plugins by viewModel.plugins.collectAsStateWithLifecycle()
     val plugin = plugins.firstOrNull { it.manifest.id == state.pluginId }
     val page = state.page
+    var playbackOwner by remember { mutableStateOf<Any?>(null) }
+    LifecycleResumeEffect(viewModel, showDialogs) {
+        playbackOwner = if (showDialogs) Any() else null
+        onPauseOrDispose { playbackOwner = null }
+    }
     val rows = remember(page) { page?.let { pluginCatalogRows(it.payload, it.method) }.orEmpty() }
     val listState = rememberLazyListState()
     val busy = state.operation != null
@@ -278,7 +284,10 @@ internal fun PluginManagementSection(
                         "track" -> {
                             val trackIndex = rows.take(index).count { it.kind == "track" }
                             PluginTrackRow(row, state, !busy,
-                                onPlay = { viewModel.play(rows, trackIndex) },
+                                onPlay = {
+                                    val owner = playbackOwner
+                                    if (owner != null) viewModel.play(page, rows, trackIndex) { playbackOwner === owner }
+                                },
                                 viewModel = viewModel, trackIndex = trackIndex)
                         }
                         "comment" -> PluginCommentRow(row, state, viewModel)

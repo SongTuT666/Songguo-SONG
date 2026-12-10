@@ -8,7 +8,6 @@ import com.songguomusic.app.ui.components.LocalPlaybackPageBackgroundEnabled
 import androidx.activity.compose.BackHandler
 import android.content.Intent
 import android.net.Uri
-import android.util.Log
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.Crossfade
 import androidx.compose.ui.focus.onFocusChanged
@@ -54,6 +53,8 @@ import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.ime
 import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -144,6 +145,11 @@ import com.songguomusic.app.ui.components.rememberFavoriteCelebration
 import com.songguomusic.app.ui.components.SongRowMoreGlyph
 import com.songguomusic.app.data.model.Song
 import com.songguomusic.app.data.model.MusicSource
+import com.songguomusic.app.data.model.neteaseServiceId
+import com.songguomusic.app.data.model.matchesPlatformTrack
+import com.songguomusic.app.data.model.platformIdentityKeys
+import com.songguomusic.app.data.model.platformRowKey
+import com.songguomusic.app.data.model.qqSongIdentifiers
 import com.songguomusic.app.data.plugins.InstalledMusicPlugin
 import com.songguomusic.app.data.plugins.MusicPluginStore
 import com.songguomusic.app.data.plugins.MusicPluginRepository
@@ -157,9 +163,12 @@ import com.songguomusic.app.data.model.supportsAlbumCatalog
 import com.songguomusic.app.data.prefs.MineLayoutRepository
 import com.songguomusic.app.data.prefs.SearchHistoryRepository
 import com.songguomusic.app.data.prefs.SettingsRepository
+import com.songguomusic.app.data.remote.QishuiSongProvider
 import com.songguomusic.app.data.remote.RemoteMusicRepository
 import com.songguomusic.app.data.remote.NeteaseAccountRepository
 import com.songguomusic.app.data.remote.PlatformAccountRepository
+import com.songguomusic.app.data.remote.QqLibraryActionException
+import com.songguomusic.app.ui.screens.player.writableForPlayerSong
 import com.songguomusic.app.data.remote.PlatformPlaylist
 import com.songguomusic.app.data.remote.catalog.CatalogLoadException
 import com.songguomusic.app.data.remote.catalog.MusicCatalogRepository
@@ -185,7 +194,7 @@ import com.songguomusic.app.ui.motion.surfaceControlSource
 import com.songguomusic.app.ui.screens.catalog.CatalogSongCommentsMenuItem
 import dagger.hilt.android.lifecycle.HiltViewModel
 import javax.inject.Inject
-import kotlinx.coroutines.FlowPreview
+import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -195,6 +204,9 @@ import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.collectLatest
+import kotlinx.coroutines.flow.emitAll
+import kotlinx.coroutines.flow.flatMapLatest
+import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.flow.flowOn
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.map
@@ -204,7 +216,42 @@ import kotlinx.coroutines.launch
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.put
 
-@OptIn(FlowPreview::class)
+internal fun searchSongFavoriteRows(
+    songs: List<Song>,
+    accountFor: (Song) -> SearchFavoriteAccount?,
+    lookup: (Song, SearchFavoriteAccount) -> Boolean?,
+): Map<String, SearchFavoriteRows> = songs.groupBy(Song::sourceIdentity).mapValues { (_, rows) ->
+    val first = rows.first()
+    val account = accountFor(first)?.takeIf { it.source == first.source }
+    val known = buildMap {
+        if (account != null) for (song in rows) {
+            lookup(song, account)?.let { put(song.platformRowKey(), it) }
+        }
+    }
+    SearchFavoriteRows(account, known)
+}
+
+internal suspend fun toggleNeteaseSearchFavorite(
+    song: Song,
+    owner: String,
+    cached: (Long, String) -> Boolean?,
+    refresh: suspend () -> Unit,
+    stillCurrent: () -> Boolean,
+    setLiked: suspend (Long, Boolean, String) -> Boolean,
+): Boolean? {
+    if (!stillCurrent()) return null
+    val id = requireNotNull(song.neteaseServiceId()) { "网易云歌曲标识无效" }
+    val liked = cached(id, owner) ?: run {
+        refresh()
+        if (!stillCurrent()) return null
+        checkNotNull(cached(id, owner)) { "网易云未确认这首歌的红心状态" }
+    }
+    if (!stillCurrent()) return null
+    check(setLiked(id, !liked, owner)) { "网易云未确认红心操作" }
+    return !liked
+}
+
+@OptIn(ExperimentalCoroutinesApi::class)
 @HiltViewModel
 class SearchViewModel @Inject constructor(
     private val musicRepository: MusicRepository,
@@ -224,7 +271,8 @@ class SearchViewModel @Inject constructor(
 
     private val allSongs = MutableStateFlow<List<Song>>(emptyList())
     private val query = MutableStateFlow("")
-    private var searchOpenedForSource: String? = null
+    internal val queryText: StateFlow<String> = query
+    private var pendingCatalogReturn: SearchDetailReturn? = null
     private val mutableOnlineResults = MutableStateFlow<List<Song>>(emptyList())
     private val mutableArtistResults = MutableStateFlow<List<CatalogArtist>>(emptyList())
     private val mutableAlbumResults = MutableStateFlow<List<CatalogAlbum>>(emptyList())
@@ -235,9 +283,8 @@ class SearchViewModel @Inject constructor(
     private val mutableLoadMoreError = MutableStateFlow<String?>(null)
     private val mutableOnlineLoading = MutableStateFlow(false)
     private val mutableOnlineLoadingMore = MutableStateFlow(false)
-    private val mutableOnlineHasMore = MutableStateFlow(false)
+    private val nextOnlineOffset = MutableStateFlow<Int?>(null)
     private val localVisibleLimit = MutableStateFlow(SEARCH_PAGE_SIZE)
-    private var nextOnlineOffset = SEARCH_PAGE_SIZE
     private var searchGeneration = 0L
     private var loadMoreJob: Job? = null
     private val mutablePlayingOnlineId = MutableStateFlow<String?>(null)
@@ -249,14 +296,15 @@ class SearchViewModel @Inject constructor(
     internal val onlineResultKey: StateFlow<CatalogSearchKey?> = mutableOnlineResultKey
     private val pluginResultScopes = mutableMapOf<String, String>()
     private var pluginResultsSelection: String? = null
-    private var pluginPlaylistLoadJob: Job? = null
-    private var pluginPlaylistLoadRevision = 0L
-    internal val pluginPlaylistTarget = MutableStateFlow<PluginSearchAction?>(null)
-    internal val pluginWritablePlaylists = MutableStateFlow<List<PlatformPlaylist>>(emptyList())
-    internal val pluginPlaylistsLoading = MutableStateFlow(false)
-    internal val pluginPlaylistAdding = MutableStateFlow(false)
+    private var playlistLoadJob: Job? = null
+    private var playlistLoadRevision = 0L
+    internal val playlistTarget = MutableStateFlow<SearchPlaylistAction?>(null)
+    internal val writablePlaylists = MutableStateFlow<List<PlatformPlaylist>>(emptyList())
+    internal val playlistsLoading = MutableStateFlow(false)
+    internal val playlistAdding = MutableStateFlow(false)
 
-    val onlineResults: StateFlow<List<Song>> = mutableOnlineResults
+    val onlineResults = remoteMusicRepository.withQqPlaybackBadges(mutableOnlineResults)
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(replayExpirationMillis = 0), emptyList())
     val artistResults: StateFlow<List<CatalogArtist>> = mutableArtistResults
     val albumResults: StateFlow<List<CatalogAlbum>> = mutableAlbumResults
     val searchError: StateFlow<String?> = mutableSearchError
@@ -269,12 +317,20 @@ class SearchViewModel @Inject constructor(
         .stateIn(viewModelScope, SharingStarted.Eagerly, emptyList())
     private val rememberedSource: StateFlow<MusicSource> = searchHistoryRepository.selectedSource
         .stateIn(viewModelScope, SharingStarted.Eagerly, MusicSource.NETEASE)
+    private val neteaseUserId = accountRepository.session.map { it?.profile?.userId }.distinctUntilChanged()
+        .stateIn(viewModelScope, SharingStarted.Eagerly, null)
+    private val qqSession = platformAccountRepository.session(MusicSource.QQ)
+        .stateIn(viewModelScope, SharingStarted.Eagerly, null)
+    private val kugouSession = platformAccountRepository.session(MusicSource.KUGOU)
+        .stateIn(viewModelScope, SharingStarted.Eagerly, null)
+    private val qishuiSession = platformAccountRepository.session(MusicSource.QISHUI)
+        .stateIn(viewModelScope, SharingStarted.Eagerly, null)
     private val builtInSources: StateFlow<List<MusicSource>> = combine(
         settingsRepository.onlyLoggedInSearchSources,
-        accountRepository.session.map { it != null },
-        platformAccountRepository.session(MusicSource.QQ).map { it?.loggedIn == true },
-        platformAccountRepository.session(MusicSource.KUGOU).map { it?.loggedIn == true },
-        platformAccountRepository.session(MusicSource.QISHUI).map { it?.loggedIn == true },
+        neteaseUserId.map { it != null },
+        qqSession.map { it?.loggedIn == true },
+        kugouSession.map { it?.loggedIn == true },
+        qishuiSession.map { it?.loggedIn == true },
     ) { onlyLoggedIn, netease, qq, kugou, qishui ->
         val loggedInSources = buildSet {
             if (netease) add(MusicSource.NETEASE)
@@ -327,39 +383,100 @@ class SearchViewModel @Inject constructor(
         all.take(limit)
     }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000L), emptyList())
     private val localHasMore = combine(allLocalResults, localVisibleLimit) { all, limit -> all.size > limit }
-    val hasMoreResults: StateFlow<Boolean> = combine(selectedSource, localHasMore, mutableOnlineHasMore) { source, local, online ->
-        if (source == MusicSource.LOCAL) local else online
+    val hasMoreResults: StateFlow<Boolean> = combine(selectedSource, localHasMore, nextOnlineOffset) { source, local, offset ->
+        if (source == MusicSource.LOCAL) local else offset != null
     }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000L), false)
     val localFavoriteIds = playlistRepository.favoriteIdsForUi
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000L), emptySet())
-    val neteaseLikedSongIds = accountRepository.likedSongIds
-    val platformLikedKeys = platformAccountRepository.likedKeys
+    internal val searchFavorites = combine(onlineResultKey, neteaseUserId, qqSession, kugouSession, qishuiSession) { key, _, _, _, _ ->
+        key?.takeIf { it.kind == SearchResultKind.SONGS }?.let { currentFavoriteAccount(it.source) }
+    }.distinctUntilChanged().flatMapLatest { account ->
+        flow {
+            if (account != null) {
+                if (account.source == MusicSource.QISHUI) emit(emptyMap())
+                else emit(mapOf(account.source.name to SearchFavoriteRows(account)))
+                if (account.source == MusicSource.NETEASE) accountRepository.restoreLikedSongs()
+                else platformAccountRepository.restoreLiked(account.source)
+            }
+            emitAll(combine(onlineResults, platformAccountRepository.favoriteSnapshots, accountRepository.favoriteRevision,
+                platformAccountRepository.pluginFavoriteRevision) { songs, _, _, _ ->
+                val bound = account?.takeIf { it.stillMatches(currentFavoriteAccount(it.source)) }
+                searchSongFavoriteRows(songs, accountFor = { song ->
+                    if (song.source == MusicSource.PLUGIN) currentPluginFavoriteAccount(song) else bound
+                }, lookup = ::confirmedSearchFavorite)
+            })
+        }
+    }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(replayExpirationMillis = 0), emptyMap())
+
+    private fun currentFavoriteAccount(source: MusicSource): SearchFavoriteAccount? = when (source) {
+        MusicSource.NETEASE -> neteaseUserId.value?.takeIf { it > 0 }?.let { SearchFavoriteAccount(source, it.toString(), null) }
+        MusicSource.QQ -> qqSession.value.searchFavoriteAccount()
+        MusicSource.KUGOU -> kugouSession.value?.takeIf { it.loggedIn }?.userId?.takeIf(String::isNotBlank)
+            ?.let { SearchFavoriteAccount(source, it, null) }
+        MusicSource.QISHUI -> qishuiSession.value.searchFavoriteAccount()
+        else -> null
+    }
+
+    private fun currentPluginFavoriteAccount(song: Song): SearchFavoriteAccount? {
+        val pluginId = song.pluginId ?: return null
+        if (pluginResultScopes[pluginId] != musicPlugins.accountScope(pluginId)) return null
+        return platformAccountRepository.pluginSongAccountOwner(song)?.let { SearchFavoriteAccount(MusicSource.PLUGIN, it, null) }
+    }
+
+    private fun confirmedSearchFavorite(song: Song, account: SearchFavoriteAccount): Boolean? = when (song.source) {
+        MusicSource.NETEASE -> account.owner?.let { owner -> song.neteaseServiceId()?.let { accountRepository.cachedLiked(it, owner) } }
+        MusicSource.PLUGIN -> platformAccountRepository.cachedLiked(song).takeIf { account.owner == platformAccountRepository.pluginSongAccountOwner(song) }
+        else -> platformAccountRepository.favoriteSnapshots.value[song.source]?.lookup(song, account.owner)
+    }
+
+    private fun currentFavoriteAccount(song: Song): SearchFavoriteAccount? =
+        if (song.source == MusicSource.PLUGIN) currentPluginFavoriteAccount(song) else currentFavoriteAccount(song.source)
+
+    private fun cachedSearchFavorite(song: Song, account: SearchFavoriteAccount): Boolean? {
+        val current = currentFavoriteAccount(song)?.takeIf(account::stillMatches) ?: return null
+        return confirmedSearchFavorite(song, current)
+    }
+
+    internal suspend fun prepareQishuiSearchFavorites(song: Song, account: SearchFavoriteAccount) {
+        if (song.source != MusicSource.QISHUI || account.source != song.source ||
+            !account.stillMatches(currentFavoriteAccount(song.source)) || !isCurrentResult(song) ||
+            cachedSearchFavorite(song, account) != null) return
+        try {
+            // A single mixed-collection read supplies the snapshot for all displayed rows.
+            platformAccountRepository.refreshLiked(song)
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (_: Exception) {
+            // Unknown is actionable: the user's tap can retry the read and report its outcome.
+        }
+    }
 
     init {
         viewModelScope.launch {
             musicPlugins.accountChanges.collectLatest { id ->
-                if (id in pluginResultScopes || pluginPlaylistTarget.value?.pluginId == id) {
+                if (id in pluginResultScopes || (playlistTarget.value as? PluginSearchAction)?.pluginId == id) {
                     mutableOnlineResults.value = emptyList()
-                    dismissPluginPlaylistPicker()
+                    dismissPlaylistPicker()
                     retryGeneration.value++
                 }
             }
         }
         viewModelScope.launch {
+            qqSession.collect { session ->
+                val action = playlistTarget.value as? QqSearchPlaylistAction ?: return@collect
+                if (!action.account.stillMatches(session.searchFavoriteAccount())) dismissPlaylistPicker()
+            }
+        }
+        viewModelScope.launch {
             // Home precomposes search; opening the app is not a request to scan MediaStore.
-            var localLoaded = false
             combine(query, selectedSource) { text, source -> source == MusicSource.LOCAL && text.isNotBlank() }
                 .distinctUntilChanged().collectLatest { needsLocalSongs ->
-                    if (needsLocalSongs && !localLoaded) {
-                        try {
-                            allSongs.value = musicRepository.loadSongs()
-                            localLoaded = true
-                        } catch (cancelled: CancellationException) {
-                            throw cancelled
-                        } catch (_: Exception) {
-                            mutableNotice.value = "本地音乐加载失败，请检查读取权限后重试"
+                    if (needsLocalSongs) {
+                        musicRepository.observeSongs().collect { result ->
+                            allSongs.value = result.getOrDefault(emptyList())
+                            if (result.isFailure) mutableNotice.value = "本地音乐加载失败，请检查读取权限后重试"
                         }
-                    }
+                    } else allSongs.value = emptyList()
                 }
         }
         viewModelScope.launch {
@@ -379,18 +496,20 @@ class SearchViewModel @Inject constructor(
             }.distinctUntilChanged().collectLatest { request ->
                 val (requestedKey, enabled, scope) = request
                 val (text, source, kind) = requestedKey
+                if (!enabled || scope.unavailableMessage != null || pendingCatalogReturn?.let {
+                        it.key != requestedKey || it.browsingSelection != scope.browsingSelection
+                    } == true) pendingCatalogReturn = null
                 // Cancel obsolete requests immediately, not after the next debounce window.
                 searchGeneration++
-                dismissPluginPlaylistPicker()
+                dismissPlaylistPicker()
                 loadMoreJob?.cancel()
                 loadMoreJob = null
                 localVisibleLimit.value = SEARCH_PAGE_SIZE
-                mutableOnlineHasMore.value = false
                 mutableOnlineLoadingMore.value = false
                 mutableSearchError.value = null
                 mutableLoadMoreError.value = null
-                nextOnlineOffset = SEARCH_PAGE_SIZE
-                val retain = retainSearchContent(mutableOnlineResultKey.value, requestedKey, enabled)
+                val retain = scope.unavailableMessage == null && retainSearchContent(mutableOnlineResultKey.value, requestedKey, enabled)
+                if (!retain) nextOnlineOffset.value = null
                 if (!enabled || text.isBlank() || source == MusicSource.LOCAL || scope.unavailableMessage != null) {
                     mutableOnlineResultKey.value = null
                     mutableOnlineResults.value = emptyList()
@@ -417,23 +536,22 @@ class SearchViewModel @Inject constructor(
                         val page = catalogRepository.searchArtists(source, text, 0, SEARCH_PAGE_SIZE)
                         if (isCurrentSearch(generation, requestedKey)) {
                             mutableArtistResults.value = page.items.distinctBy(CatalogArtist::stableKey)
-                            nextOnlineOffset = page.nextOffset ?: 0
-                            mutableOnlineHasMore.value = page.nextOffset?.let { it > 0 } == true
+                            nextOnlineOffset.value = page.nextOffset?.takeIf { it > 0 }
                         }
                     } else if (kind == SearchResultKind.ALBUMS) {
                         val page = catalogRepository.searchAlbums(source, text, 0, SEARCH_PAGE_SIZE)
                         if (isCurrentSearch(generation, requestedKey)) {
                             mutableAlbumResults.value = page.items.distinctBy(CatalogAlbum::stableKey)
-                            nextOnlineOffset = page.nextOffset ?: 0
-                            mutableOnlineHasMore.value = page.nextOffset?.let { it > 0 } == true
+                            nextOnlineOffset.value = page.nextOffset?.takeIf { it > 0 }
                         }
                     } else {
                         val requestedScopes = capturePluginSearchScopes(source, scope.plugin)
-                        val songs = retainCurrentPluginSearchSongs(searchSongs(text, 0, scope), requestedScopes)
+                        val page = searchSongPage(text, 0, scope, requestedScopes)
                         if (isCurrentSearch(generation, requestedKey)) {
-                            rememberPluginSearchScopes(songs, requestedScopes, replace = true, selectionScope = scope.pluginScope)
-                            mutableOnlineResults.value = songs.distinctBy(Song::stableKey)
-                            mutableOnlineHasMore.value = songs.size >= SEARCH_PAGE_SIZE
+                            rememberPluginSearchScopes(page.items, requestedScopes, replace = true, selectionScope = scope.pluginScope)
+                            val first = appendSongSearchPage(emptyList(), page, 0)
+                            mutableOnlineResults.value = first.items
+                            nextOnlineOffset.value = first.nextOffset
                         }
                     }
                 } catch (cancelled: CancellationException) {
@@ -472,7 +590,7 @@ class SearchViewModel @Inject constructor(
         return if (song.source == MusicSource.LOCAL) {
             localResults.value.any { it.stableKey == song.stableKey }
         } else onlineEnabled.value && mutableOnlineResultKey.value == currentSearchKey() &&
-            mutableOnlineResults.value.any { it.stableKey == song.stableKey }
+            mutableOnlineResults.value.any { it.platformRowKey() == song.platformRowKey() }
     }
 
     private fun capturePluginSearchScopes(source: MusicSource, selectedPlugin: PluginAppSource?): Map<String, String> =
@@ -525,12 +643,14 @@ class SearchViewModel @Inject constructor(
             (selectedPlugin == null || (selectedPlugin.id == action.pluginId && selectedPlugin.scope == action.scope))
     }
 
-    private suspend fun searchSongs(text: String, offset: Int, scope: SearchSourceScope): List<Song> {
+    private suspend fun searchSongPage(text: String, offset: Int, scope: SearchSourceScope,
+        requestedScopes: Map<String, String>): CatalogPage<Song> {
         val plugin = scope.plugin
         if (plugin == null) {
             check(scope.pluginId == null) { "所选音源尚不可用" }
-            return remoteMusicRepository.searchSongs(text, SEARCH_PAGE_SIZE, offset, setOf(scope.source))
-                .filter(scope::includes)
+            val page = remoteMusicRepository.searchSongPage(scope.source, text, SEARCH_PAGE_SIZE, offset)
+            if (scope.source != MusicSource.PLUGIN) return page
+            return pluginSearchPage(retainCurrentPluginSearchSongs(page.items, requestedScopes), offset)
         }
         check(pluginAppRepository.source(plugin.id).scope == plugin.scope) { "音源账号已变化，请重新搜索" }
         val response = musicPlugins.call(plugin.id, "search", buildJsonObject {
@@ -539,16 +659,34 @@ class SearchViewModel @Inject constructor(
             put("offset", offset)
         }, expectedAccountScope = plugin.scope)
         check(pluginAppRepository.source(plugin.id).scope == plugin.scope) { "音源账号已变化，请重新搜索" }
-        return musicPlugins.songs(plugin.id, response).filter(scope::includes).take(SEARCH_PAGE_SIZE)
+        val songs = musicPlugins.songs(plugin.id, response).filter(scope::includes).take(SEARCH_PAGE_SIZE)
+        return pluginSearchPage(retainCurrentPluginSearchSongs(songs, requestedScopes), offset)
     }
 
-    internal fun beginSearch(): String {
-        val source = browsingSelection.value
-        // The dock is available after closing search. Resume the text when it reopened on another source.
-        val keyword = if (source != null && source != searchOpenedForSource) query.value else ""
-        searchOpenedForSource = source
-        setQuery(keyword)
-        return keyword
+    internal fun beginNewSearch() {
+        pendingCatalogReturn = null
+        setQuery("")
+        mutableResultKind.value = SearchResultKind.SONGS
+    }
+
+    internal fun isCurrentCatalogResult(key: CatalogSearchKey, itemKey: String): Boolean =
+        isCurrentSearch(searchGeneration, key) && mutableOnlineResultKey.value == key && when (key.kind) {
+            SearchResultKind.ARTISTS -> mutableArtistResults.value.any { it.stableKey == itemKey }
+            SearchResultKind.ALBUMS -> mutableAlbumResults.value.any { it.stableKey == itemKey }
+            SearchResultKind.SONGS -> false
+        }
+
+    internal fun rememberCatalogReturn(origin: SearchDetailReturn) {
+        if (isCurrentSearch(searchGeneration, origin.key) && browsingSelection.value == origin.browsingSelection) {
+            pendingCatalogReturn = origin
+        }
+    }
+
+    internal fun takeCatalogReturn(owner: String): SearchDetailReturn? {
+        val origin = pendingCatalogReturn?.takeIf { it.owner == owner } ?: return null
+        pendingCatalogReturn = null
+        return origin.takeIf { it.matches(owner, currentSearchKey(), browsingSelection.value) &&
+            isCurrentSearch(searchGeneration, it.key) && mutableOnlineResultKey.value == it.key }
     }
 
     fun setQuery(text: String) {
@@ -590,10 +728,10 @@ class SearchViewModel @Inject constructor(
         }
         val generation = searchGeneration
         if (text.isBlank() || !isCurrentSearch(generation, requestedKey) ||
-            mutableOnlineResultKey.value != requestedKey || !mutableOnlineHasMore.value ||
+            mutableOnlineResultKey.value != requestedKey ||
             mutableOnlineLoadingMore.value || mutableOnlineLoading.value
         ) return
-        val requestedOffset = nextOnlineOffset
+        val requestedOffset = nextOnlineOffset.value ?: return
         mutableOnlineLoadingMore.value = true
         mutableLoadMoreError.value = null
         loadMoreJob = viewModelScope.launch {
@@ -603,25 +741,28 @@ class SearchViewModel @Inject constructor(
                     if (isCurrentSearch(generation, requestedKey)) {
                         val appended = appendArtistSearchPage(mutableArtistResults.value, page, requestedOffset)
                         mutableArtistResults.value = appended.items
-                        nextOnlineOffset = appended.nextOffset ?: 0
-                        mutableOnlineHasMore.value = appended.hasMore
+                        nextOnlineOffset.value = appended.nextOffset
                     }
                 } else if (kind == SearchResultKind.ALBUMS) {
                     val page = catalogRepository.searchAlbums(source, text, requestedOffset, SEARCH_PAGE_SIZE)
                     if (isCurrentSearch(generation, requestedKey)) {
                         val appended = appendAlbumSearchPage(mutableAlbumResults.value, page, requestedOffset)
                         mutableAlbumResults.value = appended.items
-                        nextOnlineOffset = appended.nextOffset ?: 0
-                        mutableOnlineHasMore.value = appended.hasMore
+                        nextOnlineOffset.value = appended.nextOffset
                     }
                 } else {
                     val requestedScopes = capturePluginSearchScopes(source, scope.plugin)
-                    val next = retainCurrentPluginSearchSongs(searchSongs(text, requestedOffset, scope), requestedScopes)
+                    val previous = CatalogPage(mutableOnlineResults.value, requestedOffset)
+                    val appended = previous.loadNextSongSearchPage { offset ->
+                        val incoming = searchSongPage(text, offset, scope, requestedScopes)
+                        if (isCurrentSearch(generation, requestedKey)) {
+                            rememberPluginSearchScopes(incoming.items, requestedScopes, replace = false)
+                        }
+                        incoming
+                    }
                     if (isCurrentSearch(generation, requestedKey)) {
-                        rememberPluginSearchScopes(next, requestedScopes, replace = false)
-                        mutableOnlineResults.value = (mutableOnlineResults.value + next).distinctBy(Song::stableKey)
-                        nextOnlineOffset = requestedOffset + SEARCH_PAGE_SIZE
-                        mutableOnlineHasMore.value = next.size >= SEARCH_PAGE_SIZE
+                        mutableOnlineResults.value = appended.items
+                        nextOnlineOffset.value = appended.nextOffset
                     }
                 }
             } catch (cancelled: CancellationException) {
@@ -657,83 +798,77 @@ class SearchViewModel @Inject constructor(
 
     fun playOnline(list: List<Song>, index: Int, onStarted: () -> Unit) {
         val song = list.getOrNull(index) ?: return
-        if (mutablePlayingOnlineId.value != null || !isCurrentResult(song)) return
-        val requestedScope = sourceScope.value
-        val pluginAction = if (song.source == MusicSource.PLUGIN) capturePluginSearchAction(song) ?: return else null
-        val playerGuard = playerController.captureHistoryPlaybackGuard()
-        viewModelScope.launch {
-            mutablePlayingOnlineId.value = song.stableKey
-            Log.i("SongguoMusicPlayback", "resolve start source=${song.source} id=${song.remoteId ?: song.id}")
-            try {
-                if (pluginAction != null && !pluginSearchActionCurrent(pluginAction)) return@launch
-                val resolution = remoteMusicRepository.resolvePlayback(song)
-                if (requestedScope != sourceScope.value || !isCurrentResult(song)) return@launch
-                if (pluginAction != null && (!pluginSearchActionCurrent(pluginAction) ||
-                        !playerController.isHistoryPlaybackGuardCurrent(playerGuard))) return@launch
-                Log.i(
-                    "SongguoMusicPlayback",
-                    "resolve finish source=${song.source} playable=${resolution.song != null} external=${resolution.externalStarted} message=${resolution.message}",
-                )
-                if (resolution.externalStarted) {
-                    resolution.message?.let { mutableNotice.value = it }
-                    return@launch
-                }
-                val playable = resolution.song
-                if (playable == null) {
-                    mutableNotice.value = resolution.message ?: "这首歌暂时无法播放"
-                    return@launch
-                }
-                if (pluginAction != null && playable.stableKey != song.stableKey) return@launch
-                playerController.playOnlineQueue(
-                    songs = list,
-                    startIndex = index,
-                    playableCurrent = playable,
-                    source = "${song.sourceDisplayName}搜索",
-                )
-                resolution.message?.let { mutableNotice.value = it }
+        if (song.source == MusicSource.QQ) {
+            if (mutablePlayingOnlineId.value != null || !isCurrentResult(song)) return
+            if (playerController.playQqQueueSelection(list, index, "${song.sourceDisplayName}搜索")) onStarted()
+            else AppNoticeCenter.post("歌曲标识无法确认，请重新搜索", failure = true)
+            return
+        }
+        resolveSearchPlayback(song) { playable, message ->
+            val accepted = playerController.playOnlineQueue(list, index, playable, source = "${song.sourceDisplayName}搜索")
+            if (accepted) {
+                message?.let { AppNoticeCenter.post(it) }
                 onStarted()
-            } finally {
-                mutablePlayingOnlineId.value = null
-            }
+            } else AppNoticeCenter.post("歌曲标识无法确认，请重新搜索", failure = true)
         }
     }
 
     fun playNext(song: Song) {
-        if (mutablePlayingOnlineId.value != null || song.platformData["unplayable_reason"] != null ||
-            !isCurrentResult(song)
-        ) return
-        val requestedScope = sourceScope.value
         if (song.source == MusicSource.LOCAL) {
+            if (mutablePlayingOnlineId.value != null || !isCurrentResult(song)) return
             playerController.playNext(song)
-            mutableNotice.value = "《${song.title}》已设为下一首"
-            return
+            AppNoticeCenter.post("《${song.title}》已设为下一首")
+        } else resolveSearchPlayback(song) { playable, _ ->
+            playerController.playNext(playable)
+            AppNoticeCenter.post("《${song.title}》已设为下一首")
         }
+    }
+
+    private fun resolveSearchPlayback(song: Song, onReady: (Song, String?) -> Unit) {
+        if (mutablePlayingOnlineId.value != null || !song.canPlayFromSearch() || !isCurrentResult(song)) return
+        val generation = searchGeneration
+        val key = currentSearchKey()
         val pluginAction = if (song.source == MusicSource.PLUGIN) capturePluginSearchAction(song) ?: return else null
         val playerGuard = playerController.captureHistoryPlaybackGuard()
+        fun current() = isCurrentSearch(generation, key) && isCurrentResult(song) &&
+            playerController.isHistoryPlaybackGuardCurrent(playerGuard) &&
+            (pluginAction == null || pluginSearchActionCurrent(pluginAction))
+        mutablePlayingOnlineId.value = song.platformRowKey()
         viewModelScope.launch {
-            mutablePlayingOnlineId.value = song.stableKey
             try {
-                if (pluginAction != null && !pluginSearchActionCurrent(pluginAction)) return@launch
-                val resolution = remoteMusicRepository.resolvePlayback(song)
-                if (requestedScope != sourceScope.value || !isCurrentResult(song)) return@launch
-                if (pluginAction != null && (!pluginSearchActionCurrent(pluginAction) ||
-                        !playerController.isHistoryPlaybackGuardCurrent(playerGuard))) return@launch
-                resolution.song?.let {
-                    if (pluginAction != null && it.stableKey != song.stableKey) return@launch
-                    playerController.playNext(it)
-                    mutableNotice.value = "《${song.title}》已设为下一首"
-                } ?: run { mutableNotice.value = resolution.message ?: "当前歌曲暂时无法播放" }
+                if (!current()) return@launch
+                val resolution = try {
+                    remoteMusicRepository.resolvePlayback(song)
+                } catch (cancelled: CancellationException) {
+                    throw cancelled
+                } catch (_: Exception) {
+                    if (current()) AppNoticeCenter.post("歌曲播放资料暂时无法读取，请重试", failure = true)
+                    return@launch
+                }
+                if (!current()) return@launch
+                val playable = resolution.song
+                when {
+                    resolution.externalStarted -> resolution.message?.let { AppNoticeCenter.post(it) }
+                    playable == null -> AppNoticeCenter.post(resolution.message ?: "这首歌暂时无法播放", failure = true)
+                    !song.matchesPlatformTrack(playable) -> AppNoticeCenter.post("歌曲标识无法确认，请重新搜索", failure = true)
+                    else -> onReady(playable, resolution.message)
+                }
             } finally {
                 mutablePlayingOnlineId.value = null
             }
         }
     }
 
-    fun toggleFavorite(song: Song) {
+    internal fun toggleFavorite(song: Song, displayedAccount: SearchFavoriteAccount?) {
         if (mutablePlayingOnlineId.value != null || !isCurrentResult(song)) return
         val pluginAction = if (song.source == MusicSource.PLUGIN) capturePluginSearchAction(song) ?: return else null
+        val generation = searchGeneration
+        val key = currentSearchKey()
+        fun currentAccountResult() = displayedAccount != null && isCurrentSearch(generation, key) &&
+            if (pluginAction != null) pluginAction.belongsTo(displayedAccount) && pluginSearchActionCurrent(pluginAction)
+            else displayedAccount.stillMatches(currentFavoriteAccount(song.source)) && isCurrentResult(song)
+        mutablePlayingOnlineId.value = song.platformRowKey()
         viewModelScope.launch {
-            mutablePlayingOnlineId.value = song.stableKey
             try {
                 if (pluginAction != null && !pluginSearchActionCurrent(pluginAction)) return@launch
                 val message = when (song.source) {
@@ -742,15 +877,29 @@ class SearchViewModel @Inject constructor(
                         playlistRepository.toggleFavorite(song.id)
                         if (wasLiked) "已取消红心" else "已添加红心"
                     }
-                    MusicSource.NETEASE -> {
-                        val liked = song.id in neteaseLikedSongIds.value
-                        check(accountRepository.setSongLikedConfirmed(song.id, !liked, song))
-                        if (liked) "已取消红心" else "已添加红心"
-                    }
-                    MusicSource.QQ, MusicSource.KUGOU, MusicSource.QISHUI, MusicSource.PLUGIN -> {
-                        val key = song.stableKey
-                        val wasLiked = key in platformLikedKeys.value
-                        val nowLiked = platformAccountRepository.toggleLiked(song, wasLiked, expectedOwner = pluginAction?.owner)
+                    MusicSource.NETEASE, MusicSource.QQ, MusicSource.KUGOU, MusicSource.QISHUI, MusicSource.PLUGIN -> {
+                        val account = checkNotNull(displayedAccount) {
+                            if (pluginAction != null) "音源或账号已变化，请重新搜索后操作"
+                            else if (currentFavoriteAccount(song.source) == null) "请先登录${song.source.displayName}再操作红心"
+                            else "正在读取账号收藏状态，请稍后重试"
+                        }
+                        check(currentAccountResult()) { "音源或账号已变化，请重新搜索后操作" }
+                        val nowLiked = if (song.source == MusicSource.NETEASE) {
+                            toggleNeteaseSearchFavorite(song, requireNotNull(account.owner), accountRepository::cachedLiked,
+                                refresh = { accountRepository.refreshLikedSongs() }, stillCurrent = ::currentAccountResult,
+                                setLiked = { id, liked, owner -> accountRepository.setSongLikedConfirmed(id, liked, song, expectedOwner = owner) })
+                        } else toggleConfirmedSearchFavorite(
+                            cached = { cachedSearchFavorite(song, account) },
+                            refresh = { platformAccountRepository.refreshLiked(song) },
+                            stillCurrent = ::currentAccountResult,
+                            toggle = {
+                                val current = currentFavoriteAccount(song)?.takeIf(account::stillMatches)
+                                    ?: throw CancellationException("音乐账号已切换")
+                                platformAccountRepository.toggleFavoriteFromUi(song, expectedOwner = current.owner,
+                                    expectedCredentialGeneration = current.generation)
+                            },
+                        )
+                        if (nowLiked == null || !currentAccountResult()) return@launch
                         if (nowLiked) "已添加红心" else "已取消红心"
                     }
                     else -> null
@@ -763,78 +912,112 @@ class SearchViewModel @Inject constructor(
                 throw cancelled
             } catch (error: Exception) {
                 mutableNotice.value = error.message ?: "红心操作失败"
-                AppNoticeCenter.post("红心操作未完成", failure = true)
+                AppNoticeCenter.post((error as? QqLibraryActionException)?.message ?: "红心操作未完成", failure = true)
             } finally {
                 mutablePlayingOnlineId.value = null
             }
         }
     }
 
-    internal fun openPluginPlaylistPicker(song: Song) {
-        if (pluginPlaylistAdding.value || song.source != MusicSource.PLUGIN) return
-        val action = capturePluginSearchAction(song) ?: return
-        pluginPlaylistTarget.value = action
-        pluginWritablePlaylists.value = emptyList()
-        refreshPluginPlaylistPicker()
+    internal fun openPlaylistPicker(song: Song, displayedAccount: SearchFavoriteAccount?) {
+        if (playlistAdding.value || !isCurrentResult(song)) return
+        val action = when (song.source) {
+            MusicSource.QQ -> {
+                val active = currentFavoriteAccount(MusicSource.QQ)
+                if (active == null) {
+                    AppNoticeCenter.post("请先登录 QQ 音乐再收藏到歌单", failure = true)
+                    return
+                }
+                if (displayedAccount == null || displayedAccount.owner == null || displayedAccount.generation == null ||
+                    !displayedAccount.stillMatches(active)) return
+                QqSearchPlaylistAction(song, displayedAccount, searchGeneration)
+            }
+            MusicSource.PLUGIN -> {
+                val plugin = capturePluginSearchAction(song) ?: return
+                if (!plugin.belongsTo(displayedAccount)) {
+                    mutableNotice.value = "音源或账号已变化，请重新搜索后操作"
+                    return
+                }
+                plugin
+            }
+            else -> return
+        }
+        playlistTarget.value = action
+        writablePlaylists.value = emptyList()
+        refreshPlaylistPicker()
     }
 
-    internal fun dismissPluginPlaylistPicker() {
-        pluginPlaylistLoadRevision++
-        pluginPlaylistLoadJob?.cancel()
-        pluginPlaylistTarget.value = null
-        pluginWritablePlaylists.value = emptyList()
-        pluginPlaylistsLoading.value = false
+    private fun playlistActionCurrent(action: SearchPlaylistAction): Boolean = when (action) {
+        is QqSearchPlaylistAction -> action.generation == searchGeneration && isCurrentResult(action.song) &&
+            action.account.stillMatches(currentFavoriteAccount(MusicSource.QQ))
+        is PluginSearchAction -> pluginSearchActionCurrent(action)
     }
 
-    internal fun refreshPluginPlaylistPicker() {
-        val action = pluginPlaylistTarget.value ?: return
-        if (!pluginSearchActionCurrent(action)) {
-            dismissPluginPlaylistPicker()
+    internal fun dismissPlaylistPicker() {
+        playlistLoadRevision++
+        playlistLoadJob?.cancel()
+        playlistTarget.value = null
+        writablePlaylists.value = emptyList()
+        playlistsLoading.value = false
+    }
+
+    internal fun refreshPlaylistPicker() {
+        val action = playlistTarget.value ?: return
+        if (playlistAdding.value) return
+        if (!playlistActionCurrent(action)) {
+            dismissPlaylistPicker()
             return
         }
-        val request = ++pluginPlaylistLoadRevision
-        pluginPlaylistLoadJob?.cancel()
-        pluginPlaylistsLoading.value = true
-        pluginPlaylistLoadJob = viewModelScope.launch {
+        val request = ++playlistLoadRevision
+        playlistLoadJob?.cancel()
+        playlistsLoading.value = true
+        playlistLoadJob = viewModelScope.launch {
+            fun current() = request == playlistLoadRevision && playlistTarget.value === action && playlistActionCurrent(action)
             try {
-                val playlists = platformAccountRepository.loadPlaylists(MusicSource.PLUGIN, forceRefresh = true, pluginId = action.pluginId)
-                if (request == pluginPlaylistLoadRevision && pluginPlaylistTarget.value == action && pluginSearchActionCurrent(action)) {
-                    pluginWritablePlaylists.value = playlists.filter {
-                        it.writable && it.platformData["pluginId"] == action.pluginId && it.platformData["pluginScope"] == action.scope
+                val playlists = platformAccountRepository.loadPlaylists(action.song.source, forceRefresh = true,
+                    pluginId = (action as? PluginSearchAction)?.pluginId)
+                if (current()) {
+                    writablePlaylists.value = playlists.filter { playlist ->
+                        playlist.writableForPlayerSong(action.song) && when (action) {
+                            is QqSearchPlaylistAction -> playlist.owned && playlist.platformData["qq_owner"] == action.owner
+                            is PluginSearchAction -> playlist.platformData["pluginScope"] == action.scope
+                        }
                     }
                 }
             } catch (cancelled: CancellationException) {
                 throw cancelled
             } catch (error: Exception) {
-                if (request == pluginPlaylistLoadRevision && pluginPlaylistTarget.value == action && pluginSearchActionCurrent(action)) {
+                if (current()) {
                     mutableNotice.value = error.message ?: "歌单加载失败，请刷新后重试"
+                    if (action is QqSearchPlaylistAction) AppNoticeCenter.post("QQ 歌单读取失败，请刷新重试", failure = true)
                 }
             } finally {
-                if (request == pluginPlaylistLoadRevision && pluginPlaylistTarget.value == action) pluginPlaylistsLoading.value = false
+                if (request == playlistLoadRevision && playlistTarget.value === action) playlistsLoading.value = false
             }
         }
     }
 
-    internal fun addPluginSearchSongToPlaylist(playlist: PlatformPlaylist) {
-        val action = pluginPlaylistTarget.value ?: return
-        if (pluginPlaylistAdding.value || !pluginSearchActionCurrent(action)) return
-        if (!playlist.writable || playlist.source != MusicSource.PLUGIN ||
-            playlist.platformData["pluginId"] != action.pluginId || playlist.platformData["pluginScope"] != action.scope) return
-        pluginPlaylistAdding.value = true
+    internal fun addSearchSongToPlaylist(playlist: PlatformPlaylist, action: SearchPlaylistAction) {
+        if (playlistTarget.value !== action || playlistAdding.value || !playlistActionCurrent(action)) return
+        if (action is QqSearchPlaylistAction && (playlistsLoading.value || playlist !in writablePlaylists.value)) return
+        if (action is PluginSearchAction && (!playlist.writableForPlayerSong(action.song) ||
+            playlist.platformData["pluginScope"] != action.scope)) return
+        playlistAdding.value = true
         viewModelScope.launch {
             try {
-                if (!pluginSearchActionCurrent(action)) return@launch
-                platformAccountRepository.addToPlaylist(playlist, action.song, expectedOwner = action.owner)
+                if (playlistTarget.value !== action || !playlistActionCurrent(action)) return@launch
+                platformAccountRepository.addToPlaylist(playlist, action.song, expectedOwner = action.owner,
+                    expectedCredentialGeneration = (action as? QqSearchPlaylistAction)?.account?.generation)
                 mutableNotice.value = "已收藏到《${playlist.name}》"
                 AppNoticeCenter.post("已加入《${playlist.name}》")
-                if (pluginPlaylistTarget.value == action) dismissPluginPlaylistPicker()
+                if (playlistTarget.value === action) dismissPlaylistPicker()
             } catch (cancelled: CancellationException) {
                 throw cancelled
             } catch (error: Exception) {
                 mutableNotice.value = error.message ?: "收藏到歌单失败"
-                AppNoticeCenter.post("未能加入《${playlist.name}》", failure = true)
+                AppNoticeCenter.post((error as? QqLibraryActionException)?.message ?: "未能加入《${playlist.name}》", failure = true)
             } finally {
-                pluginPlaylistAdding.value = false
+                playlistAdding.value = false
             }
         }
     }
@@ -854,6 +1037,40 @@ internal fun searchResultKinds(source: MusicSource): List<SearchResultKind> = bu
 
 internal fun resolveSearchResultKind(source: MusicSource, requested: SearchResultKind): SearchResultKind =
     requested.takeIf { it in searchResultKinds(source) } ?: SearchResultKind.SONGS
+
+private fun pluginSearchPage(songs: List<Song>, offset: Int): CatalogPage<Song> =
+    CatalogPage(songs, (offset + SEARCH_PAGE_SIZE).takeIf { it > offset && songs.size >= SEARCH_PAGE_SIZE })
+
+internal suspend fun CatalogPage<Song>.loadNextSongSearchPage(load: suspend (Int) -> CatalogPage<Song>): CatalogPage<Song> {
+    val offset = nextOffset ?: return this
+    return appendSongSearchPage(items, load(offset), offset)
+}
+
+internal fun appendSongSearchPage(existing: List<Song>, page: CatalogPage<Song>, requestedOffset: Int): CatalogPage<Song> {
+    if (page.nextOffset != null && page.nextOffset <= requestedOffset) {
+        throw CatalogLoadException("搜索返回的分页位置无效，请重试")
+    }
+    val rows = existing + page.items
+    val merged = if (rows.firstOrNull()?.source == MusicSource.QQ) {
+        // Resolve partial rows against unambiguous full identities. One shared identifier cannot
+        // collapse two different explicit (ID, MID) pairs, even when the provider repeats a MID.
+        val fullByAlias = mutableMapOf<String, Song?>()
+        for (song in rows) {
+            val (id, mid) = song.qqSongIdentifiers()
+            if (id == null || mid == null) continue
+            for (alias in song.platformIdentityKeys()) {
+                if (alias !in fullByAlias) fullByAlias[alias] = song
+                else if (fullByAlias[alias]?.matchesPlatformTrack(song) == false) fullByAlias[alias] = null
+            }
+        }
+        rows.map { song ->
+            song.platformIdentityKeys().firstNotNullOfOrNull { alias ->
+                fullByAlias[alias]?.takeIf(song::matchesPlatformTrack)
+            } ?: song
+        }.distinctBy(Song::platformRowKey)
+    } else rows.distinctBy(Song::stableKey)
+    return page.copy(items = merged)
+}
 
 /** A provider may advance its cursor while repeating the previous page; stop without new rows. */
 internal fun appendArtistSearchPage(
@@ -898,18 +1115,41 @@ private data class CatalogSearchRequest(
     val retry: Long,
 )
 
+internal sealed interface SearchPlaylistAction {
+    val song: Song
+    val owner: String
+}
+
+internal data class QqSearchPlaylistAction(
+    override val song: Song,
+    val account: SearchFavoriteAccount,
+    val generation: Long,
+) : SearchPlaylistAction {
+    override val owner: String = requireNotNull(account.owner)
+}
+
 internal data class PluginSearchAction(
-    val song: Song,
+    override val song: Song,
     val pluginId: String,
     val scope: String,
-    val owner: String,
+    override val owner: String,
     val generation: Long,
-)
+) : SearchPlaylistAction {
+    fun belongsTo(displayed: SearchFavoriteAccount?): Boolean =
+        displayed?.source == MusicSource.PLUGIN && displayed.owner == owner
+}
 
 private fun SearchSourceScope.key(query: String, kind: SearchResultKind): CatalogSearchKey =
     CatalogSearchKey(query.trim(), source, resolveSearchResultKind(source, kind), pluginScope)
 
+internal fun Song.canPlayFromSearch(): Boolean = when (source) {
+    MusicSource.QQ -> true
+    MusicSource.QISHUI -> QishuiSongProvider.playbackUnavailableReason(this) == null
+    else -> platformData["unplayable_reason"] == null
+}
+
 private const val SEARCH_PAGE_SIZE = 20
+private const val STANDALONE_SEARCH_OWNER = "standalone-search"
 
 @Composable
 fun SearchScreen(
@@ -930,24 +1170,36 @@ fun SearchScreen(
     val onlineEnabled by viewModel.onlineEnabled.collectAsStateWithLifecycle()
     val playingOnlineId by viewModel.playingOnlineId.collectAsStateWithLifecycle()
     val localFavoriteIds by viewModel.localFavoriteIds.collectAsStateWithLifecycle()
-    val neteaseLikedSongIds by viewModel.neteaseLikedSongIds.collectAsStateWithLifecycle()
-    val platformLikedKeys by viewModel.platformLikedKeys.collectAsStateWithLifecycle()
+    val searchFavorites by viewModel.searchFavorites.collectAsStateWithLifecycle()
     val history by viewModel.history.collectAsStateWithLifecycle()
     val sourceScope by viewModel.sourceScope.collectAsStateWithLifecycle()
     val onlineResultKey by viewModel.onlineResultKey.collectAsStateWithLifecycle()
     val availableSources by viewModel.availableSources.collectAsStateWithLifecycle()
-    var queryText by remember { mutableStateOf("") }
+    val queryText by viewModel.queryText.collectAsStateWithLifecycle()
     var sourceMenuExpanded by remember(sourceScope.browsingSelection) { mutableStateOf(false) }
 
     val focusRequester = remember { FocusRequester() }
     val keyboard = LocalSoftwareKeyboardController.current
     val catalogNavigation = com.songguomusic.app.ui.screens.catalog.rememberSourceCatalogNavigation()
 
+    val restoredSearch = remember(viewModel) { viewModel.takeCatalogReturn(STANDALONE_SEARCH_OWNER) }
+    var needsInitialFocus by rememberSaveable { mutableStateOf(restoredSearch == null) }
+    fun openCatalogResult(itemKey: String, position: SearchListPosition, open: () -> Unit) {
+        val key = sourceScope.key(queryText, resultKind)
+        if (!viewModel.isCurrentCatalogResult(key, itemKey)) return
+        val origin = SearchDetailReturn(STANDALONE_SEARCH_OWNER, key, sourceScope.browsingSelection, position)
+        viewModel.rememberQuery(queryText)
+        keyboard?.hide()
+        open()
+        if (catalogNavigation.isCurrentDetail(itemKey)) viewModel.rememberCatalogReturn(origin)
+    }
     LaunchedEffect(Unit) {
-        queryText = viewModel.beginSearch()
-        delay(120)
-        focusRequester.requestFocus()
-        keyboard?.show()
+        if (needsInitialFocus) {
+            delay(120)
+            focusRequester.requestFocus()
+            keyboard?.show()
+            needsInitialFocus = false
+        }
     }
 
     Scaffold(
@@ -976,10 +1228,7 @@ fun SearchScreen(
                 }
                 OutlinedTextField(
                     value = queryText,
-                    onValueChange = {
-                        queryText = it
-                        viewModel.setQuery(it)
-                    },
+                    onValueChange = viewModel::setQuery,
                     singleLine = true,
                     placeholder = { Text(searchPlaceholder(sourceScope.source, sourceScope.pluginName)) },
                     leadingIcon = { Icon(Icons.Filled.Search, contentDescription = null) },
@@ -1020,15 +1269,13 @@ fun SearchScreen(
                 playingOnlineId = playingOnlineId,
                 canStartOnlinePlayback = { viewModel.playingOnlineId.value == null },
                 localFavoriteIds = localFavoriteIds,
-                neteaseLikedSongIds = neteaseLikedSongIds,
-                platformLikedKeys = platformLikedKeys,
+                searchFavorites = searchFavorites,
                 sourceScope = sourceScope,
                 onlineResultKey = onlineResultKey,
                 history = history,
                 modifier = Modifier.fillMaxSize(),
                 onClearHistory = viewModel::clearHistory,
                 onUseHistory = { query ->
-                    queryText = query
                     viewModel.submitQuery(query)
                     viewModel.rememberQuery(query)
                 },
@@ -1041,25 +1288,23 @@ fun SearchScreen(
                     viewModel.playOnline(list, index, onOpenPlayer)
                 },
                 onToggleFavorite = viewModel::toggleFavorite,
+                prepareQishuiFavorites = viewModel::prepareQishuiSearchFavorites,
                 onPlayNext = viewModel::playNext,
-                onAddToPlaylist = { song ->
+                onAddToPlaylist = { song, account ->
                     keyboard?.hide()
-                    viewModel.openPluginPlaylistPicker(song)
+                    viewModel.openPlaylistPicker(song, account)
                 },
-                playlistPicker = { PluginSearchPlaylistPicker(viewModel) },
+                playlistPicker = { SearchPlaylistPicker(viewModel) },
                 onLoadMore = viewModel::loadMore,
                 onRetry = viewModel::retrySearch,
                 onSelectKind = viewModel::setResultKind,
-                onOpenArtist = { artist ->
-                    viewModel.rememberQuery(queryText)
-                    keyboard?.hide()
-                    catalogNavigation.openArtist(artist)
+                onOpenArtist = { artist, position ->
+                    openCatalogResult(artist.stableKey, position) { catalogNavigation.openArtist(artist) }
                 },
-                onOpenAlbum = { album ->
-                    viewModel.rememberQuery(queryText)
-                    keyboard?.hide()
-                    catalogNavigation.openAlbum(album)
+                onOpenAlbum = { album, position ->
+                    openCatalogResult(album.stableKey, position) { catalogNavigation.openAlbum(album) }
                 },
+                restoredSearch = restoredSearch,
             )
         }
     }
@@ -1111,6 +1356,7 @@ internal fun SearchGlassOverlay(
     searchFieldStartInset: Dp = searchFieldSideInset,
     searchFieldEndInset: Dp = searchFieldSideInset,
     sourceKey: String? = null,
+    restoredSearch: SearchDetailReturn? = null,
 ) {
     val localResults by viewModel.localResults.collectAsStateWithLifecycle()
     val onlineResults by viewModel.onlineResults.collectAsStateWithLifecycle()
@@ -1125,13 +1371,12 @@ internal fun SearchGlassOverlay(
     val onlineEnabled by viewModel.onlineEnabled.collectAsStateWithLifecycle()
     val playingOnlineId by viewModel.playingOnlineId.collectAsStateWithLifecycle()
     val localFavoriteIds by viewModel.localFavoriteIds.collectAsStateWithLifecycle()
-    val neteaseLikedSongIds by viewModel.neteaseLikedSongIds.collectAsStateWithLifecycle()
-    val platformLikedKeys by viewModel.platformLikedKeys.collectAsStateWithLifecycle()
+    val searchFavorites by viewModel.searchFavorites.collectAsStateWithLifecycle()
     val history by viewModel.history.collectAsStateWithLifecycle()
     val sourceScope by viewModel.sourceScope.collectAsStateWithLifecycle()
     val onlineResultKey by viewModel.onlineResultKey.collectAsStateWithLifecycle()
     val availableSources by viewModel.availableSources.collectAsStateWithLifecycle()
-    var queryText by remember { mutableStateOf("") }
+    val queryText by viewModel.queryText.collectAsStateWithLifecycle()
     val focusRequester = remember { FocusRequester() }
     val keyboard = LocalSoftwareKeyboardController.current
     val focusManager = LocalFocusManager.current
@@ -1200,12 +1445,24 @@ internal fun SearchGlassOverlay(
         focusManager.clearFocus(force = true)
     }
 
-    // Focus is requested once the field is attached. The system owns IME timing; panel progress
-    // neither guesses its duration nor waits for a fixed delay before granting input.
+    fun openCatalogResult(itemKey: String, position: SearchListPosition, open: () -> Unit) {
+        val key = sourceScope.key(queryText, resultKind)
+        if (!viewModel.isCurrentCatalogResult(key, itemKey)) return
+        val origin = sourceKey?.let { SearchDetailReturn(it, key, sourceScope.browsingSelection, position) }
+        viewModel.rememberQuery(queryText)
+        close {
+            if (viewModel.isCurrentCatalogResult(key, itemKey)) {
+                open()
+                if (origin != null && catalogNavigation.isCurrentDetail(itemKey)) viewModel.rememberCatalogReturn(origin)
+            }
+        }
+    }
+
     LaunchedEffect(Unit) {
-        queryText = viewModel.beginSearch()
-        focusRequester.requestFocus()
-        keyboard?.show()
+        if (restoredSearch == null) {
+            focusRequester.requestFocus()
+            keyboard?.show()
+        }
     }
     LaunchedEffect(reopenRequest, inputBodyPlaced) {
         // Parent restores this same field before this effect runs. Keep its query and
@@ -1338,10 +1595,7 @@ internal fun SearchGlassOverlay(
                     Spacer(Modifier.width(PageHeaderMetrics.ButtonContentGap))
                     BasicTextField(
                         value = queryText,
-                        onValueChange = {
-                            queryText = it
-                            viewModel.setQuery(it)
-                        },
+                        onValueChange = viewModel::setQuery,
                         modifier = Modifier
                             .weight(1f)
                             .testTag("search_input")
@@ -1474,15 +1728,13 @@ internal fun SearchGlassOverlay(
                             playingOnlineId = playingOnlineId,
                             canStartOnlinePlayback = { viewModel.playingOnlineId.value == null },
                             localFavoriteIds = localFavoriteIds,
-                            neteaseLikedSongIds = neteaseLikedSongIds,
-                            platformLikedKeys = platformLikedKeys,
+                            searchFavorites = searchFavorites,
                             sourceScope = sourceScope,
                             onlineResultKey = onlineResultKey,
                             history = history,
                             modifier = Modifier.fillMaxWidth().heightIn(min = 132.dp, max = SearchResultsMaxHeight),
                             onClearHistory = viewModel::clearHistory,
                             onUseHistory = { query ->
-                                queryText = query
                                 viewModel.submitQuery(query)
                                 viewModel.rememberQuery(query)
                                 focusRequester.requestFocus()
@@ -1498,25 +1750,25 @@ internal fun SearchGlassOverlay(
                                 }
                             },
                             onToggleFavorite = viewModel::toggleFavorite,
+                            prepareQishuiFavorites = viewModel::prepareQishuiSearchFavorites,
                             onPlayNext = viewModel::playNext,
-                            onAddToPlaylist = { song ->
+                            onAddToPlaylist = { song, account ->
                                 keyboard?.hide()
-                                viewModel.openPluginPlaylistPicker(song)
+                                viewModel.openPlaylistPicker(song, account)
                             },
                             playlistPicker = {
-                                PluginSearchPlaylistPicker(viewModel, inputAllowed = { !panelMotion.closing && !currentReturningToBrowse })
+                                SearchPlaylistPicker(viewModel, inputAllowed = { !panelMotion.closing && !currentReturningToBrowse })
                             },
                             onLoadMore = viewModel::loadMore,
                             onRetry = viewModel::retrySearch,
                             onSelectKind = viewModel::setResultKind,
-                            onOpenArtist = { artist ->
-                                viewModel.rememberQuery(queryText)
-                                close { catalogNavigation.openArtist(artist) }
+                            onOpenArtist = { artist, position ->
+                                openCatalogResult(artist.stableKey, position) { catalogNavigation.openArtist(artist) }
                             },
-                            onOpenAlbum = { album ->
-                                viewModel.rememberQuery(queryText)
-                                close { catalogNavigation.openAlbum(album) }
+                            onOpenAlbum = { album, position ->
+                                openCatalogResult(album.stableKey, position) { catalogNavigation.openAlbum(album) }
                             },
+                            restoredSearch = restoredSearch,
                             inputAllowed = { !panelMotion.closing && !currentReturningToBrowse },
                         )
                     }
@@ -1601,8 +1853,7 @@ private fun SearchResultsContent(
     playingOnlineId: String?,
     canStartOnlinePlayback: () -> Boolean,
     localFavoriteIds: Set<Long>,
-    neteaseLikedSongIds: Set<Long>,
-    platformLikedKeys: Set<String>,
+    searchFavorites: Map<String, SearchFavoriteRows>,
     sourceScope: SearchSourceScope,
     onlineResultKey: CatalogSearchKey?,
     history: List<String>,
@@ -1611,15 +1862,17 @@ private fun SearchResultsContent(
     onUseHistory: (String) -> Unit,
     onPlayLocal: (Int) -> Unit,
     onPlayOnline: (List<Song>, Int) -> Unit,
-    onToggleFavorite: (Song) -> Unit,
+    onToggleFavorite: (Song, SearchFavoriteAccount?) -> Unit,
+    prepareQishuiFavorites: suspend (Song, SearchFavoriteAccount) -> Unit,
     onPlayNext: (Song) -> Unit,
-    onAddToPlaylist: (Song) -> Unit,
+    onAddToPlaylist: (Song, SearchFavoriteAccount?) -> Unit,
     playlistPicker: @Composable () -> Unit,
     onLoadMore: () -> Unit,
     onRetry: () -> Unit,
     onSelectKind: (SearchResultKind) -> Unit,
-    onOpenArtist: (CatalogArtist) -> Unit,
-    onOpenAlbum: (CatalogAlbum) -> Unit,
+    onOpenArtist: (CatalogArtist, SearchListPosition) -> Unit,
+    onOpenAlbum: (CatalogAlbum, SearchListPosition) -> Unit,
+    restoredSearch: SearchDetailReturn? = null,
     inputAllowed: () -> Boolean = { true },
 ) {
     playlistPicker()
@@ -1638,6 +1891,13 @@ private fun SearchResultsContent(
     val sourceResults = remember(onlineResults, currentOnlineState, sourceScope) {
         if (currentOnlineState) onlineResults.filter(sourceScope::includes) else emptyList()
     }
+    val firstQishui = sourceResults.firstOrNull()?.takeIf { it.source == MusicSource.QISHUI && inputAllowed() }
+    val favoriteAccount = firstQishui?.let { searchFavorites[it.sourceIdentity]?.account }
+    LaunchedEffect(currentKey, firstQishui?.stableKey, favoriteAccount) {
+        if (firstQishui != null && favoriteAccount?.source == MusicSource.QISHUI) {
+            prepareQishuiFavorites(firstQishui, favoriteAccount)
+        }
+    }
     val requestLoading = canSearchOnline && (!currentOnlineState || onlineLoading)
     val currentSearchError = searchError.takeIf { currentOnlineState }
     val currentLoadMoreError = loadMoreError.takeIf { currentOnlineState }
@@ -1652,14 +1912,20 @@ private fun SearchResultsContent(
         selectedSource == MusicSource.LOCAL -> localResults.isEmpty()
         else -> sourceResults.isEmpty()
     }
+    val moreAvailable = hasMoreResults && (selectedSource == MusicSource.LOCAL || currentOnlineState)
     val arrival = Modifier.contentArrival(currentKey, hasContent = !resultsEmpty, loading = requestLoading)
     Column(modifier) {
+        if (selectedSource == MusicSource.QISHUI) QishuiSearchLink(inputAllowed)
         val kinds = searchResultKinds(selectedSource)
         if (kinds.size > 1) {
             SearchResultKindSelector(currentKind, onSelectKind, inputAllowed, kinds)
         }
         val contentModifier = Modifier.fillMaxWidth().weight(1f, fill = false)
         key(currentKey) {
+            val initialPosition = restoredSearch?.takeIf { it.key == currentKey }?.position
+            val listState = rememberLazyListState(initialPosition?.index ?: 0, initialPosition?.offset ?: 0)
+            var autoLoadedCount by remember { androidx.compose.runtime.mutableIntStateOf(-1) }
+            fun position() = SearchListPosition(listState.firstVisibleItemIndex, listState.firstVisibleItemScrollOffset)
             when {
                 sourceScope.unavailableMessage != null -> {
                     Text(
@@ -1677,7 +1943,7 @@ private fun SearchResultsContent(
                         modifier = contentModifier,
                     )
                 }
-                resultsEmpty && !requestLoading -> {
+                resultsEmpty && !requestLoading && !moreAvailable -> {
                     Column(
                         modifier = contentModifier.padding(24.dp),
                         horizontalAlignment = Alignment.CenterHorizontally,
@@ -1698,20 +1964,21 @@ private fun SearchResultsContent(
                         if (currentSearchError != null && onlineEnabled) {
                             TextButton(onClick = onRetry, modifier = Modifier.padding(top = 8.dp)) { Text("重新搜索") }
                         }
-                        if (selectedSource == MusicSource.QISHUI) QishuiSearchLink()
                     }
                 }
-                else -> LazyColumn(contentModifier.then(arrival), contentPadding = PaddingValues(top = 8.dp)) {
+                else -> LazyColumn(contentModifier.then(arrival), state = listState, contentPadding = PaddingValues(top = 8.dp)) {
                     if (currentKind == SearchResultKind.SONGS && selectedSource == MusicSource.LOCAL && localResults.isNotEmpty()) {
                         itemsIndexed(localResults, key = { _, song -> song.stableKey }, contentType = { _, _ -> "search_local_song" }) { index, song ->
                             SearchSongRow(
                                 song = song,
                                 isFavorite = song.id in localFavoriteIds,
-                                busy = playingOnlineId == song.stableKey,
+                                busy = playingOnlineId == song.platformRowKey(),
                                 showDivider = index < localResults.lastIndex,
-                                onPlay = { onPlayLocal(index) },
-                                onToggleFavorite = { onToggleFavorite(song) },
-                                onPlayNext = { onPlayNext(song) },
+                                canStartPlayback = inputAllowed,
+                                canToggleFavorite = inputAllowed,
+                                onPlay = { if (inputAllowed()) onPlayLocal(index) },
+                                onToggleFavorite = { onToggleFavorite(song, null) },
+                                onPlayNext = { if (inputAllowed()) onPlayNext(song) },
                             )
                         }
                     }
@@ -1735,40 +2002,35 @@ private fun SearchResultsContent(
                                 SearchArtistRow(
                                     artist = artist,
                                     showDivider = index < artists.lastIndex,
-                                    onClick = { onOpenArtist(artist) },
+                                    onClick = { if (inputAllowed()) onOpenArtist(artist, position()) },
                                 )
                             }
                         } else if (currentKind == SearchResultKind.ALBUMS) {
                             itemsIndexed(albums, key = { _, album -> album.stableKey }, contentType = { _, _ -> "search_album" }) { index, album ->
                                 SearchAlbumRow(album, showDivider = index < albums.lastIndex,
-                                    onClick = { if (inputAllowed()) onOpenAlbum(album) })
+                                    onClick = { if (inputAllowed()) onOpenAlbum(album, position()) })
                             }
                         } else if (sourceResults.isNotEmpty()) {
-                            itemsIndexed(sourceResults, key = { _, song -> song.stableKey }, contentType = { _, _ -> "search_online_song" }) { index, song ->
+                            itemsIndexed(sourceResults, key = { _, song -> song.platformRowKey() }, contentType = { _, _ -> "search_online_song" }) { index, song ->
+                                val favorites = searchFavorites[song.sourceIdentity]
                                 SearchSongRow(
                                     song = song,
-                                    isFavorite = when (song.source) {
-                                        MusicSource.NETEASE -> song.id in neteaseLikedSongIds
-                                        else -> song.stableKey in platformLikedKeys
-                                    },
-                                    busy = playingOnlineId == song.stableKey,
+                                    isFavorite = favorites?.known?.get(song.platformRowKey()),
+                                    busy = playingOnlineId == song.platformRowKey(),
                                     canStartPlayback = { inputAllowed() && canStartOnlinePlayback() },
                                     showDivider = index < sourceResults.lastIndex,
                                     onPlay = { onPlayOnline(sourceResults, index) },
-                                    onToggleFavorite = { onToggleFavorite(song) },
+                                    onToggleFavorite = { onToggleFavorite(song, favorites?.account) },
                                     canToggleFavorite = inputAllowed,
                                     onPlayNext = { if (inputAllowed()) onPlayNext(song) },
-                                    onAddToPlaylist = if (song.source == MusicSource.PLUGIN) ({
-                                        if (inputAllowed()) onAddToPlaylist(song)
+                                    onAddToPlaylist = if (song.source == MusicSource.PLUGIN || song.source == MusicSource.QQ) ({
+                                        if (inputAllowed()) onAddToPlaylist(song, favorites?.account)
                                     }) else null,
                                 )
                             }
                         }
-                        if (selectedSource == MusicSource.QISHUI) {
-                            item(key = "qishui_external") { QishuiSearchLink() }
-                        }
                     }
-                    if (!resultsEmpty && currentSearchError != null) {
+                    if (currentSearchError != null) {
                         item(key = "search_refresh_error") {
                             Column(Modifier.fillMaxWidth().padding(18.dp), horizontalAlignment = Alignment.CenterHorizontally) {
                                 Text(currentSearchError, style = MaterialTheme.typography.bodySmall, textAlign = TextAlign.Center)
@@ -1776,10 +2038,22 @@ private fun SearchResultsContent(
                             }
                         }
                     }
-                    if (hasMoreResults && !requestLoading && (selectedSource == MusicSource.LOCAL || currentOnlineState)) {
+                    if (moreAvailable && !requestLoading) {
                         item(key = "load_more_${selectedSource.name}_${currentKind.name}_${localResults.size}_${sourceResults.size}_${artists.size}_${albums.size}") {
-                            LaunchedEffect(currentKey, localResults.size, sourceResults.size, artists.size, albums.size, currentLoadMoreError) {
-                                if (currentLoadMoreError == null) onLoadMore()
+                            // Automatically fill a visible list once per displayed length. A fully filtered
+                            // intermediate page still offers its next cursor without an unbounded fetch loop.
+                            LaunchedEffect(currentKey, localResults.size, sourceResults.size, artists.size, albums.size) {
+                                val count = when {
+                                    selectedSource == MusicSource.LOCAL -> localResults.size
+                                    currentKind == SearchResultKind.ARTISTS -> artists.size
+                                    currentKind == SearchResultKind.ALBUMS -> albums.size
+                                    else -> sourceResults.size
+                                }
+                                if (count > 0 && count != autoLoadedCount && inputAllowed() &&
+                                    currentLoadMoreError == null && currentSearchError == null) {
+                                    autoLoadedCount = count
+                                    onLoadMore()
+                                }
                             }
                             Column(
                                 Modifier.fillMaxWidth().padding(18.dp),
@@ -1804,27 +2078,29 @@ private fun SearchResultsContent(
 }
 
 @Composable
-private fun PluginSearchPlaylistPicker(viewModel: SearchViewModel, inputAllowed: () -> Boolean = { true }) {
-    val target by viewModel.pluginPlaylistTarget.collectAsStateWithLifecycle()
-    val playlists by viewModel.pluginWritablePlaylists.collectAsStateWithLifecycle()
-    val loading by viewModel.pluginPlaylistsLoading.collectAsStateWithLifecycle()
-    val adding by viewModel.pluginPlaylistAdding.collectAsStateWithLifecycle()
+private fun SearchPlaylistPicker(viewModel: SearchViewModel, inputAllowed: () -> Boolean = { true }) {
+    val target by viewModel.playlistTarget.collectAsStateWithLifecycle()
+    val playlists by viewModel.writablePlaylists.collectAsStateWithLifecycle()
+    val loading by viewModel.playlistsLoading.collectAsStateWithLifecycle()
+    val adding by viewModel.playlistAdding.collectAsStateWithLifecycle()
     val allowed = inputAllowed()
     LaunchedEffect(allowed) {
-        if (!allowed) viewModel.dismissPluginPlaylistPicker()
+        if (!allowed) viewModel.dismissPlaylistPicker()
     }
     DisposableEffect(viewModel) {
-        onDispose { viewModel.dismissPluginPlaylistPicker() }
+        onDispose { viewModel.dismissPlaylistPicker() }
     }
     target?.takeIf { allowed }?.let { action ->
         PlatformAddToPlaylistDialog(
-            source = MusicSource.PLUGIN,
+            source = action.song.source,
             playlists = playlists,
             loading = loading || adding,
             song = action.song,
-            onAddTo = viewModel::addPluginSearchSongToPlaylist,
-            onRefresh = viewModel::refreshPluginPlaylistPicker,
-            onDismiss = viewModel::dismissPluginPlaylistPicker,
+            expectedOwner = action.owner,
+            allowCreate = action is PluginSearchAction,
+            onAddTo = { viewModel.addSearchSongToPlaylist(it, action) },
+            onRefresh = viewModel::refreshPlaylistPicker,
+            onDismiss = viewModel::dismissPlaylistPicker,
         )
     }
 }
@@ -2115,24 +2391,33 @@ fun SearchSourceIcon(
 }
 
 @Composable
-private fun QishuiSearchLink() {
+private fun QishuiSearchLink(inputAllowed: () -> Boolean) {
     val context = LocalContext.current
-    TextButton(
-        onClick = {
-            val launch = context.packageManager.getLaunchIntentForPackage("com.luna.music")
-                ?: Intent(Intent.ACTION_VIEW, Uri.parse("https://www.qishui.com/"))
-            runCatching { context.startActivity(launch) }
-        },
-        modifier = Modifier.padding(top = 8.dp),
-    ) {
-        Text("汽水音乐：在官方 App 中继续搜索")
+    var appIntent by remember(context) {
+        mutableStateOf(try { context.packageManager.getLaunchIntentForPackage("com.luna.music") }
+            catch (_: SecurityException) { null })
+    }
+    Row(Modifier.fillMaxWidth().padding(start = 20.dp, end = 8.dp), verticalAlignment = Alignment.CenterVertically) {
+        Text("汽水搜索提供曲目资料", modifier = Modifier.weight(1f),
+            style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+        TextButton(onClick = {
+            if (!inputAllowed()) return@TextButton
+            val launch = appIntent
+            try {
+                context.startActivity(launch ?: Intent(Intent.ACTION_VIEW, Uri.parse("https://www.qishui.com/")))
+            } catch (_: RuntimeException) {
+                appIntent = null
+                AppNoticeCenter.post(if (launch == null) "无法打开汽水音乐官网，请检查浏览器"
+                    else "无法打开汽水音乐 App，可改为打开官网首页", failure = true)
+            }
+        }) { Text(if (appIntent != null) "打开汽水音乐 App" else "打开汽水官网首页") }
     }
 }
 
 @Composable
 private fun SearchSongRow(
     song: Song,
-    isFavorite: Boolean,
+    isFavorite: Boolean?,
     busy: Boolean,
     showDivider: Boolean,
     onPlay: () -> Unit,
@@ -2142,19 +2427,25 @@ private fun SearchSongRow(
     canToggleFavorite: () -> Boolean = { true },
     onAddToPlaylist: (() -> Unit)? = null,
 ) {
-    val favoriteFeedback = rememberFavoriteCelebration(song.stableKey, isFavorite)
+    val favoriteFeedback = rememberFavoriteCelebration(song.platformRowKey(), isFavorite)
     var menuExpanded by remember(song.stableKey) { mutableStateOf(false) }
     if (!canStartPlayback() && menuExpanded) SideEffect { menuExpanded = false }
-    val unplayableReason = song.platformData["unplayable_reason"]
-    val canPlayHere = song.source != MusicSource.QISHUI && unplayableReason == null
+    val canPlayHere = song.canPlayFromSearch()
+    val qishuiPlaybackNotice = QishuiSongProvider.playbackUnavailableReason(song)
     val playerOriginToken = remember(song.stableKey, song.albumArtUri) { Any() }
     val launchPlayer = com.songguomusic.app.ui.motion.rememberSongPlayerLaunch(song, onPlay, playerOriginToken)
     Column(Modifier.fillMaxWidth()) {
         Row(
             modifier = Modifier
                 .fillMaxWidth()
-                .clickable(enabled = !busy && canPlayHere && canStartPlayback(), onClick = {
-                    if (canStartPlayback()) launchPlayer()
+                .then(when {
+                    canPlayHere -> Modifier.clickable(enabled = !busy && canStartPlayback()) {
+                        if (canStartPlayback()) launchPlayer()
+                    }
+                    qishuiPlaybackNotice != null -> Modifier.clickable(enabled = !busy && canStartPlayback(), onClickLabel = "查看播放说明") {
+                        if (canStartPlayback()) AppNoticeCenter.post(qishuiPlaybackNotice)
+                    }
+                    else -> Modifier
                 })
                 .padding(start = SearchResultRowMetrics.ContentStart, end = SearchResultRowMetrics.ContentEnd,
                     top = 9.dp, bottom = 9.dp),
@@ -2194,14 +2485,24 @@ private fun SearchSongRow(
             }
             IconButton(onClick = { if (canToggleFavorite()) favoriteFeedback.toggle(isFavorite, onToggleFavorite) },
                 enabled = !busy, modifier = Modifier.size(36.dp)) {
+                val idleTint = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = .78f)
                 SoftLiquidIcon(
-                    glyph = if (isFavorite) SoftLiquidGlyph.FAVORITE_FILLED else SoftLiquidGlyph.FAVORITE_OUTLINE,
-                    contentDescription = if (isFavorite) "取消红心" else "添加红心",
-                    modifier = Modifier.size(21.dp).favoriteCelebration(favoriteFeedback),
-                    tint = if (isFavorite) SoftLiquidActiveTint else MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.78f),
+                    glyph = if (isFavorite == true) SoftLiquidGlyph.FAVORITE_FILLED else SoftLiquidGlyph.FAVORITE_OUTLINE,
+                    contentDescription = when (isFavorite) {
+                        true -> "取消红心"
+                        false -> "添加红心"
+                        null -> "红心状态待确认，点击查询并切换"
+                    },
+                    modifier = Modifier.size(21.dp).favoriteCelebration(favoriteFeedback).drawWithContent {
+                        drawContent()
+                        if (isFavorite == null) for (dot in -1..1) drawCircle(idleTint,
+                            radius = size.minDimension * .038f,
+                            center = Offset(size.width * (.5f + dot * .12f), size.height * .48f))
+                    },
+                    tint = if (isFavorite == true) SoftLiquidActiveTint else idleTint,
                 )
             }
-            IconButton(onClick = onPlayNext, enabled = !busy && canPlayHere,
+            if (canPlayHere) IconButton(onClick = onPlayNext, enabled = !busy && canStartPlayback(),
                 modifier = Modifier.size(SearchResultRowMetrics.NextActionSize)) {
                 Icon(
                     painter = painterResource(R.drawable.ic_play_next_add),

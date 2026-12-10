@@ -45,8 +45,8 @@ internal enum class SettingsCategory(
     PLAYBACK(
         title = "播放与搜索",
         description = "音质、续播、预加载与搜索源",
-        sectionKeys = setOf("private-playback", "auto-adapt-quality", "resume-after-interruption", "concurrent-playback",
-            "neighbor-prefetch", "background-playback", "logged-in-sources"),
+        sectionKeys = setOf("private-playback", "auto-adapt-quality", "auto-skip-vip-songs", "resume-after-interruption",
+            "concurrent-playback", "neighbor-prefetch", "background-playback", "logged-in-sources"),
     ),
     PLUGINS(
         title = "插件管理",

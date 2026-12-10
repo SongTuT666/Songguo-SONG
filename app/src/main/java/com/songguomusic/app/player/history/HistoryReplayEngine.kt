@@ -4,6 +4,7 @@ import com.songguomusic.app.data.listening.ListeningTrackMetadata
 import com.songguomusic.app.data.model.MusicSource
 import com.songguomusic.app.data.model.Song
 import com.songguomusic.app.player.listening.TrackIdentity
+import com.songguomusic.app.player.qqQueueTrackIndex
 import java.time.LocalDate
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.currentCoroutineContext
@@ -264,9 +265,14 @@ data class HistorySingleQueuePlan(val songs: List<Song>, val startIndex: Int)
 
 /** Explicit single replay reuses an exact existing entry, preserving all other queue items. */
 fun planHistorySingleReplay(queue: List<Song>, currentIndex: Int, song: Song): HistorySingleQueuePlan {
-    val existing = if (queue.getOrNull(currentIndex)?.stableKey == song.stableKey) currentIndex
-        else queue.indexOfFirst { it.stableKey == song.stableKey }
-    if (existing >= 0) return HistorySingleQueuePlan(queue.toMutableList().also { it[existing] = song }, existing)
+    if (song.source == MusicSource.QQ) {
+        val existing = qqQueueTrackIndex(queue, song, currentIndex)
+        if (existing >= 0) return HistorySingleQueuePlan(queue.toList(), existing)
+    } else {
+        val existing = if (queue.getOrNull(currentIndex)?.stableKey == song.stableKey) currentIndex
+            else queue.indexOfFirst { it.stableKey == song.stableKey }
+        if (existing >= 0) return HistorySingleQueuePlan(queue.toMutableList().also { it[existing] = song }, existing)
+    }
     val insert = if (queue.isEmpty()) 0 else (currentIndex + 1).coerceIn(0, queue.size)
     return HistorySingleQueuePlan(queue.toMutableList().also { it.add(insert, song) }, insert)
 }

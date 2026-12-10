@@ -72,6 +72,8 @@ import androidx.compose.runtime.setValue
 import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.res.stringResource
+import com.songguomusic.app.R
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
@@ -167,7 +169,7 @@ fun NeteaseCommentsSheet(
     paginationErrorMessage: String?,
     replyThreads: Map<Long, NeteaseCommentRepliesUiState>,
     isLoggedIn: Boolean,
-    isFavorite: Boolean,
+    isFavorite: Boolean?,
     glassColor: Color,
     onDismiss: () -> Unit,
     onSortSelected: (NeteaseCommentSort) -> Unit,
@@ -746,7 +748,7 @@ internal fun latestReplySheetOwner(
 @Composable
 private fun CommentSongHeader(
     song: Song,
-    isFavorite: Boolean,
+    isFavorite: Boolean?,
     onToggleFavorite: () -> Unit,
 ) {
     val favoriteFeedback = rememberFavoriteCelebration(song.stableKey, isFavorite)
@@ -785,13 +787,21 @@ private fun CommentSongHeader(
         IconButton(onClick = { favoriteFeedback.toggle(isFavorite, onToggleFavorite) },
             modifier = Modifier.size(40.dp).testTag("comment_song_favorite")) {
             SoftLiquidIcon(
-                glyph = if (isFavorite) {
+                glyph = if (isFavorite == true) {
                     SoftLiquidGlyph.FAVORITE_FILLED
                 } else {
                     SoftLiquidGlyph.FAVORITE_OUTLINE
                 },
-                contentDescription = if (isFavorite) "取消收藏" else "收藏",
-                tint = if (isFavorite) SoftLiquidActiveTint else CommentsText.copy(alpha = 0.78f),
+                contentDescription = when (isFavorite) {
+                    true -> "取消收藏"
+                    false -> "收藏"
+                    null -> stringResource(R.string.favorite_unknown)
+                },
+                tint = when (isFavorite) {
+                    true -> SoftLiquidActiveTint
+                    false -> CommentsText.copy(alpha = .78f)
+                    null -> CommentsText.copy(alpha = .56f)
+                },
                 modifier = Modifier.size(22.dp).favoriteCelebration(favoriteFeedback),
             )
         }

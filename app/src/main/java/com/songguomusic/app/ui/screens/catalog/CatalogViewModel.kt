@@ -9,6 +9,9 @@ import com.songguomusic.app.data.model.CatalogArtist
 import com.songguomusic.app.data.model.CatalogPage
 import com.songguomusic.app.data.model.MusicSource
 import com.songguomusic.app.data.model.Song
+import com.songguomusic.app.data.model.neteaseServiceId
+import com.songguomusic.app.data.model.platformRowKey
+import com.songguomusic.app.data.remote.AccountFavoriteSnapshot
 import com.songguomusic.app.data.remote.NeteaseAccountRepository
 import com.songguomusic.app.data.remote.PlatformAccountRepository
 import com.songguomusic.app.data.remote.PlatformPlaylist
@@ -19,19 +22,32 @@ import com.songguomusic.app.data.remote.catalog.CatalogMetadataChange
 import com.songguomusic.app.data.remote.catalog.CatalogMetadataKind
 import com.songguomusic.app.data.remote.catalog.catalogRequestIdentity
 import com.songguomusic.app.data.remote.catalog.MusicCatalogRepository
-import com.songguomusic.app.player.PlayMode
 import com.songguomusic.app.player.PlayerController
+import com.songguomusic.app.player.PlayNextQueueIdentities
+import com.songguomusic.app.player.resolvedQueueSong
 import com.songguomusic.app.ui.components.AppNoticeCenter
+import com.songguomusic.app.ui.screens.player.playerPlaylistDirectory
+import com.songguomusic.app.ui.screens.player.writableForPlayerSong
 import com.songguomusic.app.player.collectionPlaybackStartIndex
 import dagger.hilt.android.lifecycle.HiltViewModel
 import javax.inject.Inject
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.buffer
 import kotlinx.coroutines.flow.collect
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.emitAll
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.flatMapLatest
+import kotlinx.coroutines.flow.flow
+import kotlinx.coroutines.flow.flowOf
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlin.random.Random
@@ -142,9 +158,12 @@ internal fun catalogPlaybackSelection(
     shuffle: Boolean = false,
     random: Random = Random.Default,
 ): CatalogPlaybackSelection? {
-    val items = loaded.distinctBy(Song::stableKey)
+    val identities = if (loaded.any { it.source == MusicSource.QQ }) PlayNextQueueIdentities(loaded, loaded + listOfNotNull(selected)) else null
+    val items = identities?.distinctTargets(loaded) ?: loaded.distinctBy(Song::stableKey)
     if (items.isEmpty()) return null
-    val selectedIndex = selected?.let { target -> items.indexOfFirst { it.stableKey == target.stableKey } }
+    val selectedIndex = selected?.let { target -> items.indexOfFirst { row ->
+        identities?.matches(row, target) ?: (row.stableKey == target.stableKey)
+    } }
     if (selectedIndex != null && selectedIndex < 0) return null
     return CatalogPlaybackSelection(items, selectedIndex ?: if (shuffle) random.nextInt(items.size) else 0)
 }
@@ -154,6 +173,20 @@ internal fun catalogSongsTitle(source: MusicSource, isArtist: Boolean): String =
 
 internal fun catalogLoadedSongsLabel(loaded: Int, hasMore: Boolean): String =
     "已加载 $loaded 首${if (hasMore) " · 下滑继续加载" else ""}"
+
+internal data class CatalogSongFavorites(
+    val source: MusicSource,
+    val owner: String? = null,
+    val platform: AccountFavoriteSnapshot? = null,
+    val neteaseRevision: Long = 0L,
+    val neteaseLookup: ((Long, String) -> Boolean?)? = null,
+) {
+    fun lookup(song: Song): Boolean? {
+        if (song.source != source || owner.isNullOrBlank()) return null
+        return if (source == MusicSource.NETEASE) song.neteaseServiceId()?.let { neteaseLookup?.invoke(it, owner) }
+        else platform?.lookup(song, owner)
+    }
+}
 
 /** Shared actions use the existing same-source account and rights-aware playback repositories. */
 @androidx.annotation.OptIn(androidx.media3.common.util.UnstableApi::class)
@@ -169,16 +202,50 @@ abstract class CatalogViewModel(
     val playbackBusy: StateFlow<Boolean> = _playbackBusy.asStateFlow()
     private val _notice = MutableStateFlow<String?>(null)
     val notice: StateFlow<String?> = _notice.asStateFlow()
-    val neteaseLikedIds = neteaseAccount.likedSongIds
-    val platformLikedKeys = platformAccount.likedKeys
-    private val _neteasePlaylists = MutableStateFlow<List<RemotePlaylist>>(emptyList())
-    val neteasePlaylists: StateFlow<List<RemotePlaylist>> = _neteasePlaylists.asStateFlow()
-    private val _platformPlaylists = MutableStateFlow<List<PlatformPlaylist>>(emptyList())
-    val platformPlaylists: StateFlow<List<PlatformPlaylist>> = _platformPlaylists.asStateFlow()
-    private val _playlistsLoading = MutableStateFlow(false)
-    val playlistsLoading: StateFlow<Boolean> = _playlistsLoading.asStateFlow()
-    private val _playlistsError = MutableStateFlow<String?>(null)
-    val playlistsError: StateFlow<String?> = _playlistsError.asStateFlow()
+    private fun accountOwners(source: MusicSource): Flow<String?> = when (source) {
+        MusicSource.NETEASE -> neteaseAccount.session.map { it?.profile?.userId?.toString() }
+        MusicSource.QQ, MusicSource.KUGOU -> platformAccount.session(source).map {
+            it?.takeIf { session -> session.loggedIn }?.userId?.takeIf(String::isNotBlank)
+        }
+        else -> flowOf(null)
+    }.distinctUntilChanged()
+
+    @OptIn(ExperimentalCoroutinesApi::class)
+    internal fun songFavorites(source: MusicSource): Flow<CatalogSongFavorites> {
+        val owners = accountOwners(source)
+        return owners.flatMapLatest { owner ->
+            flow {
+                val account = CatalogSongFavorites(source, owner)
+                emit(account)
+                if (owner == null) return@flow
+                try {
+                    if (source == MusicSource.NETEASE) neteaseAccount.restoreLikedSongs() else platformAccount.restoreLiked(source)
+                } catch (cancelled: CancellationException) {
+                    throw cancelled
+                } catch (_: Exception) {
+                    return@flow
+                }
+                if (owners.first() != owner) return@flow
+                if (source == MusicSource.NETEASE) {
+                    val confirmed = account.copy(neteaseLookup = neteaseAccount::cachedLiked)
+                    coroutineScope {
+                        launch {
+                            try {
+                                neteaseAccount.refreshLikedSongs()
+                            } catch (cancelled: CancellationException) {
+                                throw cancelled
+                            } catch (_: Exception) {
+                                // The confirmed rows restored for this account remain visible.
+                            }
+                        }
+                        emitAll(neteaseAccount.favoriteRevision.map { confirmed.copy(neteaseRevision = it) })
+                    }
+                } else {
+                    emitAll(platformAccount.favoriteSnapshots.map { account.copy(platform = it[source]) })
+                }
+            }
+        }.buffer(0).distinctUntilChanged()
+    }
 
     internal abstract fun loadedSongs(): List<Song>
     internal abstract fun queueLabel(): String
@@ -190,33 +257,39 @@ abstract class CatalogViewModel(
             _notice.value = "曲目已更新，请重新选择"
             return
         }
-        playSelection(selection, mode = null, onStarted)
+        playSelection(selection, shuffle = null, onStarted)
     }
 
     fun playLoaded(shuffle: Boolean? = null, onStarted: () -> Unit) {
-        val songs = loadedSongs().distinctBy(Song::stableKey)
+        val songs = catalogPlaybackSelection(loadedSongs())?.songs ?: return
         val index = collectionPlaybackStartIndex(songs.size, player.playMode.value, shuffle) ?: return
-        val modeOverride = shuffle?.let { if (it) PlayMode.SHUFFLE else PlayMode.LIST_LOOP }
-        playSelection(CatalogPlaybackSelection(songs, index), modeOverride, onStarted)
+        playSelection(CatalogPlaybackSelection(songs, index), shuffle, onStarted)
     }
 
-    private fun playSelection(selection: CatalogPlaybackSelection, mode: PlayMode?, onStarted: () -> Unit) {
+    private fun playSelection(selection: CatalogPlaybackSelection, shuffle: Boolean?, onStarted: () -> Unit) {
         val song = selection.songs.getOrNull(selection.startIndex) ?: return
         if (_playbackBusy.value || !beginAction(song)) return
+        val guard = player.captureHistoryPlaybackGuard()
         _playbackBusy.value = true
         viewModelScope.launch {
             try {
+                if (song.source == MusicSource.QQ) {
+                    if (!player.isHistoryPlaybackGuardCurrent(guard)) return@launch
+                    if (player.playQqQueueSelection(selection.songs, selection.startIndex, queueLabel(), shuffle = shuffle)) onStarted()
+                    else _notice.value = "歌曲信息已变化，请重新选择"
+                    return@launch
+                }
                 val resolution = remoteMusic.resolvePlayback(song)
                 val playable = resolution.song
                 if (playable == null) {
                     _notice.value = resolution.message ?: "这首歌暂时无法播放"
                     return@launch
                 }
-                // Only an explicit mode override changes the preference; ordinary play-all inherits it.
-                if (mode != null) repeat(3) {
-                    if (player.playMode.value != mode) player.cyclePlayMode()
+                if (!player.isHistoryPlaybackGuardCurrent(guard)) return@launch
+                if (!player.playOnlineQueue(selection.songs, selection.startIndex, playable, queueLabel(), shuffle = shuffle)) {
+                    _notice.value = "歌曲信息已变化，请重新选择"
+                    return@launch
                 }
-                player.playOnlineQueue(selection.songs, selection.startIndex, playable, queueLabel())
                 resolution.message?.let { _notice.value = it }
                 onStarted()
             } catch (error: CancellationException) {
@@ -232,11 +305,14 @@ abstract class CatalogViewModel(
 
     fun playNext(song: Song) {
         if (!beginAction(song)) return
+        val guard = player.captureHistoryPlaybackGuard()
         viewModelScope.launch {
             try {
                 val resolution = remoteMusic.resolvePlayback(song)
-                resolution.song?.let {
-                    player.playNext(it)
+                if (!player.isHistoryPlaybackGuardCurrent(guard)) return@launch
+                resolution.song?.let { resolved ->
+                    val next = resolvedQueueSong(song, resolved) ?: throw CatalogLoadException("歌曲信息已变化，请重新选择")
+                    player.playNext(next)
                     _notice.value = "《${song.title}》已设为下一首"
                 } ?: run { _notice.value = resolution.message ?: "这首歌暂时无法播放" }
             } catch (error: CancellationException) {
@@ -247,97 +323,94 @@ abstract class CatalogViewModel(
         }
     }
 
-    fun toggleFavorite(song: Song) {
+    internal fun toggleFavorite(song: Song, displayedOwner: String?) {
+        writeAccountSong(song, displayedOwner, "红心操作未完成") { owner ->
+            val liked = when (song.source) {
+                MusicSource.NETEASE -> {
+                    val id = song.neteaseServiceId() ?: throw CatalogLoadException("这首歌缺少网易云歌曲 ID")
+                    neteaseAccount.restoreLikedSongs()
+                    val previous = neteaseAccount.cachedLiked(id, owner) ?: run {
+                        neteaseAccount.refreshLikedSongs(forceRefresh = true)
+                        neteaseAccount.cachedLiked(id, owner)
+                    } ?: throw CatalogLoadException("未能确认这首歌的红心状态，请重试")
+                    check(neteaseAccount.setSongLikedConfirmed(id, !previous, song, expectedOwner = owner)) { "网易云未确认红心操作" }
+                    !previous
+                }
+                MusicSource.QQ, MusicSource.KUGOU -> platformAccount.toggleFavoriteFromUi(song, expectedOwner = owner)
+                else -> throw CatalogLoadException("这项操作不支持当前音源")
+            }
+            if (liked) "已添加到${song.source.displayName}我喜欢" else "已从${song.source.displayName}我喜欢移除"
+        }
+    }
+
+    internal fun writableNeteasePlaylists(refreshes: Flow<Unit>) = playerPlaylistDirectory(
+        accountOwners(MusicSource.NETEASE), refreshes, "请先登录网易云音乐，再收藏到歌单",
+    ) { _, force ->
+        neteaseAccount.loadPlaylists(forceRefresh = force, allowStaleOnFailure = false).filter(RemotePlaylist::owned)
+    }
+
+    internal fun writablePlatformPlaylists(song: Song, refreshes: Flow<Unit>) = playerPlaylistDirectory(
+        accountOwners(song.source), refreshes, "请先登录${song.source.displayName}，再收藏到歌单",
+    ) { _, force ->
+        platformAccount.loadPlaylists(song.source, forceRefresh = force, allowStaleOnFailure = false)
+            .filter { it.writableForPlayerSong(song) }
+    }
+
+    internal fun addToPlaylist(target: RemotePlaylist, song: Song, displayedOwner: String) {
+        if (song.source != MusicSource.NETEASE || !target.owned) return
+        writeAccountSong(song, displayedOwner, "未能加入《${target.name}》") { owner ->
+            val id = song.neteaseServiceId() ?: throw CatalogLoadException("这首歌缺少网易云歌曲 ID")
+            val confirmed = if (target.favorite) neteaseAccount.setSongLikedConfirmed(id, true, song, expectedOwner = owner)
+                else neteaseAccount.addSongToPlaylistConfirmed(target.id, id, song, expectedOwner = owner)
+            check(confirmed) { "网易云未确认收藏到歌单" }
+            "已收藏到《${target.name}》"
+        }
+    }
+
+    internal fun addToPlaylist(target: PlatformPlaylist, song: Song, displayedOwner: String) {
+        if (!target.writableForPlayerSong(song)) return
+        writeAccountSong(song, displayedOwner, "未能加入《${target.name}》") { owner ->
+            platformAccount.addToPlaylist(target, song, expectedOwner = owner)
+            "已收藏到《${target.name}》"
+        }
+    }
+
+    private fun writeAccountSong(song: Song, displayedOwner: String?, failureMessage: String, write: suspend (String) -> String) {
         if (!beginAction(song)) return
         viewModelScope.launch {
+            val owners = accountOwners(song.source)
             try {
-                val liked = when (song.source) {
-                    MusicSource.NETEASE -> {
-                        val target = song.id !in neteaseLikedIds.value
-                        check(neteaseAccount.setSongLikedConfirmed(song.id, target, song))
-                        target
-                    }
-                    MusicSource.QQ, MusicSource.KUGOU -> platformAccount.toggleLiked(song, song.stableKey in platformLikedKeys.value)
-                    else -> throw CatalogLoadException("这项操作不支持当前音源")
+                val current = owners.first()
+                if (current == null || current != displayedOwner) {
+                    val message = if (current == null) "请先登录${song.source.displayName}" else "账号已变化，请重新选择"
+                    _notice.value = message
+                    AppNoticeCenter.post(message, failure = true)
+                    return@launch
                 }
-                _notice.value = if (liked) "已添加到${song.source.displayName}我喜欢" else "已从${song.source.displayName}我喜欢移除"
-                _notice.value?.let { AppNoticeCenter.post(it) }
-            } catch (error: CancellationException) {
-                throw error
-            } catch (error: Exception) {
-                _notice.value = error.message ?: "红心操作失败，请确认对应平台账号已登录"
-                AppNoticeCenter.post("红心操作未完成", failure = true)
-            } finally { endAction(song) }
-        }
-    }
-
-    fun loadWritablePlaylists(source: MusicSource, forceRefresh: Boolean = false) {
-        if (_playlistsLoading.value) return
-        _playlistsLoading.value = true
-        _playlistsError.value = null
-        _neteasePlaylists.value = emptyList()
-        _platformPlaylists.value = emptyList()
-        viewModelScope.launch {
-            try {
-                when (source) {
-                    MusicSource.NETEASE -> {
-                        if (neteaseAccount.session.first() == null) {
-                            throw CatalogLoadException("请先在音乐库登录网易云音乐，再收藏到歌单")
-                        }
-                        _neteasePlaylists.value = neteaseAccount.loadPlaylists(forceRefresh = forceRefresh).filter(RemotePlaylist::owned)
-                    }
-                    MusicSource.QQ, MusicSource.KUGOU -> _platformPlaylists.value = platformAccount.loadPlaylists(source, forceRefresh = forceRefresh)
-                        .filter { it.source == source && it.writable }
-                    else -> throw CatalogLoadException("这项操作不支持当前音源")
+                val message = write(current)
+                if (owners.first() == current) {
+                    _notice.value = message
+                    AppNoticeCenter.post(message)
                 }
-            } catch (error: CancellationException) {
-                throw error
+            } catch (cancelled: CancellationException) {
+                throw cancelled
             } catch (error: Exception) {
-                _playlistsError.value = error.message ?: "歌单加载失败，请确认对应平台账号已登录"
-            } finally { _playlistsLoading.value = false }
-        }
-    }
-
-    fun addToPlaylist(target: RemotePlaylist, song: Song) {
-        if (song.source != MusicSource.NETEASE || !target.owned || !beginAction(song)) return
-        viewModelScope.launch {
-            try {
-                check(if (target.favorite) neteaseAccount.setSongLikedConfirmed(song.id, true, song)
-                else neteaseAccount.addSongToPlaylistConfirmed(target.id, song.id, song))
-                _notice.value = "已收藏到《${target.name}》"
-                AppNoticeCenter.post("已加入《${target.name}》")
-            } catch (error: CancellationException) {
-                throw error
-            } catch (error: Exception) {
-                _notice.value = error.message ?: "收藏到歌单失败"
-                AppNoticeCenter.post("未能加入《${target.name}》", failure = true)
-            } finally { endAction(song) }
-        }
-    }
-
-    fun addToPlaylist(target: PlatformPlaylist, song: Song) {
-        if (target.source != song.source || !target.writable || !beginAction(song)) return
-        viewModelScope.launch {
-            try {
-                platformAccount.addToPlaylist(target, song)
-                _notice.value = "已收藏到《${target.name}》"
-                AppNoticeCenter.post("已加入《${target.name}》")
-            } catch (error: CancellationException) {
-                throw error
-            } catch (error: Exception) {
-                _notice.value = error.message ?: "收藏到歌单失败"
-                AppNoticeCenter.post("未能加入《${target.name}》", failure = true)
+                if (owners.first() == displayedOwner) {
+                    _notice.value = error.message ?: failureMessage
+                    AppNoticeCenter.postFailure(failureMessage, error)
+                }
             } finally { endAction(song) }
         }
     }
 
     private fun beginAction(song: Song): Boolean {
-        if (song.stableKey in _busyKeys.value) return false
-        _busyKeys.update { it + song.stableKey }
+        val key = song.platformRowKey()
+        if (key in _busyKeys.value) return false
+        _busyKeys.update { it + key }
         return true
     }
 
-    private fun endAction(song: Song) { _busyKeys.update { it - song.stableKey } }
+    private fun endAction(song: Song) { _busyKeys.update { it - song.platformRowKey() } }
 }
 
 data class CatalogArtistUiState(
@@ -372,7 +445,7 @@ class CatalogArtistViewModel @Inject constructor(
     private var profileJob: Job? = null
     private var songsJob: Job? = null
     private var albumsJob: Job? = null
-    private val songPages = CatalogLoadedPages<Song>(Song::stableKey)
+    private val songPages = CatalogLoadedPages<Song>(Song::platformRowKey)
     private val albumPages = CatalogLoadedPages<CatalogAlbum>(CatalogAlbum::stableKey)
     private val appliedVersions = mutableMapOf<CatalogMetadataChange, Long>()
     private val activeReads = mutableSetOf<CatalogMetadataChange>()
@@ -641,7 +714,7 @@ class CatalogAlbumViewModel @Inject constructor(
     private var routeRevision = 0L
     private var profileJob: Job? = null
     private var songsJob: Job? = null
-    private val songPages = CatalogLoadedPages<Song>(Song::stableKey)
+    private val songPages = CatalogLoadedPages<Song>(Song::platformRowKey)
     private val appliedVersions = mutableMapOf<CatalogMetadataChange, Long>()
     private var bundlePopulatesSongs = false
     private val activeReads = mutableSetOf<CatalogMetadataChange>()

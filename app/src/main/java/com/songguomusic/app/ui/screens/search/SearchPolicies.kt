@@ -5,6 +5,7 @@ import com.songguomusic.app.data.model.MusicSource
 import com.songguomusic.app.data.model.Song
 import com.songguomusic.app.data.plugins.InstalledMusicPlugin
 import com.songguomusic.app.data.plugins.PluginAppSource
+import com.songguomusic.app.data.remote.PlatformSession
 import com.songguomusic.app.ui.motion.referenceCardSmoothPhase
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.withTimeoutOrNull
@@ -30,6 +31,50 @@ internal data class CatalogSearchKey(
     val kind: SearchResultKind,
     val pluginScope: String? = null,
 )
+
+internal data class SearchListPosition(val index: Int = 0, val offset: Int = 0)
+
+internal data class SearchDetailReturn(
+    val owner: String,
+    val key: CatalogSearchKey,
+    val browsingSelection: String?,
+    val position: SearchListPosition,
+) {
+    fun matches(owner: String, key: CatalogSearchKey, browsingSelection: String?): Boolean =
+        this.owner == owner && this.key == key && this.browsingSelection == browsingSelection
+}
+
+internal data class SearchFavoriteAccount(val source: MusicSource, val owner: String?, val generation: String?) {
+    fun stillMatches(current: SearchFavoriteAccount?): Boolean = current != null &&
+        source == current.source && generation == current.generation && (owner == null || owner == current.owner)
+}
+
+internal fun PlatformSession?.searchFavoriteAccount(): SearchFavoriteAccount? {
+    if (this == null || !loggedIn) return null
+    val owner = userId.takeIf(String::isNotBlank)
+    return when (source) {
+        MusicSource.QQ -> owner?.let { SearchFavoriteAccount(source, it, credentialGeneration.takeIf(String::isNotBlank)) }
+        MusicSource.QISHUI -> credentialGeneration.takeIf(String::isNotBlank)?.let { SearchFavoriteAccount(source, owner, it) }
+        else -> null
+    }
+}
+
+internal data class SearchFavoriteRows(
+    val account: SearchFavoriteAccount? = null,
+    val known: Map<String, Boolean> = emptyMap(),
+)
+
+/** The repository serializes the flip. A read started on an old row must never authorize a new write. */
+internal suspend fun toggleConfirmedSearchFavorite(
+    cached: () -> Boolean?,
+    refresh: suspend () -> Boolean,
+    stillCurrent: () -> Boolean,
+    toggle: suspend () -> Boolean,
+): Boolean? {
+    if (!stillCurrent()) return null
+    if (cached() == null) refresh()
+    return if (stillCurrent()) toggle() else null
+}
 
 /** Reuse only this exact query/source/kind's real results, never another provider's content. */
 internal fun retainSearchContent(displayed: CatalogSearchKey?, requested: CatalogSearchKey,

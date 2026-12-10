@@ -24,12 +24,15 @@ import com.songguomusic.app.data.remote.PlatformQrLoginTicket
 import com.songguomusic.app.data.remote.PlatformQrLoginType
 import com.songguomusic.app.data.remote.PlatformPlaylist
 import com.songguomusic.app.data.remote.PlatformSession
+import com.songguomusic.app.data.remote.QishuiLibraryCollectionState
 import com.songguomusic.app.data.model.MusicSource
 import com.songguomusic.app.data.model.LibraryCategory
 import com.songguomusic.app.data.plugins.PluginAppRepository
 import com.songguomusic.app.ui.VisibilityWorkGate
 import dagger.hilt.android.lifecycle.HiltViewModel
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
@@ -44,6 +47,7 @@ import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.drop
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.flowOn
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
@@ -80,7 +84,8 @@ class MineViewModel @Inject constructor(
     private enum class AccountWork(val catalog: MusicSource? = null, val profile: MusicSource? = null) {
         NETEASE_SESSION, NETEASE_PLAYLISTS(catalog = MusicSource.NETEASE), NETEASE_LIKES,
         QQ_PLAYLISTS(catalog = MusicSource.QQ), KUGOU_PLAYLISTS(catalog = MusicSource.KUGOU),
-        QISHUI_PLAYLISTS(catalog = MusicSource.QISHUI), QQ_PROFILE(profile = MusicSource.QQ),
+        QISHUI_PLAYLISTS(catalog = MusicSource.QISHUI), QISHUI_COLLECTION(catalog = MusicSource.QISHUI),
+        QQ_PROFILE(profile = MusicSource.QQ),
         KUGOU_PROFILE(profile = MusicSource.KUGOU), QISHUI_PROFILE(profile = MusicSource.QISHUI),
     }
 
@@ -89,6 +94,7 @@ class MineViewModel @Inject constructor(
     private var accountSurfaceActive = false
     private val platformRefreshJobs = mutableMapOf<MusicSource, Job>()
     private val platformProfileJobs = mutableMapOf<MusicSource, Job>()
+    private var qishuiCollectionJob: Job? = null
     private val platformRefreshGenerations = mutableMapOf<MusicSource, Long>()
     private var cloudRefreshGeneration = 0L
     private var neteaseValidationJob: Job? = null
@@ -118,13 +124,16 @@ class MineViewModel @Inject constructor(
     val playlists: StateFlow<List<PlaylistEntity>> = playlistRepository.playlists
         .stateIn(viewModelScope, SharingStarted.Eagerly, emptyList())
 
-    val favoriteCount: StateFlow<Int> = playlistRepository.favoriteIds
-        .map { it.size }
-        .stateIn(viewModelScope, SharingStarted.Eagerly, 0)
-
-    val localPlaylistSongCounts: StateFlow<Map<Long, Int>> = playlistRepository.playlistSongCounts
-        .stateIn(viewModelScope, SharingStarted.Eagerly, emptyMap())
-    val localSongCount = MutableStateFlow(0)
+    private val mutableLocalMusic = MutableStateFlow(LocalMusicReadState())
+    internal val localMusic: StateFlow<LocalMusicReadState> = mutableLocalMusic
+    private var localMusicJob: Job? = null
+    internal val localPlaylistSongCounts: StateFlow<LocalPlaylistCounts?> = combine(
+        localMusic.map { it.directory }.distinctUntilChanged(),
+        playlistRepository.favoriteIdsForUi,
+        playlistRepository.playlistMemberships,
+    ) { directory, favorites, memberships ->
+        directory?.let { LocalPlaylistCounts(it, readableLocalPlaylistCounts(it.songIds, favorites, memberships)) }
+    }.flowOn(Dispatchers.Default).stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), null)
 
     val neteaseSession: StateFlow<NeteaseSession?> = neteaseAccountRepository.session
         .stateIn(viewModelScope, SharingStarted.Eagerly, null)
@@ -152,6 +161,8 @@ class MineViewModel @Inject constructor(
     private var savedKugouJob: Job? = null
     val qishuiSession: StateFlow<PlatformSession?> = platformAccountRepository.session(MusicSource.QISHUI)
         .stateIn(viewModelScope, SharingStarted.Eagerly, null)
+    internal val qishuiLibraryCollection: StateFlow<QishuiLibraryCollectionState?> = platformAccountRepository.qishuiLibraryCollection
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(60_000L), null)
     private var loginPollingJob: Job? = null
     private var platformQrPollingJob: Job? = null
     private var cloudRefreshJob: Job? = null
@@ -259,22 +270,36 @@ class MineViewModel @Inject constructor(
                     }
             }
         }
+        viewModelScope.launch {
+            qishuiSession.map { session -> session?.takeIf { it.hasQishuiLibraryIdentity() }?.let {
+                it.userId to it.credentialGeneration
+            } }.distinctUntilChanged().collectLatest { identity ->
+                qishuiCollectionJob?.cancel()
+                visibilityWork.cancel(AccountWork.QISHUI_COLLECTION)
+                if (identity != null) {
+                    runCatching { platformAccountRepository.restoreQishuiLibraryCollection() }
+                        .onFailure { if (it is CancellationException) throw it }
+                    requestAccountWork(AccountWork.QISHUI_COLLECTION)
+                }
+            }
+        }
         listOf(
             MusicSource.QQ to qqSession,
             MusicSource.KUGOU to kugouSession,
             MusicSource.QISHUI to qishuiSession,
         ).forEach { (source, sessionFlow) ->
             viewModelScope.launch {
-                sessionFlow.map { it?.takeIf(PlatformSession::loggedIn)?.userId }
-                    .distinctUntilChanged().collectLatest { accountId ->
+                sessionFlow.map { session -> session?.takeIf(PlatformSession::loggedIn)?.let {
+                    if (source == MusicSource.QISHUI) it.credentialGeneration else it.userId
+                } }.distinctUntilChanged().collectLatest { identity ->
                         platformRefreshJobs[source]?.cancel()
                         platformProfileJobs[source]?.cancel()
                         val work = platformAccountWork(source)
                         val profile = AccountWork.entries.first { it.profile == source }
                         visibilityWork.cancel(work)
                         visibilityWork.cancel(profile)
-                        if (accountId == null) {
-                            platformPlaylists.value = platformPlaylists.value - source
+                        if (identity == null) {
+                            if (source != MusicSource.QISHUI) platformPlaylists.value = platformPlaylists.value - source
                         } else {
                             runCatching { platformAccountRepository.restoreCachedPlaylists(source) }
                                 .onFailure { if (it is CancellationException) throw it }
@@ -406,6 +431,7 @@ class MineViewModel @Inject constructor(
             }
             AccountWork.QQ_PLAYLISTS, AccountWork.KUGOU_PLAYLISTS, AccountWork.QISHUI_PLAYLISTS ->
                 refreshPlatformPlaylists(checkNotNull(work.catalog), forceRefresh = false, refreshProfile = false)
+            AccountWork.QISHUI_COLLECTION -> refreshQishuiCollection(forceRefresh = false)
             AccountWork.QQ_PROFILE, AccountWork.KUGOU_PROFILE, AccountWork.QISHUI_PROFILE ->
                 refreshPlatformProfile(checkNotNull(work.profile))
         }
@@ -664,6 +690,21 @@ class MineViewModel @Inject constructor(
         refreshPlatformPlaylists(source, forceRefresh = true)
     }
 
+    private fun refreshQishuiCollection(forceRefresh: Boolean) {
+        if (qishuiSession.value?.hasQishuiLibraryIdentity() != true || !forceRefresh && qishuiCollectionJob?.isActive == true) return
+        qishuiCollectionJob?.cancel()
+        qishuiCollectionJob = viewModelScope.launch {
+            try {
+                platformAccountRepository.loadQishuiLibraryCollection(forceRefresh)
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (error: Exception) {
+                // The collection flow retains its own rows and publishes its failure independently of playlists.
+                Log.w("MineViewModel", "Qishui collection refresh failed (${error::class.java.simpleName})")
+            }
+        }
+    }
+
     private fun refreshPlatformProfile(source: MusicSource) {
         if (platformProfileJobs[source]?.isActive == true) return
         platformProfileJobs[source] = viewModelScope.launch {
@@ -674,6 +715,7 @@ class MineViewModel @Inject constructor(
 
     private fun refreshPlatformPlaylists(source: MusicSource, forceRefresh: Boolean, refreshProfile: Boolean = true) {
         if (source !in setOf(MusicSource.QQ, MusicSource.KUGOU, MusicSource.QISHUI)) return
+        if (source == MusicSource.QISHUI && refreshProfile) refreshQishuiCollection(forceRefresh)
         if (!forceRefresh && platformRefreshJobs[source]?.isActive == true) return
         val generation = (platformRefreshGenerations[source] ?: 0L) + 1L
         platformRefreshGenerations[source] = generation
@@ -687,7 +729,8 @@ class MineViewModel @Inject constructor(
                 runCatching { platformAccountRepository.loadPlaylists(source, forceRefresh) }
                     .onSuccess {
                         ensureActive()
-                        platformPlaylists.value = platformPlaylists.value + (source to it)
+                        // Qishui publishes through its credential-checked catalogue, including empty results.
+                        if (source != MusicSource.QISHUI) platformPlaylists.value = platformPlaylists.value + (source to it)
                     }
                     .onFailure {
                         if (it is CancellationException) throw it
@@ -723,8 +766,36 @@ class MineViewModel @Inject constructor(
         }
     }
 
-    fun refreshLocalSongCount(): Job = viewModelScope.launch {
-        localSongCount.value = runCatching { musicRepository.loadSongs().size }.getOrDefault(0)
+    internal fun refreshLocalLibrary(force: Boolean = false) {
+        if (!musicRepository.canReadSongs) {
+            localMusicJob?.cancel()
+            musicRepository.invalidate()
+            mutableLocalMusic.value = LocalMusicReadState(LocalMusicReadStatus.PERMISSION_REQUIRED)
+            return
+        }
+        if (localMusicJob?.isActive == true && localMusic.value.status == LocalMusicReadStatus.LOADING && !force) return
+        localMusicJob?.cancel()
+        mutableLocalMusic.value = LocalMusicReadState(LocalMusicReadStatus.LOADING, localMusic.value.directory)
+        localMusicJob = viewModelScope.launch {
+            musicRepository.observeSongs(forceRefresh = force).collectLatest { result ->
+                val previous = localMusic.value.directory
+                try {
+                    val songs = result.getOrThrow()
+                    val directory = previous?.takeIf { it.songs === songs } ?: withContext(Dispatchers.Default) {
+                        LocalMusicDirectory(songs)
+                    }
+                    mutableLocalMusic.value = if (musicRepository.canReadSongs) {
+                        LocalMusicReadState(LocalMusicReadStatus.READY, directory)
+                    } else LocalMusicReadState(LocalMusicReadStatus.PERMISSION_REQUIRED)
+                } catch (cancelled: CancellationException) {
+                    throw cancelled
+                } catch (_: Exception) {
+                    mutableLocalMusic.value = if (musicRepository.canReadSongs) {
+                        LocalMusicReadState(LocalMusicReadStatus.UNAVAILABLE, previous)
+                    } else LocalMusicReadState(LocalMusicReadStatus.PERMISSION_REQUIRED)
+                }
+            }
+        }
     }
 
     fun logoutNetease() {
@@ -738,7 +809,7 @@ class MineViewModel @Inject constructor(
     fun logoutPlatform(source: MusicSource) {
         viewModelScope.launch {
             platformAccountRepository.logout(source)
-            platformPlaylists.value = platformPlaylists.value - source
+            if (source != MusicSource.QISHUI) platformPlaylists.value = platformPlaylists.value - source
             notice.value = "已退出${source.displayName}"
         }
     }

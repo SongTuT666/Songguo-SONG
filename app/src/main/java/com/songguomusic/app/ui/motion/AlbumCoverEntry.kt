@@ -82,6 +82,7 @@ internal class AlbumCoverEntry(
     var targetReady by mutableStateOf(preview != null || !waitForTarget)
     var preparationExpired by mutableStateOf(false)
     var playlistBackdropReady by mutableStateOf(waitForTarget)
+    var playlistSourceRetired by mutableStateOf(false)
     var landedDrawn by mutableStateOf(false)
     var suppressPlaylistWall: () -> Boolean = { false }
     var onPlaylistWallDrawn: () -> Unit = {}
@@ -138,6 +139,7 @@ internal fun rememberPlaylistCoverEntry(anchor: SurfaceAnchor?): AlbumCoverEntry
     val recorded = remember(anchor) { anchor?.visual?.hasDrawableCover() == true }
     if (!recorded || !LocalSongMotion.current.spatialMotionEnabled) return null
     return rememberAlbumCoverEntry(anchor, anchor?.artworkUri, waitForTarget = false)
+        ?.takeUnless { it.playlistSourceRetired }
 }
 
 @Composable

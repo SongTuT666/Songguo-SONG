@@ -62,14 +62,18 @@ class PlaybackService : MediaSessionService() {
 
     private var mediaSession: MediaSession? = null
     private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
-    private var favoriteState = SystemFavoriteState(null, false)
+    private var favoriteState = SystemFavoriteState.Empty
     private var favoriteChanging = false
     private var onlineTransitionGrace: Job? = null
     private var releaseOnlineTransitionGrace = false
     private val artworkNotificationHandler = Handler(Looper.getMainLooper())
     private var pendingArtworkNotificationSession: MediaSession? = null
-    private val addFavoriteCommand = SessionCommand(ADD_FAVORITE, Bundle.EMPTY)
-    private val removeFavoriteCommand = SessionCommand(REMOVE_FAVORITE, Bundle.EMPTY)
+    private var favoriteCommandToken = java.util.UUID.randomUUID().toString()
+    private fun favoriteCommand(liked: Boolean) = SessionCommand(
+        "${if (liked) ADD_FAVORITE else REMOVE_FAVORITE}:$favoriteCommandToken", Bundle.EMPTY,
+    )
+    private data class FavoriteConnection(val playerCommands: Player.Commands, val history: SystemRatingHistory)
+    private val favoriteConnections = mutableMapOf<MediaSession.ControllerInfo, FavoriteConnection>()
 
     override fun onCreate() {
         super.onCreate()
@@ -117,7 +121,12 @@ class PlaybackService : MediaSessionService() {
         }
         serviceScope.launch {
             favorites.observe(playerController.currentSong).collect {
+                if (favoriteState.target != it.target) favoriteCommandToken = java.util.UUID.randomUUID().toString()
                 favoriteState = it
+                for ((controller, connection) in favoriteConnections.toMap()) {
+                    if (it.liked != null) it.target?.let(connection.history::publish)
+                    session.setAvailableCommands(controller, favoriteCommands(), connection.playerCommands)
+                }
                 sessionPlayer.updateFavoriteState(it)
                 session.setCustomLayout(favoriteButtons())
             }
@@ -264,38 +273,52 @@ class PlaybackService : MediaSessionService() {
     }
 
     private fun favoriteButtons(): List<CommandButton> = listOf(
-        CommandButton.Builder(if (favoriteState.liked) CommandButton.ICON_HEART_FILLED else CommandButton.ICON_HEART_UNFILLED)
-            .setSessionCommand(if (favoriteState.liked) removeFavoriteCommand else addFavoriteCommand)
-            .setCustomIconResId(if (favoriteState.liked) R.drawable.ic_notification_favorite_filled
+        CommandButton.Builder(if (favoriteState.liked == true) CommandButton.ICON_HEART_FILLED else CommandButton.ICON_HEART_UNFILLED)
+            .setSessionCommand(favoriteCommand(favoriteState.liked != true))
+            .setCustomIconResId(if (favoriteState.liked == true) R.drawable.ic_notification_favorite_filled
                 else R.drawable.ic_notification_favorite_outline)
-            .setDisplayName(if (favoriteState.liked) "取消收藏" else "收藏")
-            .setEnabled(favoriteState.songKey != null)
+            .setDisplayName(if (favoriteState.liked == true) "取消收藏" else "收藏")
+            .setEnabled(favoriteState.liked != null)
             .build()
     )
+
+    private fun favoriteCommands() = MediaSession.ConnectionResult.DEFAULT_SESSION_COMMANDS.buildUpon().apply {
+        remove(SessionCommand.COMMAND_CODE_SESSION_SET_RATING)
+        if (favoriteState.liked != null) {
+            add(favoriteCommand(true)).add(favoriteCommand(false)).add(SessionCommand.COMMAND_CODE_SESSION_SET_RATING)
+        }
+    }.build()
 
     private inner class SessionCallback : MediaSession.Callback {
         private fun mayChangeFavorite(session: MediaSession, controller: MediaSession.ControllerInfo): Boolean =
             controller.isTrusted || controller.packageName == packageName || session.isMediaNotificationController(controller)
 
         override fun onConnect(session: MediaSession, controller: MediaSession.ControllerInfo): MediaSession.ConnectionResult {
-            val commands = MediaSession.ConnectionResult.DEFAULT_SESSION_COMMANDS.buildUpon()
-                .remove(SessionCommand.COMMAND_CODE_SESSION_SET_RATING)
-            if (mayChangeFavorite(session, controller)) {
-                commands.add(addFavoriteCommand).add(removeFavoriteCommand)
-                    .add(SessionCommand.COMMAND_CODE_SESSION_SET_RATING)
+            val allowed = mayChangeFavorite(session, controller)
+            val commands = if (allowed) favoriteCommands() else MediaSession.ConnectionResult.DEFAULT_SESSION_COMMANDS.buildUpon()
+                .remove(SessionCommand.COMMAND_CODE_SESSION_SET_RATING).build()
+            val result = MediaSession.ConnectionResult.AcceptedResultBuilder(session)
+                .setAvailableSessionCommands(commands).build()
+            if (allowed) {
+                val history = SystemRatingHistory()
+                if (favoriteState.liked != null) favoriteState.target?.let(history::publish)
+                favoriteConnections[controller] = FavoriteConnection(result.availablePlayerCommands, history)
             }
-            return MediaSession.ConnectionResult.AcceptedResultBuilder(session)
-                .setAvailableSessionCommands(commands.build())
-                .build()
+            return result
+        }
+
+        override fun onDisconnected(session: MediaSession, controller: MediaSession.ControllerInfo) {
+            favoriteConnections.remove(controller)
         }
 
         override fun onCustomCommand(
             session: MediaSession, controller: MediaSession.ControllerInfo,
             customCommand: SessionCommand, args: Bundle,
         ): ListenableFuture<SessionResult> {
+            if (!mayChangeFavorite(session, controller)) return Futures.immediateFuture(SessionResult(SessionError.ERROR_PERMISSION_DENIED))
             val target = when (customCommand.customAction) {
-                ADD_FAVORITE -> true
-                REMOVE_FAVORITE -> false
+                favoriteCommand(true).customAction -> true
+                favoriteCommand(false).customAction -> false
                 else -> return Futures.immediateFuture(SessionResult(SessionError.ERROR_NOT_SUPPORTED))
             }
             return setFavorite(target)
@@ -310,7 +333,7 @@ class PlaybackService : MediaSessionService() {
             session: MediaSession, controller: MediaSession.ControllerInfo,
             rating: Rating,
         ): ListenableFuture<SessionResult> =
-            setRatedFavorite(session, controller, session.player.currentMediaItem?.mediaId, rating)
+            setRatedFavorite(session, controller, null, rating)
 
         private fun setRatedFavorite(
             session: MediaSession, controller: MediaSession.ControllerInfo,
@@ -325,10 +348,8 @@ class PlaybackService : MediaSessionService() {
             if (!rating.isRated) {
                 return Futures.immediateFuture(SessionResult(SessionError.ERROR_BAD_VALUE))
             }
-            if (!isCurrentSystemFavoriteRatingRequest(
-                    mediaId, session.player.currentMediaItem?.mediaId,
-                    playerController.currentSong.value?.stableKey, favoriteState.songKey,
-                )) {
+            val target = favoriteState.target
+            if (target == null || favoriteConnections[controller]?.history?.accepts(mediaId, target) != true) {
                 return Futures.immediateFuture(SessionResult(SessionError.ERROR_INVALID_STATE))
             }
             return setFavorite(rating.isHeart)
@@ -336,15 +357,21 @@ class PlaybackService : MediaSessionService() {
 
         private fun setFavorite(target: Boolean): ListenableFuture<SessionResult> {
             val song = playerController.currentSong.value
-            if (song == null || song.stableKey != favoriteState.songKey || favoriteChanging) {
+            val displayed = favoriteState
+            fun stillCurrent(): Boolean {
+                val item = mediaSession?.player?.currentMediaItem
+                return displayed.target == favoriteState.target && favoriteState.liked != null &&
+                    displayed.matches(playerController.currentSong.value, item?.mediaId, item?.mediaMetadata?.extras?.getString(SYSTEM_FAVORITE_ROW_KEY))
+            }
+            val binding = displayed.target
+            if (song == null || binding == null || favoriteChanging || !stillCurrent()) {
                 return Futures.immediateFuture(SessionResult(SessionError.ERROR_INVALID_STATE))
             }
-            if (favoriteState.liked == target) return Futures.immediateFuture(SessionResult(SessionResult.RESULT_SUCCESS))
             val result = SettableFuture.create<SessionResult>()
             favoriteChanging = true
             serviceScope.launch {
                 try {
-                    favorites.setLiked(song, target)
+                    favorites.setLiked(song, binding, target, ::stillCurrent)
                     result.set(SessionResult(SessionResult.RESULT_SUCCESS))
                 } catch (cancelled: CancellationException) {
                     result.cancel(false)

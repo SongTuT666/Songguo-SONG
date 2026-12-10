@@ -67,6 +67,10 @@ internal class AccountScopedRecommendationPreview<T> {
         mutable.value = null
     }
 
+    @Synchronized fun discard(token: Token) {
+        if (isCurrent(token)) mutable.value = null
+    }
+
     @Synchronized fun publish(token: Token, windowDate: LocalDate, songs: List<T>, qualityReady: Boolean): Boolean {
         if (!isCurrent(token)) return false
         if (mutable.value?.windowDate?.isAfter(windowDate) == true) return false
@@ -205,6 +209,8 @@ internal class PlaybackAuthorizationScope(
     privateEnabled: Boolean,
     privateAccount: String?,
     privateCookie: String?,
+    platformCredentialGeneration: String? = null,
+    platformVipType: Int? = null,
 ) {
     private val proof: ByteArray = MessageDigest.getInstance("SHA-256").run {
         update(playbackScopeNonce)
@@ -219,6 +225,7 @@ internal class PlaybackAuthorizationScope(
         field("playback-auth-scope-v1")
         field(primaryAccount); field(primaryCookie); field(primarySvip?.toString())
         field(privateEnabled.toString()); field(privateAccount); field(privateCookie)
+        field(platformCredentialGeneration); field(platformVipType?.toString())
         digest()
     }
 

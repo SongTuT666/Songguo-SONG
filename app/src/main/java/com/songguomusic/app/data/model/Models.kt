@@ -3,6 +3,7 @@ package com.songguomusic.app.data.model
 import android.content.ContentUris
 import android.net.Uri
 import android.provider.MediaStore
+import com.songguomusic.app.data.cache.hasQqFavoriteIdentity
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.Transient
 
@@ -60,7 +61,7 @@ data class Song(
     val remoteId: String? = null,
     val remoteArtworkUrl: String? = null,
     val remoteStreamUrl: String? = null,
-    /** 平台解析播放地址所需的附加标识，例如酷狗的 album_audio_id 与候选音质 Hash。 */
+    /** 来源提供的附加信息，例如 MediaStore 歌手标识、专辑艺人和酷狗音质 Hash。 */
     val platformData: Map<String, String> = emptyMap(),
     /** 不向 Media3 暴露音频直链的平台使用其官方 App/网页 URI 播放。 */
     val externalPlaybackUri: String? = null,
@@ -108,12 +109,23 @@ data class Song(
         get() = artist.ifBlank { UNKNOWN_ARTIST }
 
     companion object {
-        private const val ARTWORK_URI_BASE = "content://media/external/audio/albumart"
+        internal const val ARTWORK_URI_BASE = "content://media/external/audio/albumart"
         internal val ARTWORK_BASE_URI: Uri by lazy(LazyThreadSafetyMode.PUBLICATION) { Uri.parse(ARTWORK_URI_BASE) }
         const val UNKNOWN_ARTIST = "未知歌手"
         const val UNKNOWN_ALBUM = "未知专辑"
     }
 }
+
+/** Older NetEase rows store the service ID in id. A supplied remote ID must itself be valid. */
+internal fun Song.neteaseServiceId(): Long? {
+    if (source != MusicSource.NETEASE) return null
+    val providerId = remoteId?.takeIf(String::isNotBlank)
+    return (if (providerId == null) id else providerId.toLongOrNull())?.takeIf { it > 0L }
+}
+
+/** A device-local surrogate ID cannot establish membership in a QQ account's favorites. */
+internal fun Song.hasPlatformFavoriteKey(liked: Set<String>): Boolean =
+    if (source == MusicSource.QQ) hasQqFavoriteIdentity(liked, this) else stableKey in liked
 
 /** 专辑（由歌曲聚合而来） */
 data class Album(

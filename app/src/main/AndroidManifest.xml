@@ -15,6 +15,10 @@
         android:name="android.permission.READ_EXTERNAL_STORAGE"
         android:maxSdkVersion="32" />
 
+    <queries>
+        <package android:name="com.luna.music" />
+    </queries>
+
     <application
         android:name=".SongguoMusicApp"
         android:allowBackup="true"

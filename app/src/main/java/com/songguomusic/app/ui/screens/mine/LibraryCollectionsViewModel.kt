@@ -18,6 +18,12 @@ internal data class LibraryCollectionState(
     val loading: Boolean = false,
     val messages: List<String> = emptyList(),
 )
+internal fun onlineCollectionAccounts(accounts: Map<MusicSource, String>, selected: MusicSource?): Map<MusicSource, String> =
+    accounts.filter { (source, owner) ->
+        source in setOf(MusicSource.NETEASE, MusicSource.QQ, MusicSource.KUGOU) && owner.isNotBlank() &&
+            (selected == null || source == selected)
+    }
+
 internal fun libraryCollectionKey(category: LibraryCategory, accounts: Map<MusicSource, String>) =
     category.name + accounts.entries.sortedBy { it.key.name }.joinToString { "${it.key.name}:${it.value}" }
 
@@ -99,7 +105,6 @@ class LibraryCollectionsViewModel @Inject constructor(
         job = viewModelScope.launch {
             supervisorScope {
                 accounts.map { (source, account) -> async {
-                    if (source == MusicSource.LOCAL) return@async
                     try {
                         // Existing rows (including a confirmed empty source) are fresher than
                         // a disk seed. First/different-key loads keep their original cache path.
@@ -137,10 +142,7 @@ class LibraryCollectionsViewModel @Inject constructor(
                         }
                     } catch (cancel: CancellationException) { throw cancel
                     } catch (_: Exception) {
-                        val message = when {
-                            source == MusicSource.QISHUI -> "汽水暂未接入此目录同步"
-                            else -> "${source.displayName}加载失败，点击右上方刷新重试"
-                        }
+                        val message = "${source.displayName}加载失败，请下拉刷新重试"
                         if (refreshingSameRequest && stillCurrent()) state.update { current ->
                             failLibraryCollectionSource(current, key, request, generation, message)
                         } else if (stillCurrent()) state.update { it.copy(messages = it.messages + message) }

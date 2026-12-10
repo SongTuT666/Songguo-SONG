@@ -160,9 +160,9 @@ fun CatalogArtistScreen(
                 ) { section, active ->
                     when (section) {
                         0 -> CatalogSongSection(
-                            state = songs, palette = palette, viewModel = viewModel,
+                            source = artist.source, state = songs, palette = palette, viewModel = viewModel,
                             onOpenPlayer = onOpenPlayer, onLoadMore = { viewModel.loadSongs() },
-                            onAddToPlaylist = { song -> addTarget = song; viewModel.loadWritablePlaylists(song.source) },
+                            onAddToPlaylist = { song -> addTarget = song },
                             emptyMessage = "暂未获取到这位歌手的歌曲",
                             showPagingHint = false,
                             searchActive = searchActive, searchQuery = searchQuery,

@@ -3,6 +3,7 @@ package com.songguomusic.app.ui.screens.player
 import com.songguomusic.app.ui.components.ProvideGlassArtworkBackdrop
 import com.songguomusic.app.ui.components.onboardingAnchor
 import com.songguomusic.app.ui.components.demoLiquidGlass
+import com.songguomusic.app.ui.QueueSongFavorite
 import com.songguomusic.app.ui.components.SoftLiquidFavoriteButton
 import com.songguomusic.app.ui.components.demoGlassForegroundColor
 import com.songguomusic.app.ui.glass.*
@@ -77,6 +78,7 @@ import androidx.compose.runtime.State
 import androidx.compose.runtime.MutableState
 import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableLongStateOf
@@ -137,6 +139,7 @@ import com.songguomusic.app.R
 import com.songguomusic.app.data.model.MusicSource
 import com.songguomusic.app.data.model.PlaybackQuality
 import com.songguomusic.app.data.model.Song
+import com.songguomusic.app.data.model.platformRowKey
 import com.songguomusic.app.data.model.hasPlaybackQualityAvailability
 import com.songguomusic.app.data.model.availablePlaybackQualities
 import com.songguomusic.app.data.model.playbackQualityCap
@@ -153,13 +156,11 @@ import com.songguomusic.app.ui.components.CommentListIcon
 import com.songguomusic.app.ui.components.ImmersiveArtworkBackground
 import com.songguomusic.app.ui.components.LiquidGlassDropdownMenu
 import com.songguomusic.app.ui.components.PlayerMenuMaterialMode
-import com.songguomusic.app.ui.components.NeteaseAddToPlaylistDialog
 import com.songguomusic.app.ui.components.NeteaseCommentsSheet
 import com.songguomusic.app.data.remote.supportsSongComments
 import com.songguomusic.app.ui.components.PlaybackModeIcon
 import com.songguomusic.app.ui.components.PlaybackQualityChip
 import com.songguomusic.app.ui.components.PlaybackQualityMenu
-import com.songguomusic.app.ui.components.PlatformAddToPlaylistDialog
 import com.songguomusic.app.ui.components.QueueListIcon
 import com.songguomusic.app.ui.components.NowPlayingQueueStage
 import com.songguomusic.app.ui.components.QueuePlayerDragHorizontalOutset
@@ -329,7 +330,8 @@ fun NowPlayingScreen(
     val durationMs by viewModel.durationMs.collectAsStateWithLifecycle()
     val playMode by viewModel.playMode.collectAsStateWithLifecycle()
     val sleepTimerState by viewModel.sleepTimerState.collectAsStateWithLifecycle()
-    val isFavorite by viewModel.isFavorite.collectAsStateWithLifecycle()
+    val displayedSong = song
+    val favorite = rememberPlayerSongFavorite(displayedSong, viewModel)
     val queueSource by viewModel.queueSource.collectAsStateWithLifecycle()
     val queuePlaylistKey by viewModel.queuePlaylistKey.collectAsStateWithLifecycle()
     val lyricsState by viewModel.lyricsState.collectAsStateWithLifecycle()
@@ -392,7 +394,7 @@ fun NowPlayingScreen(
     var qualityMenuOpen by remember { mutableStateOf(false) }
     var showTimerSheet by rememberSaveable { mutableStateOf(false) }
     var showCommentsSheet by rememberSaveable { mutableStateOf(false) }
-    var addTarget by remember { mutableStateOf<Song?>(null) }
+    var addTarget by remember(song?.platformRowKey()) { mutableStateOf<Song?>(null) }
     // NavHost can dispose the retained destination while its catalog child is open.
     // Keep the measured artwork anchor in the existing owner's saveable state so
     // returning to Full does not draw one frame with the fallback artwork layout.
@@ -818,15 +820,17 @@ fun NowPlayingScreen(
                 when {
                     targetStage.isQueue -> {
                         val queue by viewModel.queue.collectAsStateWithLifecycle()
-                        val favoriteKeys by viewModel.favoriteKeys.collectAsStateWithLifecycle()
+                        val favoriteFrame = viewModel.favoriteFrame.collectAsStateWithLifecycle().value
+                        val currentIndex by viewModel.currentQueuePosition.collectAsStateWithLifecycle()
                         NowPlayingQueueStage(
                             queue = queue,
-                            currentSongKey = song?.stableKey,
+                            currentIndex = currentIndex,
                             isPlaying = isPlaying,
+                            playbackControlShowsPause = playbackControlShowsPause.value,
                             barColor = playerGlassColor,
-                            favoriteKeys = favoriteKeys,
+                            favoriteKeys = favoriteFrame.known,
                             onPauseToggle = viewModel::togglePlayAt,
-                            onToggleFavorite = viewModel::toggleFavorite,
+                            onToggleFavorite = { track -> favoriteFrame[track]?.let { viewModel.toggleQueueFavorite(track, it) } },
                             onRemove = { viewModel.removeAt(it) },
                             onMove = viewModel::moveAt,
                             onDismiss = {
@@ -940,15 +944,15 @@ fun NowPlayingScreen(
                 CorePlaybackControls(
                     songAvailable = song != null,
                     isPlaying = playbackControlShowsPause.value,
-                    isFavorite = isFavorite,
+                    favorite = favorite,
                     playMode = playMode,
                     onCyclePlayMode = viewModel::cyclePlayMode,
                     onPrevious = viewModel::previous,
                     onTogglePlay = viewModel::togglePlay,
                     onNext = viewModel::next,
-                    onToggleFavorite = viewModel::toggleFavorite,
+                    onToggleFavorite = { displayedSong?.let { viewModel.togglePlayerFavorite(it, favorite) } },
                     observePrimaryGlyph = transportGlyphObserver,
-                    favoriteSongKey = song?.stableKey,
+                    favoriteSongKey = song?.platformRowKey(),
                 )
             }
             if (lyricsFooter == null) {
@@ -999,14 +1003,7 @@ fun NowPlayingScreen(
                     if (it) qualityMenuOpen = false
                     menuOpen = it
                 },
-                onAddToPlaylist = {
-                    song?.let { current ->
-                        addTarget = current
-                        if (current.source !in setOf(MusicSource.LOCAL, MusicSource.NETEASE)) {
-                            viewModel.loadPlatformPlaylists(current)
-                        }
-                    }
-                },
+                onAddToPlaylist = { addTarget = displayedSong },
                 onToggleLyrics = {
                     upperStage = if (lyricsModeSelected) {
                         PlayerUpperStage.ARTWORK
@@ -1015,7 +1012,7 @@ fun NowPlayingScreen(
                     }
                 },
                 onRemoveCurrent = viewModel::removeCurrentSong,
-                onOpenComments = openCommentsFromMenu.takeIf { song?.supportsSongComments() == true },
+                onOpenComments = openCommentsFromMenu,
             )
             }
             }
@@ -1046,9 +1043,9 @@ fun NowPlayingScreen(
         KugouSongCommentsSheet(
             song = commentsSong,
             glassColor = playerGlassColor,
-            isFavorite = isFavorite,
+            isFavorite = favorite?.liked,
             onDismiss = { showCommentsSheet = false },
-            onToggleFavorite = viewModel::toggleFavorite,
+            onToggleFavorite = { viewModel.togglePlayerFavorite(commentsSong, favorite) },
             rasterizeRepliesBackdrop = true,
         )
     } else if (showCommentsSheet && commentsSong?.source == MusicSource.NETEASE) {
@@ -1059,9 +1056,10 @@ fun NowPlayingScreen(
             viewModel = viewModel,
             commentState = commentsUiState,
             loginState = neteaseLoggedIn,
-            isFavorite = isFavorite,
+            isFavorite = favorite?.liked,
             glassColor = playerGlassColor,
             onDismiss = { showCommentsSheet = false },
+            onToggleFavorite = { viewModel.togglePlayerFavorite(commentsSong, favorite) },
         )
     }
 
@@ -1076,28 +1074,12 @@ fun NowPlayingScreen(
                 song = target,
                 glassColor = playerGlassColor,
             )
-        } else if (target.source == MusicSource.NETEASE) {
-            val neteasePlaylists by viewModel.neteasePlaylists.collectAsStateWithLifecycle()
-            NeteaseAddToPlaylistDialog(
-                playlists = neteasePlaylists,
-                onAddTo = { id -> viewModel.addNeteaseToPlaylist(id, target.id); addTarget = null },
-                onDismiss = { addTarget = null },
-                song = target,
-                glassColor = playerGlassColor,
-            )
         } else {
-            val platformPlaylists by viewModel.platformPlaylists.collectAsStateWithLifecycle()
-            val platformPlaylistsLoading by viewModel.platformPlaylistsLoading.collectAsStateWithLifecycle()
-            PlatformAddToPlaylistDialog(
-                source = target.source,
-                playlists = platformPlaylists.filter { it.source == target.source &&
-                    (target.source != MusicSource.PLUGIN || it.platformData["pluginId"] == target.pluginId) },
-                loading = platformPlaylistsLoading,
-                onAddTo = { playlist -> viewModel.addPlatformToPlaylist(playlist, target); addTarget = null },
-                onRefresh = { viewModel.loadPlatformPlaylists(target) },
-                onDismiss = { addTarget = null },
+            PlayerCloudPlaylistDialog(
                 song = target,
                 glassColor = playerGlassColor,
+                viewModel = viewModel,
+                onDismiss = { addTarget = null },
             )
         }
     }
@@ -1109,9 +1091,10 @@ private fun NowPlayingNeteaseCommentStateReader(
     viewModel: NowPlayingViewModel,
     commentState: State<NeteaseCommentsUiState>,
     loginState: State<Boolean>,
-    isFavorite: Boolean,
+    isFavorite: Boolean?,
     glassColor: Color,
     onDismiss: () -> Unit,
+    onToggleFavorite: () -> Unit,
 ) {
     val commentsUiState by commentState
     val neteaseLoggedIn by loginState
@@ -1153,7 +1136,7 @@ private fun NowPlayingNeteaseCommentStateReader(
         onLoadMoreReplies = { commentId ->
             viewModel.loadMoreCommentReplies(commentsSong, commentId)
         },
-        onToggleFavorite = viewModel::toggleFavorite,
+        onToggleFavorite = onToggleFavorite,
     )
 }
 
@@ -1318,16 +1301,13 @@ internal fun SongInformationRow(
                         }
                     }
                 }
-                if (showInlineActions) {
-                    val commentVisual = if (song?.supportsSongComments() == true) {
-                        rememberSurfaceVisual(commentGlyph = true)
-                    } else null
-                    IconButton(onClick = onOpenComments, modifier = Modifier.size(48.dp),
-                        trackSource = commentVisual == null) {
+                if (showInlineActions && song?.supportsSongComments() == true) {
+                    val commentVisual = rememberSurfaceVisual(commentGlyph = true)
+                    IconButton(onClick = onOpenComments, modifier = Modifier.size(48.dp), trackSource = false) {
                         Box(Modifier.size(PlayerControlGlyphSize).alignToPlayerEndEdge()) {
-                            val glyphModifier = if (commentVisual != null) Modifier.surfaceControlSource(
+                            val glyphModifier = Modifier.surfaceControlSource(
                                 commentVisual,
-                                listOf(commentsSourceKey ?: "comments:${song?.stableKey}"),
+                                listOf(commentsSourceKey ?: "comments:${song.stableKey}"),
                                 PlayerControlGlyphSize / 2,
                                 embeddedIcon = true,
                             ).graphicsLayer {
@@ -1336,7 +1316,7 @@ internal fun SongInformationRow(
                                 val scale = playerCommentGlyphScale(body)
                                 scaleX = scale
                                 scaleY = scale
-                            } else Modifier
+                            }
                             CommentListIcon(
                                 contentDescription = "评论区",
                                 tint = SoftLiquidPearlWhite.copy(alpha = 0.82f),
@@ -1344,6 +1324,8 @@ internal fun SongInformationRow(
                             )
                         }
                     }
+                } else if (showInlineActions) {
+                    Spacer(Modifier.size(48.dp))
                 }
             }
         }
@@ -1363,7 +1345,7 @@ internal fun playerCommentGlyphScale(bodyProgress: Float): Float {
 internal fun CorePlaybackControls(
     songAvailable: Boolean,
     isPlaying: Boolean,
-    isFavorite: Boolean,
+    favorite: QueueSongFavorite?,
     playMode: PlayMode,
     onCyclePlayMode: () -> Unit,
     onPrevious: () -> Unit,
@@ -1438,17 +1420,19 @@ internal fun CorePlaybackControls(
             )
         }
         PlayerEdgeActionSlot(if (compact) 40.dp else PlayerEdgeActionSlotSize) {
-            SoftLiquidFavoriteButton(
-                songKey = favoriteSongKey,
-                isFavorite = isFavorite,
-                enabled = songAvailable,
-                idleTint = controlInk.copy(alpha = if (songAvailable) .74f else .25f),
-                onToggleFavorite = onToggleFavorite,
-                modifier = Modifier.fillMaxSize(),
-                iconModifier = Modifier
-                    .size(if (compact) 22.dp else PlayerControlGlyphSize)
-                    .then(if (compact) Modifier.offset(x = 2.dp) else Modifier.alignToPlayerEndEdge()),
-            )
+            key(favorite?.owner, favorite?.credentialGeneration) {
+                SoftLiquidFavoriteButton(
+                    songKey = favoriteSongKey,
+                    isFavorite = favorite?.liked,
+                    enabled = songAvailable && favorite != null,
+                    idleTint = controlInk.copy(alpha = if (songAvailable) .74f else .25f),
+                    onToggleFavorite = onToggleFavorite,
+                    modifier = Modifier.fillMaxSize(),
+                    iconModifier = Modifier
+                        .size(if (compact) 22.dp else PlayerControlGlyphSize)
+                        .then(if (compact) Modifier.offset(x = 2.dp) else Modifier.alignToPlayerEndEdge()),
+                )
+            }
         }
     }
 }
@@ -1636,7 +1620,7 @@ internal fun PlayerMoreAction(
                         leadingIcon = { Icon(Icons.Filled.Timer, contentDescription = null) },
                         onClick = { openChild(timerKey, openTimer) })
                 }
-                onOpenComments?.let { openComments ->
+                onOpenComments?.takeIf { song?.supportsSongComments() == true }?.let { openComments ->
                     DropdownMenuItem(text = { Text("评论区") },
                         opensChildSurface = true,
                         childSurfaceKey = commentsKey,
@@ -1645,7 +1629,7 @@ internal fun PlayerMoreAction(
                 }
                 if (song != null) {
                     CatalogSongMenuItems(song = song, onDismiss = { onMenuChange(false) },
-                        includeComments = onOpenComments == null)
+                        includeComments = onOpenComments == null && song.supportsSongComments())
                     DropdownMenuItem(
                         text = { Text(stringResource(R.string.add_to_playlist)) },
                         opensChildSurface = true,

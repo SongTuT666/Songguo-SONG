@@ -109,7 +109,8 @@ internal fun ImmersivePlaybackCard(
     var queueTrackCoordinates by remember { mutableStateOf<LayoutCoordinates?>(null) }
     val song by viewModel.currentSong.collectAsStateWithLifecycle()
     val playbackControlShowsPause = viewModel.playbackControlShowsPause.collectAsStateWithLifecycle()
-    val isFavorite by viewModel.isFavorite.collectAsStateWithLifecycle()
+    val displayedSong = song
+    val favorite = rememberPlayerSongFavorite(displayedSong, viewModel)
     val playMode by viewModel.playMode.collectAsStateWithLifecycle()
     val sleepTimerState by viewModel.sleepTimerState.collectAsStateWithLifecycle()
     val qualitySwitching by viewModel.qualitySwitching.collectAsStateWithLifecycle()
@@ -117,15 +118,12 @@ internal fun ImmersivePlaybackCard(
     val commentsUiState by viewModel.commentsUiState.collectAsStateWithLifecycle()
     val neteaseLoggedIn by viewModel.neteaseLoggedIn.collectAsStateWithLifecycle()
     val playlists by viewModel.playlists.collectAsStateWithLifecycle()
-    val neteasePlaylists by viewModel.neteasePlaylists.collectAsStateWithLifecycle()
-    val platformPlaylists by viewModel.platformPlaylists.collectAsStateWithLifecycle()
-    val platformPlaylistsLoading by viewModel.platformPlaylistsLoading.collectAsStateWithLifecycle()
     var menuOpen by remember { mutableStateOf(false) }
     var qualityMenuOpen by remember { mutableStateOf(false) }
     var showTimerSheet by rememberSaveable { mutableStateOf(false) }
     var showEmilySettingsSheet by rememberSaveable { mutableStateOf(false) }
     var showCommentsSheet by rememberSaveable { mutableStateOf(false) }
-    var addTarget by remember { mutableStateOf<Song?>(null) }
+    var addTarget by remember(song?.platformRowKey(), active) { mutableStateOf<Song?>(null) }
     val currentArtworkGeometry by rememberUpdatedState(onArtworkGeometry)
     val currentExpandStart by rememberUpdatedState(onExpandDragStart)
     val currentExpandDrag by rememberUpdatedState(onExpandDrag)
@@ -441,13 +439,7 @@ internal fun ImmersivePlaybackCard(
                         PlayerMoreAction(
                             menuGlassColor = playerGlassColor, menuOpen = menuOpen, showLyrics = false, song = song,
                             onMenuChange = { if (it) qualityMenuOpen = false; menuOpen = it },
-                            onAddToPlaylist = {
-                                song?.let { current ->
-                                    addTarget = current
-                                    if (current.source !in setOf(MusicSource.LOCAL, MusicSource.NETEASE))
-                                        viewModel.loadPlatformPlaylists(current)
-                                }
-                            },
+                            onAddToPlaylist = { addTarget = displayedSong },
                             onToggleLyrics = onOpenPlayer,
                             onRemoveCurrent = viewModel::removeCurrentSong,
                             openPlayerAction = true, compact = true,
@@ -478,11 +470,11 @@ internal fun ImmersivePlaybackCard(
             )
         }
         ImmersivePlaybackSeekSection(viewModel)
-        CorePlaybackControls(song != null, playbackControlShowsPause.value, isFavorite, playMode,
+        CorePlaybackControls(song != null, playbackControlShowsPause.value, favorite, playMode,
             viewModel::cyclePlayMode, viewModel::previous, viewModel::togglePlay,
-            viewModel::next, viewModel::toggleFavorite,
+            viewModel::next, { displayedSong?.let { viewModel.togglePlayerFavorite(it, favorite) } },
             modifier = Modifier.testTag("immersive_player_transport"), compact = true,
-            favoriteSongKey = song?.stableKey)
+            favoriteSongKey = song?.platformRowKey())
     }
 
     }
@@ -522,9 +514,9 @@ internal fun ImmersivePlaybackCard(
         KugouSongCommentsSheet(
             song = commentsSong,
             glassColor = playerGlassColor,
-            isFavorite = isFavorite,
+            isFavorite = favorite?.liked,
             onDismiss = { showCommentsSheet = false },
-            onToggleFavorite = viewModel::toggleFavorite,
+            onToggleFavorite = { viewModel.togglePlayerFavorite(commentsSong, favorite) },
             viewModel = hiltViewModel(key = "immersive-kugou-comments"),
         )
     } else if (showCommentsSheet && commentsSong?.source == MusicSource.NETEASE) {
@@ -543,7 +535,7 @@ internal fun ImmersivePlaybackCard(
             paginationErrorMessage = commentsUiState.paginationErrorMessage.takeIf { stateMatchesSong },
             replyThreads = if (stateMatchesSong) commentsUiState.replyThreads else emptyMap(),
             isLoggedIn = neteaseLoggedIn,
-            isFavorite = isFavorite,
+            isFavorite = favorite?.liked,
             glassColor = playerGlassColor,
             onDismiss = { showCommentsSheet = false },
             onSortSelected = { viewModel.selectCommentSort(commentsSong, it) },
@@ -565,7 +557,7 @@ internal fun ImmersivePlaybackCard(
             onLoadMoreReplies = { commentId ->
                 viewModel.loadMoreCommentReplies(commentsSong, commentId)
             },
-            onToggleFavorite = viewModel::toggleFavorite,
+            onToggleFavorite = { viewModel.togglePlayerFavorite(commentsSong, favorite) },
         )
     }
 
@@ -579,25 +571,12 @@ internal fun ImmersivePlaybackCard(
                 song = target,
                 glassColor = playerGlassColor,
             )
-        } else if (target.source == MusicSource.NETEASE) {
-            NeteaseAddToPlaylistDialog(
-                playlists = neteasePlaylists,
-                onAddTo = { id -> viewModel.addNeteaseToPlaylist(id, target.id); addTarget = null },
-                onDismiss = { addTarget = null },
-                song = target,
-                glassColor = playerGlassColor,
-            )
         } else {
-            PlatformAddToPlaylistDialog(
-                source = target.source,
-                playlists = platformPlaylists.filter { it.source == target.source &&
-                    (target.source != MusicSource.PLUGIN || it.platformData["pluginId"] == target.pluginId) },
-                loading = platformPlaylistsLoading,
-                onAddTo = { playlist -> viewModel.addPlatformToPlaylist(playlist, target); addTarget = null },
-                onRefresh = { viewModel.loadPlatformPlaylists(target) },
-                onDismiss = { addTarget = null },
+            PlayerCloudPlaylistDialog(
                 song = target,
                 glassColor = playerGlassColor,
+                viewModel = viewModel,
+                onDismiss = { addTarget = null },
             )
         }
     }

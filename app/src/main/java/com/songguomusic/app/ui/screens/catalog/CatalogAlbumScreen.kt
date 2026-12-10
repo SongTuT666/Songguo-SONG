@@ -207,9 +207,9 @@ fun CatalogAlbumScreen(
                     .padding(horizontal = PageCardMetrics.HorizontalPadding)
                     .testTag("catalog_album_tracks")) {
                     CatalogSongSection(
-                        state = songs, palette = palette, viewModel = viewModel,
+                        source = album.source, state = songs, palette = palette, viewModel = viewModel,
                         onOpenPlayer = onOpenPlayer, onLoadMore = { viewModel.loadSongs() },
-                        onAddToPlaylist = { song -> addTarget = song; viewModel.loadWritablePlaylists(song.source) },
+                        onAddToPlaylist = { song -> addTarget = song },
                         emptyMessage = "暂未获取到这张专辑的曲目", showToolbar = false,
                     )
                 }

@@ -2,6 +2,7 @@ package com.songguomusic.app.data.remote
 
 import android.util.Log
 import com.songguomusic.app.data.model.MusicSource
+import com.songguomusic.app.data.model.CatalogPage
 import com.songguomusic.app.data.plugins.MusicPluginRepository
 import com.songguomusic.app.data.model.PlaybackQuality
 import com.songguomusic.app.data.model.Song
@@ -23,6 +24,7 @@ import com.songguomusic.app.data.model.unavailablePlaybackQualities
 import com.songguomusic.app.data.model.withPlaybackQuality
 import com.songguomusic.app.data.prefs.SettingsRepository
 import com.songguomusic.app.network.NetworkQualityAdvisor
+import com.songguomusic.app.data.remote.catalog.QqCatalogProvider
 import com.songguomusic.app.data.remote.catalog.toCatalogAlbum
 import com.songguomusic.app.data.remote.catalog.toCatalogArtist
 import javax.inject.Inject
@@ -33,8 +35,14 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.first
+import kotlinx.serialization.json.Json
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
+
+private val onlineSongSearchSources = setOf(
+    MusicSource.NETEASE, MusicSource.QQ, MusicSource.KUGOU, MusicSource.QISHUI, MusicSource.PLUGIN,
+)
 
 /** 在线音源仓库：封装搜索与歌词获取逻辑 */
 @Singleton
@@ -43,12 +51,14 @@ class RemoteMusicRepository @Inject constructor(
     private val lrclibApi: LrclibApi,
     private val accountRepository: NeteaseAccountRepository,
     private val experimentalProviders: ExperimentalMusicProviders,
+    private val qqCatalog: QqCatalogProvider,
     private val spotifyRepository: SpotifyRepository,
     private val settingsRepository: SettingsRepository,
     private val privateAccounts: PrivatePlaybackAccounts,
     private val platformAccounts: PlatformAccountRepository,
     private val musicPlugins: MusicPluginRepository,
     private val networkQualityAdvisor: NetworkQualityAdvisor,
+    private val json: Json,
 ) {
 
     data class PlaybackResolution(
@@ -57,6 +67,8 @@ class RemoteMusicRepository @Inject constructor(
         val externalStarted: Boolean = false,
         /** Per-song quality evidence may still be returned when an exact switch is rejected. */
         val observedSong: Song? = null,
+        /** The provider confirmed that this account lacks the subscription needed for this recording. */
+        val vipRequired: Boolean = false,
     )
 
     data class QueuePlaybackResolution(
@@ -65,87 +77,84 @@ class RemoteMusicRepository @Inject constructor(
         val message: String? = null,
     )
 
+    internal suspend fun searchSongPage(source: MusicSource, query: String, limit: Int = 20, offset: Int = 0): CatalogPage<Song> {
+        val keyword = query.trim()
+        if (keyword.isEmpty()) return CatalogPage(emptyList())
+        val size = limit.coerceIn(1, 100)
+        val start = offset.coerceAtLeast(0)
+        return when (source) {
+            MusicSource.NETEASE -> searchNeteaseSongs(keyword, size, start)
+            MusicSource.QQ, MusicSource.KUGOU, MusicSource.QISHUI -> experimentalProviders.search(source, keyword, size, start)
+            MusicSource.PLUGIN -> {
+                val songs = musicPlugins.searchSongs(keyword, size, start)
+                CatalogPage(songs, (start + size).takeIf { it > start && songs.size >= size })
+            }
+            MusicSource.SPOTIFY -> CatalogPage(if (start == 0) spotifyRepository.search(keyword, size) else emptyList())
+            else -> CatalogPage(emptyList())
+        }
+    }
+
     suspend fun searchSongs(
         query: String,
         limit: Int = 20,
         offset: Int = 0,
-        sources: Set<MusicSource> = setOf(
-            MusicSource.NETEASE,
-            MusicSource.QQ,
-            MusicSource.KUGOU,
-            MusicSource.QISHUI,
-            MusicSource.PLUGIN,
-        ),
-    ): List<Song> {
-        val keyword = query.trim()
-        if (keyword.isBlank()) return emptyList()
-        val sourceOrder = listOf(MusicSource.NETEASE, MusicSource.QQ, MusicSource.KUGOU, MusicSource.QISHUI, MusicSource.PLUGIN)
-            .filter { it in sources }
-        return coroutineScope {
-            sourceOrder.map { source ->
-                async {
-                    runCatching {
-                        when (source) {
-                            MusicSource.NETEASE -> {
-                                val results = api.search(keyword, limit = limit, offset = offset).result?.songs.orEmpty()
-                                val detailResponse = if (results.isEmpty()) null else runCatching {
-                                    api.songDetails(
-                                        idsJson = results.joinToString(prefix = "[", postfix = "]") { "{\"id\":${it.id}}" },
-                                        cookie = accountRepository.cookieOrNull(),
-                                    )
-                                }.getOrElse { error ->
-                                    if (error is CancellationException) throw error
-                                    null
-                                }
-                                val details = detailResponse?.songs.orEmpty().associateBy(NeteaseTrack::id)
-                                val privileges = detailResponse?.privileges.orEmpty().associateBy(NeteasePrivilege::id)
-                                results.map { remote ->
-                                    val detail = details[remote.id]
-                                    val catalogArtists = (detail?.ar?.takeIf { it.isNotEmpty() } ?: remote.artists)
-                                        .mapNotNull { it.toCatalogArtist() }.distinctBy { it.stableKey }
-                                    val catalogAlbum = (detail?.al?.takeIf { it.id > 0 && it.name.isNotBlank() } ?: remote.album)
-                                        .toCatalogAlbum(catalogArtists)
-                                    val song = Song(
-                                    id = remote.id,
-                                    title = remote.name,
-                                    artist = detail?.ar?.joinToString("/") { it.name }?.takeIf(String::isNotBlank)
-                                        ?: remote.artistNames,
-                                    album = detail?.al?.name?.takeIf(String::isNotBlank) ?: remote.album.name,
-                                    albumId = detail?.al?.id?.takeIf { it > 0 } ?: remote.album.id,
-                                    durationMs = detail?.dt?.takeIf { it > 0 } ?: remote.duration,
-                                    path = null,
-                                    dateAddedSec = 0,
-                                    track = 0,
-                                    source = MusicSource.NETEASE,
-                                    remoteId = remote.id.toString(),
-                                    remoteArtworkUrl = (detail?.al?.picUrl?.takeIf(String::isNotBlank)
-                                        ?: remote.album.picUrl)
-                                        .takeIf { it.isNotBlank() }
-                                        ?.let(::httpsUrl),
-                                    platformData = mapOf("fee" to (detail?.fee ?: remote.fee).toString()),
-                                    catalogArtists = catalogArtists,
-                                    catalogAlbum = catalogAlbum,
-                                )
-                                    if (detail != null) {
-                                        song.withNeteasePlaybackAvailability(detail, privileges[remote.id])
-                                    } else {
-                                        song
-                                    }
-                                }
-                            }
-                            MusicSource.PLUGIN -> musicPlugins.searchSongs(keyword, limit, offset)
-                            MusicSource.QQ, MusicSource.KUGOU -> experimentalProviders.search(source, keyword, limit, offset)
-                            MusicSource.SPOTIFY -> if (offset == 0) spotifyRepository.search(keyword, limit) else emptyList()
-                            MusicSource.QISHUI -> experimentalProviders.search(source, keyword, limit, offset)
-                            else -> emptyList()
-                        }
-                    }.getOrElse { error ->
-                        if (error is CancellationException) throw error
-                        emptyList()
-                    }
+        sources: Set<MusicSource> = onlineSongSearchSources,
+    ): List<Song> = coroutineScope {
+        if (query.isBlank()) return@coroutineScope emptyList()
+        // Independent sources may still contribute results if another one is unavailable.
+        val pages = onlineSongSearchSources.filter { it in sources }.map { source ->
+            async {
+                try {
+                    Result.success(searchSongPage(source, query, limit, offset).items)
+                } catch (cancelled: CancellationException) {
+                    throw cancelled
+                } catch (error: Exception) {
+                    Result.failure(error)
                 }
-            }.awaitAll().flatten()
+            }
+        }.awaitAll()
+        val songs = pages.flatMap { it.getOrNull().orEmpty() }
+        if (songs.isEmpty()) pages.firstNotNullOfOrNull { it.exceptionOrNull() }?.let { throw it }
+        songs
+    }
+
+    private suspend fun searchNeteaseSongs(query: String, limit: Int, offset: Int): CatalogPage<Song> {
+        val page = parseNeteaseSongSearchPage(api.search(query, limit = limit, offset = offset), offset, limit, json)
+        val detailResponse = if (page.items.isEmpty()) null else try {
+            api.songDetails(
+                idsJson = page.items.joinToString(prefix = "[", postfix = "]") { "{\"id\":${it.id}}" },
+                cookie = accountRepository.cookieOrNull(),
+            )
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (_: Exception) {
+            null // Optional enrichment. The actual search row is still usable.
         }
+        val details = detailResponse?.songs.orEmpty().associateBy(NeteaseTrack::id)
+        val privileges = detailResponse?.privileges.orEmpty().associateBy(NeteasePrivilege::id)
+        val songs = page.items.map { remote ->
+            val detail = details[remote.id]
+            val catalogArtists = (detail?.ar?.takeIf { it.isNotEmpty() } ?: remote.artists)
+                .mapNotNull { it.toCatalogArtist() }.distinctBy { it.stableKey }
+            val catalogAlbum = (detail?.al?.takeIf { it.id > 0 && it.name.isNotBlank() } ?: remote.album)
+                .toCatalogAlbum(catalogArtists)
+            val song = Song(
+                id = remote.id,
+                title = remote.name,
+                artist = detail?.ar?.joinToString("/") { it.name }?.takeIf(String::isNotBlank) ?: remote.artistNames,
+                album = detail?.al?.name?.takeIf(String::isNotBlank) ?: remote.album.name,
+                albumId = detail?.al?.id?.takeIf { it > 0 } ?: remote.album.id,
+                durationMs = detail?.dt?.takeIf { it > 0 } ?: remote.duration,
+                path = null, dateAddedSec = 0, track = 0,
+                source = MusicSource.NETEASE, remoteId = remote.id.toString(),
+                remoteArtworkUrl = (detail?.al?.picUrl?.takeIf(String::isNotBlank) ?: remote.album.picUrl)
+                    .takeIf(String::isNotBlank)?.let(::httpsUrl),
+                platformData = mapOf("fee" to (detail?.fee ?: remote.fee).toString()),
+                catalogArtists = catalogArtists, catalogAlbum = catalogAlbum,
+            )
+            if (detail == null) song else song.withNeteasePlaybackAvailability(detail, privileges[remote.id])
+        }
+        return CatalogPage(songs, page.nextOffset, page.total)
     }
 
     private class PlaybackResolutionSnapshot(
@@ -153,32 +162,39 @@ class RemoteMusicRepository @Inject constructor(
         val primaryAccount: String?,
         val primaryCookie: String?,
         val primarySvip: Boolean?,
+        val platformCredentialGeneration: String?,
         val privateEnabled: Boolean,
         val privateCredential: PrivatePlaybackCredential?,
     ) {
         override fun toString(): String = "PlaybackResolutionSnapshot(redacted)"
     }
+    private val qqBadgeObservations = QqPlaybackBadgeObservations()
+    internal fun withQqPlaybackBadges(rows: Flow<List<Song>>): Flow<List<Song>> =
+        qqBadgeObservations.applyTo(rows, platformAccounts.session(MusicSource.QQ))
+
+    internal suspend fun readMissingQqPlaylistPrice(song: Song, account: String, generation: String?) {
+        qqBadgeObservations.readMissingPrice(account, generation, song, qqCatalog::playbackMetadata) {
+            val session = platformAccounts.session(MusicSource.QQ).first()
+            session?.loggedIn == true && session.userId == account && session.credentialGenerationOrNull == generation
+        }
+    }
+
     private val playbackRequests = PlaybackRequestCoordinator<PlaybackRequestIdentity, PlaybackResolution>()
     private val playbackResolutionCache = com.songguomusic.app.util.SuspendingLruCache<PlaybackRequestIdentity, PlaybackResolution>(
         capacity = 48,
         maxAgeMs = 3 * 60_000L,
     )
-    private val playbackCacheKeysBySong = java.util.concurrent.ConcurrentHashMap<String, MutableSet<PlaybackRequestIdentity>>()
 
     internal fun invalidatePlaybackCache(song: Song) {
-        val keys = playbackCacheKeysBySong.remove(song.stableKey) ?: return
-        keys.forEach { key ->
-            // Overwrite with an expired lookup by clearing via a lightweight helper if needed;
-            // keep a per-song invalidation set checked on read for O(1) lock-free eviction.
-            invalidatedPlaybackKeys.add(key)
-        }
+        val songKey = song.stableKey
+        playbackResolutionCache.removeAll { it.song.stableKey == songKey }
     }
-    private val invalidatedPlaybackKeys = java.util.Collections.newSetFromMap(java.util.concurrent.ConcurrentHashMap<PlaybackRequestIdentity, Boolean>())
 
     suspend fun resolvePlayback(
         song: Song,
         qualityOverride: PlaybackQuality? = null,
     ): PlaybackResolution {
+        if (song.source == MusicSource.QISHUI) return QishuiSongProvider.resolve(song)
         if (song.source == MusicSource.PLUGIN) {
             return try {
                 val quality = when (qualityOverride) {
@@ -201,18 +217,16 @@ class RemoteMusicRepository @Inject constructor(
             keyOf = { it.identity },
             load = { snapshot ->
                 val identity = snapshot.identity
-                if (identity !in invalidatedPlaybackKeys) {
-                    playbackResolutionCache.peek(identity)?.let { return@executeCurrent it }
-                } else {
-                    invalidatedPlaybackKeys.remove(identity)
-                }
+                playbackResolutionCache.peek(identity)?.let { return@executeCurrent it }
                 resolvePlaybackUncoordinated(identity.song, qualityOverride, snapshot).also { resolved ->
                     val resolvedSong = resolved.song
+                    if (song.source == MusicSource.QQ && (resolvedSong != null || resolved.observedSong != null)) {
+                        // QQ performs I/O with the live login. Confirm the captured scope before publishing metadata or transport.
+                        if (capturePlaybackSnapshot(song, qualityOverride).identity != identity) return@also
+                        qqBadgeObservations.record(snapshot.primaryAccount, snapshot.platformCredentialGeneration, identity.song, resolved)
+                    }
                     if (resolvedSong != null && !resolvedSong.isTrial && !resolvedSong.remoteStreamUrl.isNullOrBlank()) {
                         playbackResolutionCache.put(identity, resolved)
-                        playbackCacheKeysBySong.computeIfAbsent(identity.song.stableKey) {
-                            java.util.Collections.newSetFromMap(java.util.concurrent.ConcurrentHashMap())
-                        }.add(identity)
                     }
                 }
             },
@@ -248,10 +262,13 @@ class RemoteMusicRepository @Inject constructor(
         val primaryAccount = if (isNetease) activeNetease?.profile?.userId?.toString()
             else activePlatform?.takeIf { it.loggedIn }?.userId
         val primaryCookie = if (isNetease) activeNetease?.cookie else null
+        val generation = activePlatform?.credentialGenerationOrNull
         val identity = PlaybackRequestIdentity(clean, quality, qualityOverride != null,
             PlaybackAuthorizationScope(primaryAccount, primaryCookie, primarySvip, privateEnabled,
-                privateCredential?.userId, privateCredential?.cookie))
-        return PlaybackResolutionSnapshot(identity, primaryAccount, primaryCookie, primarySvip,
+                privateCredential?.userId, privateCredential?.cookie,
+                platformCredentialGeneration = generation,
+                platformVipType = activePlatform?.takeIf { it.source == MusicSource.QQ && it.vipKnown }?.vipType))
+        return PlaybackResolutionSnapshot(identity, primaryAccount, primaryCookie, primarySvip, generation,
             privateEnabled, privateCredential)
     }
 

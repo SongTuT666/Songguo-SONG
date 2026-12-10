@@ -70,6 +70,7 @@ class SettingsRepository internal constructor(
         val RESUME_AFTER_INTERRUPTION = booleanPreferencesKey("resume_after_interruption")
         val ALLOW_CONCURRENT_PLAYBACK = booleanPreferencesKey("allow_concurrent_playback")
         val AUTO_ADAPT_QUALITY_BY_NETWORK = booleanPreferencesKey("auto_adapt_quality_by_network_v1")
+        val AUTO_SKIP_VIP_SONGS = booleanPreferencesKey("auto_skip_vip_songs_v1")
         val NEIGHBOR_PREFETCH_COUNT = intPreferencesKey("neighbor_prefetch_count_v1")
         val IMMERSIVE_SHELF_OPEN = booleanPreferencesKey("immersive_shelf_open")
         val SHOW_LYRICS_TRANSLATION = booleanPreferencesKey("show_lyrics_translation")
@@ -143,6 +144,14 @@ class SettingsRepository internal constructor(
 
     suspend fun setAutoAdaptQualityByNetwork(enabled: Boolean) {
         store.edit { it[Keys.AUTO_ADAPT_QUALITY_BY_NETWORK] = enabled }
+    }
+
+    val autoSkipVipSongs: Flow<Boolean> = store.data.map { preferences ->
+        preferences.asMap()[Keys.AUTO_SKIP_VIP_SONGS] as? Boolean ?: true
+    }.distinctUntilChanged()
+
+    suspend fun setAutoSkipVipSongs(enabled: Boolean) {
+        store.edit { it[Keys.AUTO_SKIP_VIP_SONGS] = enabled }
     }
 
     suspend fun setNeighborPrefetchCount(value: Int) {

@@ -102,6 +102,7 @@ import com.google.zxing.qrcode.decoder.ErrorCorrectionLevel
 import com.songguomusic.app.FollowDisplayRefreshRate
 import com.songguomusic.app.data.model.MusicSource
 import com.songguomusic.app.data.model.Song
+import com.songguomusic.app.data.remote.catalog.qqHasPlaybackPayFlag
 import com.songguomusic.app.player.PlayMode
 import com.songguomusic.app.ui.components.chrome.rememberSongChromeNavigationMaterial
 import com.songguomusic.app.ui.components.chrome.songChromePlaybackMaterial
@@ -225,7 +226,7 @@ private val NETEASE_VIP_FEES = setOf("1", "4")
 
 internal fun Song.requiresVipBadge(): Boolean = when (source) {
     MusicSource.NETEASE -> platformData["fee"] in NETEASE_VIP_FEES
-    MusicSource.QQ -> platformData["pay_play"] == "1"
+    MusicSource.QQ -> qqHasPlaybackPayFlag()
     MusicSource.KUGOU -> platformData["requires_vip"] == "1" ||
         (platformData["media_privilege"]?.toLongOrNull() ?: 0L) >= 9L ||
         (platformData["privilege"]?.toLongOrNull() ?: 0L) >= 9L

@@ -6,11 +6,13 @@ import com.songguomusic.app.data.remote.RecommendationPreview
 import java.time.DayOfWeek
 import java.time.LocalDate
 import java.time.YearMonth
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.collect
 import kotlinx.coroutines.launch
 
@@ -70,6 +72,31 @@ internal suspend fun <T> loadWithRecommendationPreview(
     } finally {
         watcher.cancel()
     }
+}
+
+internal fun <T> RecommendationPreview<T>?.forAccountWindow(owner: String?, window: LocalDate): RecommendationPreview<T>? =
+    this?.takeIf { !owner.isNullOrBlank() && it.accountId == owner && it.windowDate == window }
+
+internal fun <T> RecommendationPreview<T>?.matchesQqDailyBatch(owner: String?, window: LocalDate, displayed: List<T>): Boolean =
+    forAccountWindow(owner, window)?.songs == displayed
+
+/** Keep the card subscribed after its first load so a detail-page refresh updates the same batch. */
+internal suspend fun <T> observeQqDailyPreview(
+    owner: String,
+    window: LocalDate,
+    previews: StateFlow<RecommendationPreview<T>?>,
+    load: suspend () -> Unit,
+    publish: (RecommendationPreview<T>?) -> Unit,
+) {
+    previews.value.forAccountWindow(owner, window)?.let(publish)
+    try {
+        load()
+    } catch (cancelled: CancellationException) {
+        throw cancelled
+    } catch (_: Exception) {
+        // The detail page shows the reason. A missing preview marks the card unavailable.
+    }
+    previews.collect { publish(it.forAccountWindow(owner, window)) }
 }
 
 internal enum class HomeContentPart { SESSION, RECENT, ORDER, NETEASE, QQ, KUGOU }

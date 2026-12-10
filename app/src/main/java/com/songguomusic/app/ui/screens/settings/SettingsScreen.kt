@@ -191,6 +191,13 @@ class SettingsViewModel @Inject constructor(
         viewModelScope.launch { settingsRepository.setAutoAdaptQualityByNetwork(enabled) }
     }
 
+    val autoSkipVipSongs: StateFlow<Boolean> = settingsRepository.autoSkipVipSongs
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000L), true)
+
+    fun setAutoSkipVipSongs(enabled: Boolean) {
+        viewModelScope.launch { settingsRepository.setAutoSkipVipSongs(enabled) }
+    }
+
     val onlyLoggedInSearchSources: StateFlow<Boolean> = settingsRepository.onlyLoggedInSearchSources
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000L), false)
 
@@ -445,6 +452,16 @@ internal fun SettingsScreen(
                         tag = "settings_auto_adapt_quality_by_network",
                         palette = palette,
                         onChange = viewModel::setAutoAdaptQualityByNetwork,
+                    )
+                }
+                settingsSection(selectedCategory, "auto-skip-vip-songs", 12.dp) {
+                    val autoSkipVipSongs by viewModel.autoSkipVipSongs.collectAsStateWithLifecycle()
+                    PlaybackSettingSwitch(
+                        title = "没有 VIP 权限时自动跳过 VIP 歌曲",
+                        checked = autoSkipVipSongs,
+                        tag = "settings_auto_skip_vip_songs",
+                        palette = palette,
+                        onChange = viewModel::setAutoSkipVipSongs,
                     )
                 }
                 settingsSection(selectedCategory, "resume-after-interruption", 12.dp) {

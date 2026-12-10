@@ -21,6 +21,7 @@ import com.songguomusic.app.data.cache.PlaylistSongMemoryCache
 import com.songguomusic.app.data.cache.PlaylistSongDiskCache
 import com.songguomusic.app.data.model.MusicSource
 import com.songguomusic.app.data.model.Song
+import com.songguomusic.app.data.model.neteaseServiceId
 import com.songguomusic.app.data.remote.catalog.toCatalogAlbum
 import com.songguomusic.app.data.remote.catalog.toCatalogArtist
 import com.songguomusic.app.data.model.hasPlaybackQualityAvailability
@@ -84,6 +85,12 @@ import kotlinx.serialization.json.contentOrNull
 import okhttp3.FormBody
 import okhttp3.OkHttpClient
 import okhttp3.Request
+
+internal fun List<Song>.withNeteasePlaylistTrack(songId: Long, added: Song?): List<Song> {
+    if (added == null) return filterNot { it.neteaseServiceId() == songId }
+    require(added.neteaseServiceId() == songId)
+    return if (any { it.neteaseServiceId() == songId }) this else listOf(added) + this
+}
 
 internal val Context.neteaseAuthStore: DataStore<Preferences> by preferencesDataStore(name = "netease_auth")
 internal val Context.neteaseDailyCacheStore: DataStore<Preferences> by preferencesDataStore(name = "netease_daily_cache")
@@ -251,6 +258,7 @@ class NeteaseAccountRepository @Inject constructor(
     private val privateRadarLoadLock = Mutex()
     private val favoriteIndex = NeteaseFavoriteIndex()
     val likedSongIds = favoriteIndex.likedIds
+    internal val favoriteRevision = favoriteIndex.favoriteRevision
     private val likedSongsRestoreLock = Mutex()
     private val likedSongsPersistenceLock = Mutex()
     private val likedSongsLoadLock = Mutex()
@@ -649,10 +657,15 @@ class NeteaseAccountRepository @Inject constructor(
     }
 
     /** Creates a real cloud playlist, then reconciles the in-memory and disk catalogues. */
-    suspend fun createPlaylist(name: String, onCreated: (RemotePlaylist) -> Unit = {}): List<RemotePlaylist> {
+    suspend fun createPlaylist(
+        name: String,
+        expectedOwner: String? = null,
+        onCreated: (RemotePlaylist) -> Unit = {},
+    ): List<RemotePlaylist> {
         val normalizedName = name.trim()
         require(normalizedName.isNotEmpty()) { "歌单名称不能为空" }
         val current = session.first() ?: error("请先登录网易云音乐")
+        check(expectedOwner == null || current.profile.userId.toString() == expectedOwner) { "网易云账号已变化，请重新选择" }
         selectPlaylistAccount(current.profile.userId)
         val owner = MetadataOwner(current.profile.userId, playlistAccountEpoch.get())
         requireMetadataOwner(owner)
@@ -822,6 +835,9 @@ class NeteaseAccountRepository @Inject constructor(
     /** null means there has not yet been an authoritative answer for this song. */
     fun cachedLiked(songId: Long): Boolean? = favoriteIndex.lookup(songId)
 
+    internal fun cachedLiked(songId: Long, expectedOwner: String): Boolean? =
+        expectedOwner.toLongOrNull()?.let { favoriteIndex.confirmedLiked(songId, it) }
+
     private suspend fun persistLikedSongs(account: NeteaseFavoriteIndex.Account) {
         val accountId = account.userId ?: return
         likedSongsPersistenceLock.withLock {
@@ -883,6 +899,7 @@ class NeteaseAccountRepository @Inject constructor(
         song: Song? = null,
         expectedOwner: String? = null,
     ): Boolean {
+        require(songId > 0 && (song == null || song.neteaseServiceId() == songId)) { "网易云歌曲标识无效" }
         restoreLikedSongs()
         val current = session.first() ?: error("请先登录网易云音乐")
         check(expectedOwner == null || current.profile.userId.toString() == expectedOwner) {
@@ -892,7 +909,7 @@ class NeteaseAccountRepository @Inject constructor(
         val metadataOwner = MetadataOwner(current.profile.userId, playlistAccountEpoch.get())
         requireMetadataOwner(metadataOwner)
         val account = favoriteIndex.selectAccount(current.profile.userId)
-        val confirmed = likedSongMutations.withLock(songId) {
+        return likedSongMutations.withLock(songId) {
             if (session.first()?.profile?.userId != current.profile.userId) return@withLock false
             val wasKnownLiked = favoriteIndex.lookup(songId)
             val mutation = favoriteIndex.beginMutation(account, songId, liked) ?: return@withLock false
@@ -912,23 +929,20 @@ class NeteaseAccountRepository @Inject constructor(
                 dailyHearts.recordConfirmed("NETEASE", current.profile.userId.toString(), songId.toString(), liked)
             }
             persistLikedSongs(account)
-            true
-        }
-        if (!favoriteIndex.isCurrent(account)) return false
-        playlistCache.value.firstOrNull(RemotePlaylist::favorite)?.let { playlist ->
-            val cached = playlistSongsCache.get(playlist.id)
-            if (cached != null && (!liked || song != null)) {
-                updateCachedPlaylistSongs(metadataOwner, playlist.id) { current ->
-                    if (liked) {
-                        if (current.any { it.id == songId }) current else listOf(checkNotNull(song)) + current
-                    } else current.filterNot { it.id == songId }
+            if (!favoriteIndex.isCurrent(account)) return@withLock false
+            playlistCache.value.firstOrNull(RemotePlaylist::favorite)?.let { playlist ->
+                val cached = playlistSongsCache.get(playlist.id)
+                if (cached != null && (!liked || song != null)) {
+                    updateCachedPlaylistSongs(metadataOwner, playlist.id) { rows ->
+                        rows.withNeteasePlaylistTrack(songId, song.takeIf { liked })
+                    }
+                } else {
+                    discardCachedPlaylistSongs(metadataOwner, playlist.id)
                 }
-            } else {
-                discardCachedPlaylistSongs(metadataOwner, playlist.id)
             }
+            libraryRevision.value += 1
+            favoriteIndex.isCurrent(account)
         }
-        libraryRevision.value += 1
-        return confirmed && favoriteIndex.isCurrent(account)
     }
 
     suspend fun addSongToPlaylist(
@@ -958,6 +972,7 @@ class NeteaseAccountRepository @Inject constructor(
         song: Song?,
         expectedOwner: String?,
     ): Boolean {
+        require(songId > 0 && (song == null || song.neteaseServiceId() == songId)) { "网易云歌曲标识无效" }
         if (cachedPlaylist(playlistId)?.favorite == true) {
             // The same confirmed index backs both the heart button and the system favorite list.
             return setSongLikedConfirmed(songId, liked = operation != "del", song = song, expectedOwner = expectedOwner)
@@ -976,9 +991,8 @@ class NeteaseAccountRepository @Inject constructor(
         requireMetadataOwner(metadataOwner)
         val cached = playlistSongsCache.get(playlistId)
         if (cached != null && (operation == "del" || song != null)) {
-            updateCachedPlaylistSongs(metadataOwner, playlistId) { current ->
-                if (operation == "del") current.filterNot { it.id == songId }
-                else if (current.any { it.id == songId }) current else listOf(checkNotNull(song)) + current
+            updateCachedPlaylistSongs(metadataOwner, playlistId) { rows ->
+                rows.withNeteasePlaylistTrack(songId, song.takeUnless { operation == "del" })
             }
         } else {
             discardCachedPlaylistSongs(metadataOwner, playlistId)
@@ -1035,10 +1049,12 @@ class NeteaseAccountRepository @Inject constructor(
         playlistId: Long,
         forceRefresh: Boolean = false,
         allowStaleOnFailure: Boolean = !forceRefresh,
+        expectedOwner: String? = null,
     ): Pair<RemotePlaylist?, List<Song>> = withContext(Dispatchers.IO) {
         val requestedNetworkRevision = playlistSongNetworkRevision.get()
         require(playlistId > 0L) { "网易云歌单 ID 无效" }
         val current = session.first() ?: error("请先登录网易云音乐")
+        check(expectedOwner == null || current.profile.userId.toString() == expectedOwner) { "网易云账号已变化，请重新读取" }
         selectPlaylistAccount(current.profile.userId)
         val owner = MetadataOwner(current.profile.userId, playlistAccountEpoch.get())
         requireMetadataOwner(owner)
@@ -1067,7 +1083,7 @@ class NeteaseAccountRepository @Inject constructor(
                         if (!committed) throw CancellationException("Playlist changed")
                         if (cachedMeta?.favorite == true && favoriteRead != null && favoriteIndex.isCurrent(favoriteAccount)) {
                             // A cached playable list contributes positive evidence only.
-                            favoriteIndex.mergeKnownLikes(favoriteRead, disk.value.songs.mapTo(mutableSetOf(), Song::id),
+                            favoriteIndex.mergeKnownLikes(favoriteRead, disk.value.songs.mapNotNullTo(mutableSetOf(), Song::neteaseServiceId),
                                 fromDisk = true, nowMs = System.currentTimeMillis())
                         }
                         restored
@@ -1154,7 +1170,7 @@ class NeteaseAccountRepository @Inject constructor(
                             )
                             val result = meta to orderedTracks.map { it.toSong(privilegesById[it.id]) }
                             if (meta.favorite && favoriteRead != null &&
-                                favoriteIndex.mergeKnownLikes(favoriteRead, result.second.mapTo(mutableSetOf(), Song::id),
+                                favoriteIndex.mergeKnownLikes(favoriteRead, result.second.mapNotNullTo(mutableSetOf(), Song::neteaseServiceId),
                                     fromDisk = false, nowMs = System.currentTimeMillis())) persistLikedSongs(favoriteAccount)
                             requireMetadataOwner(owner)
                             val updatedAt = System.currentTimeMillis()

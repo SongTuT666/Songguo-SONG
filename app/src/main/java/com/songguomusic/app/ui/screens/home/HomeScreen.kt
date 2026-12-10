@@ -107,6 +107,8 @@ import androidx.lifecycle.compose.LifecycleResumeEffect
 import androidx.lifecycle.Lifecycle
 import com.songguomusic.app.data.prefs.RecommendationProvider
 import com.songguomusic.app.data.prefs.HomeModule
+import com.songguomusic.app.data.prefs.RecentSession
+import com.songguomusic.app.ui.components.AppNoticeCenter
 import com.songguomusic.app.data.model.Song
 import com.songguomusic.app.data.model.MusicSource
 import com.songguomusic.app.data.plugins.PluginAppSource
@@ -211,7 +213,7 @@ fun HomeScreen(
     val dataReady = readiness.canPresentHomeSource(browsingSource, pluginReady)
     val allRecommendationCards = remember(
         neteaseLoggedIn, neteaseDailyCount, neteaseDailySongs, neteaseRadarCount, neteaseRadarSongs, neteaseRadarMosaic,
-        qqLoggedIn, qqDailyCount, qqDailySongs, kugouLoggedIn, kugouDailyCount, kugouDailySongs, mosaicSnapshots,
+        qqLoggedIn, qqDailyCount, kugouLoggedIn, kugouDailyCount, kugouDailySongs, mosaicSnapshots,
     ) {
         mapOf(
             RecommendationProvider.NETEASE to RecommendationVisual(RecommendationProvider.NETEASE,
@@ -226,8 +228,8 @@ fun HomeScreen(
                 neteaseRadarMosaic?.identity.takeIf { neteaseLoggedIn }, title = "私人雷达"),
             RecommendationProvider.QQ to RecommendationVisual(RecommendationProvider.QQ,
                 Color(0xFF31C27C), Color(0xFF1E8A55), "QQ音乐",
-                if (qqLoggedIn) dailyStatus(qqDailyCount) else "登录后显示",
-                if (qqLoggedIn) mosaicSnapshots[MusicSource.QQ]?.songs ?: qqDailySongs else emptyList(),
+                if (qqLoggedIn) dailyStatus(mosaicSnapshots[MusicSource.QQ]?.songs?.size ?: qqDailyCount?.takeIf { it < 0 }) else "登录后显示",
+                if (qqLoggedIn) mosaicSnapshots[MusicSource.QQ]?.songs.orEmpty() else emptyList(),
                 mosaicSnapshots[MusicSource.QQ]?.identity.takeIf { qqLoggedIn }),
             RecommendationProvider.KUGOU to RecommendationVisual(RecommendationProvider.KUGOU,
                 Color(0xFF2CA6F8), Color(0xFF1671B8), "酷狗音乐",
@@ -377,7 +379,9 @@ fun HomeScreen(
     val visibleBottomInset = with(density) { contentBottomPadding.toPx() }
     var homeInWindow by remember { mutableStateOf(Rect.Zero) }
     val availableModules = displayedContent.availableModules()
-    val hiddenModules = homeModuleOrder?.let { order -> HomeModule.entries.filterNot(order::contains) }.orEmpty()
+    val hiddenModules = homeModuleOrder?.let { order ->
+        displayedContent.source.configurableHomeModules().filterNot(order::contains)
+    }.orEmpty()
     val visibleModules = homeModuleOrder.orEmpty().filter { it in availableModules }
     val moduleHeights = remember(displayedContent.source) { mutableStateMapOf<HomeModule, Int>() }
     var unscrolledModuleTop by remember(displayedContent.source) { mutableFloatStateOf(Float.NaN) }
@@ -419,6 +423,7 @@ fun HomeScreen(
     }
     fun restoreModule(module: HomeModule, origin: Rect?, dropY: Float?): Boolean {
         if (!isPageActive || !editingCards || !trayOpen || module !in hiddenModules ||
+            displayedContent.source != viewModel.browsingSource.value ||
             returningCard != null || committingDrop != null) return false
         val preview = liveTrayDrop?.takeIf { dropY != null && it.key == module.id }
         val index = preview?.index ?: dropY?.let {
@@ -430,7 +435,14 @@ fun HomeScreen(
         if (editMotion.spatialMotionEnabled && origin != null && module in availableModules) {
             returningCard = HomeModuleReturn(module, origin, fromDrag = dropY != null)
         }
-        viewModel.addHomeModule(module, before)
+        val placementMessage = if (module in availableModules) null else when (module) {
+            HomeModule.PLUGIN_RECOMMENDATIONS -> "已加入主页，切换到有推荐内容的插件音源后显示"
+            HomeModule.RECENT_PLAYBACK -> "已加入主页，有当前音源的播放记录后显示"
+            else -> module.recommendationProvider?.let { provider ->
+                "已加入主页，使用已登录的${allRecommendationCards.getValue(provider).name}时显示"
+            }
+        }
+        viewModel.addHomeModule(module, before, placementMessage)
         return true
     }
     LaunchedEffect(returningCard) {
@@ -465,7 +477,35 @@ fun HomeScreen(
     LaunchedEffect(isPageActive, searchVisible) {
         if (!isPageActive || searchVisible) finishEditing()
     }
-    val homeLifecycleState by LocalLifecycleOwner.current.lifecycle.currentStateAsState()
+    val homeLifecycle = LocalLifecycleOwner.current.lifecycle
+    val homeLifecycleState by homeLifecycle.currentStateAsState()
+    val acceptsHomePlayback = isPageActive && !editingCards && !searchVisible && homeLifecycleState == Lifecycle.State.RESUMED
+    var playbackRequest by remember(acceptsHomePlayback, browsingSource) { mutableStateOf<HomePlaybackRequest?>(null) }
+    val openRecentPlayer by rememberUpdatedState(onOpenPlayer)
+    LaunchedEffect(playbackRequest, acceptsHomePlayback, browsingSource) {
+        val request = playbackRequest ?: return@LaunchedEffect
+        if (!acceptsHomePlayback) return@LaunchedEffect
+        fun isCurrent() = playbackRequest === request && homeLifecycle.currentState == Lifecycle.State.RESUMED &&
+            !editingCards && !searchVisible
+        try {
+            when (request) {
+                is HomePlaybackRequest.Recent -> {
+                    if (!viewModel.playSession(request.session, ::isCurrent) || !isCurrent()) return@LaunchedEffect
+                    openRecentPlayer()
+                }
+                is HomePlaybackRequest.PluginRecommendation -> viewModel.playPluginRecommendation(request.card, ::isCurrent)
+            }
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (error: Exception) {
+            if (isCurrent()) {
+                val reason = if (request is HomePlaybackRequest.Recent) "最近播放暂时无法恢复" else "此推荐暂时无法播放"
+                AppNoticeCenter.post(error.message ?: reason, failure = true)
+            }
+        } finally {
+            if (playbackRequest === request) playbackRequest = null
+        }
+    }
     val radarArtworkPreparation = rememberHomeRadarArtworkPreparation(
         snapshot = neteaseRadarMosaic,
         accountSession = accountViewModel.neteaseSession,
@@ -493,7 +533,13 @@ fun HomeScreen(
                         visual = visual,
                         clickEnabled = onHome && !lifted && !retiring && !editingCards,
                         onArtworkSettled = if (onHome) onArtworkSettled else { _ -> },
-                        onClick = { if (canOpen()) onOpenDaily(visual.musicSource, visual.collection) },
+                        onClick = {
+                            if (canOpen()) {
+                                if (visual.musicSource == MusicSource.QQ && !viewModel.canOpenQqDaily(visual.mosaicIdentity, visual.songs)) {
+                                    AppNoticeCenter.post("每日推荐已更新，请重新点开卡片")
+                                } else onOpenDaily(visual.musicSource, visual.collection)
+                            }
+                        },
                     )
                 }
                 module == HomeModule.PLUGIN_RECOMMENDATIONS -> {
@@ -507,7 +553,9 @@ fun HomeScreen(
                                 playingId = pluginRecommendationPlaying.takeIf { onHome && !retiring },
                                 accentState = animatedPlaybackColorState,
                                 clickEnabled = onHome && !editingCards && !retiring,
-                                onPlay = { card -> if (canOpen()) viewModel.playPluginRecommendation(card) },
+                                onPlay = { card ->
+                                    if (canOpen() && acceptsHomePlayback) playbackRequest = HomePlaybackRequest.PluginRecommendation(card)
+                                },
                                 onOpenPlaylist = { playlist ->
                                     if (canOpen() && viewModel.activePluginSource.value == plugin) onOpenPluginPlaylist(playlist)
                                 },
@@ -573,7 +621,7 @@ fun HomeScreen(
                         HomeRecentPlaybackCard(entries = recents.take(4), modifier = Modifier.progressivePageItem(),
                             marqueeAllowed = onHome && isPageActive && !retiring && !lifted && !editingCards,
                             onArtworkSettled = if (onHome) onArtworkSettled else { _ -> }) { session ->
-                            if (canOpen() && viewModel.playSession(session)) onOpenPlayer()
+                            if (canOpen() && acceptsHomePlayback) playbackRequest = HomePlaybackRequest.Recent(session)
                         }
                     }
                 }
@@ -638,14 +686,10 @@ fun HomeScreen(
                         trayDrag?.takeIf { trayOpen && it.canDrop && it.module in modules }?.pointerInWindow?.y ?: dragPointerY
                 }, homeInWindow, contentBottomPadding)
                 val dropPreview = if (editThisSource) committingDrop ?: liveTrayDrop else null
-                val recommendationMessage = when {
-                    content.source?.key?.startsWith("plugin:") == true ->
-                        "此音源暂不可用，可在音源列表查看状态".takeIf { content.plugin == null && content.pluginResolved }
-                    content.source == null || content.recommendations.isNotEmpty() -> null
-                    content.source.key == "builtin:LOCAL" -> "本地音乐可在音乐库查看"
-                    content.source.key == "builtin:QISHUI" -> "此音源暂未提供首页推荐，可在音乐库查看已接入的内容"
-                    else -> "登录音乐账号后，这里会显示对应音源的每日推荐"
-                }
+                val recommendationMessage = content.source.homeRecommendationMessage(
+                    hasRecommendations = content.recommendations.isNotEmpty(),
+                    pluginUnavailable = content.plugin == null && content.pluginResolved,
+                )
                 Column(
                     modifier = Modifier.fillMaxWidth()
                         .testTag(if (!retiring && contentReady) "home_content_ready" else "home_content_loading")
@@ -745,7 +789,7 @@ fun HomeScreen(
                 interactive = editingCards && !trayOpen,
             )
         }
-        if (trayOpen && isPageActive) {
+        if (trayOpen && isPageActive) key(displayedContent.source) {
             val storedContent = displayedContent.copy(recommendations = allRecommendationCards)
             HomeModuleTrayHost(
                 choices = hiddenModules,
@@ -783,6 +827,11 @@ private fun dailyStatus(count: Int?): String = when {
 private val recommendationCardHeight = 92.dp
 private val recommendationCardSpacing = 12.dp
 
+private sealed interface HomePlaybackRequest {
+    data class Recent(val session: RecentSession) : HomePlaybackRequest
+    data class PluginRecommendation(val card: PluginHomeCard) : HomePlaybackRequest
+}
+
 private data class HomeSourcePresentation(
     val source: HomeBrowsingSource?,
     val recommendations: Map<RecommendationProvider, RecommendationVisual>,
@@ -792,7 +841,28 @@ private data class HomeSourcePresentation(
     val pluginResolved: Boolean,
 )
 
-private fun HomeSourcePresentation.availableModules(): List<HomeModule> = HomeModule.entries.filter { module ->
+private val homeModulesWithoutRecommendations = HomeModule.entries.filter {
+    it.recommendationProvider == null && it != HomeModule.PLUGIN_RECOMMENDATIONS
+}
+
+private val HomeBrowsingSource?.supportsHomeRecommendations: Boolean
+    get() = this != null && key != "builtin:LOCAL" && key != "builtin:QISHUI"
+
+internal fun HomeBrowsingSource?.configurableHomeModules(): List<HomeModule> =
+    if (supportsHomeRecommendations) HomeModule.entries else homeModulesWithoutRecommendations
+
+internal fun HomeBrowsingSource?.homeRecommendationMessage(
+    hasRecommendations: Boolean,
+    pluginUnavailable: Boolean,
+): String? = when {
+    this?.key == "builtin:QISHUI" && !hasRecommendations -> "此音源暂未提供首页推荐，可在音乐库查看已接入的内容"
+    !supportsHomeRecommendations -> null
+    this?.key?.startsWith("plugin:") == true -> "此音源暂不可用，可在音源列表查看状态".takeIf { pluginUnavailable }
+    hasRecommendations -> null
+    else -> "登录音乐账号后，这里会显示对应音源的每日推荐"
+}
+
+private fun HomeSourcePresentation.availableModules(): List<HomeModule> = source.configurableHomeModules().filter { module ->
     module.recommendationProvider?.let(recommendations::containsKey) ?: when (module) {
         HomeModule.PLUGIN_RECOMMENDATIONS -> plugin != null
         HomeModule.WEEKLY_LISTENING, HomeModule.LISTENING_CURVE -> true
@@ -968,7 +1038,7 @@ private data class RecommendationVisual(
     val status: String,
     val songs: List<Song> = emptyList(),
     val mosaicIdentity: RecommendationMosaicIdentity? = null,
-    val title: String = "每日推荐",
+    val title: String = DAILY_RECOMMENDATION_TITLE,
     val source: MusicSource? = null,
     val artworkUrl: String? = null,
     val returnKey: String? = null,
@@ -1062,10 +1132,12 @@ private fun RecommendationStrip(
                             contentScale = ContentScale.Crop,
                             modifier = Modifier.fillMaxSize(),
                         )
-                    } else if (visual.musicSource == MusicSource.NETEASE) {
+                    } else if (visual.musicSource == MusicSource.NETEASE || visual.musicSource == MusicSource.QQ) {
+                        val mark = if (visual.musicSource == MusicSource.QQ) R.drawable.qq_music_mark
+                            else R.drawable.netease_cloud_music_logo
                         Icon(
-                            painter = painterResource(R.drawable.netease_cloud_music_logo),
-                            contentDescription = "网易云音乐图标",
+                            painter = painterResource(mark),
+                            contentDescription = "${visual.name}图标",
                             tint = Color.Unspecified,
                             modifier = Modifier.size(36.dp),
                         )

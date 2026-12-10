@@ -6,8 +6,13 @@ import com.songguomusic.app.data.model.CatalogArtist
 import com.songguomusic.app.data.model.CatalogArtistDetail
 import com.songguomusic.app.data.model.CatalogPage
 import com.songguomusic.app.data.model.MusicSource
+import com.songguomusic.app.data.model.QqSongIdentifiers
 import com.songguomusic.app.data.model.Song
 import com.songguomusic.app.data.model.SongCatalogReferences
+import com.songguomusic.app.data.model.platformRowKey
+import com.songguomusic.app.data.model.qqMusicMid as qqMid
+import com.songguomusic.app.data.model.qqSongIdentifiers
+import com.songguomusic.app.data.model.readQqSongIdentifiers
 import java.security.MessageDigest
 import javax.inject.Inject
 import javax.inject.Singleton
@@ -18,6 +23,7 @@ import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.contentOrNull
+import kotlinx.serialization.json.longOrNull
 import kotlinx.serialization.json.put
 
 /** Public QQ Music metadata only. Song playback and membership checks stay in the player. */
@@ -125,17 +131,37 @@ class QqCatalogProvider @Inject constructor(private val http: CatalogHttp) : Cat
         if (existingArtists.isNotEmpty() && existingAlbum != null) {
             return SongCatalogReferences(existingArtists, existingAlbum)
         }
-        if (song.qqTrackMid == null && song.qqTrackNumber == null) {
+        val identifiers = song.qqSongIdentifiers()
+        if (identifiers.mid == null && identifiers.id == null) {
             if (existingArtists.isNotEmpty() || existingAlbum != null) return SongCatalogReferences(existingArtists, existingAlbum)
             throw CatalogLoadException("这首 QQ 音乐歌曲缺少平台标识，暂时无法查看歌手或专辑")
         }
-        val parsed = trackDetail(song)
+        val parsed = trackDetail(song, identifiers)
         return SongCatalogReferences(parsed.catalogArtists.ifEmpty { existingArtists }, parsed.catalogAlbum ?: existingAlbum)
     }
 
     internal suspend fun playbackMetadata(song: Song): Song {
-        if (song.qqTrackMid != null && song.qqFileMid != null && song.durationMs > 0) return song
-        val detail = trackDetail(song)
+        val hasPlaybackFields = song.qqTrackMid != null && song.qqFileMid != null && song.durationMs > 0
+        // A nonzero type on a playlist row can identify the directory entry rather than the recording.
+        val listedType = song.platformData["songtype"]?.toIntOrNull() ?: 0
+        if (hasPlaybackFields && listedType == 0 && song.qqPlaybackPayFlag() != null) return song
+        val detail = try {
+            trackDetail(song)
+        } catch (failure: CatalogLoadException) {
+            if (hasPlaybackFields) return song
+            throw failure
+        }
+        if (hasPlaybackFields) {
+            // trackDetail checked the recording IDs. Keep the selected file, duration and queue key.
+            val price = detail.platformData["pay_play"]
+            val type = detail.platformData["songtype"]
+            if (price == null && type == null) return song
+            return song.copy(platformData = song.platformData.toMutableMap().apply {
+                detail.platformData["songid"]?.let { put("songid", it) }
+                if (price != null) put("pay_play", price)
+                if (type != null) put("songtype", type)
+            })
+        }
         // Keep the queue and favorites keys, including numeric IDs from older playlists.
         return song.copy(
             platformData = song.platformData + detail.platformData,
@@ -143,17 +169,26 @@ class QqCatalogProvider @Inject constructor(private val http: CatalogHttp) : Cat
         )
     }
 
-    private suspend fun trackDetail(song: Song): Song {
-        val mid = song.qqTrackMid
-        val number = song.qqTrackNumber
-        if (song.source != source || (mid == null && number == null)) throw qqInvalidCatalog()
+    /** Public track metadata only. Account writes can request a missing MID or number here. */
+    internal suspend fun resolveSongIdentifiers(song: Song): QqSongIdentifiers {
+        val known = song.qqSongIdentifiers()
+        if (known.id != null && known.mid != null) return known
+        return trackDetail(song, known).qqSongIdentifiers()
+    }
+
+    internal suspend fun playlistWriteMetadata(song: Song): Song = trackDetail(song)
+
+    private suspend fun trackDetail(song: Song, known: QqSongIdentifiers = song.qqSongIdentifiers()): Song {
+        if (known.mid == null && known.id == null) throw qqInvalidCatalog()
         val data = request("music.pf_song_detail_svr", "get_song_detail_yqq", buildJsonObject {
-            if (mid != null) put("song_mid", mid) else put("song_id", requireNotNull(number))
+            if (known.mid != null) put("song_mid", known.mid) else put("song_id", requireNotNull(known.id).toLong())
             put("song_type", song.platformData["songtype"]?.toIntOrNull() ?: 0)
         })
-        val parsed = data.qqObj("track_info")?.let(::parseQqCatalogSong) ?: throw qqInvalidCatalog()
-        if (mid != null && parsed.qqTrackMid != mid) throw qqInvalidCatalog()
-        if (number != null && (mid == null || parsed.qqTrackNumber != null) && parsed.qqTrackNumber != number) throw qqInvalidCatalog()
+        if (data.qqObj("track_info") == null) throw qqInvalidCatalog()
+        val parsed = parseQqCatalogSong(data) ?: throw qqInvalidCatalog()
+        val received = parsed.qqSongIdentifiers()
+        // The queried identifier must be echoed. Any additional identifier present on both sides must agree.
+        if (!known.matches(received) || (known.mid != null && received.mid != known.mid)) throw qqInvalidCatalog()
         return parsed
     }
 
@@ -207,22 +242,48 @@ class QqCatalogProvider @Inject constructor(private val http: CatalogHttp) : Cat
 }
 
 internal val Song.qqTrackMid: String?
-    get() = sequenceOf(platformData["songmid"], remoteId).firstNotNullOfOrNull(::qqMid)
-
-private val Song.qqTrackNumber: Long?
-    get() = sequenceOf(platformData["songid"], remoteId, platformData["songmid"])
-        .firstNotNullOfOrNull { it?.toLongOrNull()?.takeIf { number -> number > 0 } }
+    get() = qqSongIdentifiers().mid
 
 // Older cached rows filled a missing file MID with the song MID. Only QQ can confirm that pair.
 private const val QQ_EXPLICIT_FILE_MID = "qq_explicit_file_mid"
 internal val Song.qqFileMid: String?
     get() = qqMid(platformData["media_mid"])?.takeIf { it != qqTrackMid || platformData[QQ_EXPLICIT_FILE_MID] == "1" }
 
+// QQ exposes separate prices for playback and download. Only the playback flag belongs on a song badge.
+private fun qqPayPlayFlag(field: (String) -> String?): Boolean? {
+    for (name in listOf("pay_play", "payplay")) {
+        when (field(name)?.trim()?.lowercase()) {
+            "1", "true" -> return true
+            "0", "false" -> return false
+        }
+    }
+    return null
+}
+
+internal fun JsonObject.qqPayPlayFlag(): Boolean? =
+    qqObj("pay")?.let { pay -> qqPayPlayFlag(pay::qqText) } ?: qqPayPlayFlag(this::qqText)
+
+internal fun Song.qqPlaybackPayFlag(): Boolean? = if (source == MusicSource.QQ) qqPayPlayFlag(platformData::get) else null
+
+internal fun Song.qqHasPlaybackPayFlag(): Boolean = qqPlaybackPayFlag() == true
+
+internal fun JsonObject.qqWrapperMatchesTrack(track: QqSongIdentifiers): Boolean {
+    var declaresTrack = false
+    val wrapper = readQqSongIdentifiers(null) { key ->
+        if (key in this) declaresTrack = true
+        qqTrackField(key)
+    }
+    return !declaresTrack || track.matches(wrapper)
+}
+
 /** Song metadata shared by QQ playlists, search, album and artist tracks. */
 internal fun parseQqCatalogSong(raw: JsonObject): Song? {
-    val item = raw.qqObj("songInfo") ?: raw.qqObj("track_info") ?: raw.qqObj("Track") ?: raw.qqObj("musicData") ?: raw
-    val mid = qqMid(item.qqText("songmid")) ?: qqMid(item.qqText("mid"))
-    val numericId = item.qqPositiveId("songid", "id", "songmid", "mid")
+    val layers = generateSequence(raw) { row ->
+        row.qqObj("songInfo") ?: row.qqObj("track_info") ?: row.qqObj("Track") ?: row.qqObj("musicData") ?: row.qqObj("data")
+    }.toList()
+    val item = layers.last()
+    val identifiers = readQqSongIdentifiers(null, item::qqTrackField)
+    val (numericId, mid) = identifiers
     val remoteId = mid ?: numericId ?: return null
     val title = qqCatalogText(item.qqFirstText("name", "songname", "title").orEmpty())
     if (title.isBlank()) return null
@@ -233,7 +294,7 @@ internal fun parseQqCatalogSong(raw: JsonObject): Song? {
         item.qqFirstText("singername", "singer").orEmpty()
     })
     val nestedAlbum = item.qqObj("album")
-    val albumMid = qqMid(nestedAlbum?.qqFirstText("mid", "albumMid") ?: item.qqFirstText("albummid", "diskid"))
+    val albumMid = nestedAlbum?.qqFirstMid("mid", "albumMid") ?: item.qqFirstMid("albummid", "diskid")
     val albumNumericId = nestedAlbum?.qqPositiveId("id", "albumID") ?: item.qqPositiveId("albumid", "albumID")
     val albumName = qqCatalogText(nestedAlbum?.qqFirstText("name", "title", "albumName")
         ?: item.qqFirstText("albumname", "diskname").orEmpty())
@@ -246,16 +307,15 @@ internal fun parseQqCatalogSong(raw: JsonObject): Song? {
         )
     }
     val file = item.qqObj("file")
-    val mediaMid = sequenceOf(
-        file?.qqText("media_mid"), file?.qqText("mediaMid"),
-        item.qqText("strMediaMid"), item.qqText("media_mid"), item.qqText("mediaMid"),
-    ).firstNotNullOfOrNull(::qqMid)
+    val mediaMid = file?.qqFirstMid("media_mid", "mediaMid") ?: item.qqFirstMid("strMediaMid", "media_mid", "mediaMid")
     // The legacy directory wrapper's type describes its row format. The track's own type
     // is available beside file on the newer track schema.
     val songType = item.qqCount("songtype") ?: item.qqCount("song_type")
         ?: if (file != null) item.qqCount("type") else null
     val seconds = item.qqPositiveId("interval", "playtime")?.toLongOrNull() ?: 0L
-    val payPlay = item.qqObj("pay")?.qqFirstText("pay_play", "payplay") ?: item.qqFirstText("pay_play", "payplay")
+    val payPlay = layers.asReversed().asSequence()
+        .takeWhile { it === item || it.qqWrapperMatchesTrack(identifiers) }
+        .firstNotNullOfOrNull { it.qqPayPlayFlag() }
     return Song(
         id = numericId?.toLongOrNull() ?: qqStableId("QQ:$remoteId"),
         title = title, artist = artistName, album = albumName,
@@ -273,7 +333,7 @@ internal fun parseQqCatalogSong(raw: JsonObject): Song? {
             songType?.let { put("songtype", it.toString()) }
             albumMid?.let { put("album_mid", it) }
             albumNumericId?.let { put("album_id", it) }
-            payPlay?.toLongOrNull()?.let { put("pay_play", it.toString()) }
+            payPlay?.let { put("pay_play", if (it) "1" else "0") }
         },
         catalogArtists = artists, catalogAlbum = album,
     )
@@ -371,7 +431,7 @@ internal fun parseQqCatalogSongPage(
     val songs = rows.mapNotNull { (it as? JsonObject)?.let(::parseQqCatalogSong) }
     qqRequireParsedRows(rows, songs)
     // Keep album order and distinct track versions; repeated rows still consume server positions.
-    return qqCatalogPage(songs.distinctBy { it.stableKey }, offset, rows.size, limit, data.qqCount(totalKey))
+    return qqCatalogPage(songs.distinctBy(Song::platformRowKey), offset, rows.size, limit, data.qqCount(totalKey))
 }
 
 internal fun qqCatalogResponseData(root: JsonObject): JsonObject {
@@ -396,17 +456,19 @@ private fun qqRequireParsedRows(rows: List<*>, parsed: List<*>) {
     if (rows.isNotEmpty() && parsed.isEmpty()) throw qqInvalidCatalog()
 }
 
+private fun JsonObject.qqTrackField(key: String) = (this[key] as? JsonPrimitive)
+    ?.takeIf { it.isString || it.longOrNull != null }?.contentOrNull
 private fun JsonObject.qqObj(key: String) = this[key] as? JsonObject
 private fun JsonObject.qqArray(key: String) = this[key] as? JsonArray
 private fun JsonObject.qqText(key: String) = (this[key] as? JsonPrimitive)?.contentOrNull
+private fun JsonObject.qqFirstMid(vararg keys: String) = keys.firstNotNullOfOrNull { key ->
+    (this[key] as? JsonPrimitive)?.takeIf(JsonPrimitive::isString)?.contentOrNull?.let(::qqMid)
+}
 private fun JsonObject.qqFirstText(vararg keys: String) = keys.firstNotNullOfOrNull { qqText(it)?.trim()?.takeIf(String::isNotEmpty) }
 private fun JsonObject.qqPositiveId(vararg keys: String) = keys.firstNotNullOfOrNull {
     qqText(it)?.toLongOrNull()?.takeIf { id -> id > 0 }?.toString()
 }
 private fun JsonObject.qqCount(key: String) = qqText(key)?.toIntOrNull()?.takeIf { it >= 0 }
-private fun qqMid(value: String?): String? = value?.trim()?.takeIf {
-    it.isNotEmpty() && it.length <= 64 && it.all { char -> char.isLetterOrDigit() && char.code < 128 } && it.any(Char::isLetter)
-}
 private fun qqAlbumIdentity(value: String?): String? = qqMid(value)
     ?: value?.toLongOrNull()?.takeIf { it > 0 }?.toString()
 private fun qqImageId(value: String) = value.takeIf { it.isNotBlank() && it.length <= 96 && it.all { char -> char.isLetterOrDigit() || char == '_' } }
