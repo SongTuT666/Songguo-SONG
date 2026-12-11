@@ -304,17 +304,19 @@ internal fun kugouPlaybackCandidates(
  * 地域或版权受限内容一律作为不可播放处理，不尝试绕过。
  */
 @Singleton
-class ExperimentalMusicProviders @Inject constructor(
+class ExperimentalMusicProviders @Inject internal constructor(
     private val client: OkHttpClient,
     private val json: Json,
     private val accounts: PlatformAccountRepository,
     private val qqCatalog: QqCatalogProvider,
+    private val bodianSongs: BodianSongProvider,
 ) {
     internal suspend fun search(source: MusicSource, query: String, limit: Int, offset: Int = 0): CatalogPage<Song> =
         when (source) {
             MusicSource.QQ -> searchQq(query, limit, offset)
             MusicSource.KUGOU -> searchKugou(query, limit, offset)
             MusicSource.QISHUI -> searchQishui(query, limit, offset)
+            MusicSource.BODIAN -> bodianSongs.searchSongs(query, limit, offset, accounts.cookieOrNull(MusicSource.BODIAN))
             else -> error("该来源不支持在线搜索")
         }
 
@@ -335,6 +337,11 @@ class ExperimentalMusicProviders @Inject constructor(
             song = song,
             requestedQuality = requestedQuality,
             cookie = accounts.cookieOrNull(MusicSource.QISHUI),
+        )
+        MusicSource.BODIAN -> bodianSongs.resolvePlayback(
+            song = song,
+            requested = requestedQuality,
+            cookie = playbackCookie ?: accounts.cookieOrNull(MusicSource.BODIAN),
         )
         else -> RemoteMusicRepository.PlaybackResolution(song)
     }

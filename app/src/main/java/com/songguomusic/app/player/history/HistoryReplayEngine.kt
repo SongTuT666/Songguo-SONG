@@ -258,7 +258,7 @@ class HistoryReplayEngine(
 }
 
 private fun validReplayId(source: MusicSource, id: String): Boolean = when (source) {
-    MusicSource.NETEASE -> id.all(Char::isDigit) && (id.toLongOrNull() ?: 0) > 0
+    MusicSource.NETEASE, MusicSource.BODIAN -> id.all(Char::isDigit) && (id.toLongOrNull() ?: 0) > 0
     MusicSource.QQ -> id.length in 1..64 && id.all { it.code < 128 && it.isLetterOrDigit() }
     MusicSource.KUGOU -> id.length == 32 && id.all { it in '0'..'9' || it.lowercaseChar() in 'a'..'f' }
     MusicSource.QISHUI -> isQishuiCatalogId(id)

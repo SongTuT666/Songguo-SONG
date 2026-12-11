@@ -71,6 +71,7 @@ internal fun PlatformSession?.searchFavoriteAccount(): SearchFavoriteAccount? {
     return when (source) {
         MusicSource.QQ -> owner?.let { SearchFavoriteAccount(source, it, credentialGeneration.takeIf(String::isNotBlank)) }
         MusicSource.QISHUI -> credentialGeneration.takeIf(String::isNotBlank)?.let { SearchFavoriteAccount(source, owner, it) }
+        MusicSource.BODIAN -> owner?.let { SearchFavoriteAccount(source, it, null) }
         else -> null
     }
 }

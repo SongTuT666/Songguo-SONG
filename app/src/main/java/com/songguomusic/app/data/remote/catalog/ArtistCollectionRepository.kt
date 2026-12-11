@@ -34,7 +34,7 @@ class ArtistCollectionRepository @Inject constructor(
 
     fun owner(source: MusicSource): Flow<String?> = when (source) {
         MusicSource.NETEASE -> netease.session.map { it?.profile?.userId?.toString() }
-        MusicSource.QQ, MusicSource.KUGOU, MusicSource.QISHUI -> platforms.session(source).map {
+        MusicSource.QQ, MusicSource.KUGOU, MusicSource.QISHUI, MusicSource.BODIAN -> platforms.session(source).map {
             it?.takeIf { session -> session.loggedIn }?.userId?.takeIf(String::isNotBlank)
         }
         else -> flowOf(null)
@@ -112,7 +112,7 @@ class ArtistCollectionRepository @Inject constructor(
                             val id = artist.id.toLongOrNull()?.takeIf { it > 0L } ?: error("网易云歌手标识无效")
                             netease.setArtistCollected(id, desired, expectedOwner)
                         }
-                        MusicSource.QQ, MusicSource.KUGOU, MusicSource.QISHUI -> {
+                        MusicSource.QQ, MusicSource.KUGOU, MusicSource.QISHUI, MusicSource.BODIAN -> {
                             platforms.setArtistCollected(artist, desired, expectedOwner)
                         }
                         else -> error("该音源暂不支持关注歌手")

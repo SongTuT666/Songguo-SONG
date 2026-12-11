@@ -5,6 +5,8 @@ import androidx.datastore.preferences.core.edit
 import androidx.datastore.preferences.core.intPreferencesKey
 import androidx.datastore.preferences.core.stringPreferencesKey
 import com.songguomusic.app.data.prefs.AudioDecoderPreference
+import com.songguomusic.app.data.prefs.AudioTransitionMode
+import com.songguomusic.app.data.prefs.DEFAULT_CROSSFADE_DURATION_SECONDS
 import com.songguomusic.app.data.prefs.SettingsRepository
 import com.songguomusic.app.ui.screens.settings.SettingsCategory
 import java.io.File
@@ -70,7 +72,10 @@ class AudioDecoderChoiceTest {
         val kind = { name: String ->
             if (name.contains(".hw.")) AudioDecoderKind.HARDWARE else AudioDecoderKind.SOFTWARE
         }
-        assertSame(codecs, prioritizeAudioDecoders(codecs, AudioDecoderPreference.SYSTEM, 37, kind) { it })
+        assertEquals(
+            listOf("c2.android.inproc.aac.decoder", "c2.android.aac.decoder", "c2.qti.aac.hw.decoder"),
+            prioritizeAudioDecoders(codecs, AudioDecoderPreference.SYSTEM, 37, kind) { it },
+        )
         assertEquals(
             listOf("c2.android.inproc.aac.decoder", "c2.android.aac.decoder", "c2.qti.aac.hw.decoder"),
             prioritizeAudioDecoders(codecs, AudioDecoderPreference.SOFTWARE, 37, kind) { it },
@@ -135,5 +140,74 @@ class AudioDecoderChoiceTest {
             }
         }
         assertEquals(SettingsCategory.PLAYBACK, SettingsCategory.forSection("audio-decoder"))
+        assertEquals(SettingsCategory.PLAYBACK, SettingsCategory.forSection("audio-fade"))
+    }
+
+    @Test fun audioOffloadPolicyAndDecoderDisplayLabels() {
+        assertEquals(true, shouldUseAudioOffload(AudioDecoderPreference.HARDWARE, sdk = 37, visualObserverActive = false))
+        assertEquals(false, shouldUseAudioOffload(AudioDecoderPreference.HARDWARE, sdk = 37, visualObserverActive = true))
+        assertEquals(false, shouldUseAudioOffload(AudioDecoderPreference.HARDWARE, sdk = 28, visualObserverActive = false))
+        assertEquals(false, shouldUseAudioOffload(AudioDecoderPreference.SOFTWARE, sdk = 37, visualObserverActive = false))
+        assertEquals(true, shouldUseAudioOffload(AudioDecoderPreference.SYSTEM, sdk = 37, visualObserverActive = false))
+        assertEquals(false, shouldUseAudioOffload(AudioDecoderPreference.SYSTEM, sdk = 37, visualObserverActive = true))
+        assertEquals(false, shouldUseAudioOffload(AudioDecoderPreference.SYSTEM, sdk = 28, visualObserverActive = false))
+
+        assertEquals("硬件直通 (DSP)", ActiveAudioDecoder("AudioDSP (audio/mpeg)", AudioDecoderKind.HARDWARE_OFFLOAD).displayKindLabel)
+        assertEquals("进程内软解", ActiveAudioDecoder("c2.android.inproc.aac.decoder", AudioDecoderKind.SOFTWARE).displayKindLabel)
+        assertEquals("软件解码", ActiveAudioDecoder("c2.android.mp3.decoder", AudioDecoderKind.SOFTWARE).displayKindLabel)
+        assertEquals("硬件解码", ActiveAudioDecoder("c2.qti.aac.hw.decoder", AudioDecoderKind.HARDWARE).displayKindLabel)
+
+        assertEquals("AAC", audioDecoderFormatLabel("audio/mp4a-latm"))
+        assertEquals("FLAC", audioDecoderFormatLabel("audio/flac"))
+        assertEquals("MP3", audioDecoderFormatLabel("audio/mpeg"))
+        assertNull(audioDecoderFormatLabel(null))
+
+        val playingStatus = formatAudioDecoderStatus(
+            AudioDecoderPreference.SYSTEM,
+            ActiveAudioDecoder("c2.android.inproc.aac.decoder", AudioDecoderKind.SOFTWARE, mimeType = "audio/mp4a-latm"),
+            isPlaying = true,
+        )
+        assertEquals("使用中 · 进程内软解 · AAC\nc2.android.inproc.aac.decoder", playingStatus)
+
+        val pausedFallback = formatAudioDecoderStatus(
+            AudioDecoderPreference.HARDWARE,
+            ActiveAudioDecoder("c2.android.flac.decoder", AudioDecoderKind.SOFTWARE, mimeType = "audio/flac"),
+            isPlaying = false,
+        )
+        assertEquals("已暂停 · 软件解码 · FLAC\nc2.android.flac.decoder（已回退）", pausedFallback)
+
+        val idleStatus = formatAudioDecoderStatus(AudioDecoderPreference.SYSTEM, null, isPlaying = false)
+        assertEquals("待播放", idleStatus)
+    }
+
+    @Test fun audioTransitionModeDefaultsCrossfadePersistsAllModesAndMigratesLegacyOff() = runBlocking {
+        val path = File(folder.root, "fade_settings.preferences_pb")
+        val job = SupervisorJob()
+        val store = PreferenceDataStoreFactory.create(scope = CoroutineScope(Dispatchers.IO + job)) { path }
+        try {
+            val settings = SettingsRepository(store)
+            assertEquals(AudioTransitionMode.CROSSFADE, settings.audioTransitionMode.first())
+            assertEquals(true, settings.audioFadeEnabled.first())
+            assertEquals(DEFAULT_CROSSFADE_DURATION_SECONDS, settings.crossfadeDurationSeconds.first())
+
+            settings.setAudioTransitionMode(AudioTransitionMode.OFF)
+            assertEquals(AudioTransitionMode.OFF, settings.audioTransitionMode.first())
+            assertEquals(false, settings.audioFadeEnabled.first())
+
+            settings.setAudioTransitionMode(AudioTransitionMode.AUTO_MIX)
+            assertEquals(AudioTransitionMode.AUTO_MIX, settings.audioTransitionMode.first())
+            assertEquals(false, settings.audioFadeEnabled.first())
+
+            settings.setCrossfadeDurationSeconds(8)
+            assertEquals(8, settings.crossfadeDurationSeconds.first())
+            settings.setCrossfadeDurationSeconds(99)
+            assertEquals(12, settings.crossfadeDurationSeconds.first())
+
+            assertEquals(SettingsCategory.PLAYBACK, SettingsCategory.forSection("audio-crossfade-duration"))
+            assertEquals(AudioTransitionMode.OFF, AudioTransitionMode.fromStored(null, legacyFadeEnabled = false))
+            assertEquals(AudioTransitionMode.CROSSFADE, AudioTransitionMode.fromStored(null, legacyFadeEnabled = true))
+        } finally {
+            job.cancelAndJoin()
+        }
     }
 }

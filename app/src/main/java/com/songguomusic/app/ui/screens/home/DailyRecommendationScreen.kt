@@ -162,7 +162,7 @@ class DailyRecommendationViewModel @Inject constructor(
         NeteaseRecommendationCollection.valueOf(savedStateHandle.get<String>("collection").orEmpty())
     }.getOrDefault(NeteaseRecommendationCollection.DAILY) else NeteaseRecommendationCollection.DAILY
     val supportsBatchActions: Boolean = source == MusicSource.NETEASE ||
-        source == MusicSource.QQ || source == MusicSource.KUGOU || source == MusicSource.QISHUI
+        source == MusicSource.QQ || source == MusicSource.KUGOU || source == MusicSource.QISHUI || source == MusicSource.BODIAN
     private val initialNeteaseAccountId: String? = if (source == MusicSource.NETEASE) {
         neteaseAccountRepository.peekActiveAccountId()
     } else null
@@ -196,7 +196,7 @@ class DailyRecommendationViewModel @Inject constructor(
             MusicSource.NETEASE ->
                 neteaseAccountRepository.session
                     .map { it?.profile?.userId?.takeIf { id -> id > 0 }?.toString().orEmpty() }
-            MusicSource.QQ, MusicSource.KUGOU, MusicSource.QISHUI ->
+            MusicSource.QQ, MusicSource.KUGOU, MusicSource.QISHUI, MusicSource.BODIAN ->
                 platformAccountRepository.session(source)
                     .map { it?.takeIf { session -> session.loggedIn }?.userId.orEmpty() }
             else -> kotlinx.coroutines.flow.flowOf("")
@@ -593,7 +593,7 @@ class DailyRecommendationViewModel @Inject constructor(
         if (accountId.value != expected || !loggedIn.value) throw BatchAccountChanged()
         val actualOwner = when (source) {
             MusicSource.NETEASE -> neteaseAccountRepository.session.first()?.profile?.userId?.toString()
-            MusicSource.QQ, MusicSource.KUGOU, MusicSource.QISHUI -> platformAccountRepository.session(source).first()
+            MusicSource.QQ, MusicSource.KUGOU, MusicSource.QISHUI, MusicSource.BODIAN -> platformAccountRepository.session(source).first()
                 ?.takeIf { it.loggedIn }?.userId
             else -> null
         }

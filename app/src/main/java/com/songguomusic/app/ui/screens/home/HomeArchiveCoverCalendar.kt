@@ -96,6 +96,7 @@ import com.songguomusic.app.data.musicarchive.MusicArchiveCalendarCover
 import com.songguomusic.app.data.musicarchive.MusicArchiveTrackReference
 import com.songguomusic.app.R
 import com.songguomusic.app.ui.components.GlassIconButton
+import com.songguomusic.app.ui.components.LocalKeepCoveredChromeAppearance
 import com.songguomusic.app.ui.components.PageHeaderMetrics
 import com.songguomusic.app.ui.motion.LocalHomeWallPagerHandoff
 import com.songguomusic.app.ui.motion.LocalSongMotion
@@ -865,7 +866,8 @@ private fun HomeListeningWallCalendarActions(
 @Composable
 private fun HomeListeningWallCalendarGlyph(locator: Boolean, active: Boolean, modifier: Modifier) {
     val tint = MaterialTheme.colorScheme.onSurface
-    val ink = tint.copy(alpha = tint.alpha * (if (active) 1f else .38f))
+    val visualActive = active || LocalKeepCoveredChromeAppearance.current
+    val ink = tint.copy(alpha = tint.alpha * (if (visualActive) 1f else .38f))
     Spacer(Modifier.size(24.dp).then(modifier).drawWithCache {
         val origin = Offset(size.width / 2f, size.height / 2f)
         val pxPerDp = 1.dp.toPx()

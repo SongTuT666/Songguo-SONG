@@ -22,7 +22,7 @@ internal data class LibraryCollectionState(
 )
 internal fun onlineCollectionAccounts(accounts: Map<MusicSource, String>, selected: MusicSource?): Map<MusicSource, String> =
     accounts.filter { (source, owner) ->
-        source in setOf(MusicSource.NETEASE, MusicSource.QQ, MusicSource.KUGOU, MusicSource.QISHUI) && owner.isNotBlank() &&
+        source in setOf(MusicSource.NETEASE, MusicSource.QQ, MusicSource.KUGOU, MusicSource.QISHUI, MusicSource.BODIAN) && owner.isNotBlank() &&
             (selected == null || source == selected)
     }
 

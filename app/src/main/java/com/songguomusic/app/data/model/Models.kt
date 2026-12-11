@@ -15,6 +15,7 @@ enum class MusicSource {
     KUGOU,
     SPOTIFY,
     QISHUI,
+    BODIAN,
     PLUGIN,
     ;
 
@@ -26,11 +27,12 @@ enum class MusicSource {
             KUGOU -> "酷狗音乐"
             SPOTIFY -> "Spotify"
             QISHUI -> "汽水音乐"
+            BODIAN -> "波点音乐"
             PLUGIN -> "插件"
         }
 
     companion object {
-        val onlineSearchSources = listOf(NETEASE, QQ, KUGOU, QISHUI, PLUGIN)
+        val onlineSearchSources = listOf(NETEASE, QQ, KUGOU, QISHUI, BODIAN, PLUGIN)
     }
 }
 
@@ -41,7 +43,7 @@ val MusicSource.accountWriteTarget: AccountWriteTarget
     get() = when (this) {
         MusicSource.LOCAL -> AccountWriteTarget.LOCAL_DATABASE
         MusicSource.NETEASE -> AccountWriteTarget.NETEASE_ACCOUNT
-        MusicSource.QQ, MusicSource.KUGOU, MusicSource.SPOTIFY, MusicSource.QISHUI, MusicSource.PLUGIN -> AccountWriteTarget.SOURCE_ACCOUNT
+        MusicSource.QQ, MusicSource.KUGOU, MusicSource.SPOTIFY, MusicSource.QISHUI, MusicSource.BODIAN, MusicSource.PLUGIN -> AccountWriteTarget.SOURCE_ACCOUNT
     }
 
 /** 一首歌曲；本地歌曲使用 MediaStore，在线歌曲携带短期有效的播放地址。 */

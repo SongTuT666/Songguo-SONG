@@ -106,13 +106,13 @@ class StartupFavoriteRestorer @Inject constructor(
         try {
             when (song.source) {
                 MusicSource.NETEASE -> netease.restoreLikedSongs()
-                MusicSource.QQ, MusicSource.KUGOU, MusicSource.QISHUI -> platform.restoreLiked(song.source)
+                MusicSource.QQ, MusicSource.KUGOU, MusicSource.QISHUI, MusicSource.BODIAN -> platform.restoreLiked(song.source)
                 else -> Unit
             }
             if (BuildConfig.DEBUG) {
                 val cached = when (song.source) {
                     MusicSource.NETEASE -> song.neteaseServiceId()?.let(netease::cachedLiked)
-                    MusicSource.QQ, MusicSource.KUGOU, MusicSource.QISHUI -> platform.cachedLiked(song)
+                    MusicSource.QQ, MusicSource.KUGOU, MusicSource.QISHUI, MusicSource.BODIAN -> platform.cachedLiked(song)
                     else -> null
                 }
                 Log.d("StartupFavorite", "local index ready before song publication: source=${song.source}, " +
@@ -207,6 +207,9 @@ internal val mediaSessionQueueCommands = intArrayOf(
 internal fun isMediaSessionQueueCommand(command: Int): Boolean =
     command in mediaSessionQueueCommands
 
+internal fun mediaSessionHasQueueItem(queueSize: Int, playerHasItem: Boolean): Boolean =
+    queueSize > 0 || playerHasItem
+
 @UnstableApi
 internal fun Player.Commands.withQueueNavigation(): Player.Commands =
     buildUpon().addAll(*mediaSessionQueueCommands).build()
@@ -233,8 +236,17 @@ class MediaSessionPlayer(
     override fun getAvailableCommands(): Player.Commands =
         super.getAvailableCommands().withQueueNavigation()
 
+    override fun transformAvailableCommands(commands: Player.Commands): Player.Commands =
+        commands.withQueueNavigation()
+
     override fun isCommandAvailable(command: Int): Boolean =
         isMediaSessionQueueCommand(command) || super.isCommandAvailable(command)
+
+    override fun hasNextMediaItem(): Boolean =
+        mediaSessionHasQueueItem(controller.queue.value.size, super.hasNextMediaItem())
+
+    override fun hasPreviousMediaItem(): Boolean =
+        mediaSessionHasQueueItem(controller.queue.value.size, super.hasPreviousMediaItem())
 
     override fun seekToNextMediaItem() = controller.next()
 
@@ -247,18 +259,22 @@ class MediaSessionPlayer(
 
 /** Observe the sink's media clock; all audio operations and buffers delegate unchanged. */
 @UnstableApi
-internal class VisualClockAudioSink(sink: AudioSink, private val spectrum: SpectrumProcessor) : ForwardingAudioSink(sink) {
+internal class VisualClockAudioSink(
+    sink: AudioSink,
+    private val spectrum: SpectrumProcessor,
+    private val isActiveDeck: () -> Boolean = { true },
+) : ForwardingAudioSink(sink) {
     private var input: ByteBuffer? = null
     private var inputTimeUs = Long.MIN_VALUE
     init { spectrum.usePresentationClock() }
 
     override fun setOutputStreamOffsetUs(outputStreamOffsetUs: Long) {
-        spectrum.setOutputStreamOffsetUs(outputStreamOffsetUs)
+        if (isActiveDeck()) spectrum.setOutputStreamOffsetUs(outputStreamOffsetUs)
         super.setOutputStreamOffsetUs(outputStreamOffsetUs)
     }
 
     override fun handleBuffer(buffer: ByteBuffer, presentationTimeUs: Long, encodedAccessUnitCount: Int): Boolean {
-        if (input !== buffer || inputTimeUs != presentationTimeUs) {
+        if (isActiveDeck() && (input !== buffer || inputTimeUs != presentationTimeUs)) {
             spectrum.beginSinkBuffer(presentationTimeUs)
             input = buffer
             inputTimeUs = presentationTimeUs
@@ -269,7 +285,7 @@ internal class VisualClockAudioSink(sink: AudioSink, private val spectrum: Spect
     }
 
     override fun getCurrentPositionUs(sourceEnded: Boolean): Long {
-        if (!spectrum.hasActiveObserver) return super.getCurrentPositionUs(sourceEnded)
+        if (!isActiveDeck() || !spectrum.hasActiveObserver) return super.getCurrentPositionUs(sourceEnded)
         val epoch = spectrum.presentationClockEpoch()
         val before = SystemClock.elapsedRealtimeNanos() / 1_000_000.0
         val position = super.getCurrentPositionUs(sourceEnded)
@@ -280,13 +296,13 @@ internal class VisualClockAudioSink(sink: AudioSink, private val spectrum: Spect
 
     override fun flush() {
         input = null
-        spectrum.clearPresentationClock()
+        if (isActiveDeck()) spectrum.clearPresentationClock()
         super.flush()
     }
 
     override fun reset() {
         input = null
-        spectrum.clearPresentationClock()
+        if (isActiveDeck()) spectrum.clearPresentationClock()
         super.reset()
     }
 }

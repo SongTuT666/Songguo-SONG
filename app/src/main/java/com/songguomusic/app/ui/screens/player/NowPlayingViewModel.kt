@@ -185,7 +185,7 @@ class NowPlayingViewModel @Inject constructor(
                     val id = song.neteaseServiceId()
                     neteaseAccountRepository.favoriteRevision.map { id?.let { neteaseAccountRepository.cachedLiked(it, account.id) } }
                 }
-                MusicSource.QQ, MusicSource.KUGOU, MusicSource.QISHUI -> platformAccountRepository.favoriteSnapshots
+                MusicSource.QQ, MusicSource.KUGOU, MusicSource.QISHUI, MusicSource.BODIAN -> platformAccountRepository.favoriteSnapshots
                     .map { it[song.source]?.lookup(song, account.id) }
                     .onStart {
                         try {
@@ -303,6 +303,10 @@ class NowPlayingViewModel @Inject constructor(
     fun seekTo(ms: Long) = playerController.seekTo(ms)
     internal fun currentLyricPlaybackPositionMs(songKey: String): Long? =
         playerController.currentLyricPlaybackPositionMs(songKey)
+    internal fun currentLyricPlaybackClockSample(songKey: String): com.songguomusic.app.player.LyricPlaybackClockSample? =
+        playerController.currentLyricPlaybackClockSample(songKey)
+    internal fun acquireWordTimedLyricsClock() = playerController.acquireWordTimedLyricsClock()
+    internal fun releaseWordTimedLyricsClock() = playerController.releaseWordTimedLyricsClock()
 
     fun setShowLyricsTranslation(enabled: Boolean) = viewModelScope.launch {
         settingsRepository.setShowLyricsTranslation(enabled)
@@ -400,7 +404,7 @@ class NowPlayingViewModel @Inject constructor(
     }
 
     private fun Song.writeOwner(account: String): String? = when (source) {
-        MusicSource.QQ, MusicSource.KUGOU, MusicSource.PLUGIN -> account
+        MusicSource.QQ, MusicSource.KUGOU, MusicSource.BODIAN, MusicSource.PLUGIN -> account
         MusicSource.QISHUI -> account.takeIf(String::isNotBlank)
         else -> null
     }

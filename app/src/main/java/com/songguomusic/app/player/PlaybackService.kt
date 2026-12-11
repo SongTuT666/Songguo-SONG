@@ -61,6 +61,7 @@ class PlaybackService : MediaSessionService() {
     lateinit var favorites: MediaSessionFavorites
 
     private var mediaSession: MediaSession? = null
+    private var sessionPlayer: MediaSessionPlayer? = null
     private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
     private var favoriteState = SystemFavoriteState.Empty
     private var favoriteChanging = false
@@ -91,10 +92,11 @@ class PlaybackService : MediaSessionService() {
         setForegroundServiceTimeoutMs(0L)
         // Match the former notification contract: a stopped/failed idle player is hidden.
         setShowNotificationForIdlePlayer(SHOW_NOTIFICATION_FOR_IDLE_PLAYER_NEVER)
-        val sessionPlayer = MediaSessionPlayer(playerController)
-        val session = MediaSession.Builder(this, sessionPlayer)
+        val initialSessionPlayer = MediaSessionPlayer(playerController)
+        sessionPlayer = initialSessionPlayer
+        val session = MediaSession.Builder(this, initialSessionPlayer)
             .setCallback(SessionCallback())
-            .setCustomLayout(favoriteButtons())
+            .setMediaButtonPreferences(favoriteButtons())
             .setSessionActivity(
                 PendingIntent.getActivity(
                     this,
@@ -107,6 +109,15 @@ class PlaybackService : MediaSessionService() {
             )
             .build()
         mediaSession = session
+        playerController.onPrimaryPlayerSwapped = {
+            val activeSession = mediaSession
+            if (activeSession != null) {
+                val nextSessionPlayer = MediaSessionPlayer(playerController)
+                nextSessionPlayer.updateFavoriteState(favoriteState)
+                sessionPlayer = nextSessionPlayer
+                activeSession.player = nextSessionPlayer
+            }
+        }
         // App playback starts this service directly, without a MediaController connection.
         // Register explicitly so Media3 observes the player and owns the media notification.
         addSession(session)
@@ -129,8 +140,8 @@ class PlaybackService : MediaSessionService() {
                     if (it.liked != null) it.target?.let(connection.history::publish)
                     session.setAvailableCommands(controller, favoriteCommands(), connection.playerCommands)
                 }
-                sessionPlayer.updateFavoriteState(it)
-                session.setCustomLayout(favoriteButtons())
+                sessionPlayer?.updateFavoriteState(it)
+                session.setMediaButtonPreferences(favoriteButtons())
             }
         }
     }
@@ -225,6 +236,7 @@ class PlaybackService : MediaSessionService() {
 
     override fun onTaskRemoved(rootIntent: Intent?) {
         val player = playerController.player
+        if (playerController.interruptionResumePending.value) return
         if (!player.playWhenReady ||
             player.mediaItemCount == 0 ||
             player.playbackState == Player.STATE_ENDED
@@ -236,8 +248,10 @@ class PlaybackService : MediaSessionService() {
     override fun onDestroy() {
         pendingArtworkNotificationSession = null
         artworkNotificationHandler.removeCallbacksAndMessages(null)
+        playerController.onPrimaryPlayerSwapped = null
         playerController.playbackServiceAttached = false
         serviceScope.cancel()
+        sessionPlayer = null
         mediaSession?.release()
         mediaSession = null
         playerController.releasePlayer()
@@ -277,13 +291,10 @@ class PlaybackService : MediaSessionService() {
     }
 
     private fun favoriteButtons(): List<CommandButton> = listOf(
-        CommandButton.Builder(if (favoriteState.liked == true) CommandButton.ICON_HEART_FILLED else CommandButton.ICON_HEART_UNFILLED)
-            .setSessionCommand(favoriteCommand(favoriteState.liked != true))
-            .setCustomIconResId(if (favoriteState.liked == true) R.drawable.ic_notification_favorite_filled
-                else R.drawable.ic_notification_favorite_outline)
-            .setDisplayName(if (favoriteState.liked == true) "取消收藏" else "收藏")
-            .setEnabled(favoriteState.liked != null)
-            .build()
+        buildFavoriteMediaButton(
+            liked = favoriteState.liked,
+            command = favoriteCommand(favoriteState.liked != true),
+        ),
     )
 
     private fun favoriteCommands() = MediaSession.ConnectionResult.DEFAULT_SESSION_COMMANDS.buildUpon().apply {
@@ -301,8 +312,14 @@ class PlaybackService : MediaSessionService() {
             val allowed = mayChangeFavorite(session, controller)
             val commands = if (allowed) favoriteCommands() else MediaSession.ConnectionResult.DEFAULT_SESSION_COMMANDS.buildUpon()
                 .remove(SessionCommand.COMMAND_CODE_SESSION_SET_RATING).build()
-            val result = MediaSession.ConnectionResult.AcceptedResultBuilder(session)
-                .setAvailableSessionCommands(commands).build()
+            val playerCommands = MediaSession.ConnectionResult.DEFAULT_PLAYER_COMMANDS.withQueueNavigation()
+            val builder = MediaSession.ConnectionResult.AcceptedResultBuilder(session)
+                .setAvailableSessionCommands(commands)
+                .setAvailablePlayerCommands(playerCommands)
+            if (allowed) {
+                builder.setMediaButtonPreferences(favoriteButtons())
+            }
+            val result = builder.build()
             if (allowed) {
                 val history = SystemRatingHistory()
                 if (favoriteState.liked != null) favoriteState.target?.let(history::publish)
@@ -419,14 +436,55 @@ internal class ArtworkNotificationProvider(
     }
 }
 
-/** Legacy notification actions: heart, previous, play/pause, next. Android 13+ uses session actions. */
+@UnstableApi
+internal const val FAVORITE_MEDIA_BUTTON_SLOT = CommandButton.SLOT_OVERFLOW
+
+/**
+ * Keep the favorite button in [FAVORITE_MEDIA_BUTTON_SLOT] so it never competes with
+ * standard Previous/Next slots on vivo OriginOS, Pixel, or other Android 8–17 media cards.
+ */
+@UnstableApi
+internal fun buildFavoriteMediaButton(
+    liked: Boolean?,
+    command: SessionCommand,
+): CommandButton = CommandButton.Builder(
+    if (liked == true) CommandButton.ICON_HEART_FILLED else CommandButton.ICON_HEART_UNFILLED,
+)
+    .setSessionCommand(command)
+    .setCustomIconResId(
+        if (liked == true) R.drawable.ic_notification_favorite_filled
+        else R.drawable.ic_notification_favorite_outline,
+    )
+    .setDisplayName(if (liked == true) "取消收藏" else "收藏")
+    .setSlots(FAVORITE_MEDIA_BUTTON_SLOT)
+    .setEnabled(liked != null)
+    .build()
+
+internal fun <T> orderMediaNotificationItems(
+    items: List<T>,
+    isCustomAction: (T) -> Boolean,
+): List<T> = items.filterNot(isCustomAction) + items.filter(isCustomAction)
+
+/**
+ * Standard transport controls always come first: [Previous, Play/Pause, Next, Custom...].
+ * OEM lockscreens (including vivo OriginOS) and Android 8–12 compact views rely on slots 0..2
+ * holding the transport trio; putting custom actions before them can push Next off the card.
+ */
+@UnstableApi
+internal fun orderNotificationMediaButtons(
+    buttons: List<CommandButton>,
+): ImmutableList<CommandButton> = ImmutableList.copyOf(
+    orderMediaNotificationItems(buttons) { it.sessionCommand != null },
+)
+
+/** Notification actions: previous, play/pause, next, heart. Compact slots stay [0, 1, 2]. */
 @UnstableApi
 private class SongMediaNotificationProvider(context: Context) : DefaultMediaNotificationProvider(context) {
     override fun getMediaButtons(
         session: MediaSession, playerCommands: Player.Commands,
         customLayout: ImmutableList<CommandButton>, showPauseButton: Boolean,
     ): ImmutableList<CommandButton> {
-        val buttons = super.getMediaButtons(session, playerCommands, customLayout, showPauseButton)
-        return ImmutableList.copyOf(buttons.filter { it.sessionCommand != null } + buttons.filter { it.sessionCommand == null })
+        val buttons = super.getMediaButtons(session, playerCommands.withQueueNavigation(), customLayout, showPauseButton)
+        return orderNotificationMediaButtons(buttons)
     }
 }

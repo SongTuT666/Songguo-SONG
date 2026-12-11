@@ -479,7 +479,15 @@ private fun TravelingPlaylistTitle(
             val x = if (currentMotion.spatialMotionEnabled) {
                 (startX * (1f - horizontalSpring.value)).coerceIn(-reboundPx, rightLimit)
             } else scrollX
-            label.place(x.roundToInt(), y.roundToInt())
+            val xi = x.roundToInt()
+            val yi = y.roundToInt()
+            val dx = x - xi
+            val dy = y - yi
+            if (dx == 0f && dy == 0f) label.place(xi, yi)
+            else label.placeWithLayer(xi, yi) {
+                translationX = dx
+                translationY = dy
+            }
         }
     }
 }

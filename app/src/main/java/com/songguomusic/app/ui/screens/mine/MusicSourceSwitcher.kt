@@ -487,7 +487,8 @@ internal fun MusicSourceSwitcher(
                             else Modifier
                             SourceRow(
                                 title = row.nickname,
-                                sourceLabel = row.sourceName,
+                                subtitle = "今日已签到".takeIf { builtin?.checkedInToday == true },
+                                sourceLabel = if (builtin?.checkedInToday == true) "${row.sourceName} · 今日已签到" else row.sourceName,
                                 modifier = rowModifier,
                                 selected = selected,
                                 enabled = rowEnabled,

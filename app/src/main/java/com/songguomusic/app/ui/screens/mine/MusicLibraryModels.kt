@@ -39,6 +39,7 @@ internal data class MusicAccountUiModel(
     val playlistCount: Int,
     val loading: Boolean,
     val statusMessage: String,
+    val checkedInToday: Boolean = false,
 )
 
 internal sealed interface PlaylistDestination {
@@ -133,7 +134,7 @@ internal fun playlistCreationTarget(selectedSource: MusicSource?): MusicSource =
     selectedSource ?: MusicSource.LOCAL
 
 internal fun supportsPlaylistCreation(source: MusicSource): Boolean =
-    source in setOf(MusicSource.LOCAL, MusicSource.NETEASE, MusicSource.KUGOU, MusicSource.QQ, MusicSource.QISHUI)
+    source in setOf(MusicSource.LOCAL, MusicSource.NETEASE, MusicSource.KUGOU, MusicSource.QQ, MusicSource.QISHUI, MusicSource.BODIAN)
 
 /** Refresh the selected account, or every connected account while the combined tab is visible. */
 internal fun accountPlaylistRefreshTargets(
@@ -141,7 +142,7 @@ internal fun accountPlaylistRefreshTargets(
     availableSources: List<MusicSource>,
 ): List<MusicSource> {
     val connectedAccounts = availableSources.filter { source ->
-        source in setOf(MusicSource.NETEASE, MusicSource.KUGOU, MusicSource.QQ, MusicSource.QISHUI)
+        source in setOf(MusicSource.NETEASE, MusicSource.KUGOU, MusicSource.QQ, MusicSource.QISHUI, MusicSource.BODIAN)
     }
     return selectedSource?.takeIf(connectedAccounts::contains)?.let(::listOf)
         ?: if (selectedSource == null) connectedAccounts else emptyList()
@@ -159,6 +160,7 @@ internal fun availablePlaylistSources(
     MusicSource.KUGOU,
     MusicSource.QQ,
     MusicSource.QISHUI,
+    MusicSource.BODIAN,
     MusicSource.LOCAL,
 ).filter { source ->
     when (source) {
@@ -179,6 +181,7 @@ internal fun interleavePlaylistsBySource(items: List<UnifiedPlaylistUiModel>): L
         MusicSource.QQ,
         MusicSource.LOCAL,
         MusicSource.QISHUI,
+        MusicSource.BODIAN,
     )
     val groups = sourceOrder.associateWith { source ->
         items.asSequence()
@@ -284,6 +287,7 @@ internal fun buildMusicAccountModels(
             loading = source in loadingSources,
             statusMessage = session?.message?.takeIf(String::isNotBlank)
                 ?: "登录后同步账号音乐",
+            checkedInToday = session?.checkedInToday == true,
         )
     }
 }
@@ -475,7 +479,7 @@ internal fun buildUnifiedPlaylistModels(
                 )
             }
         }
-        listOf(MusicSource.KUGOU, MusicSource.QQ, MusicSource.QISHUI).forEach { source ->
+        listOf(MusicSource.KUGOU, MusicSource.QQ, MusicSource.QISHUI, MusicSource.BODIAN).forEach { source ->
             val session = platformSessions[source]?.takeIf { it.loggedIn } ?: return@forEach
             if (source == MusicSource.QISHUI) {
                 if (!session.hasQishuiLibraryIdentity()) return@forEach
@@ -513,6 +517,7 @@ private fun MineModule.accountSource(): MusicSource? = when (this) {
     MineModule.KUGOU -> MusicSource.KUGOU
     MineModule.QQ -> MusicSource.QQ
     MineModule.QISHUI -> MusicSource.QISHUI
+    MineModule.BODIAN -> MusicSource.BODIAN
     MineModule.SPOTIFY -> MusicSource.SPOTIFY
     MineModule.LOCAL -> null
 }

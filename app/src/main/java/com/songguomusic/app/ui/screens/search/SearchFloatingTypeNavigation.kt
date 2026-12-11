@@ -363,12 +363,23 @@ internal fun SearchFloatingTypeNavigation(
                     (height - 2f * inset).roundToInt().coerceAtLeast(1)))
                 val light = children.last().measure(Constraints.fixed(width, height))
                 layout(width, height) {
-                    val lensLeft = (inset + motion.value * cell).roundToInt()
+                    val lensLeft = inset + motion.value * cell
+                    val lensLeftInt = lensLeft.roundToInt()
+                    val lensTopInt = inset.roundToInt()
+                    val dx = lensLeft - lensLeftInt
+                    val dy = inset - lensTopInt
+                    fun placeLens() {
+                        if (dx == 0f && dy == 0f) lens.placeRelative(lensLeftInt, lensTopInt)
+                        else lens.placeRelativeWithLayer(lensLeftInt, lensTopInt) {
+                            translationX = if (isLtr) dx else -dx
+                            translationY = dy
+                        }
+                    }
                     surface.place(0, 0)
-                    if (!recordSelection) lens.placeRelative(lensLeft, inset.roundToInt())
+                    if (!recordSelection) placeLens()
                     foreground.place(0, 0)
                     replica?.place(0, 0)
-                    if (recordSelection) lens.placeRelative(lensLeft, inset.roundToInt())
+                    if (recordSelection) placeLens()
                     light.place(0, 0)
                 }
             }

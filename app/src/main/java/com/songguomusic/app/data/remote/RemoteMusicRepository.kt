@@ -41,7 +41,7 @@ import kotlinx.serialization.json.Json
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 
 private val onlineSongSearchSources = setOf(
-    MusicSource.NETEASE, MusicSource.QQ, MusicSource.KUGOU, MusicSource.QISHUI, MusicSource.PLUGIN,
+    MusicSource.NETEASE, MusicSource.QQ, MusicSource.KUGOU, MusicSource.QISHUI, MusicSource.BODIAN, MusicSource.PLUGIN,
 )
 
 /** 在线音源仓库：封装搜索与歌词获取逻辑 */
@@ -84,7 +84,7 @@ class RemoteMusicRepository @Inject constructor(
         val start = offset.coerceAtLeast(0)
         return when (source) {
             MusicSource.NETEASE -> searchNeteaseSongs(keyword, size, start)
-            MusicSource.QQ, MusicSource.KUGOU, MusicSource.QISHUI -> experimentalProviders.search(source, keyword, size, start)
+            MusicSource.QQ, MusicSource.KUGOU, MusicSource.QISHUI, MusicSource.BODIAN -> experimentalProviders.search(source, keyword, size, start)
             MusicSource.PLUGIN -> {
                 val songs = musicPlugins.searchSongs(keyword, size, start)
                 CatalogPage(songs, (start + size).takeIf { it > start && songs.size >= size })
@@ -325,7 +325,7 @@ class RemoteMusicRepository @Inject constructor(
         val supportsQuality = song.source.supportsPlaybackQuality()
         val strictQuality = qualityOverride != null && supportsQuality
         val requestedQuality = snapshot?.identity?.quality ?: effectiveRequestedQuality(song.source, qualityOverride)
-        if (song.source in setOf(MusicSource.QQ, MusicSource.KUGOU, MusicSource.QISHUI)) {
+        if (song.source in setOf(MusicSource.QQ, MusicSource.KUGOU, MusicSource.QISHUI, MusicSource.BODIAN)) {
             val resolution = experimentalProviders.resolve(song, requestedQuality)
             return if (strictQuality) {
                 resolution.requireExactQuality(song.source, requestedQuality)

@@ -78,6 +78,7 @@ import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.graphics.Shape
 import androidx.compose.ui.graphics.rememberGraphicsLayer
+import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.graphics.layer.drawLayer
 import androidx.compose.ui.graphics.layer.CompositingStrategy as LayerCompositingStrategy
 import androidx.compose.ui.graphics.Outline
@@ -434,6 +435,7 @@ private fun AppRootContent(measureHomeStartup: Boolean, motionSettingsReady: Boo
     // A covered entry is recomposed when it returns. Its opener belongs to that
     // actual entry, never to the last catalog click made in a child destination.
     val catalogOriginAnchors = remember { mutableStateMapOf<String, SurfaceAnchor?>() }
+    val catalogOriginPages = remember { mutableStateMapOf<String, Int>() }
     // Full and picker sources retain their existing page-local Mini handoff.
     val catalogLocalMiniOwners = remember { mutableStateMapOf<String, Boolean>() }
     val catalogSongReturnTargets = remember { mutableStateMapOf<String, () -> SurfaceAnchor?>() }
@@ -464,6 +466,7 @@ private fun AppRootContent(measureHomeStartup: Boolean, motionSettingsReady: Boo
         immersiveStageBackdrops.keys.filter { it !in retainedOwners }.forEach(immersiveStageBackdrops::remove)
         catalogPickerPageHandoffs.keys.filter { it !in retainedOwners }.forEach(catalogPickerPageHandoffs::remove)
         catalogOriginAnchors.keys.filter { it !in retainedOwners }.forEach(catalogOriginAnchors::remove)
+        catalogOriginPages.keys.filter { it !in retainedOwners }.forEach(catalogOriginPages::remove)
         catalogLocalMiniOwners.keys.filter { it !in retainedOwners }.forEach(catalogLocalMiniOwners::remove)
         catalogSongReturnTargets.keys.filter { it !in retainedOwners }.forEach(catalogSongReturnTargets::remove)
         catalogReturnPlaylistOwners.keys.filter { it !in retainedOwners }.forEach(catalogReturnPlaylistOwners::remove)
@@ -474,14 +477,16 @@ private fun AppRootContent(measureHomeStartup: Boolean, motionSettingsReady: Boo
             else handoff?.complete()
         }
     }
+    val pageBackGesture = remember { PageBackGesture() }
     val rootEntry = allEntries.firstOrNull { it.destination.route == Routes.ROOT }
     val rootLifecycleState = rootEntry?.lifecycle?.currentStateAsState()?.value
     val rootProjectionVisible = remember { mutableStateMapOf<String, Boolean>() }
     // A canceled predictive preview can leave a CREATED Root in visibleEntries after its
-    // actual projection disappears. Record only for a live visible projection or a STARTED
-    // prepared entry. This never changes the common body's composition or navigation state.
+    // actual projection disappears. Record only for a live visible projection, a STARTED
+    // prepared entry, or an active local mid-entry predictive-back preview.
     val rootInNavigation = rootEntry == null || rootProjectionVisible[rootEntry.id] == true ||
-        rootLifecycleState?.isAtLeast(androidx.lifecycle.Lifecycle.State.STARTED) == true
+        rootLifecycleState?.isAtLeast(androidx.lifecycle.Lifecycle.State.STARTED) == true ||
+        pageBackGesture.localPreviewActive
     val rootBodyState = rememberSaveableStateHolder()
     val rootBodyOwners = remember { mutableSetOf<String>() }
     val rootSceneLayer = rememberGraphicsLayer()
@@ -646,6 +651,22 @@ private fun AppRootContent(measureHomeStartup: Boolean, motionSettingsReady: Boo
     var rootCardOpenedOwner by remember { mutableStateOf<String?>(null) }
     val rootAccountViewModel: com.songguomusic.app.ui.screens.mine.MineViewModel? = rootEntry?.let { hiltViewModel(viewModelStoreOwner = it) }
     val appLifecycle = androidx.lifecycle.compose.LocalLifecycleOwner.current.lifecycle
+    val appLifecycleState = appLifecycle.currentStateAsState().value
+    val topEntryLifecycleState = backStackEntry?.lifecycle?.currentStateAsState()?.value
+    val topEntrySettling = motion.animationsEnabled &&
+        appLifecycleState == androidx.lifecycle.Lifecycle.State.RESUMED &&
+        currentRoute != null &&
+        currentRoute != Routes.ROOT &&
+        currentRoute != Routes.PLAYER &&
+        topEntryLifecycleState != androidx.lifecycle.Lifecycle.State.RESUMED
+    DisposableEffect(pageBackGesture, topEntrySettling) {
+        if (topEntrySettling) {
+            pageBackGesture.entryInFlightCount++
+            onDispose { pageBackGesture.entryInFlightCount = (pageBackGesture.entryInFlightCount - 1).coerceAtLeast(0) }
+        } else {
+            onDispose { }
+        }
+    }
     LaunchedEffect(appLifecycle, rootAccountViewModel) {
         rootAccountViewModel?.let { accountModel ->
             appLifecycle.repeatOnLifecycle(androidx.lifecycle.Lifecycle.State.STARTED) {
@@ -666,6 +687,8 @@ private fun AppRootContent(measureHomeStartup: Boolean, motionSettingsReady: Boo
         MusicSource.KUGOU -> rootAccountViewModel?.kugouSession?.collectAsStateWithLifecycle()?.value
             ?.takeIf { it.loggedIn }?.avatarUrl
         MusicSource.QISHUI -> rootAccountViewModel?.qishuiSession?.collectAsStateWithLifecycle()?.value
+            ?.takeIf { it.loggedIn }?.avatarUrl
+        MusicSource.BODIAN -> rootAccountViewModel?.bodianSession?.collectAsStateWithLifecycle()?.value
             ?.takeIf { it.loggedIn }?.avatarUrl
         else -> browsingPlugin?.avatarUrl
     }
@@ -1049,15 +1072,24 @@ private fun AppRootContent(measureHomeStartup: Boolean, motionSettingsReady: Boo
             listOfNotNull(navController.currentBackStackEntry?.id)
         cardPageOpeners.keys.toList().filter { it !in retained }.forEach { cardPageOpeners.remove(it) }
     }
+    fun pagerShiftForOrigin(originPage: Int?): Float {
+        if (originPage == null || currentRoute != Routes.ROOT) return 0f
+        val livePosition = topLevelPagerState.currentPage + topLevelPagerState.currentPageOffsetFraction
+        return originPage - livePosition
+    }
+
     fun openCardPage(route: String, sourceKey: String, expectedOwner: String?) {
         val current = navController.currentBackStackEntry
         if (current?.destination?.route != Routes.ROOT || current.id != playerOwner || !isCurrentOwner(expectedOwner)) return
         finishRetiringRootCard()
+        val originPage = topLevelPagerState.currentPage
         val anchor = surfaceSource.returnAnchor(sourceKey)
         val artworkAnchor = surfaceSource.returnAnchor(playlistArtworkSourceKey(sourceKey))
         navController.navigate(route)
         navController.currentBackStackEntry?.let { entry ->
-            if (entry.id != expectedOwner) cardPageOpeners[entry.id] = CardPageOpener(sourceKey, anchor, artworkAnchor)
+            if (entry.id != expectedOwner) {
+                cardPageOpeners[entry.id] = CardPageOpener(sourceKey, anchor, artworkAnchor, originPage = originPage)
+            }
         }
     }
     fun openLocalLibraryDetail(stableKey: String, owner: String?) {
@@ -1631,9 +1663,14 @@ private fun AppRootContent(measureHomeStartup: Boolean, motionSettingsReady: Boo
                         return@openArtist
                     }
                     val anchor = surfaceSource.recentAnchor()
-                    val from = navController.currentBackStackEntry?.id
+                    val fromEntry = navController.currentBackStackEntry
+                    val from = fromEntry?.id
+                    val fromRootPage = topLevelPagerState.currentPage.takeIf { fromEntry?.destination?.route == Routes.ROOT }
                     navigateTo(CatalogRoutes.artist(it))
-                    navController.currentBackStackEntry?.id?.takeIf { id -> id != from }?.let { id -> catalogOriginAnchors[id] = anchor }
+                    navController.currentBackStackEntry?.id?.takeIf { id -> id != from }?.let { id ->
+                        catalogOriginAnchors[id] = anchor
+                        if (fromRootPage != null) catalogOriginPages[id] = fromRootPage
+                    }
                 },
                 onOpenAlbum = openAlbum@{
                     existingCatalogEntry(it.stableKey)?.let { entry ->
@@ -1641,9 +1678,14 @@ private fun AppRootContent(measureHomeStartup: Boolean, motionSettingsReady: Boo
                         return@openAlbum
                     }
                     val anchor = surfaceSource.recentAnchor()
-                    val from = navController.currentBackStackEntry?.id
+                    val fromEntry = navController.currentBackStackEntry
+                    val from = fromEntry?.id
+                    val fromRootPage = topLevelPagerState.currentPage.takeIf { fromEntry?.destination?.route == Routes.ROOT }
                     navigateTo(CatalogRoutes.album(it))
-                    navController.currentBackStackEntry?.id?.takeIf { id -> id != from }?.let { id -> catalogOriginAnchors[id] = anchor }
+                    navController.currentBackStackEntry?.id?.takeIf { id -> id != from }?.let { id ->
+                        catalogOriginAnchors[id] = anchor
+                        if (fromRootPage != null) catalogOriginPages[id] = fromRootPage
+                    }
                 },
                 onOpenPublicPlaylist = openPlaylist@{ selected ->
                     val from = navController.currentBackStackEntry ?: return@openPlaylist
@@ -1651,9 +1693,10 @@ private fun AppRootContent(measureHomeStartup: Boolean, motionSettingsReady: Boo
                     if (!selected.isPublicPlaylistResult()) return@openPlaylist
                     val key = "catalog:${selected.searchResultKey}"
                     val anchor = surfaceSource.returnAnchor(key)
+                    val fromRootPage = topLevelPagerState.currentPage.takeIf { from.destination.route == Routes.ROOT }
                     navigateTo(Routes.platformPlaylist(selected, fromSearch = true), from.id)
                     navController.currentBackStackEntry?.takeIf { it.id != from.id }?.let {
-                        cardPageOpeners[it.id] = CardPageOpener(key, anchor)
+                        cardPageOpeners[it.id] = CardPageOpener(key, anchor, originPage = fromRootPage)
                     }
                 },
                 onPrepareSongOpen = { target, album, pickerHandoff, returnSource ->
@@ -1692,6 +1735,9 @@ private fun AppRootContent(measureHomeStartup: Boolean, motionSettingsReady: Boo
                         destinationId?.let { id ->
                             returnSource?.onPageOpened?.invoke()
                             catalogOriginAnchors[id] = anchor
+                            if (sourceEntry?.destination?.route == Routes.ROOT) {
+                                catalogOriginPages[id] = topLevelPagerState.currentPage
+                            }
                             catalogSongReturnTargets[id] = returnTarget
                             returnSource?.menuHandoff?.let { catalogMenuHandoffs[id] = it }
                             if (returnSource?.menuHandoff?.retainForReturn == false && sourceEntry != null &&
@@ -1733,7 +1779,7 @@ private fun AppRootContent(measureHomeStartup: Boolean, motionSettingsReady: Boo
                         true, { true }) // The picker's source is independent of a later Full.
                 },
             ) {
-            ReducedBackPreview {
+            ReducedBackPreview(gesture = pageBackGesture) {
             val nativeBackGesture = LocalPageBackGesture.current
             Box(Modifier.fillMaxSize()) {
             // This ancestor also contains retained page-menu snapshots. Popup menus must sample
@@ -2211,6 +2257,7 @@ private fun AppRootContent(measureHomeStartup: Boolean, motionSettingsReady: Boo
                                         },
                                         playbackGlassColor = miniBarColor,
                                         contentBottomPadding = topLevelContentBottomPadding,
+                                        browseBottomPadding = homeBrowseBottomPadding,
                                     )
                                 }
                                 2 -> {
@@ -2271,6 +2318,7 @@ private fun AppRootContent(measureHomeStartup: Boolean, motionSettingsReady: Boo
                                                         onOpenPlayer = { navigateTo(Routes.PLAYER, bodyOwner) },
                                                         onScrollAtTopChanged = { rootScrollAtTop[2] = it },
                                                         contentBottomPadding = topLevelContentBottomPadding,
+                                                        browseBottomPadding = homeBrowseBottomPadding,
                                                     )
                                                 }
                                             }
@@ -2289,7 +2337,13 @@ private fun AppRootContent(measureHomeStartup: Boolean, motionSettingsReady: Boo
                                         topLevelPagerState.currentPage == SongChromeDestination.Settings.ordinal,
                                     pageRetained = isTopLevelRoute &&
                                         topLevelPagerState.settledPage == SongChromeDestination.Settings.ordinal,
-                                    contentBottomPadding = topLevelContentBottomPadding,
+                                    contentBottomPadding = remember(homeMiniHeight) {
+                                        songChromeMiniBottomPadding(0f) + homeMiniHeight + 10.dp
+                                    },
+                                    collapsedBottomPadding = remember(homeMiniHeight) {
+                                        songChromeMiniBottomPadding(1f) + homeMiniHeight + 10.dp
+                                    },
+                                    browseBottomPadding = homeBrowseBottomPadding,
                                     onScrollAtTopChanged = { rootScrollAtTop[3] = it },
                                     topLevelOverviewIdle = rootSettingsOverviewIdle,
                                     onDismiss = { showTopLevelPage(SongChromeDestination.Home.ordinal) },
@@ -2619,7 +2673,13 @@ private fun AppRootContent(measureHomeStartup: Boolean, motionSettingsReady: Boo
                 modifier = Modifier
                     .fillMaxSize()
                     // Keep gaps between opaque moving destinations in the shared cover palette.
-                    .then(if (rootDirectDraw) Modifier else Modifier.coverAmbientBackground()),
+                    .then(if (rootDirectDraw) Modifier else Modifier.coverAmbientBackground())
+                    .drawBehind {
+                        if (nativeBackGesture.localPreviewActive && rootEntry != null && !rootDirectDraw) {
+                            rootSceneFrames.contentSignal
+                            drawLayer(rootSceneLayer)
+                        }
+                    },
                 enterTransition = {
                     when (
                         navigationMotionKind(
@@ -2729,6 +2789,9 @@ private fun AppRootContent(measureHomeStartup: Boolean, motionSettingsReady: Boo
                         modifier = immersivePageMotion(immersiveOrigin, immersiveOriginAnchor,
                         returning = allEntries.none { it.id == entry.id } || transition.targetState == androidx.compose.animation.EnterExitState.PostExit &&
                             LocalPageBackGesture.current.dragging,
+                        returnPagerShift = if (immersiveReturnKey == "immersive:home") ({
+                            pagerShiftForOrigin(SongChromeDestination.Home.ordinal)
+                        }) else null,
                         onPresenceChanged = { presence ->
                             if (currentImmersiveSceneOwner == entry.id) immersiveScenePresence.value = presence
                             val opener = immersivePlayerOpener
@@ -2793,6 +2856,7 @@ private fun AppRootContent(measureHomeStartup: Boolean, motionSettingsReady: Boo
                             artworkEntry = artworkEntry,
                             returning = allEntries.none { it.id == entry.id } || transition.targetState == androidx.compose.animation.EnterExitState.PostExit &&
                                 LocalPageBackGesture.current.dragging,
+                            returnPagerShift = { pagerShiftForOrigin(opener.originPage) },
                             onProgressProviderChanged = rememberChromeRouteProgressReporter(routeChromeMotion, entry.id, currentChromeBoundary == entry.id)) { surfaceSource.returnAnchor(opener.sourceKey) })) {
                             CompositionLocalProvider(LocalPlaylistCoverEntry provides artworkEntry) {
                                 LibraryScreen(
@@ -2810,8 +2874,29 @@ private fun AppRootContent(measureHomeStartup: Boolean, motionSettingsReady: Boo
                     LaunchedEffect(entry.id) { showTopLevelPage(SongChromeDestination.Settings.ordinal) }
                 }
                 composable(Routes.SEARCH) { entry ->
+                    val searchBackGesture = LocalPageBackGesture.current
+                    val searchScreenCorners = rememberSystemScreenCorners()
+                    val searchEntryInFlight = motion.animationsEnabled &&
+                        transition.currentState == androidx.compose.animation.EnterExitState.PreEnter &&
+                        transition.targetState == androidx.compose.animation.EnterExitState.Visible
+                    DisposableEffect(searchBackGesture, searchEntryInFlight) {
+                        if (searchEntryInFlight) {
+                            searchBackGesture.entryInFlightCount++
+                            onDispose { searchBackGesture.entryInFlightCount = (searchBackGesture.entryInFlightCount - 1).coerceAtLeast(0) }
+                        } else {
+                            onDispose { }
+                        }
+                    }
                     NavigationDestinationSurface(ambientContent = true, modifier = Modifier.paintOnlyRetiringScene {
                         allEntries.none { it.id == entry.id } && !nativeBackGesture.dragging
+                    }.graphicsLayer {
+                        if (searchBackGesture.localPreviewActive) {
+                            val previewScale = roundedBackScale(limitedBackPreviewProgress(searchBackGesture.localPreviewProgress))
+                            scaleX = previewScale
+                            scaleY = previewScale
+                            shape = searchScreenCorners
+                            clip = true
+                        }
                     }) {
                         SearchScreen(
                             onBack = { navigateBack(entry.id) },
@@ -2841,6 +2926,7 @@ private fun AppRootContent(measureHomeStartup: Boolean, motionSettingsReady: Boo
                                 returning = committedReturn || transition.targetState == androidx.compose.animation.EnterExitState.PostExit &&
                                     dailyBackGesture.dragging,
                                 liquidCardGeometry = true,
+                                returnPagerShift = { pagerShiftForOrigin(opener.originPage) },
                                 onProgressProviderChanged = rememberChromeRouteProgressReporter(routeChromeMotion, entry.id, currentChromeBoundary == entry.id)) { surfaceSource.returnAnchor(opener.sourceKey) })) {
                         DailyRecommendationScreen(
                             onOpenMine = { if (isCurrentOwner(entry.id)) showTopLevelPage(1) },
@@ -2861,6 +2947,7 @@ private fun AppRootContent(measureHomeStartup: Boolean, motionSettingsReady: Boo
                         returning = allEntries.none { it.id == entry.id } || transition.targetState == androidx.compose.animation.EnterExitState.PostExit &&
                             LocalPageBackGesture.current.dragging,
                         liquidCardGeometry = true,
+                        returnPagerShift = { pagerShiftForOrigin(opener.originPage) },
                         onProgressProviderChanged = rememberChromeRouteProgressReporter(routeChromeMotion, entry.id, currentChromeBoundary == entry.id)) {
                         // Home can attach its destination coordinates after the first Back frame.
                         // Its fixed card still occupies the measured opener footprint in the meantime.
@@ -2887,6 +2974,7 @@ private fun AppRootContent(measureHomeStartup: Boolean, motionSettingsReady: Boo
                         artworkEntry = artworkEntry,
                         returning = allEntries.none { it.id == entry.id } || transition.targetState == androidx.compose.animation.EnterExitState.PostExit &&
                             LocalPageBackGesture.current.dragging,
+                        returnPagerShift = { pagerShiftForOrigin(opener.originPage) },
                         onProgressProviderChanged = rememberChromeRouteProgressReporter(routeChromeMotion, entry.id, currentChromeBoundary == entry.id)) { surfaceSource.returnAnchor(opener.sourceKey) })) {
                         CompositionLocalProvider(LocalPlaylistCoverEntry provides artworkEntry) {
                             PlaylistScreen(
@@ -2912,6 +3000,7 @@ private fun AppRootContent(measureHomeStartup: Boolean, motionSettingsReady: Boo
                         artworkEntry = artworkEntry,
                         returning = allEntries.none { it.id == entry.id } || transition.targetState == androidx.compose.animation.EnterExitState.PostExit &&
                             LocalPageBackGesture.current.dragging,
+                        returnPagerShift = { pagerShiftForOrigin(opener.originPage) },
                         onProgressProviderChanged = rememberChromeRouteProgressReporter(routeChromeMotion, entry.id, currentChromeBoundary == entry.id)) { surfaceSource.returnAnchor(opener.sourceKey) })) {
                         CompositionLocalProvider(LocalPlaylistCoverEntry provides artworkEntry) {
                             NeteasePlaylistScreen(
@@ -2954,6 +3043,7 @@ private fun AppRootContent(measureHomeStartup: Boolean, motionSettingsReady: Boo
                         artworkEntry = artworkEntry,
                         returning = allEntries.none { it.id == entry.id } || transition.targetState == androidx.compose.animation.EnterExitState.PostExit &&
                             LocalPageBackGesture.current.dragging,
+                        returnPagerShift = { pagerShiftForOrigin(opener.originPage) },
                         onProgressProviderChanged = rememberChromeRouteProgressReporter(routeChromeMotion, entry.id, currentChromeBoundary == entry.id)) { surfaceSource.returnAnchor(opener.sourceKey) })) {
                         CompositionLocalProvider(LocalPlaylistCoverEntry provides artworkEntry) {
                             PlatformPlaylistScreen(
@@ -3039,6 +3129,7 @@ private fun AppRootContent(measureHomeStartup: Boolean, motionSettingsReady: Boo
                         entryReady = barTransfer?.ready != false,
                         returnSourceDrawn = playlistReturnOwner?.let { owner -> { surfaceSource.playlistHasDrawn(owner) } },
                         backPreviewAllowed = catalogCurrent && !catalogRetiring,
+                        returnPagerShift = { pagerShiftForOrigin(catalogOriginPages[entry.id]) },
                         onProgressProviderChanged = { provider ->
                             reportChromeProgress(provider)
                             barTransfer?.bindProgress(entry.id, provider)
@@ -3081,6 +3172,7 @@ private fun AppRootContent(measureHomeStartup: Boolean, motionSettingsReady: Boo
                         nativeReturnIdentity = true,
                         returning = allEntries.none { it.id == entry.id } || transition.targetState == androidx.compose.animation.EnterExitState.PostExit &&
                             LocalPageBackGesture.current.dragging,
+                        returnPagerShift = { pagerShiftForOrigin(catalogOriginPages[entry.id]) },
                         onProgressProviderChanged = rememberChromeRouteProgressReporter(routeChromeMotion, entry.id, currentChromeBoundary == entry.id)) { returnKey?.let { surfaceSource.returnAnchor("catalog:$it") } })) {
                         CatalogArtistScreen(
                             onBack = { navigateBack(entry.id) },
@@ -3111,6 +3203,7 @@ private fun AppRootContent(measureHomeStartup: Boolean, motionSettingsReady: Boo
                         artworkEntry = artworkEntry,
                         returning = allEntries.none { it.id == entry.id } || transition.targetState == androidx.compose.animation.EnterExitState.PostExit &&
                             LocalPageBackGesture.current.dragging,
+                        returnPagerShift = { pagerShiftForOrigin(catalogOriginPages[entry.id]) },
                         onProgressProviderChanged = rememberChromeRouteProgressReporter(routeChromeMotion, entry.id, currentChromeBoundary == entry.id)) { returnKey?.let { surfaceSource.returnAnchor("catalog:$it") } })) {
                         CompositionLocalProvider(LocalAlbumCoverEntry provides artworkEntry) { CatalogAlbumScreen(
                             onBack = { navigateBack(entry.id) },

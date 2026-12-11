@@ -232,10 +232,18 @@ internal fun canDeletePlatformPlaylist(
                 .takeIf { playlistId.startsWith(KUGOU_CLOUD_LIST_PREFIX) }
         MusicSource.QISHUI -> platformData["qishuiNativePlaylistId"]
             ?.takeIf { platformData["qishuiPlaylistType"] in setOf("2", "3", "11") }
+        MusicSource.BODIAN -> com.songguomusic.app.data.remote.parseBodianPlaylistId(playlistId)?.rawId
         else -> null
     }
     return deleteId.isPositiveNumericId()
 }
+
+internal fun canEditPlatformPlaylist(
+    source: MusicSource,
+    owned: Boolean,
+    writable: Boolean,
+    favorite: Boolean,
+): Boolean = source == MusicSource.BODIAN && owned && writable && !favorite
 
 private fun String?.isPositiveNumericId(): Boolean {
     val normalized = this?.trim().orEmpty()

@@ -23,6 +23,10 @@ import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
+import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.contentOrNull
+import kotlinx.serialization.json.jsonObject
+import kotlinx.serialization.json.jsonPrimitive
 import okhttp3.Call
 import okhttp3.Request
 
@@ -127,6 +131,33 @@ class AppUpdateRepository @Inject constructor(
     }
 
     fun cancelDownload() { downloadCall?.cancel() }
+
+    /** Returns an already-downloaded and fully verified APK for [release], or null if missing/invalid. */
+    suspend fun verifiedDownloadOrNull(release: UpdateManifest): File? = withContext(Dispatchers.IO) {
+        val file = File(File(context.filesDir, "updates"), "SONG-${release.versionCode}.apk")
+        if (!file.isFile) return@withContext null
+        if (runCatching { verifyFile(file, release) }.isSuccess) file else null
+    }
+
+    /** Best-effort fetch of the complete GitHub Release body text; display-only, never gates updates. */
+    suspend fun fetchReleaseNotesBody(versionName: String): String? = withContext(Dispatchers.IO) {
+        if (!versionName.matches(Regex("[0-9]+\\.[0-9]+\\.[0-9]+"))) return@withContext null
+        runCatching {
+            val req = Request.Builder()
+                .url("$GITHUB_RELEASE_TAG_API_PREFIX$versionName")
+                .header("User-Agent", "SongguoSONG/${BuildConfig.VERSION_NAME}")
+                .header("Accept", "application/vnd.github+json")
+                .build()
+            val call = client.newCall(req).apply { timeout().timeout(8, TimeUnit.SECONDS) }
+            call.execute().use { response ->
+                if (!response.isSuccessful || !response.request.url.isHttps) return@use null
+                val bytes = response.body?.byteStream()?.use { it.readBytesBounded(64 * 1024) } ?: return@use null
+                currentCoroutineContext().ensureActive()
+                val obj = Json.parseToJsonElement(bytes.toString(Charsets.UTF_8)).jsonObject
+                obj["body"]?.jsonPrimitive?.contentOrNull?.trim()?.takeIf { it.isNotEmpty() }
+            }
+        }.getOrNull()
+    }
 
     suspend fun installIntent(file: File, release: UpdateManifest): Intent = withContext(Dispatchers.IO) {
         // Recheck immediately before handing the file to Android; never install arbitrary paths.

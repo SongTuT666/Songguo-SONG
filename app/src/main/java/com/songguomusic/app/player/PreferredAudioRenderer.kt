@@ -6,7 +6,10 @@ import android.os.Handler
 import android.util.Log
 import androidx.media3.common.Format
 import androidx.media3.common.MimeTypes
+import androidx.media3.common.TrackSelectionParameters
 import androidx.media3.common.util.UnstableApi
+import androidx.media3.exoplayer.DecoderReuseEvaluation
+import androidx.media3.exoplayer.FormatHolder
 import androidx.media3.exoplayer.audio.AudioRendererEventListener
 import androidx.media3.exoplayer.audio.AudioSink
 import androidx.media3.exoplayer.audio.MediaCodecAudioRenderer
@@ -18,15 +21,86 @@ import com.songguomusic.app.data.prefs.AudioDecoderPreference
 
 private const val DECODER_LOG_TAG = "SongguoAudioDecoder"
 private const val HIGH_PRECISION_CLOCK_INTERVAL_US = 10_000L
+private const val LYRICS_PRECISION_CLOCK_INTERVAL_US = 50_000L
 
 internal enum class AudioDecoderKind(val label: String) {
-    HARDWARE("硬件解码"), SOFTWARE("软件解码"), UNKNOWN("类型未确认"),
+    HARDWARE_OFFLOAD("硬件直通 (DSP)"),
+    HARDWARE("硬件解码"),
+    SOFTWARE("软件解码"),
+    UNKNOWN("类型未确认"),
 }
 
-internal data class ActiveAudioDecoder(val name: String, val kind: AudioDecoderKind)
+internal data class ActiveAudioDecoder(
+    val name: String,
+    val kind: AudioDecoderKind,
+    val mimeType: String? = null,
+    val inProcessSoftware: Boolean = isInProcessSoftwareDecoder(name),
+) {
+    val displayKindLabel: String
+        get() = when {
+            kind == AudioDecoderKind.SOFTWARE && inProcessSoftware -> "进程内软解"
+            else -> kind.label
+        }
+
+    val formatLabel: String?
+        get() = audioDecoderFormatLabel(mimeType)
+}
+
+internal fun audioDecoderFormatLabel(mimeType: String?): String? {
+    val raw = mimeType?.trim()?.lowercase()?.takeIf { it.isNotEmpty() } ?: return null
+    return when (raw) {
+        MimeTypes.AUDIO_AAC -> "AAC"
+        MimeTypes.AUDIO_FLAC -> "FLAC"
+        MimeTypes.AUDIO_MPEG -> "MP3"
+        MimeTypes.AUDIO_OPUS -> "Opus"
+        MimeTypes.AUDIO_VORBIS -> "Vorbis"
+        MimeTypes.AUDIO_ALAC -> "ALAC"
+        MimeTypes.AUDIO_WAV, MimeTypes.AUDIO_RAW -> "PCM"
+        MimeTypes.AUDIO_AC3, MimeTypes.AUDIO_E_AC3, MimeTypes.AUDIO_E_AC3_JOC -> "Dolby"
+        else -> raw.substringAfter('/', missingDelimiterValue = raw).uppercase()
+    }
+}
+
+internal fun formatAudioDecoderStatus(
+    selectedMode: AudioDecoderPreference,
+    active: ActiveAudioDecoder?,
+    isPlaying: Boolean,
+): String {
+    if (active != null) {
+        val runtimeState = if (isPlaying) "使用中" else "已暂停"
+        val formatPart = active.formatLabel?.let { " · $it" }.orEmpty()
+        val fallbackNote = if (selectedMode == AudioDecoderPreference.HARDWARE &&
+            active.kind == AudioDecoderKind.SOFTWARE
+        ) {
+            "（已回退）"
+        } else {
+            ""
+        }
+        return "$runtimeState · ${active.displayKindLabel}$formatPart\n${active.name}$fallbackNote"
+    }
+    return "待播放"
+}
 
 internal fun isInProcessSoftwareDecoder(name: String): Boolean =
     name.contains(".inproc.", ignoreCase = true)
+
+internal fun shouldUseAudioOffload(
+    preference: AudioDecoderPreference,
+    sdk: Int = Build.VERSION.SDK_INT,
+    visualObserverActive: Boolean = false,
+): Boolean = (preference == AudioDecoderPreference.SYSTEM || preference == AudioDecoderPreference.HARDWARE) &&
+    sdk >= 29 && !visualObserverActive
+
+@UnstableApi
+internal fun buildAudioOffloadPreferences(useOffload: Boolean): TrackSelectionParameters.AudioOffloadPreferences =
+    TrackSelectionParameters.AudioOffloadPreferences.Builder()
+        .setAudioOffloadMode(
+            if (useOffload) TrackSelectionParameters.AudioOffloadPreferences.AUDIO_OFFLOAD_MODE_ENABLED
+            else TrackSelectionParameters.AudioOffloadPreferences.AUDIO_OFFLOAD_MODE_DISABLED,
+        )
+        .setIsGaplessSupportRequired(false)
+        .setIsSpeedChangeSupportRequired(false)
+        .build()
 
 internal fun audioDecoderKind(name: String, sdk: Int, hardware: Boolean, software: Boolean): AudioDecoderKind {
     if (sdk >= 29) return when {
@@ -51,19 +125,20 @@ internal fun <T> prioritizeAudioDecoders(
     kind: (T) -> AudioDecoderKind,
     nameOf: (T) -> String = { "" },
 ): List<T> {
-    if (preference == AudioDecoderPreference.SYSTEM || candidates.size < 2) return candidates
-    val preferred = when (preference) {
-        AudioDecoderPreference.SYSTEM -> return candidates
-        // On Android 8–9 any actual hardware decoder is in the unclassified group.
-        AudioDecoderPreference.HARDWARE -> if (sdk < 29) AudioDecoderKind.UNKNOWN else AudioDecoderKind.HARDWARE
-        AudioDecoderPreference.SOFTWARE -> AudioDecoderKind.SOFTWARE
-    }
+    if (candidates.size < 2) return candidates
     fun promoteInProcess(items: List<T>): List<T> {
         if (items.size < 2) return items
         val (inProc, external) = items.partition {
             kind(it) == AudioDecoderKind.SOFTWARE && isInProcessSoftwareDecoder(nameOf(it))
         }
         return if (inProc.isEmpty() || external.isEmpty()) items else inProc + external
+    }
+    if (preference == AudioDecoderPreference.SYSTEM) return promoteInProcess(candidates)
+    val preferred = when (preference) {
+        AudioDecoderPreference.SYSTEM -> return candidates
+        // On Android 8–9 any actual hardware decoder is in the unclassified group.
+        AudioDecoderPreference.HARDWARE -> if (sdk < 29) AudioDecoderKind.UNKNOWN else AudioDecoderKind.HARDWARE
+        AudioDecoderPreference.SOFTWARE -> AudioDecoderKind.SOFTWARE
     }
     val (first, remaining) = candidates.partition { kind(it) == preferred }
     val orderedFirst = if (preference == AudioDecoderPreference.SOFTWARE) promoteInProcess(first) else first
@@ -91,13 +166,96 @@ internal class PreferredAudioRenderer(
     sink: AudioSink,
     private val preference: () -> AudioDecoderPreference,
     private val highPrecisionClockActive: () -> Boolean = { false },
+    private val lyricsPrecisionClockActive: () -> Boolean = { false },
     private val reportActive: (ActiveAudioDecoder?) -> Unit,
 ) : MediaCodecAudioRenderer(context, adapterFactory, platformSelector, true, eventHandler, events, sink) {
+    companion object {
+        internal const val MSG_REAPPLY_DECODER = 0x534F4E47
+    }
+
     private var appliedPreference = AudioDecoderPreference.SYSTEM
     private var requiresSecure = false
+    private var lastInputFormat: Format? = null
+    private var reportedBypassKey: String? = null
+    private var forceReleaseOnNextFlush = false
+
+    @Volatile
+    var currentActiveDecoder: ActiveAudioDecoder? = null
+        private set
+
+    private fun publishActive(decoder: ActiveAudioDecoder?) {
+        if (currentActiveDecoder == decoder) return
+        currentActiveDecoder = decoder
+        reportActive(decoder)
+    }
+
+    private fun syncActiveFromCodecOrBypass(formatHint: Format? = lastInputFormat) {
+        if (isBypassEnabled) {
+            val fmt = formatHint ?: lastInputFormat
+            val sampleMime = fmt?.sampleMimeType ?: return
+            if (sampleMime == MimeTypes.AUDIO_RAW) {
+                val resolvedMime = fmt.containerMimeType ?: MimeTypes.AUDIO_RAW
+                val key = "raw:$resolvedMime"
+                if (reportedBypassKey != key || currentActiveDecoder == null) {
+                    reportedBypassKey = key
+                    appliedPreference = preference()
+                    publishActive(
+                        ActiveAudioDecoder(
+                            name = "Media3 内置解码",
+                            kind = AudioDecoderKind.SOFTWARE,
+                            mimeType = resolvedMime,
+                            inProcessSoftware = true,
+                        ),
+                    )
+                }
+            } else {
+                val key = "offload:$sampleMime"
+                if (reportedBypassKey != key || currentActiveDecoder == null) {
+                    reportedBypassKey = key
+                    appliedPreference = preference()
+                    runCatching {
+                        Log.i(
+                            DECODER_LOG_TAG,
+                            "event=offload name=AudioDSP mime=$sampleMime pref=${appliedPreference.storedValue}",
+                        )
+                    }
+                    publishActive(
+                        ActiveAudioDecoder(
+                            name = "AudioDSP ($sampleMime)",
+                            kind = AudioDecoderKind.HARDWARE_OFFLOAD,
+                            mimeType = sampleMime,
+                            inProcessSoftware = false,
+                        ),
+                    )
+                }
+            }
+            return
+        }
+        if (reportedBypassKey != null) {
+            reportedBypassKey = null
+        }
+        val info = codecInfo ?: return
+        val mime = formatHint?.sampleMimeType ?: info.mimeType
+        val desired = if (mime == MimeTypes.AUDIO_RAW) {
+            ActiveAudioDecoder(
+                name = "Media3 内置解码",
+                kind = AudioDecoderKind.SOFTWARE,
+                mimeType = formatHint?.containerMimeType ?: MimeTypes.AUDIO_RAW,
+                inProcessSoftware = true,
+            )
+        } else {
+            ActiveAudioDecoder(
+                name = info.name,
+                kind = info.kind(),
+                mimeType = mime,
+                inProcessSoftware = isInProcessSoftwareDecoder(info.name),
+            )
+        }
+        publishActive(desired)
+    }
 
     private fun candidates(selector: MediaCodecSelector, format: Format, secure: Boolean, mode: AudioDecoderPreference): List<MediaCodecInfo> {
-        val ordered = if (mode == AudioDecoderPreference.SYSTEM) selector else MediaCodecSelector { mime, requireSecure, requireTunneling ->
+        val ordered = MediaCodecSelector { mime, requireSecure, requireTunneling ->
             val available = selector.getDecoderInfos(mime, requireSecure, requireTunneling)
             prioritizeAudioDecoders(available, mode, Build.VERSION.SDK_INT, { it.kind() }, { it.name })
         }
@@ -111,16 +269,85 @@ internal class PreferredAudioRenderer(
         return candidates(mediaCodecSelector, format, requiresSecureDecoder, appliedPreference)
     }
 
+    override fun onInputFormatChanged(formatHolder: FormatHolder): DecoderReuseEvaluation? {
+        val incoming = formatHolder.format
+        lastInputFormat = incoming
+        reportedBypassKey = null
+        val evaluation = super.onInputFormatChanged(formatHolder)
+        // Media3 keeps codecs alive across onDisabled() and reuses them on subsequent setMediaItem()
+        // track switches without calling onCodecInitialized() again. Re-sync immediately here.
+        syncActiveFromCodecOrBypass(incoming)
+        return evaluation
+    }
+
+    override fun onOutputFormatChanged(format: Format, mediaFormat: android.media.MediaFormat?) {
+        super.onOutputFormatChanged(format, mediaFormat)
+        syncActiveFromCodecOrBypass(lastInputFormat ?: format)
+    }
+
+    override fun render(positionUs: Long, elapsedRealtimeUs: Long) {
+        super.render(positionUs, elapsedRealtimeUs)
+        syncActiveFromCodecOrBypass()
+    }
+
+    override fun shouldReleaseCodecInsteadOfFlushing(): Boolean {
+        if (forceReleaseOnNextFlush) {
+            forceReleaseOnNextFlush = false
+            return true
+        }
+        val requested = preference()
+        if (requested != appliedPreference) {
+            val active = codecInfo
+            val format = codecInputFormat ?: lastInputFormat
+            if (active != null && format != null) {
+                val first = try {
+                    candidates(platformSelector, format, requiresSecure, requested).firstOrNull()
+                } catch (_: DecoderQueryException) {
+                    null
+                }
+                if (first != null && first.name != active.name) {
+                    appliedPreference = requested
+                    return true
+                }
+            }
+        }
+        return super.shouldReleaseCodecInsteadOfFlushing()
+    }
+
+    override fun handleMessage(messageType: Int, message: Any?) {
+        if (messageType == MSG_REAPPLY_DECODER) {
+            val requested = preference()
+            if (requested != appliedPreference) {
+                appliedPreference = requested
+                val active = codecInfo
+                val format = codecInputFormat ?: lastInputFormat
+                if (active != null && format != null) {
+                    val first = try {
+                        candidates(platformSelector, format, requiresSecure, requested).firstOrNull()
+                    } catch (_: DecoderQueryException) {
+                        null
+                    }
+                    if (first != null && first.name != active.name) {
+                        forceReleaseOnNextFlush = true
+                        runCatching { flushOrReinitializeCodec() }
+                    }
+                }
+            }
+            return
+        }
+        super.handleMessage(messageType, message)
+    }
+
     override fun getDurationToProgressUs(
         positionUs: Long,
         elapsedRealtimeUs: Long,
         isBufferFull: Boolean,
     ): Long {
         val dynamicUs = super.getDurationToProgressUs(positionUs, elapsedRealtimeUs, isBufferFull)
-        return if (highPrecisionClockActive()) {
-            minOf(dynamicUs, HIGH_PRECISION_CLOCK_INTERVAL_US)
-        } else {
-            dynamicUs
+        return when {
+            highPrecisionClockActive() -> minOf(dynamicUs, HIGH_PRECISION_CLOCK_INTERVAL_US)
+            lyricsPrecisionClockActive() -> minOf(dynamicUs, LYRICS_PRECISION_CLOCK_INTERVAL_US)
+            else -> dynamicUs
         }
     }
 
@@ -140,21 +367,47 @@ internal class PreferredAudioRenderer(
 
     override fun onCodecInitialized(name: String, configuration: MediaCodecAdapter.Configuration, timestampMs: Long, initializationDurationMs: Long) {
         super.onCodecInitialized(name, configuration, timestampMs, initializationDurationMs)
+        reportedBypassKey = null
         val info = configuration.codecInfo
         val kind = info.kind()
+        val inProc = isInProcessSoftwareDecoder(name)
         runCatching {
             Log.i(
                 DECODER_LOG_TAG,
-                "event=init name=$name kind=${kind.name} inProc=${isInProcessSoftwareDecoder(name)} " +
+                "event=init name=$name kind=${kind.name} inProc=$inProc " +
                     "mime=${info.mimeType} pref=${appliedPreference.storedValue} initMs=$initializationDurationMs",
             )
         }
-        // A raw/decrypt-only codec can feed a direct output. It did not decode the compressed music.
-        reportActive(if (info.mimeType == MimeTypes.AUDIO_RAW) null else ActiveAudioDecoder(name, kind))
+        publishActive(
+            if (info.mimeType == MimeTypes.AUDIO_RAW) {
+                ActiveAudioDecoder(
+                    name = "Media3 内置解码",
+                    kind = AudioDecoderKind.SOFTWARE,
+                    mimeType = lastInputFormat?.containerMimeType ?: MimeTypes.AUDIO_RAW,
+                    inProcessSoftware = true,
+                )
+            } else {
+                ActiveAudioDecoder(name, kind, mimeType = lastInputFormat?.sampleMimeType ?: info.mimeType, inProcessSoftware = inProc)
+            },
+        )
     }
 
     override fun onCodecReleased(name: String) {
         super.onCodecReleased(name)
-        reportActive(null)
+        if (!isBypassEnabled) publishActive(null)
+    }
+
+    override fun onDisabled() {
+        reportedBypassKey = null
+        lastInputFormat = null
+        super.onDisabled()
+        publishActive(null)
+    }
+
+    override fun onReset() {
+        reportedBypassKey = null
+        lastInputFormat = null
+        super.onReset()
+        publishActive(null)
     }
 }

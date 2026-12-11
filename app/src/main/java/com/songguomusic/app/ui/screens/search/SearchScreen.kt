@@ -338,18 +338,28 @@ class SearchViewModel @Inject constructor(
         .stateIn(viewModelScope, SharingStarted.Eagerly, null)
     private val qishuiSession = platformAccountRepository.session(MusicSource.QISHUI)
         .stateIn(viewModelScope, SharingStarted.Eagerly, null)
+    private val bodianSession = platformAccountRepository.session(MusicSource.BODIAN)
+        .stateIn(viewModelScope, SharingStarted.Eagerly, null)
     private val builtInSources: StateFlow<List<MusicSource>> = combine(
         settingsRepository.onlyLoggedInSearchSources,
         neteaseUserId.map { it != null },
-        qqSession.map { it?.loggedIn == true },
-        kugouSession.map { it?.loggedIn == true },
-        qishuiSession.map { it?.loggedIn == true },
-    ) { onlyLoggedIn, netease, qq, kugou, qishui ->
+        combine(
+            qqSession.map { it?.loggedIn == true },
+            kugouSession.map { it?.loggedIn == true },
+            qishuiSession.map { it?.loggedIn == true },
+            bodianSession.map { it?.loggedIn == true },
+        ) { qq, kugou, qishui, bodian ->
+            buildSet {
+                if (qq) add(MusicSource.QQ)
+                if (kugou) add(MusicSource.KUGOU)
+                if (qishui) add(MusicSource.QISHUI)
+                if (bodian) add(MusicSource.BODIAN)
+            }
+        },
+    ) { onlyLoggedIn, netease, platformLoggedIn ->
         val loggedInSources = buildSet {
             if (netease) add(MusicSource.NETEASE)
-            if (qq) add(MusicSource.QQ)
-            if (kugou) add(MusicSource.KUGOU)
-            if (qishui) add(MusicSource.QISHUI)
+            addAll(platformLoggedIn)
         }
         resolveSearchSourceOptions(onlyLoggedIn, loggedInSources)
     }.stateIn(viewModelScope, SharingStarted.Eagerly, searchSourceOptions.filter { it != MusicSource.PLUGIN })
@@ -401,7 +411,11 @@ class SearchViewModel @Inject constructor(
     }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000L), false)
     val localFavoriteIds = playlistRepository.favoriteIdsForUi
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000L), emptySet())
-    internal val searchFavorites = combine(onlineResultKey, neteaseUserId, qqSession, kugouSession, qishuiSession) { key, _, _, _, _ ->
+    internal val searchFavorites = combine(
+        onlineResultKey,
+        neteaseUserId,
+        combine(qqSession, kugouSession, qishuiSession, bodianSession) { _, _, _, _ -> Unit },
+    ) { key, _, _ ->
         key?.takeIf { it.kind == SearchResultKind.SONGS }?.let { currentFavoriteAccount(it.source) }
     }.distinctUntilChanged().flatMapLatest { account ->
         flow {
@@ -427,6 +441,8 @@ class SearchViewModel @Inject constructor(
         MusicSource.KUGOU -> kugouSession.value?.takeIf { it.loggedIn }?.userId?.takeIf(String::isNotBlank)
             ?.let { SearchFavoriteAccount(source, it, null) }
         MusicSource.QISHUI -> qishuiSession.value.searchFavoriteAccount()
+        MusicSource.BODIAN -> bodianSession.value?.takeIf { it.loggedIn }?.userId?.takeIf(String::isNotBlank)
+            ?.let { SearchFavoriteAccount(source, it, null) }
         else -> null
     }
 
@@ -946,7 +962,7 @@ class SearchViewModel @Inject constructor(
                         playlistRepository.toggleFavorite(song.id)
                         if (wasLiked) "已取消红心" else "已添加红心"
                     }
-                    MusicSource.NETEASE, MusicSource.QQ, MusicSource.KUGOU, MusicSource.QISHUI, MusicSource.PLUGIN -> {
+                    MusicSource.NETEASE, MusicSource.QQ, MusicSource.KUGOU, MusicSource.QISHUI, MusicSource.BODIAN, MusicSource.PLUGIN -> {
                         val account = checkNotNull(displayedAccount) {
                             if (pluginAction != null) "音源或账号已变化，请重新搜索后操作"
                             else if (currentFavoriteAccount(song.source) == null) "请先登录${song.source.displayName}再操作红心"
@@ -1011,6 +1027,16 @@ class SearchViewModel @Inject constructor(
                     !displayedAccount.stillMatches(active)) return
                 QishuiSearchPlaylistAction(song, displayedAccount, searchGeneration)
             }
+            MusicSource.BODIAN -> {
+                val active = currentFavoriteAccount(MusicSource.BODIAN)
+                if (active == null) {
+                    AppNoticeCenter.post("请先登录波点音乐再收藏到歌单", failure = true)
+                    return
+                }
+                if (displayedAccount == null || displayedAccount.owner == null ||
+                    !displayedAccount.stillMatches(active)) return
+                BodianSearchPlaylistAction(song, displayedAccount, searchGeneration)
+            }
             MusicSource.PLUGIN -> {
                 val plugin = capturePluginSearchAction(song) ?: return
                 if (!plugin.belongsTo(displayedAccount)) {
@@ -1031,6 +1057,8 @@ class SearchViewModel @Inject constructor(
             action.account.stillMatches(currentFavoriteAccount(MusicSource.QQ))
         is QishuiSearchPlaylistAction -> action.generation == searchGeneration && isCurrentResult(action.song) &&
             action.account.stillMatches(currentFavoriteAccount(MusicSource.QISHUI))
+        is BodianSearchPlaylistAction -> action.generation == searchGeneration && isCurrentResult(action.song) &&
+            action.account.stillMatches(currentFavoriteAccount(MusicSource.BODIAN))
         is PluginSearchAction -> pluginSearchActionCurrent(action)
     }
 
@@ -1063,6 +1091,7 @@ class SearchViewModel @Inject constructor(
                             is QqSearchPlaylistAction -> playlist.owned && playlist.platformData["qq_owner"] == action.owner
                             is QishuiSearchPlaylistAction -> playlist.owned &&
                                 (action.owner.isBlank() || playlist.belongsToQishuiLibrary(action.owner, action.account.generation))
+                            is BodianSearchPlaylistAction -> playlist.owned
                             is PluginSearchAction -> playlist.platformData["pluginScope"] == action.scope
                         }
                     }
@@ -1074,6 +1103,7 @@ class SearchViewModel @Inject constructor(
                     mutableNotice.value = error.message ?: "歌单加载失败，请刷新后重试"
                     if (action is QqSearchPlaylistAction) AppNoticeCenter.post("QQ 歌单读取失败，请刷新重试", failure = true)
                     if (action is QishuiSearchPlaylistAction) AppNoticeCenter.post("汽水歌单读取失败，请刷新重试", failure = true)
+                    if (action is BodianSearchPlaylistAction) AppNoticeCenter.post("波点歌单读取失败，请刷新重试", failure = true)
                 }
             } finally {
                 if (request == playlistLoadRevision && playlistTarget.value === action) playlistsLoading.value = false
@@ -1083,7 +1113,7 @@ class SearchViewModel @Inject constructor(
 
     internal fun addSearchSongToPlaylist(playlist: PlatformPlaylist, action: SearchPlaylistAction) {
         if (playlistTarget.value !== action || playlistAdding.value || !playlistActionCurrent(action)) return
-        if ((action is QqSearchPlaylistAction || action is QishuiSearchPlaylistAction) &&
+        if ((action is QqSearchPlaylistAction || action is QishuiSearchPlaylistAction || action is BodianSearchPlaylistAction) &&
             (playlistsLoading.value || playlist !in writablePlaylists.value)) return
         if (action is PluginSearchAction && (!playlist.writableForPlayerSong(action.song) ||
             playlist.platformData["pluginScope"] != action.scope)) return
@@ -1098,6 +1128,7 @@ class SearchViewModel @Inject constructor(
                     expectedCredentialGeneration = when (action) {
                         is QqSearchPlaylistAction -> action.account.generation
                         is QishuiSearchPlaylistAction -> action.account.generation
+                        is BodianSearchPlaylistAction -> null
                         is PluginSearchAction -> null
                     },
                 )
@@ -1126,7 +1157,7 @@ internal fun searchResultKinds(source: MusicSource): List<SearchResultKind> = bu
     add(SearchResultKind.SONGS)
     if (source.supportsArtistSearch) add(SearchResultKind.ARTISTS)
     if (source.supportsAlbumSearch) add(SearchResultKind.ALBUMS)
-    if (source == MusicSource.QQ || source == MusicSource.QISHUI) add(SearchResultKind.PLAYLISTS)
+    if (source == MusicSource.QQ || source == MusicSource.QISHUI || source == MusicSource.BODIAN) add(SearchResultKind.PLAYLISTS)
 }
 
 internal fun resolveSearchResultKind(source: MusicSource, requested: SearchResultKind): SearchResultKind =
@@ -1254,6 +1285,14 @@ internal data class QishuiSearchPlaylistAction(
     override val owner: String = account.owner.orEmpty()
 }
 
+internal data class BodianSearchPlaylistAction(
+    override val song: Song,
+    val account: SearchFavoriteAccount,
+    val generation: Long,
+) : SearchPlaylistAction {
+    override val owner: String = requireNotNull(account.owner)
+}
+
 internal data class PluginSearchAction(
     override val song: Song,
     val pluginId: String,
@@ -1266,7 +1305,7 @@ internal data class PluginSearchAction(
 }
 
 internal fun Song.hasSearchRowMenu(canAddToPlaylist: Boolean): Boolean = canAddToPlaylist || when (source) {
-    MusicSource.QISHUI -> catalogSongLinks().any || supportsSongComments()
+    MusicSource.QISHUI, MusicSource.BODIAN -> catalogSongLinks().any || supportsSongComments()
     MusicSource.KUGOU -> true
     else -> officialTrackUrl() != null
 }
@@ -2207,7 +2246,7 @@ private fun SearchResultsContent(
                                         }
                                     },
                                     onPlayNext = { if (inputAllowed()) onPlayNext(song) },
-                                    onAddToPlaylist = if (song.source == MusicSource.PLUGIN || song.source == MusicSource.QQ || song.source == MusicSource.QISHUI) ({
+                                    onAddToPlaylist = if (song.source == MusicSource.PLUGIN || song.source == MusicSource.QQ || song.source == MusicSource.QISHUI || song.source == MusicSource.BODIAN) ({
                                         if (inputAllowed()) onAddToPlaylist(song, favorites?.account)
                                     }) else null,
                                 )
@@ -2382,6 +2421,7 @@ internal val searchSourceOptions = listOf(
     MusicSource.KUGOU,
     MusicSource.QQ,
     MusicSource.QISHUI,
+    MusicSource.BODIAN,
     MusicSource.PLUGIN,
     MusicSource.LOCAL,
 )
@@ -2417,6 +2457,7 @@ fun searchPlaceholder(source: MusicSource, pluginSourceName: String? = null): St
     MusicSource.KUGOU -> "搜索酷狗音乐..."
     MusicSource.QQ -> "搜索 QQ 音乐..."
     MusicSource.QISHUI -> "搜索汽水音乐..."
+    MusicSource.BODIAN -> "搜索波点音乐..."
     MusicSource.LOCAL -> "搜索本地歌曲 / 歌手 / 专辑..."
     MusicSource.SPOTIFY -> "搜索 Spotify..."
     MusicSource.PLUGIN -> pluginSourceName?.let { "搜索${it}..." } ?: "搜索已启用的插件音源..."
@@ -2605,7 +2646,7 @@ private fun SearchSongRow(
     val canAddToPlaylist = onAddToPlaylist != null
     val hasMenu = remember(song, canAddToPlaylist) { song.hasSearchRowMenu(canAddToPlaylist) }
     var menuExpanded by remember(song.platformRowKey(), hasMenu) { mutableStateOf(false) }
-    val canOpenMenu = if (song.source == MusicSource.QISHUI || song.source == MusicSource.QQ) inputAllowed else canStartPlayback
+    val canOpenMenu = if (song.source == MusicSource.QISHUI || song.source == MusicSource.QQ || song.source == MusicSource.BODIAN) inputAllowed else canStartPlayback
     if (!canOpenMenu() && menuExpanded) SideEffect { menuExpanded = false }
     val canPlayHere = song.canPlayFromSearch()
     val playerOriginToken = remember(song.stableKey, song.albumArtUri) { Any() }
@@ -2630,7 +2671,7 @@ private fun SearchSongRow(
                 originInstance = playerOriginToken,
             )
             Spacer(Modifier.width(SearchResultRowMetrics.ArtworkGap))
-            Column(Modifier.weight(1f)) {
+            Column(Modifier.weight(1f).padding(end = 6.dp)) {
                 Text(
                     song.title,
                     style = MaterialTheme.typography.bodyLarge,
@@ -2697,7 +2738,7 @@ private fun SearchSongRow(
                     LiquidGlassDropdownMenu(expanded = menuExpanded, onDismissRequest = { menuExpanded = false },
                         ownerInline = true, returnTargetKey = menuKey, anchorOpensDown = true,
                         sourceShadowElevationDp = 0f, songRowFluidMorph = true, referenceChildCards = true) {
-                        if (song.source == MusicSource.QQ || song.source == MusicSource.QISHUI) {
+                        if (song.source == MusicSource.QQ || song.source == MusicSource.QISHUI || song.source == MusicSource.BODIAN) {
                             CatalogSongMenuItems(song, onDismiss = { menuExpanded = false }, preparePageReturn = preparePageReturn)
                         } else if (song.source == MusicSource.KUGOU) {
                             CatalogSongCommentsMenuItem(song, onDismiss = { menuExpanded = false })
@@ -2710,7 +2751,7 @@ private fun SearchSongRow(
                                 onClick = { menuExpanded = false; onAddToPlaylist() },
                             )
                         }
-                        if (song.source != MusicSource.QISHUI) {
+                        if (song.source != MusicSource.QISHUI && song.source != MusicSource.BODIAN) {
                             OfficialTrackMenuItems(song = song, onDismiss = { menuExpanded = false })
                         }
                     }

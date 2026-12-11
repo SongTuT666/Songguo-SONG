@@ -115,6 +115,7 @@ fun LyricsStage(
     onRequestArtwork: () -> Unit = {},
     isPlaying: Boolean = false,
     lyricPositionMs: () -> Long = { 0L },
+    lyricPositionExactMs: (() -> Double)? = null,
 ) {
     Column(
         modifier = modifier
@@ -179,6 +180,7 @@ fun LyricsStage(
             showTranslation = showTranslation,
             isPlaying = isPlaying,
             lyricPositionMs = lyricPositionMs,
+            lyricPositionExactMs = lyricPositionExactMs,
             onSeek = onSeek,
             onRequestArtwork = onRequestArtwork,
             modifier = Modifier
@@ -310,6 +312,7 @@ private fun LyricsFlow(
     showTranslation: Boolean,
     isPlaying: Boolean,
     lyricPositionMs: () -> Long,
+    lyricPositionExactMs: (() -> Double)?,
     onSeek: (Long) -> Unit,
     onRequestArtwork: () -> Unit,
     modifier: Modifier = Modifier,
@@ -463,6 +466,7 @@ private fun LyricsFlow(
                         line = line,
                         active = playingLine,
                         lyricPositionMs = lyricPositionMs,
+                        lyricPositionExactMs = lyricPositionExactMs,
                         style = lineStyle,
                         modifier = Modifier.fillMaxWidth().graphicsLayer {
                             scaleX = lyricScale.value.coerceAtMost(1f)

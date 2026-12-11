@@ -94,6 +94,7 @@ private data class HomeAccountsContent(
     val qqSession: PlatformSession?,
     val kugouSession: PlatformSession?,
     val qishuiSession: PlatformSession?,
+    val bodianSession: PlatformSession?,
 )
 
 @Composable
@@ -105,20 +106,26 @@ private fun rememberHomeAccountsContent(viewModel: MineViewModel, playbackGlassC
     val qqSession by viewModel.qqSession.collectAsStateWithLifecycle()
     val kugouSession by viewModel.kugouSession.collectAsStateWithLifecycle()
     val qishuiSession by viewModel.qishuiSession.collectAsStateWithLifecycle()
+    val bodianSession by viewModel.bodianSession.collectAsStateWithLifecycle()
     val neteasePlaylists by viewModel.neteasePlaylists.collectAsStateWithLifecycle()
     val platformPlaylists by viewModel.platformPlaylists.collectAsStateWithLifecycle()
     val cloudLoading by viewModel.cloudLoading.collectAsStateWithLifecycle()
     val platformLoading by viewModel.platformPlaylistLoading.collectAsStateWithLifecycle()
-    val accounts = remember(accountOrder, neteaseSession, qqSession, kugouSession, qishuiSession,
+    val accounts = remember(accountOrder, neteaseSession, qqSession, kugouSession, qishuiSession, bodianSession,
         neteasePlaylists, platformPlaylists, cloudLoading, platformLoading) {
         buildMusicAccountModels(accountOrder, neteaseSession,
-            mapOf(MusicSource.QQ to qqSession, MusicSource.KUGOU to kugouSession, MusicSource.QISHUI to qishuiSession),
+            mapOf(
+                MusicSource.QQ to qqSession,
+                MusicSource.KUGOU to kugouSession,
+                MusicSource.QISHUI to qishuiSession,
+                MusicSource.BODIAN to bodianSession,
+            ),
             neteasePlaylists.size, platformPlaylists.mapValues { it.value.size },
             platformLoading + if (cloudLoading) setOf(MusicSource.NETEASE) else emptySet())
     }
     val palette = remember(playbackGlassColor) { deriveAmbientCollectionPalette(playbackGlassColor) }
-    return remember(accounts, palette, neteaseSession, qqSession, kugouSession, qishuiSession) {
-        HomeAccountsContent(accounts, palette, neteaseSession, qqSession, kugouSession, qishuiSession)
+    return remember(accounts, palette, neteaseSession, qqSession, kugouSession, qishuiSession, bodianSession) {
+        HomeAccountsContent(accounts, palette, neteaseSession, qqSession, kugouSession, qishuiSession, bodianSession)
     }
 }
 
@@ -175,6 +182,7 @@ private fun HomeAccountsWindow(
     val qqSession = content.qqSession
     val kugouSession = content.kugouSession
     val qishuiSession = content.qishuiSession
+    val bodianSession = content.bodianSession
     var sourceOwnsBack by remember { mutableStateOf(false) }
     var sourceBack by remember { mutableStateOf<(() -> Boolean)?>(null) }
     var loginPage by remember { mutableStateOf<HomeAccountLoginPage?>(null) }
@@ -232,7 +240,7 @@ private fun HomeAccountsWindow(
             ownsNeteaseLogin = false
         }
     }
-    LaunchedEffect(platformQrType, platformTicket, platformStatus, qqSession, kugouSession, qishuiSession) {
+    LaunchedEffect(platformQrType, platformTicket, platformStatus, qqSession, kugouSession, qishuiSession, bodianSession) {
         if (platformQrType != null && platformTicket == null && platformStatus == "登录成功") {
             loginPage = null
             ownsPlatformLogin = false
@@ -256,7 +264,7 @@ private fun HomeAccountsWindow(
                 loginPage = when (page.type) {
                     PlatformQrLoginType.QQ, PlatformQrLoginType.QQ_WECHAT -> HomeAccountLoginPage.QqChoice
                     PlatformQrLoginType.KUGOU, PlatformQrLoginType.KUGOU_CONCEPT -> HomeAccountLoginPage.KugouChoice
-                    PlatformQrLoginType.QISHUI -> null
+                    PlatformQrLoginType.QISHUI, PlatformQrLoginType.BODIAN -> null
                 }
             }
         }
@@ -286,6 +294,7 @@ private fun HomeAccountsWindow(
                 loginPage = HomeAccountLoginPage.KugouChoice
             }
             MusicSource.QISHUI -> startPlatform(PlatformQrLoginType.QISHUI)
+            MusicSource.BODIAN -> startPlatform(PlatformQrLoginType.BODIAN)
             MusicSource.SPOTIFY, MusicSource.LOCAL, MusicSource.PLUGIN -> Unit
         }
     }

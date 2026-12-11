@@ -85,6 +85,7 @@ internal class AlbumCoverEntry(
     var playlistSourceRetired by mutableStateOf(false)
     var landedDrawn by mutableStateOf(false)
     var suppressPlaylistWall: () -> Boolean = { false }
+    var abortedByPager: () -> Boolean = { false }
     var onPlaylistWallDrawn: () -> Unit = {}
     fun backgroundAlpha(): Float = coverEntryMix(progress(), 0f, .40f)
     fun foregroundAlpha(): Float = coverEntryMix(progress(), .16f, .70f)
@@ -187,17 +188,20 @@ internal fun AlbumCoverEntryOverlay(entry: AlbumCoverEntry) {
     val token = remember { Any() }
     val playlist = !entry.waitForTarget
     val preview = remember(entry) { entry.preview?.takeUnless { it.isRecycled }?.asImageBitmap() }
-    fun showsPlaylistCover(progress: Float): Boolean = entry.targetBounds != null && progress > 0f &&
+    fun showsPlaylistCover(progress: Float): Boolean = !entry.abortedByPager() &&
+        entry.targetBounds != null && progress > 0f &&
         (progress < 1f || !entry.landedDrawn || !entry.playlistBackdropReady || entry.suppressPlaylistWall()) &&
         (source.hasDrawableCover() || preview != null)
     DisposableEffect(entry, source) {
         source.consumers[token] = {
-            val progress = entry.progress()
-            when {
-                entry.targetBounds == null -> Float.NaN
-                !playlist -> if (progress < 1f || !entry.landedDrawn) progress else Float.NaN
-                showsPlaylistCover(progress) -> progress
-                else -> Float.NaN
+            if (entry.abortedByPager()) Float.NaN else {
+                val progress = entry.progress()
+                when {
+                    entry.targetBounds == null -> Float.NaN
+                    !playlist -> if (progress < 1f || !entry.landedDrawn) progress else Float.NaN
+                    showsPlaylistCover(progress) -> progress
+                    else -> Float.NaN
+                }
             }
         }
         onDispose { source.consumers.remove(token) }
@@ -208,6 +212,7 @@ internal fun AlbumCoverEntryOverlay(entry: AlbumCoverEntry) {
     val coverOutline = remember { Path() }
     Box(Modifier.fillMaxSize().onGloballyPositioned { origin = it.localToScreen(Offset.Zero) }
         .drawWithContent {
+            if (entry.abortedByPager()) return@drawWithContent
             val p = entry.progress().coerceIn(0f, 1f)
             val target = entry.targetBounds ?: return@drawWithContent
             if (playlist) {

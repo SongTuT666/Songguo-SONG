@@ -61,7 +61,13 @@ internal const val UPDATE_BACKUP_SHARE_URL = "https://wwbea.lanzouq.com/b01giao5
 // This is a public folder extraction code, not a cloud-account password or API credential.
 internal const val UPDATE_BACKUP_EXTRACTION_CODE = "songguo"
 internal const val UPDATE_BACKUP_SHARE_TEXT = "$UPDATE_BACKUP_SHARE_URL\n提取码：$UPDATE_BACKUP_EXTRACTION_CODE"
-internal const val UPDATE_QUARK_SHARE_URL = "https://pan.quark.cn/s/e03f1f108636"
+
+internal enum class LanzouOpenResult {
+    OPENED_AND_COPIED,
+    OPENED_ONLY,
+    COPIED_FALLBACK,
+    UNAVAILABLE,
+}
 
 internal object UpdateBackupPolicy {
     fun isOfficialShareUrl(value: String): Boolean = runCatching {
@@ -71,15 +77,30 @@ internal object UpdateBackupPolicy {
             url.rawPath == "/b01giao5fg"
     }.getOrDefault(false)
 
-    fun open(openExternal: (String) -> Unit, copyLink: (String) -> Unit): BackupActionResult {
+    /** Copy extraction code and jump directly to the Lanzou share page. */
+    fun openAndCopyCode(openExternal: (String) -> Unit, copyText: (String) -> Unit): LanzouOpenResult {
         check(isOfficialShareUrl(UPDATE_BACKUP_SHARE_URL))
+        val codeCopied = runCatching { copyText(UPDATE_BACKUP_EXTRACTION_CODE) }.isSuccess
         return try {
             openExternal(UPDATE_BACKUP_SHARE_URL)
-            BackupActionResult.OPENED
+            if (codeCopied) LanzouOpenResult.OPENED_AND_COPIED else LanzouOpenResult.OPENED_ONLY
         } catch (_: Exception) {
-            copy(copyLink)
+            if (runCatching { copyText(UPDATE_BACKUP_SHARE_TEXT) }.isSuccess) {
+                LanzouOpenResult.COPIED_FALLBACK
+            } else if (codeCopied) {
+                LanzouOpenResult.COPIED_FALLBACK
+            } else {
+                LanzouOpenResult.UNAVAILABLE
+            }
         }
     }
+
+    fun open(openExternal: (String) -> Unit, copyLink: (String) -> Unit): BackupActionResult =
+        when (openAndCopyCode(openExternal, copyLink)) {
+            LanzouOpenResult.OPENED_AND_COPIED, LanzouOpenResult.OPENED_ONLY -> BackupActionResult.OPENED
+            LanzouOpenResult.COPIED_FALLBACK -> BackupActionResult.COPIED
+            LanzouOpenResult.UNAVAILABLE -> BackupActionResult.UNAVAILABLE
+        }
 
     fun copy(copyLink: (String) -> Unit): BackupActionResult {
         check(isOfficialShareUrl(UPDATE_BACKUP_SHARE_URL))
@@ -90,37 +111,83 @@ internal object UpdateBackupPolicy {
             BackupActionResult.UNAVAILABLE
         }
     }
-
-    fun isOfficialQuarkShareUrl(value: String): Boolean = runCatching {
-        val url = URI(value)
-        url.scheme == "https" && url.host == "pan.quark.cn" && url.port == -1 &&
-            url.userInfo == null && url.query == null && url.fragment == null &&
-            url.rawPath == "/s/e03f1f108636"
-    }.getOrDefault(false)
-
-    fun openQuark(openExternal: (String) -> Unit, copyLink: (String) -> Unit): BackupActionResult {
-        check(isOfficialQuarkShareUrl(UPDATE_QUARK_SHARE_URL))
-        return try {
-            openExternal(UPDATE_QUARK_SHARE_URL)
-            BackupActionResult.OPENED
-        } catch (_: Exception) {
-            try {
-                copyLink(UPDATE_QUARK_SHARE_URL)
-                BackupActionResult.COPIED
-            } catch (_: Exception) {
-                BackupActionResult.UNAVAILABLE
-            }
-        }
-    }
 }
 
 internal enum class BackupActionResult { OPENED, COPIED, UNAVAILABLE }
 
 internal const val RELEASES_URL = "https://github.com/SongTuT666/Songguo-SONG/releases"
 internal const val UPDATE_MANIFEST_URL = "$RELEASES_URL/latest/download/update-songguomusic.json"
+internal const val GITHUB_RELEASE_TAG_API_PREFIX = "https://api.github.com/repos/SongTuT666/Songguo-SONG/releases/tags/v"
 internal const val RELEASE_CERTIFICATE_SHA256 = "48f87231fb0da0dbf6775aaa072421bced9967c91c93c41188d7cbe82b9305f8"
 internal const val MAX_APK_BYTES = 200L * 1024 * 1024
 internal const val AUTO_CHECK_INTERVAL_MS = 24L * 60 * 60 * 1000
+
+internal sealed interface ReleaseNotesBlock {
+    data class Heading(val text: String) : ReleaseNotesBlock
+    data class Bullet(val lead: String?, val body: String) : ReleaseNotesBlock
+    data class Paragraph(val text: String) : ReleaseNotesBlock
+}
+
+/**
+ * Converts GitHub Release Markdown or plain release summaries into structured display blocks
+ * without dropping or truncating any user-visible content.
+ */
+internal fun parseReleaseNotesBlocks(raw: String): List<ReleaseNotesBlock> {
+    val normalized = raw.replace("\r\n", "\n").trim()
+    if (normalized.isEmpty()) return emptyList()
+    val blocks = mutableListOf<ReleaseNotesBlock>()
+    val paragraphLines = mutableListOf<String>()
+
+    fun flushParagraph() {
+        if (paragraphLines.isNotEmpty()) {
+            blocks += ReleaseNotesBlock.Paragraph(stripInlineMarkdown(paragraphLines.joinToString("\n")))
+            paragraphLines.clear()
+        }
+    }
+
+    for (rawLine in normalized.lines()) {
+        val line = rawLine.trim()
+        if (line.isEmpty()) {
+            flushParagraph()
+            continue
+        }
+        val heading = Regex("^#{1,6}\\s+(.+)$").matchEntire(line)
+        if (heading != null) {
+            flushParagraph()
+            blocks += ReleaseNotesBlock.Heading(stripInlineMarkdown(heading.groupValues[1].trim()))
+            continue
+        }
+        val bullet = Regex("^[-*•]\\s+(.+)$").matchEntire(line)
+        if (bullet != null) {
+            flushParagraph()
+            val content = bullet.groupValues[1].trim()
+            val boldLead = Regex("^\\*\\*(.+?)\\*\\*[：:　\\s]*(.*)$").matchEntire(content)
+            if (boldLead != null && boldLead.groupValues[2].isNotBlank()) {
+                blocks += ReleaseNotesBlock.Bullet(
+                    lead = stripInlineMarkdown(boldLead.groupValues[1].trim()),
+                    body = stripInlineMarkdown(boldLead.groupValues[2].trim()),
+                )
+            } else {
+                blocks += ReleaseNotesBlock.Bullet(lead = null, body = stripInlineMarkdown(content))
+            }
+            continue
+        }
+        paragraphLines += line
+    }
+    flushParagraph()
+    return blocks
+}
+
+private fun stripInlineMarkdown(text: String): String = text
+    .replace(Regex("\\*\\*(.+?)\\*\\*"), "$1")
+    .replace(Regex("`([^`]+)`"), "$1")
+    .replace(Regex("\\[([^\\]]+)]\\(([^)]+)\\)"), "$1")
+
+internal fun formatUpdateSize(bytes: Long): String {
+    if (bytes <= 0L) return ""
+    val mb = bytes / (1024.0 * 1024.0)
+    return String.format(java.util.Locale.US, "%.1f MB", mb)
+}
 
 @Serializable
 data class UpdateManifest(

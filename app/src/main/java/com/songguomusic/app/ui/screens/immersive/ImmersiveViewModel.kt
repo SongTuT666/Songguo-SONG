@@ -77,7 +77,7 @@ data class ImmersivePlaylist(
     }
 }
 
-internal val StageOnlineSources = listOf(MusicSource.NETEASE, MusicSource.KUGOU, MusicSource.QQ, MusicSource.QISHUI)
+internal val StageOnlineSources = listOf(MusicSource.NETEASE, MusicSource.KUGOU, MusicSource.QQ, MusicSource.QISHUI, MusicSource.BODIAN)
 
 internal fun filterStagePlaylists(playlists: List<ImmersivePlaylist>, selection: String?): List<ImmersivePlaylist> =
     playlists.filter {
@@ -161,6 +161,7 @@ class ImmersiveViewModel @Inject constructor(
         MusicSource.QQ -> "qq_cookie_encrypted"
         MusicSource.KUGOU -> "kugou_cookie_encrypted"
         MusicSource.QISHUI -> "qishui_cookie_encrypted"
+        MusicSource.BODIAN -> "bodian_cookie_encrypted"
         else -> error("Unsupported analysis source")
     })
     private fun platformAnalysisStamp(prefs: Preferences, source: MusicSource): String? =
@@ -187,8 +188,8 @@ class ImmersiveViewModel @Inject constructor(
     private val analysisAuthorityTracker = EmilyAnalysisAuthorityTracker()
     internal val emilyAnalysisAuthority = combine(neteaseAnalysisScope,
         platformAnalysisScope(MusicSource.KUGOU), platformAnalysisScope(MusicSource.QQ),
-        platformAnalysisScope(MusicSource.QISHUI)) { n, k, q, s ->
-        analysisAuthorityTracker.update(listOf(n, k, q, s))
+        platformAnalysisScope(MusicSource.QISHUI), platformAnalysisScope(MusicSource.BODIAN)) { n, k, q, s, b ->
+        analysisAuthorityTracker.update(listOf(n, k, q, s, b))
     }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(30_000L),
         com.songguomusic.app.visual.emily.EmilyAnalysisAuthority(
             com.songguomusic.app.visual.emily.EmilyAnalysisAuthority.nextEpoch(), emptySet()))
@@ -239,10 +240,11 @@ class ImmersiveViewModel @Inject constructor(
     val translation = settings.showLyricsTranslation.stateIn(viewModelScope, SharingStarted.WhileSubscribed(60_000L), true)
     val lyricOffset = settings.lyricsOffsetMs.stateIn(viewModelScope, SharingStarted.WhileSubscribed(60_000L), 0L)
     private val accounts = combine(netease.session, platforms.session(MusicSource.KUGOU),
-        platforms.session(MusicSource.QQ), platforms.session(MusicSource.QISHUI)) { n, k, q, s ->
+        platforms.session(MusicSource.QQ), platforms.session(MusicSource.QISHUI),
+        platforms.session(MusicSource.BODIAN)) { n, k, q, s, b ->
         buildMap {
             n?.let { put(MusicSource.NETEASE, StageCatalogAccount(it.profile.userId.toString())) }
-            listOfNotNull(k, q, s).filter { it.loggedIn && it.userId.isNotBlank() }.forEach { session ->
+            listOfNotNull(k, q, s, b).filter { it.loggedIn && it.userId.isNotBlank() }.forEach { session ->
                 val generation = session.credentialGeneration.takeIf { session.source == MusicSource.QISHUI }
                 if (generation == null || generation.isNotBlank()) {
                     put(session.source, StageCatalogAccount(session.userId, generation))

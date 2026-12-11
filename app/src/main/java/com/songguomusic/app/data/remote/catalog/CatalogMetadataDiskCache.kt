@@ -256,7 +256,7 @@ internal class CatalogMetadataCache(
 
     private fun requirePublicRequest(key: CatalogMetadataChange) {
         val publicSource = when (key.source) {
-            MusicSource.NETEASE, MusicSource.QQ, MusicSource.KUGOU -> true
+            MusicSource.NETEASE, MusicSource.QQ, MusicSource.KUGOU, MusicSource.BODIAN -> true
             // Anonymous Qishui artist and album endpoints use a single native ID.
             MusicSource.QISHUI -> key.secondaryId == null
             else -> false

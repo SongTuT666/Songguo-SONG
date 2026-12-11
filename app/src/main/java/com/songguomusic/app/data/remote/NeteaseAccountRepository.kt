@@ -1271,9 +1271,26 @@ class NeteaseAccountRepository @Inject constructor(
             context.neteaseDailyCacheStore.data
                 .first()[privateRadarCacheKey]
                 ?.let { json.decodeFromString<CachedPrivateRadarPayload>(it) }
-                ?.takeIf { payload -> isRecommendationCacheForAccount(payload.accountId, accountId) &&
-                    payload.songs.all { it.hasPlaybackQualityAvailability } }
+                ?.takeIf { payload ->
+                    isRecommendationCacheForAccount(payload.accountId, accountId) && payload.songs.isNotEmpty()
+                }
         }.getOrElse { if (it is CancellationException) throw it else null }
+    }
+
+    /** Fast local-only restore for cold-start Home display; never blocks on network. */
+    internal suspend fun restorePrivateRadarDiskCache(accountId: String): PrivateRadarPreview? {
+        if (accountId.isBlank()) return null
+        val cached = privateRadarCache.value?.takeIf { isRecommendationCacheForAccount(it.accountId, accountId) }
+            ?: readRadarFromDisk(accountId)?.also { disk ->
+                if (session.first()?.profile?.userId?.toString() == accountId &&
+                    privateRadarCache.value?.accountId != accountId
+                ) {
+                    privateRadarCache.value = disk
+                }
+            }
+            ?: return null
+        val window = parseWindowDate(cached.windowDate) ?: return null
+        return PrivateRadarPreview(cached.accountId, window, cached.playlist, cached.songs)
     }
 
     private suspend fun writeRadarToDisk(payload: CachedPrivateRadarPayload) {
@@ -1396,6 +1413,7 @@ class NeteaseAccountRepository @Inject constructor(
 
         fun reusableCache(): CachedPrivateRadarPayload? = privateRadarCache.value?.takeIf {
             it.accountId == accountId && NeteaseRecommendationRefresh.isRadarCacheFresh(it.windowDate, it.loadedAt) &&
+                it.songs.all { song -> song.hasPlaybackQualityAvailability } &&
                 (!forceRefresh || it !== cacheAtRequest && it.loadedAt >= requestedAt)
         }
         reusableCache()?.let { return it.playlist to it.songs }

@@ -11,6 +11,7 @@ import com.songguomusic.app.ui.motion.releaseCoveredRootScroll
 import com.songguomusic.app.ui.components.*
 import com.songguomusic.app.ui.components.PageHeaderMetrics
 import androidx.activity.compose.BackHandler
+import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import com.songguomusic.app.ui.motion.rootPagerAwareClickable as clickable
 import androidx.compose.foundation.layout.Arrangement
@@ -82,7 +83,9 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Rect
 import androidx.compose.ui.graphics.CompositingStrategy
+import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.TransformOrigin
+import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.layout.ContentScale
@@ -200,6 +203,9 @@ fun HomeScreen(
     val qishuiLoggedIn by viewModel.qishuiLoggedIn.collectAsStateWithLifecycle()
     val qishuiDailyCount by viewModel.qishuiDailyCount.collectAsStateWithLifecycle()
     val qishuiDailySongs by viewModel.qishuiDailySongs.collectAsStateWithLifecycle()
+    val bodianLoggedIn by viewModel.bodianLoggedIn.collectAsStateWithLifecycle()
+    val bodianDailyCount by viewModel.bodianDailyCount.collectAsStateWithLifecycle()
+    val bodianDailySongs by viewModel.bodianDailySongs.collectAsStateWithLifecycle()
     val homeModuleOrder by viewModel.homeModuleOrder.collectAsStateWithLifecycle()
     val selectedSourceKey = browsingSource?.key
     val pluginSelection by viewModel.pluginSelection.collectAsStateWithLifecycle()
@@ -217,7 +223,8 @@ fun HomeScreen(
     val allRecommendationCards = remember(
         neteaseLoggedIn, neteaseDailyCount, neteaseDailySongs, neteaseRadarCount, neteaseRadarSongs, neteaseRadarMosaic,
         qqLoggedIn, qqDailyCount, kugouLoggedIn, kugouDailyCount, kugouDailySongs,
-        qishuiLoggedIn, qishuiDailyCount, qishuiDailySongs, mosaicSnapshots,
+        qishuiLoggedIn, qishuiDailyCount, qishuiDailySongs,
+        bodianLoggedIn, bodianDailyCount, bodianDailySongs, mosaicSnapshots,
     ) {
         mapOf(
             RecommendationProvider.NETEASE to RecommendationVisual(RecommendationProvider.NETEASE,
@@ -245,10 +252,15 @@ fun HomeScreen(
                 if (qishuiLoggedIn) dailyStatus(qishuiDailyCount) else "登录后显示",
                 if (qishuiLoggedIn) mosaicSnapshots[MusicSource.QISHUI]?.songs ?: qishuiDailySongs else emptyList(),
                 mosaicSnapshots[MusicSource.QISHUI]?.identity.takeIf { qishuiLoggedIn }),
+            RecommendationProvider.BODIAN to RecommendationVisual(RecommendationProvider.BODIAN,
+                Color(0xFF34E6C5), Color(0xFF1A7FD4), "波点音乐",
+                if (bodianLoggedIn) dailyStatus(bodianDailyCount) else "登录后显示",
+                if (bodianLoggedIn) mosaicSnapshots[MusicSource.BODIAN]?.songs ?: bodianDailySongs else emptyList(),
+                mosaicSnapshots[MusicSource.BODIAN]?.identity.takeIf { bodianLoggedIn }),
         )
     }
     val recommendations = remember(
-        allRecommendationCards, selectedBuiltin, pluginSelected, neteaseLoggedIn, qqLoggedIn, kugouLoggedIn, qishuiLoggedIn,
+        allRecommendationCards, selectedBuiltin, pluginSelected, neteaseLoggedIn, qqLoggedIn, kugouLoggedIn, qishuiLoggedIn, bodianLoggedIn,
     ) {
         if (pluginSelected) emptyMap() else allRecommendationCards.filterValues { card ->
             val loggedIn = when (card.musicSource) {
@@ -256,6 +268,7 @@ fun HomeScreen(
                 MusicSource.QQ -> qqLoggedIn
                 MusicSource.KUGOU -> kugouLoggedIn
                 MusicSource.QISHUI -> qishuiLoggedIn
+                MusicSource.BODIAN -> bodianLoggedIn
                 else -> false
             }
             loggedIn && (selectedBuiltin == null || selectedBuiltin == card.musicSource.name)
@@ -272,8 +285,9 @@ fun HomeScreen(
     }
     val settledArtwork = remember { mutableStateMapOf<android.net.Uri, Boolean>() }
     val initialArtwork = remember(
-        neteaseLoggedIn, neteaseDailySongs, qqLoggedIn, qqDailySongs,
+        neteaseLoggedIn, neteaseDailySongs, neteaseRadarSongs, qqLoggedIn, qqDailySongs,
         kugouLoggedIn, kugouDailySongs, qishuiLoggedIn, qishuiDailySongs,
+        bodianLoggedIn, bodianDailySongs,
         recentPlayback, pluginSelected, selectedBuiltin, homeModuleOrder,
     ) {
         val visibleModules = homeModuleOrder.orEmpty()
@@ -282,6 +296,9 @@ fun HomeScreen(
                 if (HomeModule.NETEASE_DAILY in visibleModules && neteaseLoggedIn &&
                     (selectedBuiltin == null || selectedBuiltin == MusicSource.NETEASE.name))
                     neteaseDailySongs.mapNotNullTo(this) { it.albumArtUri }
+                if (HomeModule.NETEASE_RADAR in visibleModules && neteaseLoggedIn &&
+                    (selectedBuiltin == null || selectedBuiltin == MusicSource.NETEASE.name))
+                    neteaseRadarSongs.mapNotNullTo(this) { it.albumArtUri }
                 if (HomeModule.QQ_DAILY in visibleModules && qqLoggedIn &&
                     (selectedBuiltin == null || selectedBuiltin == MusicSource.QQ.name))
                     qqDailySongs.mapNotNullTo(this) { it.albumArtUri }
@@ -291,6 +308,9 @@ fun HomeScreen(
                 if (HomeModule.QISHUI_DAILY in visibleModules && qishuiLoggedIn &&
                     (selectedBuiltin == null || selectedBuiltin == MusicSource.QISHUI.name))
                     qishuiDailySongs.mapNotNullTo(this) { it.albumArtUri }
+                if (HomeModule.BODIAN_DAILY in visibleModules && bodianLoggedIn &&
+                    (selectedBuiltin == null || selectedBuiltin == MusicSource.BODIAN.name))
+                    bodianDailySongs.mapNotNullTo(this) { it.albumArtUri }
             }
             // The tray has no Home artwork callback. Wait for the lead and first preview only when shown.
             if (HomeModule.RECENT_PLAYBACK in visibleModules) {
@@ -1074,6 +1094,7 @@ private data class RecommendationVisual(
         RecommendationProvider.QQ -> MusicSource.QQ
         RecommendationProvider.KUGOU -> MusicSource.KUGOU
         RecommendationProvider.QISHUI -> MusicSource.QISHUI
+        RecommendationProvider.BODIAN -> MusicSource.BODIAN
         null -> MusicSource.PLUGIN
     }
     val collection: NeteaseRecommendationCollection get() = if (provider == RecommendationProvider.NETEASE_RADAR)
@@ -1142,6 +1163,7 @@ private fun RecommendationStrip(
                             when (visual.provider) {
                                 RecommendationProvider.KUGOU -> Color(0xFF2F93F4)
                                 RecommendationProvider.QISHUI -> Color(0xFF121618)
+                                RecommendationProvider.BODIAN -> Color(0xFF132433)
                                 else -> Color.White.copy(alpha = 0.96f)
                             },
                         ),
@@ -1188,6 +1210,13 @@ private fun RecommendationStrip(
                             model = R.drawable.qishui_music_app_icon,
                             contentDescription = "汽水音乐图标",
                             contentScale = ContentScale.Crop,
+                            modifier = Modifier.size(54.dp),
+                        )
+                    } else if (visual.provider == RecommendationProvider.BODIAN) {
+                        Icon(
+                            painter = painterResource(R.drawable.bodian_music_app_icon),
+                            contentDescription = "波点音乐图标",
+                            tint = Color.Unspecified,
                             modifier = Modifier.size(54.dp),
                         )
                     } else {
@@ -1273,27 +1302,46 @@ private fun RecommendationCoverMosaic(songs: List<Song>, onArtworkSettled: (andr
     BoxWithConstraints(Modifier.fillMaxSize()) {
         val width = with(LocalDensity.current) { maxWidth.toPx().roundToInt() }
         val height = with(LocalDensity.current) { maxHeight.toPx().roundToInt() }
-        val members = remember(songs) { songs.map { it.stableKey to it.albumArtUri.toString() } }
-        val uniqueMemberCount = remember(members) { members.mapTo(hashSetOf()) { it.second }.size }
+        val members = remember(songs) { songs.map { it.stableKey to (it.albumArtUri?.toString().orEmpty()) } }
         val cacheKey = remember(identity, members, width, height, density) {
             recommendationMosaicKey(identity, members, width, height, density)
         }
-        var cacheFile by remember(cacheKey) { mutableStateOf<File?>(null) }
-        var checked by remember(cacheKey) { mutableStateOf(cacheKey == null) }
-        var failedCachedImage by remember(cacheKey) { mutableStateOf(false) }
-        val settled = remember(cacheKey, members) { mutableSetOf<String>() }
-        var allTilesSettled by remember(cacheKey, members) { mutableStateOf(false) }
-        LaunchedEffect(cacheKey) {
-            try {
-                cacheFile = cacheKey?.let { RecommendationMosaicCache.restore(context, it, width, height) }
-            } catch (cancelled: CancellationException) {
-                throw cancelled
-            } catch (_: Exception) {
-                cacheFile = null
+        val initialMemoryBitmap = remember(cacheKey, width, height) {
+            RecommendationMosaicCache.peekMemoryBitmap(cacheKey, width, height)?.asImageBitmap()
+        }
+        var cachedBitmap by remember(cacheKey) { mutableStateOf<ImageBitmap?>(initialMemoryBitmap) }
+        var lastDisplayedBitmap by remember { mutableStateOf<ImageBitmap?>(null) }
+        var checked by remember(cacheKey) { mutableStateOf(cacheKey == null || initialMemoryBitmap != null) }
+        val settledSlots = remember(cacheKey, songs) { mutableSetOf<Int>() }
+        var allTilesSettled by remember(cacheKey, songs) { mutableStateOf(false) }
+        LaunchedEffect(cacheKey, width, height) {
+            if (cacheKey == null) {
+                cachedBitmap = null
+                checked = true
+                return@LaunchedEffect
+            }
+            if (cachedBitmap == null) {
+                val decoded = try {
+                    RecommendationMosaicCache.restoreBitmap(context, cacheKey, width, height)
+                } catch (cancelled: CancellationException) {
+                    throw cancelled
+                } catch (_: Exception) {
+                    null
+                }
+                cachedBitmap = decoded?.asImageBitmap()
             }
             checked = true
         }
-        if (cacheKey != null && checked && allTilesSettled && cacheFile == null && !failedCachedImage) {
+        val activeBitmap = cachedBitmap
+        SideEffect {
+            if (activeBitmap != null) lastDisplayedBitmap = activeBitmap
+        }
+        LaunchedEffect(activeBitmap, songs) {
+            if (activeBitmap != null) {
+                songs.forEach { song -> song.albumArtUri?.let(settledCallback) }
+            }
+        }
+        if (cacheKey != null && checked && allTilesSettled && cachedBitmap == null) {
             LaunchedEffect(cacheKey) {
                 try {
                     // Keep the already-visible tiles for this composition. The durable image
@@ -1306,28 +1354,18 @@ private fun RecommendationCoverMosaic(songs: List<Song>, onArtworkSettled: (andr
                 }
             }
         }
-        LaunchedEffect(cacheKey, failedCachedImage) {
-            if (failedCachedImage && cacheKey != null) {
-                try {
-                    RecommendationMosaicCache.invalidate(context, cacheKey)
-                } catch (cancelled: CancellationException) {
-                    throw cancelled
-                } catch (_: Exception) {
-                    // An unwritable cache still uses the original visible tile path.
-                }
-            }
-        }
-        if (cacheFile != null && !failedCachedImage) {
-            AsyncImage(model = remember(cacheFile) {
-                ImageRequest.Builder(context).data(cacheFile).crossfade(false).build()
-            }, contentDescription = null, contentScale = ContentScale.FillBounds,
+        val bitmapToShow = activeBitmap ?: lastDisplayedBitmap.takeIf { !checked }
+        if (bitmapToShow != null) {
+            Image(
+                bitmap = bitmapToShow,
+                contentDescription = null,
+                contentScale = ContentScale.FillBounds,
                 modifier = Modifier.fillMaxSize(),
-                onSuccess = { members.forEach { (_, uri) -> settledCallback(android.net.Uri.parse(uri)) } },
-                onError = { failedCachedImage = true; cacheFile = null })
+            )
         } else if (checked) {
-            RecommendationCoverTiles(songs) { uri ->
+            RecommendationCoverTiles(songs) { tileIndex, uri ->
                 settledCallback(uri)
-                if (cacheKey != null && uri != null && settled.add(uri.toString()) && settled.size == uniqueMemberCount) {
+                if (cacheKey != null && settledSlots.add(tileIndex) && settledSlots.size >= songs.size) {
                     allTilesSettled = true
                 }
             }
@@ -1336,18 +1374,19 @@ private fun RecommendationCoverMosaic(songs: List<Song>, onArtworkSettled: (andr
 }
 
 @Composable
-private fun RecommendationCoverTiles(songs: List<Song>, onArtworkSettled: (android.net.Uri?) -> Unit) {
+private fun RecommendationCoverTiles(songs: List<Song>, onTileSettled: (Int, android.net.Uri?) -> Unit) {
     val rowCount = 3
     val columnCount = recommendationMosaicColumnCount(songs.size, rowCount)
     val rows = remember(songs, columnCount) {
         if (columnCount == 0) emptyList() else songs.chunked(columnCount)
     }
     val totalTiles = remember(rows) { rows.sumOf { it.size } }
+    val readyThreshold = remember(totalTiles) { ((totalTiles * 3 + 4) / 5).coerceAtLeast(1) }
     val settledIndices = remember(songs) { mutableSetOf<Int>() }
     var groupReady by remember(songs) { mutableStateOf(totalTiles == 0) }
     LaunchedEffect(songs, totalTiles) {
         if (!groupReady && totalTiles > 0) {
-            delay(400L)
+            delay(140L)
             groupReady = true
         }
     }
@@ -1368,8 +1407,8 @@ private fun RecommendationCoverTiles(songs: List<Song>, onArtworkSettled: (andro
                         cornerRadius = 0.dp,
                         fallbackSeed = song.albumId,
                         onLoadSettled = {
-                            onArtworkSettled(song.albumArtUri)
-                            if (!groupReady && settledIndices.add(tileIndex) && settledIndices.size >= totalTiles) {
+                            onTileSettled(tileIndex, song.albumArtUri)
+                            if (!groupReady && settledIndices.add(tileIndex) && settledIndices.size >= readyThreshold) {
                                 groupReady = true
                             }
                         },

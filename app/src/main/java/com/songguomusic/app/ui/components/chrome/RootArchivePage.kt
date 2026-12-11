@@ -55,6 +55,7 @@ internal fun RootArchivePage(
     onOpenPlayer: () -> Unit,
     onScrollAtTopChanged: (Boolean) -> Unit = {},
     contentBottomPadding: Dp,
+    browseBottomPadding: (() -> Dp)? = null,
     ownsBack: Boolean = isPageActive,
     selectedRim: RootArchiveSelectedRim? = null,
 ) {
@@ -77,6 +78,7 @@ internal fun RootArchivePage(
                         isPageActive = isPageActive,
                         ownsBack = ownsBack,
                         contentBottomPadding = contentBottomPadding,
+                        browseBottomPadding = browseBottomPadding,
                         onScrollAtTopChanged = onScrollAtTopChanged,
                     )
                 }

@@ -257,9 +257,9 @@ abstract class CatalogViewModel(
         MusicSource.NETEASE -> neteaseAccount.session.map { session ->
             session?.profile?.userId?.let { PlayerFavoriteAccount(it.toString()) }
         }
-        MusicSource.QQ, MusicSource.KUGOU, MusicSource.QISHUI -> platformAccount.session(source).map { session ->
+        MusicSource.QQ, MusicSource.KUGOU, MusicSource.QISHUI, MusicSource.BODIAN -> platformAccount.session(source).map { session ->
             val active = session?.takeIf { it.loggedIn } ?: return@map null
-            val generation = active.credentialGenerationOrNull.takeIf { source != MusicSource.KUGOU }
+            val generation = active.credentialGenerationOrNull.takeIf { source != MusicSource.KUGOU && source != MusicSource.BODIAN }
             if (source == MusicSource.QISHUI) generation?.let { PlayerFavoriteAccount(active.userId, it) }
             else active.userId.takeIf(String::isNotBlank)?.let { PlayerFavoriteAccount(it, generation) }
         }
@@ -357,7 +357,7 @@ abstract class CatalogViewModel(
                 if (playable == null) {
                     val message = resolution.message ?: "这首歌暂时无法播放"
                     _notice.value = message
-                    if (song.source == MusicSource.QISHUI) AppNoticeCenter.post(message, failure = true)
+                    if (song.source == MusicSource.QISHUI || song.source == MusicSource.BODIAN) AppNoticeCenter.post(message, failure = true)
                     return@launch
                 }
                 // Sequential play can report a denial immediately, before reading any additional pages.
@@ -377,7 +377,7 @@ abstract class CatalogViewModel(
                 if (current()) {
                     val message = catalogMessage(error, "播放暂时失败，请稍后重试")
                     _notice.value = message
-                    if (source == MusicSource.QISHUI) AppNoticeCenter.post(message, failure = true)
+                    if (source == MusicSource.QISHUI || source == MusicSource.BODIAN) AppNoticeCenter.post(message, failure = true)
                 }
             } finally {
                 _playbackBusy.value = false
@@ -410,7 +410,7 @@ abstract class CatalogViewModel(
                 } ?: run {
                     val message = resolution.message ?: "这首歌暂时无法播放"
                     _notice.value = message
-                    if (song.source == MusicSource.QISHUI) AppNoticeCenter.post(message, failure = true)
+                    if (song.source == MusicSource.QISHUI || song.source == MusicSource.BODIAN) AppNoticeCenter.post(message, failure = true)
                 }
             } catch (error: CancellationException) {
                 throw error
@@ -442,7 +442,7 @@ abstract class CatalogViewModel(
                     check(neteaseAccount.setSongLikedConfirmed(id, !previous, song, expectedOwner = owner)) { "网易云未确认红心操作" }
                     !previous
                 }
-                MusicSource.QQ, MusicSource.KUGOU, MusicSource.QISHUI -> platformAccount.toggleFavoriteFromUi(
+                MusicSource.QQ, MusicSource.KUGOU, MusicSource.QISHUI, MusicSource.BODIAN -> platformAccount.toggleFavoriteFromUi(
                     song, expectedOwner = owner, expectedCredentialGeneration = displayed.credentialGeneration,
                 )
                 else -> throw CatalogLoadException("这项操作不支持当前音源")

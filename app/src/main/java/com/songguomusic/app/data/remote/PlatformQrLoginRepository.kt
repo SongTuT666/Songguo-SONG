@@ -197,6 +197,7 @@ enum class PlatformQrLoginType(val source: MusicSource, val kugouEdition: KugouC
     KUGOU(MusicSource.KUGOU, KugouClientEdition.STANDARD),
     KUGOU_CONCEPT(MusicSource.KUGOU, KugouClientEdition.CONCEPT),
     QISHUI(MusicSource.QISHUI),
+    BODIAN(MusicSource.BODIAN),
 }
 
 data class PlatformQrLoginTicket(
@@ -217,11 +218,12 @@ sealed interface PlatformQrLoginResult {
 
 /** Direct QR protocols used by the official QQ/WeChat and Kugou login clients. */
 @Singleton
-class PlatformQrLoginRepository @Inject constructor(
+class PlatformQrLoginRepository @Inject internal constructor(
     private val client: OkHttpClient,
     private val json: Json,
     private val accounts: PlatformAccountRepository,
     private val qishuiPassport: QishuiPassportWebRuntime,
+    private val bodianApi: BodianApiClient,
 ) {
     private sealed interface Pending {
         data class Qq(
@@ -234,6 +236,10 @@ class PlatformQrLoginRepository @Inject constructor(
             val token: String,
             val cookies: MutableMap<String, String>,
         ) : Pending
+        data class Bodian(
+            val qrCode: String,
+            val devId: String,
+        ) : Pending
     }
 
     private val pending = ConcurrentHashMap<String, Pending>()
@@ -244,6 +250,7 @@ class PlatformQrLoginRepository @Inject constructor(
             PlatformQrLoginType.QQ_WECHAT -> createWechat()
             PlatformQrLoginType.KUGOU, PlatformQrLoginType.KUGOU_CONCEPT -> createKugou(type)
             PlatformQrLoginType.QISHUI -> createQishui()
+            PlatformQrLoginType.BODIAN -> createBodian()
         }
     }
 
@@ -257,6 +264,7 @@ class PlatformQrLoginRepository @Inject constructor(
             is Pending.Wechat -> checkWechat(ticket, state)
             is Pending.Kugou -> checkKugou(ticket, state)
             is Pending.Qishui -> checkQishui(ticket, state)
+            is Pending.Bodian -> checkBodian(ticket, state)
         }
     }
 
@@ -658,6 +666,91 @@ class PlatformQrLoginRepository @Inject constructor(
                 }
             }
             status in setOf("2", "scanned") -> PlatformQrLoginResult.Scanned
+            else -> PlatformQrLoginResult.Waiting
+        }
+    }
+
+    private suspend fun createBodian(): PlatformQrLoginTicket {
+        val devId = generateBodianDeviceId()
+        val data = bodianApi.get("ucenter/login/qrCode", deviceIdOverride = devId)
+        val qrCode = data.bodianText("qrCode")
+        check(qrCode.isNotBlank()) { "波点音乐二维码获取失败" }
+        return ticket(
+            type = PlatformQrLoginType.BODIAN,
+            state = Pending.Bodian(qrCode = qrCode, devId = devId),
+            image = null,
+            content = "$BODIAN_QR_URL_PREFIX$qrCode",
+            life = 3 * 60_000L,
+        )
+    }
+
+    private suspend fun checkBodian(ticket: PlatformQrLoginTicket, state: Pending.Bodian): PlatformQrLoginResult {
+        val statusData = bodianApi.get(
+            path = "ucenter/login/qrCodeStatus",
+            params = mapOf("qrCode" to state.qrCode),
+            deviceIdOverride = state.devId,
+        )
+        val status = statusData.bodianInt("status") ?: 0
+        return when (status) {
+            2 -> expired(ticket)
+            3 -> {
+                var loginData: JsonObject? = null
+                var lastError: Exception? = null
+                for (attempt in 0 until 3) {
+                    try {
+                        val candidate = bodianApi.post(
+                            path = "ucenter/users/login",
+                            body = buildJsonObject {
+                                put("authType", 10)
+                                put("qrCode", state.qrCode)
+                            },
+                            deviceIdOverride = state.devId,
+                        )
+                        val candidateUser = candidate.bodianObj("userInfo")
+                        val candidateUid = candidate.bodianLong("id")?.takeIf { it > 0L }?.toString()
+                            ?: candidateUser?.bodianLong("id")?.takeIf { it > 0L }?.toString()
+                            ?: ""
+                        if (candidateUid.isPositiveDigits() && candidate.bodianText("token").isNotBlank()) {
+                            loginData = candidate
+                            break
+                        }
+                    } catch (cancelled: kotlinx.coroutines.CancellationException) {
+                        throw cancelled
+                    } catch (error: Exception) {
+                        lastError = error
+                        if (error is BodianApiException && error.unavailable) break
+                    }
+                    if (attempt < 2) kotlinx.coroutines.delay(1_000L)
+                }
+                val confirmed = loginData ?: run {
+                    pending.remove(ticket.id)
+                    return PlatformQrLoginResult.Failed(lastError?.message ?: "波点音乐登录票据不完整，请刷新二维码重试")
+                }
+                val userInfo = confirmed.bodianObj("userInfo")
+                val uid = confirmed.bodianLong("id")?.takeIf { it > 0L }?.toString()
+                    ?: userInfo?.bodianLong("id")?.takeIf { it > 0L }?.toString()
+                    ?: ""
+                val token = confirmed.bodianText("token")
+                if (!uid.isPositiveDigits() || token.isBlank()) {
+                    pending.remove(ticket.id)
+                    return PlatformQrLoginResult.Failed("波点音乐登录票据不完整，请刷新二维码重试")
+                }
+                val nickname = userInfo?.bodianText("nickname")?.ifBlank { confirmed.bodianText("nickname") }.orEmpty()
+                val avatar = bodianArtworkUrl(
+                    userInfo?.bodianText("headImg")?.ifBlank { confirmed.bodianText("headImg") }.orEmpty(),
+                )
+                val auth = BodianAuth(
+                    uid = uid,
+                    token = token,
+                    devId = state.devId,
+                    nickname = nickname,
+                    avatarUrl = avatar,
+                )
+                val session = accounts.saveBodianQrSession(auth)
+                pending.remove(ticket.id)
+                PlatformQrLoginResult.Success(session)
+            }
+            // Bodian qrCodeStatus reports 1 while waiting for scan, 2 when expired, 3 when confirmed.
             else -> PlatformQrLoginResult.Waiting
         }
     }

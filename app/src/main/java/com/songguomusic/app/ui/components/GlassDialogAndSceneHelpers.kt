@@ -477,19 +477,22 @@ private class SongPacedMarqueeNode(
             drawContent()
             return
         }
+        // Inside a combined LayoutModifierNode + DrawModifierNode, ContentDrawScope.size matches
+        // the unconstrained child (contentWidth), not the laid-out viewport (containerWidth).
+        val clipWidth = containerWidth.toFloat().coerceAtLeast(0f)
         val rtl = layoutDirection == LayoutDirection.Rtl
         val spacingPx = spacingDp * density
         val pacePx = contentWidth + spacingPx
         val offset = offsetPx.coerceIn(0f, pacePx)
         val dir = if (rtl) 1f else -1f
         val firstTranslation = if (rtl) (containerWidth - contentWidth) + offset else -offset
-        clipRect(0f, 0f, size.width, size.height) {
+        clipRect(0f, 0f, clipWidth, size.height) {
             translate(left = firstTranslation) {
                 this@draw.drawContent()
             }
             if (offset > 0.01f) {
                 val secondTranslation = firstTranslation - dir * pacePx
-                if (secondTranslation < size.width && secondTranslation + contentWidth > 0f) {
+                if (secondTranslation < clipWidth && secondTranslation + contentWidth > 0f) {
                     translate(left = secondTranslation) {
                         this@draw.drawContent()
                     }

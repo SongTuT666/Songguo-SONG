@@ -15,6 +15,7 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.navigationBars
 import androidx.compose.foundation.layout.statusBars
 import androidx.compose.foundation.layout.asPaddingValues
 import androidx.compose.foundation.lazy.rememberLazyListState
@@ -87,6 +88,7 @@ fun MineScreen(
     onOpenSettings: () -> Unit,
     playbackGlassColor: Color = Color(0xFF33573E),
     contentBottomPadding: Dp = 176.dp,
+    browseBottomPadding: (() -> Dp)? = null,
     isPageActive: Boolean = true,
     viewModel: MineViewModel = hiltViewModel(),
     collections: LibraryCollectionsViewModel = hiltViewModel(),
@@ -137,6 +139,7 @@ fun MineScreen(
     val qqSession by viewModel.qqSession.collectAsStateWithLifecycle()
     val kugouSession by viewModel.kugouSession.collectAsStateWithLifecycle()
     val qishuiSession by viewModel.qishuiSession.collectAsStateWithLifecycle()
+    val bodianSession by viewModel.bodianSession.collectAsStateWithLifecycle()
     val qishuiCollectionState by viewModel.qishuiLibraryCollection.collectAsStateWithLifecycle()
     val qishuiCollection = qishuiCollectionState?.forSession(qishuiSession)
     var activeGlassColor by remember { mutableStateOf(playbackGlassColor) }
@@ -187,11 +190,12 @@ fun MineScreen(
         releaseCoveredRootScroll(listState, isPageActive)
     }
 
-    val platformSessions = remember(qqSession, kugouSession, qishuiSession) {
+    val platformSessions = remember(qqSession, kugouSession, qishuiSession, bodianSession) {
         mapOf(
             MusicSource.QQ to qqSession,
             MusicSource.KUGOU to kugouSession,
             MusicSource.QISHUI to qishuiSession,
+            MusicSource.BODIAN to bodianSession,
         )
     }
     val accountLoadingSources = remember(cloudLoading, platformPlaylistLoading, catalogRefreshStates, qishuiCollection?.refresh) {
@@ -236,13 +240,14 @@ fun MineScreen(
     val unifiedPlaylists = remember(baselinePlaylists, pluginPlaylists, selectedPluginId, playlistOrder) {
         applyPlaylistOrder(if (selectedPluginId != null) pluginPlaylists else baselinePlaylists, playlistOrder)
     }
-    val availableSources = remember(neteaseSession, qqSession, kugouSession, qishuiSession) {
+    val availableSources = remember(neteaseSession, qqSession, kugouSession, qishuiSession, bodianSession) {
         availablePlaylistSources(
             neteaseLoggedIn = neteaseSession != null,
             loggedPlatformSources = buildSet {
                 if (kugouSession?.loggedIn == true) add(MusicSource.KUGOU)
                 if (qqSession?.loggedIn == true) add(MusicSource.QQ)
                 if (qishuiSession?.loggedIn == true) add(MusicSource.QISHUI)
+                if (bodianSession?.loggedIn == true) add(MusicSource.BODIAN)
             },
         )
     }
@@ -416,6 +421,21 @@ fun MineScreen(
         }) {
         UnifiedPlaylistGlassGroup(state = listState, playlistKeys = visiblePlaylistKeys,
             palette = listeningPalette)
+        val statusBarTop = WindowInsets.statusBars.asPaddingValues().calculateTopPadding()
+        val navBarBottom = WindowInsets.navigationBars.asPaddingValues().calculateBottomPadding()
+        val listContentPadding = remember(statusBarTop, navBarBottom, contentBottomPadding, browseBottomPadding) {
+            val base = PaddingValues(
+                start = PageCardMetrics.HorizontalPadding,
+                top = statusBarTop + 68.dp,
+                end = PageCardMetrics.HorizontalPadding,
+                bottom = contentBottomPadding,
+            )
+            browseBottomPadding?.let { bottom ->
+                object : PaddingValues by base {
+                    override fun calculateBottomPadding(): Dp = navBarBottom + bottom()
+                }
+            } ?: base
+        }
         ReorderableLazyColumn(
             items = visiblePlaylists,
             keys = visiblePlaylistKeys,
@@ -440,12 +460,7 @@ fun MineScreen(
             modifier = Modifier.fillMaxSize().testTag("library_scroll"),
             state = listState,
             // Share page-card gutters with Home, Settings and collection detail screens.
-            contentPadding = PaddingValues(
-                start = PageCardMetrics.HorizontalPadding,
-                top = WindowInsets.statusBars.asPaddingValues().calculateTopPadding() + 68.dp,
-                end = PageCardMetrics.HorizontalPadding,
-                bottom = contentBottomPadding,
-            ),
+            contentPadding = listContentPadding,
             header = {
                 item(key = "playlist-header") {
                     Box(Modifier.progressivePageItem().testTag(

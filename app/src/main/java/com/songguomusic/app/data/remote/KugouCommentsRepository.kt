@@ -33,7 +33,8 @@ import okio.BufferedSink
 
 internal fun Song.supportsSongComments(): Boolean =
     source == MusicSource.NETEASE || source == MusicSource.KUGOU || source == MusicSource.QQ ||
-        (source == MusicSource.QISHUI && remoteId?.let(::isQishuiCatalogId) == true)
+        (source == MusicSource.QISHUI && remoteId?.let(::isQishuiCatalogId) == true) ||
+        (source == MusicSource.BODIAN && bodianTrackId(this) != null)
 
 internal data class KugouCommentTarget(val id: String, val name: String)
 

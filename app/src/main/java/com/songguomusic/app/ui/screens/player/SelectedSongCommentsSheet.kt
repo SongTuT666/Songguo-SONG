@@ -55,6 +55,17 @@ internal fun SelectedSongCommentsSheet(
         )
         return
     }
+    if (song.source == MusicSource.BODIAN) {
+        BodianSongCommentsSheet(
+            song = song,
+            glassColor = glassColor,
+            isFavorite = favorite?.liked,
+            onDismiss = onDismiss,
+            onToggleFavorite = toggleFavorite,
+            viewModel = hiltViewModel(key = "catalog-bodian-comments"),
+        )
+        return
+    }
     val state by viewModel.commentsUiState.collectAsStateWithLifecycle()
     val loggedIn by viewModel.neteaseLoggedIn.collectAsStateWithLifecycle()
     LaunchedEffect(song.stableKey) { viewModel.ensureComments(song) }

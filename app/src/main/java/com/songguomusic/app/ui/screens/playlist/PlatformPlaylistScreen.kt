@@ -3,7 +3,17 @@ package com.songguomusic.app.ui.screens.playlist
 import com.songguomusic.app.ui.motion.contentArrival
 import com.songguomusic.app.ui.motion.LocalSongPlayerOrigins
 
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.only
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedTextFieldDefaults
+import com.songguomusic.app.ui.theme.SongOutlinedTextField as OutlinedTextField
+import com.songguomusic.app.ui.theme.SongText as Text
 
 import android.net.Uri
 import androidx.compose.runtime.Composable
@@ -28,10 +38,12 @@ import com.songguomusic.app.data.model.hasPlatformFavoriteKey
 import com.songguomusic.app.data.model.isQishuiCatalogId
 import com.songguomusic.app.data.model.platformRowKey
 import com.songguomusic.app.data.remote.catalog.PublicPlaylistCatalog
+import com.songguomusic.app.data.remote.BODIAN_PLAYLIST_DESC_KEY
 import com.songguomusic.app.data.remote.PlatformAccountRepository
 import com.songguomusic.app.data.remote.PlatformPlaylist
 import com.songguomusic.app.data.remote.RemoteMusicRepository
 import com.songguomusic.app.data.remote.belongsToQishuiLibrary
+import com.songguomusic.app.data.remote.parseBodianPlaylistId
 import com.songguomusic.app.data.remote.QISHUI_LIBRARY_ITEM_MISSING
 import com.songguomusic.app.data.remote.QishuiLibraryItemMissing
 import com.songguomusic.app.data.remote.credentialGenerationOrNull
@@ -45,8 +57,13 @@ import com.songguomusic.app.player.deniesQqVip
 import com.songguomusic.app.ui.components.AppNoticeCenter
 import com.songguomusic.app.player.collectionPlaybackStartIndex
 import com.songguomusic.app.ui.components.LiquidGlassConfirmDialog
+import com.songguomusic.app.ui.components.LiquidGlassDialogFrame
 import com.songguomusic.app.ui.components.PlatformAddToPlaylistDialog
+import com.songguomusic.app.ui.components.SoftLiquidActiveTint
+import com.songguomusic.app.ui.components.glassCommittedAction
+import com.songguomusic.app.ui.components.glassDismissAction
 import com.songguomusic.app.ui.components.musicSourceMarkSelection
+import com.songguomusic.app.update.UpdateActionButton
 import com.songguomusic.app.ui.screens.home.animateListeningCardPalette
 import com.songguomusic.app.ui.screens.home.deriveAmbientCollectionPalette
 import dagger.hilt.android.lifecycle.HiltViewModel
@@ -127,7 +144,7 @@ class PlatformPlaylistViewModel @Inject constructor(
     private val source = MusicSource.valueOf(checkNotNull(savedStateHandle["source"]))
     private val playlistId: String = checkNotNull(savedStateHandle["playlistId"])
     internal val publicPlaylist = savedStateHandle.get<Boolean>("fromPlaylistSearch") == true &&
-        source in setOf(MusicSource.QQ, MusicSource.QISHUI)
+        source in setOf(MusicSource.QQ, MusicSource.QISHUI, MusicSource.BODIAN)
     private val privateQishuiPlaylist = source == MusicSource.QISHUI && !publicPlaylist
     private val legacyLibrarySearch = publicPlaylist && source == MusicSource.QISHUI &&
         (savedStateHandle.get<String>("qishuiOwner") != null || savedStateHandle.get<String>("qishuiGeneration") != null)
@@ -181,7 +198,7 @@ class PlatformPlaylistViewModel @Inject constructor(
         if (!state.isRefreshing && state.errorMessage != null) "${source.displayName}歌单刷新失败，请重试" else null
     }.distinctUntilChanged()
     internal fun favoriteLookup(owner: String?, favoritePlaylist: Boolean): Flow<(Song) -> Boolean?> = when (source) {
-        MusicSource.QQ, MusicSource.KUGOU, MusicSource.QISHUI -> accountRepository.favoriteSnapshots
+        MusicSource.QQ, MusicSource.KUGOU, MusicSource.QISHUI, MusicSource.BODIAN -> accountRepository.favoriteSnapshots
             .map { it[source] }.distinctUntilChanged().map { snapshot ->
                 { song: Song -> snapshot?.lookup(song, owner) }
             }
@@ -199,7 +216,18 @@ class PlatformPlaylistViewModel @Inject constructor(
     val playlistsLoading = MutableStateFlow(false)
     val playlistsError = MutableStateFlow<String?>(null)
     val deletingPlaylist = MutableStateFlow(false)
+    val editingPlaylist = MutableStateFlow(false)
+    val collectingPlaylist = MutableStateFlow(false)
     val batchBusy = MutableStateFlow(false)
+    internal val bodianPlaylistCollected: Flow<Boolean> = if (source == MusicSource.BODIAN) {
+        val targetRawId = parseBodianPlaylistId(playlistId)?.rawId
+        accountRepository.playlistCatalog.map { catalog ->
+            catalog[MusicSource.BODIAN].orEmpty().any { row ->
+                !row.owned && !row.favorite && (row.id == playlistId ||
+                    (targetRawId != null && parseBodianPlaylistId(row.id)?.rawId == targetRawId))
+            }
+        }.distinctUntilChanged()
+    } else kotlinx.coroutines.flow.flowOf(false)
     val accountAvatarUrl = playlistSession
         .map { it?.takeIf { account -> account.loggedIn }?.avatarUrl.orEmpty() }
         .distinctUntilChanged()
@@ -231,6 +259,8 @@ class PlatformPlaylistViewModel @Inject constructor(
                 playlistsLoading.value = false
                 resolvingIndex.value = null
                 deletingPlaylist.value = false
+                editingPlaylist.value = false
+                collectingPlaylist.value = false
                 batchBusy.value = false
                 if (privateQishuiPlaylist) {
                     if (qishuiEntryAccount == null) {
@@ -255,6 +285,9 @@ class PlatformPlaylistViewModel @Inject constructor(
                     savedStateHandle["qqGeneration"] = account.credentialGeneration
                 }
                 if (publicPlaylist) {
+                    if (source == MusicSource.BODIAN && account.owner != null) {
+                        accountRepository.restoreCachedPlaylists(MusicSource.BODIAN)
+                    }
                     if (legacyLibrarySearch) loadError.value = "请返回搜索，从公开结果重新打开歌单"
                     else if (!keepPublicDetail) load()
                     return@collectLatest
@@ -361,7 +394,7 @@ class PlatformPlaylistViewModel @Inject constructor(
         account.matches(pageAccounts.first()) && pageAccount.value === account
 
     private fun accountForWrite(account: PlaylistPageAccount): String? = when (source) {
-        MusicSource.QQ, MusicSource.KUGOU, MusicSource.PLUGIN ->
+        MusicSource.QQ, MusicSource.KUGOU, MusicSource.BODIAN, MusicSource.PLUGIN ->
             account.owner?.takeIf(String::isNotBlank) ?: error("请先登录${source.displayName}账号")
         MusicSource.QISHUI -> account.owner?.takeIf(String::isNotBlank)
         else -> null
@@ -414,7 +447,7 @@ class PlatformPlaylistViewModel @Inject constructor(
                 if (playable == null) {
                     val message = resolution.message ?: "当前账号暂不支持播放这首歌"
                     notice.value = message
-                    if (source == MusicSource.QISHUI) AppNoticeCenter.post(message, failure = true)
+                    if (source == MusicSource.QISHUI || source == MusicSource.BODIAN) AppNoticeCenter.post(message, failure = true)
                     return@launch
                 }
                 val sourceLabel = playlist.value?.name ?: source.displayName
@@ -474,7 +507,7 @@ class PlatformPlaylistViewModel @Inject constructor(
                     val message = resolution.message ?: if (resolution.deniesQqVip(song, songs.value)) {
                         "当前 QQ 音乐账号没有这首歌的会员播放权益"
                     } else "当前歌曲暂时无法播放"
-                    if (song.source == MusicSource.QQ || song.source == MusicSource.QISHUI) AppNoticeCenter.post(message, failure = true) else notice.value = message
+                    if (song.source == MusicSource.QQ || song.source == MusicSource.QISHUI || song.source == MusicSource.BODIAN) AppNoticeCenter.post(message, failure = true) else notice.value = message
                     return@launch
                 }
                 val playable = selectedPlaybackResult(song, resolved) ?: run {
@@ -484,7 +517,7 @@ class PlatformPlaylistViewModel @Inject constructor(
                 }
                 playerController.playNext(playable)
                 val message = "《${song.title}》已设为下一首"
-                if (song.source == MusicSource.QQ || song.source == MusicSource.QISHUI) AppNoticeCenter.post(message) else notice.value = message
+                if (song.source == MusicSource.QQ || song.source == MusicSource.QISHUI || song.source == MusicSource.BODIAN) AppNoticeCenter.post(message) else notice.value = message
             } catch (cancelled: CancellationException) {
                 throw cancelled
             } catch (error: Exception) {
@@ -817,6 +850,90 @@ class PlatformPlaylistViewModel @Inject constructor(
             }
         }
     }
+
+    internal fun updatePlaylist(
+        name: String,
+        description: String,
+        account: PlaylistPageAccount?,
+        onUpdated: () -> Unit,
+    ) {
+        if (account == null || pageAccount.value !== account || editingPlaylist.value || deletingPlaylist.value || batchBusy.value) return
+        val target = playlist.value ?: return
+        if (!canEditPlatformPlaylist(target.source, target.owned, target.writable, target.favorite)) {
+            notice.value = "该平台歌单暂不支持编辑"
+            return
+        }
+        val cleanName = name.trim()
+        if (cleanName.isEmpty()) {
+            notice.value = "歌单名称不能为空"
+            return
+        }
+        editingPlaylist.value = true
+        viewModelScope.launch {
+            try {
+                if (!isCurrent(account)) return@launch
+                val updated = accountRepository.updatePlaylist(
+                    source = target.source,
+                    playlistId = target.id,
+                    name = cleanName,
+                    description = description.trim(),
+                    expectedOwner = accountForWrite(account),
+                )
+                if (isCurrent(account)) {
+                    playlist.value = playlist.value?.copy(
+                        name = updated.name,
+                        platformData = playlist.value?.platformData.orEmpty() + updated.platformData,
+                    ) ?: updated
+                    notice.value = "歌单已更新"
+                    AppNoticeCenter.post("歌单已更新")
+                    onUpdated()
+                }
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (error: Exception) {
+                if (isCurrent(account)) {
+                    val message = error.message ?: "更新${target.source.displayName}歌单失败"
+                    notice.value = message
+                    AppNoticeCenter.post(message, failure = true)
+                }
+            } finally {
+                if (pageAccount.value === account) editingPlaylist.value = false
+            }
+        }
+    }
+
+    internal fun togglePlaylistCollected(collect: Boolean, account: PlaylistPageAccount?) {
+        if (account == null || pageAccount.value !== account || collectingPlaylist.value || deletingPlaylist.value || batchBusy.value) return
+        val target = playlist.value ?: return
+        if (target.source != MusicSource.BODIAN || target.owned || target.favorite) return
+        collectingPlaylist.value = true
+        viewModelScope.launch {
+            try {
+                if (!isCurrent(account)) return@launch
+                accountRepository.setPlaylistCollected(
+                    source = target.source,
+                    playlistId = target.id,
+                    collect = collect,
+                    expectedOwner = accountForWrite(account),
+                )
+                if (isCurrent(account)) {
+                    val message = if (collect) "已收藏歌单《${target.name}》" else "已取消收藏歌单《${target.name}》"
+                    notice.value = message
+                    AppNoticeCenter.post(message)
+                }
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (error: Exception) {
+                if (isCurrent(account)) {
+                    val message = error.message ?: if (collect) "收藏歌单失败" else "取消收藏歌单失败"
+                    notice.value = message
+                    AppNoticeCenter.post(message, failure = true)
+                }
+            } finally {
+                if (pageAccount.value === account) collectingPlaylist.value = false
+            }
+        }
+    }
 }
 
 @Composable
@@ -850,6 +967,9 @@ fun PlatformPlaylistScreen(
     val playlistsLoading by viewModel.playlistsLoading.collectAsStateWithLifecycle()
     val playlistsError by viewModel.playlistsError.collectAsStateWithLifecycle()
     val deletingPlaylist by viewModel.deletingPlaylist.collectAsStateWithLifecycle()
+    val editingPlaylist by viewModel.editingPlaylist.collectAsStateWithLifecycle()
+    val collectingPlaylist by viewModel.collectingPlaylist.collectAsStateWithLifecycle()
+    val bodianPlaylistCollected by viewModel.bodianPlaylistCollected.collectAsStateWithLifecycle(initialValue = false)
     val batchBusyState = viewModel.batchBusy.collectAsStateWithLifecycle()
     val batchBusy by batchBusyState
     val accountAvatarUrl by viewModel.accountAvatarUrl.collectAsStateWithLifecycle(initialValue = "")
@@ -862,6 +982,7 @@ fun PlatformPlaylistScreen(
     )
     var addTarget by remember(account) { mutableStateOf<PlaylistAddSelection?>(null) }
     var batchUnfavoriteTarget by remember(account) { mutableStateOf<Pair<PlatformPlaylist, List<Song>>?>(null) }
+    var showEditPlaylistDialog by rememberSaveable(account) { mutableStateOf(false) }
     var showDeletePlaylistConfirm by rememberSaveable(account) { mutableStateOf(false) }
     fun openPicker(selected: List<Song>, batch: Boolean) {
         if (account == null || viewModel.pageAccount.value !== account || selected.isEmpty() || !viewModel.containsDisplayedTracks(selected)) return
@@ -872,6 +993,17 @@ fun PlatformPlaylistScreen(
     var searchQuery by rememberSaveable { mutableStateOf("") }
     val visibleSongs = remember(songs, searchQuery) { playlistVisibleSongs(songs, searchQuery) }
     val rowKeys = remember(songs) { songCollectionRowKeys(songs) }
+    val canEditPlaylist = playlist?.let { current ->
+        canEditPlatformPlaylist(
+            source = current.source,
+            owned = current.owned,
+            writable = current.writable,
+            favorite = current.favorite,
+        )
+    } == true
+    val canCollectPlaylist = playlist?.let { current ->
+        current.source == MusicSource.BODIAN && !current.owned && !current.favorite && account?.owner != null
+    } == true
     val canDeletePlaylist = playlist?.let { current ->
         canDeletePlatformPlaylist(
             source = current.source,
@@ -882,7 +1014,7 @@ fun PlatformPlaylistScreen(
             favorite = current.favorite,
         )
     } == true
-    val operationBusy = batchBusy || anyResolving || deletingPlaylist
+    val operationBusy = batchBusy || anyResolving || deletingPlaylist || editingPlaylist || collectingPlaylist
     val accountCanRefresh = viewModel.canRefreshAccount(account)
     val refreshEnabled = accountCanRefresh && (refreshing || !loading && !selection.active && !operationBusy)
     val playAll = com.songguomusic.app.ui.motion.rememberPlayerLaunchWithoutSongOrigin {
@@ -964,6 +1096,24 @@ fun PlatformPlaylistScreen(
                     onClick = viewModel::refresh,
                 ),
             )
+            if (canEditPlaylist) {
+                add(
+                    PlaylistOverflowAction(
+                        label = "编辑歌单",
+                        enabled = !loading && !operationBusy,
+                        onClick = { showEditPlaylistDialog = true },
+                    ),
+                )
+            }
+            if (canCollectPlaylist) {
+                add(
+                    PlaylistOverflowAction(
+                        label = if (bodianPlaylistCollected) "取消收藏歌单" else "收藏歌单",
+                        enabled = !loading && !operationBusy,
+                        onClick = { viewModel.togglePlaylistCollected(!bodianPlaylistCollected, account) },
+                    ),
+                )
+            }
             if (canDeletePlaylist) {
                 add(
                     PlaylistOverflowAction(
@@ -1058,6 +1208,23 @@ fun PlatformPlaylistScreen(
         )
     }
 
+    if (showEditPlaylistDialog && canEditPlaylist) {
+        playlist?.let { target ->
+            PlatformPlaylistEditDialog(
+                initialName = target.name,
+                initialDescription = target.platformData[BODIAN_PLAYLIST_DESC_KEY].orEmpty(),
+                saving = editingPlaylist,
+                glassColor = palette.accent,
+                onDismiss = { showEditPlaylistDialog = false },
+                onConfirm = { newName, newDesc ->
+                    viewModel.updatePlaylist(newName, newDesc, account) {
+                        showEditPlaylistDialog = false
+                    }
+                },
+            )
+        }
+    }
+
     if (showDeletePlaylistConfirm && canDeletePlaylist) {
         playlist?.let { target ->
             LiquidGlassConfirmDialog(
@@ -1079,7 +1246,105 @@ fun PlatformPlaylistScreen(
 
 private fun PlatformPlaylist.canBatchRemoveSongs(): Boolean =
     if (source == MusicSource.PLUGIN) platformData["pluginCanRemove"] == "true"
-    else writable && (!favorite || (owned && source in setOf(MusicSource.QQ, MusicSource.KUGOU, MusicSource.QISHUI)))
+    else writable && (!favorite || (owned && source in setOf(MusicSource.QQ, MusicSource.KUGOU, MusicSource.QISHUI, MusicSource.BODIAN)))
 
 private fun PlatformPlaylist.matchesSource(song: Song): Boolean = source == song.source &&
     (source != MusicSource.PLUGIN || platformData["pluginId"] == song.pluginId)
+
+@Composable
+private fun PlatformPlaylistEditDialog(
+    initialName: String,
+    initialDescription: String,
+    saving: Boolean,
+    glassColor: Color,
+    onDismiss: () -> Unit,
+    onConfirm: (String, String) -> Unit,
+) {
+    var name by remember(initialName) { mutableStateOf(initialName) }
+    var description by remember(initialDescription) { mutableStateOf(initialDescription) }
+    val fieldColors = OutlinedTextFieldDefaults.colors(
+        focusedTextColor = MaterialTheme.colorScheme.onSurface,
+        unfocusedTextColor = MaterialTheme.colorScheme.onSurface,
+        focusedLabelColor = MaterialTheme.colorScheme.onSurfaceVariant,
+        unfocusedLabelColor = MaterialTheme.colorScheme.onSurfaceVariant,
+        focusedContainerColor = Color.White.copy(alpha = 0.27f),
+        unfocusedContainerColor = Color.White.copy(alpha = 0.19f),
+        focusedBorderColor = SoftLiquidActiveTint.copy(alpha = 0.72f),
+        unfocusedBorderColor = Color.White.copy(alpha = 0.42f),
+        cursorColor = SoftLiquidActiveTint,
+    )
+    LiquidGlassDialogFrame(
+        title = "编辑歌单",
+        song = null,
+        glassColor = glassColor,
+        onDismiss = onDismiss,
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 18.dp, vertical = 18.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp),
+        ) {
+            OutlinedTextField(
+                value = name,
+                onValueChange = { name = it },
+                modifier = Modifier.fillMaxWidth(),
+                singleLine = true,
+                enabled = !saving,
+                label = { Text("歌单名称") },
+                placeholder = {
+                    Text(
+                        "请输入歌单名称",
+                        color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.64f),
+                    )
+                },
+                textStyle = MaterialTheme.typography.bodyLarge.copy(color = MaterialTheme.colorScheme.onSurface),
+                shape = RoundedCornerShape(18.dp),
+                colors = fieldColors,
+            )
+            OutlinedTextField(
+                value = description,
+                onValueChange = { description = it },
+                modifier = Modifier.fillMaxWidth(),
+                minLines = 2,
+                maxLines = 4,
+                enabled = !saving,
+                label = { Text("歌单简介") },
+                placeholder = {
+                    Text(
+                        "选填歌单简介",
+                        color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.64f),
+                    )
+                },
+                textStyle = MaterialTheme.typography.bodyMedium.copy(color = MaterialTheme.colorScheme.onSurface),
+                shape = RoundedCornerShape(18.dp),
+                colors = fieldColors,
+            )
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(top = 4.dp),
+                horizontalArrangement = Arrangement.spacedBy(10.dp),
+            ) {
+                UpdateActionButton(
+                    label = "取消",
+                    onClick = glassDismissAction(onDismiss),
+                    enabled = !saving,
+                    modifier = Modifier.weight(1f),
+                    containerColor = Color.White.copy(alpha = .08f),
+                    borderColor = Color.White.copy(alpha = .28f),
+                    contentColor = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+                UpdateActionButton(
+                    label = if (saving) "保存中…" else "保存",
+                    onClick = glassCommittedAction { onConfirm(name.trim(), description.trim()) },
+                    enabled = !saving && name.isNotBlank(),
+                    modifier = Modifier.weight(1f),
+                    containerColor = SoftLiquidActiveTint.copy(alpha = .20f),
+                    borderColor = SoftLiquidActiveTint.copy(alpha = .52f),
+                    contentColor = MaterialTheme.colorScheme.onSurface,
+                )
+            }
+        }
+    }
+}

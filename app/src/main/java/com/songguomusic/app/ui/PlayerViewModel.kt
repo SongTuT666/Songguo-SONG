@@ -64,7 +64,7 @@ internal data class QueueFavoriteFrame(private val rows: Map<String, QueueSongFa
     companion object { val Empty = QueueFavoriteFrame(emptyMap()) }
 }
 
-private val favoriteSessionSources = listOf(MusicSource.QQ, MusicSource.KUGOU, MusicSource.QISHUI)
+private val favoriteSessionSources = listOf(MusicSource.QQ, MusicSource.KUGOU, MusicSource.QISHUI, MusicSource.BODIAN)
 
 internal fun queueFavoriteStates(
     songs: Flow<List<Song>>, localIds: Flow<Set<Long>>, netease: NeteaseAccountRepository, platform: PlatformAccountRepository,
@@ -91,7 +91,7 @@ internal fun queueFavoriteStates(
                     QueueSongFavorite(pluginOwner, null, liked.takeIf { platform.pluginSongAccountOwner(song) == pluginOwner })
                 }
                 MusicSource.SPOTIFY -> QueueSongFavorite(null, null, systemSongIsFavorite(song, local, emptySet(), legacyKeys))
-                MusicSource.QQ, MusicSource.KUGOU, MusicSource.QISHUI -> {
+                MusicSource.QQ, MusicSource.KUGOU, MusicSource.QISHUI, MusicSource.BODIAN -> {
                     val account = accounts[song.source]
                     val user = account?.userId?.takeIf(String::isNotBlank)
                     QueueSongFavorite(user, account?.credentialGeneration?.takeIf(String::isNotBlank), snapshots[song.source]?.lookup(song, user))
@@ -129,7 +129,7 @@ internal suspend fun toggleDisplayedFavorite(
                 MusicSource.PLUGIN -> check(displayed.owner != null && displayed.owner == platform.pluginSongAccountOwner(song)) {
                     "插件或账号已变化，请重新读取"
                 }
-                MusicSource.QQ, MusicSource.KUGOU -> check(!displayed.owner.isNullOrBlank()) { "请先登录$sourceName" }
+                MusicSource.QQ, MusicSource.KUGOU, MusicSource.BODIAN -> check(!displayed.owner.isNullOrBlank()) { "请先登录$sourceName" }
                 MusicSource.QISHUI -> check(displayed.owner != null || displayed.credentialGeneration != null) { "请先登录$sourceName" }
                 else -> Unit
             }

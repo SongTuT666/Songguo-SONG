@@ -92,7 +92,7 @@ fun AccountPlaylistSongRow(
             originInstance = playerOriginToken,
         )
         Spacer(Modifier.width(12.dp))
-        Column(Modifier.weight(1f)) {
+        Column(Modifier.weight(1f).padding(end = 6.dp)) {
             Row(verticalAlignment = Alignment.CenterVertically) {
                 Text(
                     text = song.title,

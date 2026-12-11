@@ -72,6 +72,7 @@ import androidx.compose.material3.MaterialTheme
 import com.songguomusic.app.ui.theme.SongText as Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.State
@@ -79,6 +80,7 @@ import androidx.compose.runtime.MutableState
 import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
+import androidx.compose.runtime.mutableDoubleStateOf
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableLongStateOf
@@ -149,6 +151,7 @@ import com.songguomusic.app.data.model.unavailablePlaybackQualities
 import com.songguomusic.app.lyrics.LyricsStage
 import com.songguomusic.app.lyrics.LyricsStageHeaderHeight
 import com.songguomusic.app.lyrics.LyricsStageTopPadding
+import com.songguomusic.app.lyrics.SmoothLyricClock
 import com.songguomusic.app.player.PlayMode
 import com.songguomusic.app.ui.PlayerViewModel
 import com.songguomusic.app.ui.components.AddToPlaylistDialog
@@ -178,6 +181,7 @@ import com.songguomusic.app.ui.components.songMetadataMarquee
 import com.songguomusic.app.ui.motion.LocalSongMotion
 import com.songguomusic.app.ui.motion.LocalSurfaceOwner
 import com.songguomusic.app.ui.motion.LocalSurfaceSource
+import com.songguomusic.app.ui.motion.motionFrameRate
 import com.songguomusic.app.ui.components.LocalGlassBackgroundBackdrop
 import com.songguomusic.app.ui.components.LocalPopupCoverBackdrop
 import com.songguomusic.app.ui.motion.LocalPlayerCoverPresentation
@@ -480,28 +484,46 @@ fun NowPlayingScreen(
     val readLyricFrames = showLyrics && isPlaying && windowFocused && !showCommentsSheet &&
         hasWordTimedLyrics
     val lyricsLifecycle = LocalLifecycleOwner.current.lifecycle
+    DisposableEffect(viewModel, readLyricFrames) {
+        if (readLyricFrames) {
+            viewModel.acquireWordTimedLyricsClock()
+            onDispose { viewModel.releaseWordTimedLyricsClock() }
+        } else {
+            onDispose {}
+        }
+    }
     // Read current StateFlow value without subscribing NowPlayingScreen's root composition to positionMs ticks.
-    val lyricFramePosition = remember(lyricsSongKey, readLyricFrames) {
-        mutableLongStateOf(viewModel.positionMs.value)
+    val lyricClock = remember(lyricsSongKey, readLyricFrames) { SmoothLyricClock() }
+    val lyricFramePositionExact = remember(lyricsSongKey, readLyricFrames) {
+        mutableDoubleStateOf(viewModel.positionMs.value.toDouble())
     }
     LaunchedEffect(viewModel, lyricsLifecycle, lyricsSongKey, readLyricFrames) {
         if (readLyricFrames && lyricsSongKey != null) {
             lyricsLifecycle.repeatOnLifecycle(Lifecycle.State.RESUMED) {
+                lyricClock.reset()
                 while (true) {
-                    withFrameNanos {
-                        viewModel.currentLyricPlaybackPositionMs(lyricsSongKey)?.let { position ->
-                            lyricFramePosition.longValue = position
+                    withFrameNanos { frameNanos ->
+                        viewModel.currentLyricPlaybackClockSample(lyricsSongKey)?.let { sample ->
+                            lyricFramePositionExact.doubleValue = lyricClock.sample(
+                                frameNanos = frameNanos,
+                                rawPositionMs = sample.positionMs,
+                                isPlaying = sample.isActuallyPlaying,
+                                playbackSpeed = sample.playbackSpeed,
+                            )
                         }
                     }
                 }
             }
         }
     }
-    val lyricPositionMs = remember(readLyricFrames, lyricFramePosition, lyricOffsetMs, positionState) {
+    val lyricPositionExactMs = remember(readLyricFrames, lyricFramePositionExact, lyricOffsetMs, positionState) {
         {
-            val position = if (readLyricFrames) lyricFramePosition.longValue else positionState.value
-            (position + lyricOffsetMs).coerceAtLeast(0L)
+            val position = if (readLyricFrames) lyricFramePositionExact.doubleValue else positionState.value.toDouble()
+            (position + lyricOffsetMs.toDouble()).coerceAtLeast(0.0)
         }
+    }
+    val lyricPositionMs = remember(lyricPositionExactMs) {
+        { lyricPositionExactMs().toLong() }
     }
     val currentLyricIndex by remember(lyrics, lyricPositionMs) {
         derivedStateOf(structuralEqualityPolicy()) {
@@ -885,7 +907,12 @@ fun NowPlayingScreen(
                                     }
                                 }
                             }
-                        Box(Modifier.fillMaxSize().then(lyricsCrop)) {
+                        Box(
+                            Modifier
+                                .fillMaxSize()
+                                .motionFrameRate { readLyricFrames || upperStageTransition.isRunning }
+                                .then(lyricsCrop),
+                        ) {
                             LyricsStage(
                                 song = song,
                                 document = lyrics,
@@ -909,6 +936,7 @@ fun NowPlayingScreen(
                                 },
                                 isPlaying = isPlaying,
                                 lyricPositionMs = lyricPositionMs,
+                                lyricPositionExactMs = lyricPositionExactMs,
                             )
                         }
                     }
@@ -1085,6 +1113,14 @@ fun NowPlayingScreen(
         )
     } else if (showCommentsSheet && commentsSong?.source == MusicSource.QISHUI) {
         QishuiSongCommentsSheet(
+            song = commentsSong,
+            glassColor = playerGlassColor,
+            isFavorite = favorite?.liked,
+            onDismiss = { showCommentsSheet = false },
+            onToggleFavorite = { viewModel.togglePlayerFavorite(commentsSong, favorite) },
+        )
+    } else if (showCommentsSheet && commentsSong?.source == MusicSource.BODIAN) {
+        BodianSongCommentsSheet(
             song = commentsSong,
             glassColor = playerGlassColor,
             isFavorite = favorite?.liked,

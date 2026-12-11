@@ -221,6 +221,9 @@ class HomeViewModel @Inject constructor(
     val qishuiLoggedIn = MutableStateFlow(false)
     val qishuiDailyCount = MutableStateFlow<Int?>(null)
     val qishuiDailySongs = MutableStateFlow<List<Song>>(emptyList())
+    val bodianLoggedIn = MutableStateFlow(false)
+    val bodianDailyCount = MutableStateFlow<Int?>(null)
+    val bodianDailySongs = MutableStateFlow<List<Song>>(emptyList())
     internal val recommendationPlaying = MutableStateFlow<RecommendationProvider?>(null)
     internal val recommendationPlaybackNotice = MutableStateFlow<String?>(null)
     private var recommendationPlayJob: Job? = null
@@ -307,7 +310,7 @@ class HomeViewModel @Inject constructor(
         val id = key.substringAfter(':', "").takeIf(String::isNotBlank) ?: return null
         return when (val source = MusicSource.entries.firstOrNull { it.name == key.substringBefore(':') }) {
             MusicSource.NETEASE -> id.toLongOrNull()?.let(neteaseAccountRepository::cachedPlaylist)?.coverUrl
-            MusicSource.KUGOU, MusicSource.QQ, MusicSource.QISHUI, MusicSource.PLUGIN ->
+            MusicSource.KUGOU, MusicSource.QQ, MusicSource.QISHUI, MusicSource.BODIAN, MusicSource.PLUGIN ->
                 platformAccountRepository.cachedPlaylist(source, id)?.artworkUrl
             else -> null
         }?.takeIf(String::isNotBlank)
@@ -450,7 +453,7 @@ class HomeViewModel @Inject constructor(
             }.distinctUntilChanged().collect { sources ->
                 for (source in sources) when (source) {
                     MusicSource.NETEASE -> neteaseAccountRepository.restoreCachedPlaylists()
-                    MusicSource.KUGOU, MusicSource.QQ, MusicSource.QISHUI ->
+                    MusicSource.KUGOU, MusicSource.QQ, MusicSource.QISHUI, MusicSource.BODIAN ->
                         platformAccountRepository.restoreCachedPlaylists(source)
                     else -> Unit
                 }
@@ -535,9 +538,10 @@ class HomeViewModel @Inject constructor(
         observePlatformDaily(MusicSource.QQ, qqLoggedIn, qqDailyCount, qqDailySongs)
         observePlatformDaily(MusicSource.KUGOU, kugouLoggedIn, kugouDailyCount, kugouDailySongs)
         observePlatformDaily(MusicSource.QISHUI, qishuiLoggedIn, qishuiDailyCount, qishuiDailySongs)
+        observePlatformDaily(MusicSource.BODIAN, bodianLoggedIn, bodianDailyCount, bodianDailySongs)
     }
 
-    /** Radar is a separate display load; it never extends Home's initial contentReady gate. */
+    /** Fast disk restore gates initial readiness; background network refresh never stalls Home. */
     private fun observeNeteaseRadar() {
         viewModelScope.launch {
             var currentAccountId = ""
@@ -548,16 +552,34 @@ class HomeViewModel @Inject constructor(
             ) { accountId, resume -> accountId to resume }
                 .distinctUntilChanged()
                 .collectLatest { (accountId, _) ->
-                    if (accountId.isBlank() || currentAccountId != accountId) {
+                    if (accountId.isBlank()) {
+                        neteaseRadarCount.value = null
+                        neteaseRadarSongs.value = emptyList()
+                        neteaseRadarArtwork.value = null
+                        neteaseRadarMosaicSnapshot.value = null
+                        currentAccountId = ""
+                        contentLoaded(HomeContentPart.NETEASE_RADAR)
+                        return@collectLatest
+                    }
+                    if (currentAccountId != accountId) {
+                        contentPending(HomeContentPart.NETEASE_RADAR)
                         neteaseRadarCount.value = null
                         neteaseRadarSongs.value = emptyList()
                         neteaseRadarArtwork.value = null
                         neteaseRadarMosaicSnapshot.value = null
                         currentAccountId = accountId
                     }
-                    if (accountId.isBlank()) return@collectLatest
                     coroutineScope {
                         var previewPublished = false
+                        // Restore cached radar from disk immediately (same DataStore as daily songs)
+                        // so cold start paints the radar mosaic on frame 0 alongside Daily Recommendation.
+                        val diskPreview = neteaseAccountRepository.restorePrivateRadarDiskCache(accountId)
+                        currentCoroutineContext().ensureActive()
+                        if (diskPreview != null) {
+                            previewPublished = true
+                            publishRadarPreview(diskPreview)
+                        }
+                        contentLoaded(HomeContentPart.NETEASE_RADAR)
                         launch(start = CoroutineStart.UNDISPATCHED) {
                             neteaseAccountRepository.privateRadarPreview.collect { preview ->
                                 if (preview?.accountId == accountId) {
@@ -603,8 +625,9 @@ class HomeViewModel @Inject constructor(
         neteaseRadarCount.value = preview.songs.size
         neteaseRadarArtwork.value = preview.playlist?.coverUrl?.takeIf(String::isNotBlank)?.toUri()
             ?: preview.songs.firstOrNull()?.albumArtUri
-        neteaseRadarMosaicSnapshot.value = if (preview.windowDate == NeteaseRecommendationRefresh.dailyWindowDate() &&
-            preview.songs.isNotEmpty()) {
+        val currentWindow = NeteaseRecommendationRefresh.dailyWindowDate()
+        val windowReusable = preview.windowDate == currentWindow || preview.windowDate == currentWindow.minusDays(1)
+        neteaseRadarMosaicSnapshot.value = if (windowReusable && preview.songs.isNotEmpty()) {
             RecommendationMosaicSnapshot(
                 RecommendationMosaicIdentity("NETEASE_RADAR", preview.accountId, preview.windowDate), preview.songs)
         } else null
@@ -619,6 +642,7 @@ class HomeViewModel @Inject constructor(
         val contentPart = when (source) {
             MusicSource.QQ -> HomeContentPart.QQ
             MusicSource.QISHUI -> HomeContentPart.QISHUI
+            MusicSource.BODIAN -> HomeContentPart.BODIAN
             else -> HomeContentPart.KUGOU
         }
         viewModelScope.launch {

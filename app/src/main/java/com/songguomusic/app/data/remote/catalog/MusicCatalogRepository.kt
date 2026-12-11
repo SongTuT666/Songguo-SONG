@@ -25,8 +25,9 @@ class MusicCatalogRepository internal constructor(
         qq: QqCatalogProvider,
         kugou: KugouCatalogProvider,
         qishui: QishuiCatalogProvider,
+        bodian: BodianCatalogProvider,
         diskCache: CatalogMetadataDiskCache,
-    ) : this(listOf(netease, qq, kugou, qishui), diskCache.cache)
+    ) : this(listOf(netease, qq, kugou, qishui, bodian), diskCache.cache)
 
     private val providers = providers.associateBy(CatalogProvider::source)
     private val searches = SuspendingLruCache<String, CatalogPage<CatalogArtist>>(24, 180_000)
@@ -221,7 +222,7 @@ class MusicCatalogRepository internal constructor(
 }
 
 internal fun validCatalogId(source: MusicSource, id: String): Boolean = when (source) {
-    MusicSource.NETEASE, MusicSource.KUGOU -> id.isNotEmpty() && id.all(Char::isDigit) &&
+    MusicSource.NETEASE, MusicSource.KUGOU, MusicSource.BODIAN -> id.isNotEmpty() && id.all(Char::isDigit) &&
         (id.toLongOrNull() ?: 0) > 0
     MusicSource.QISHUI -> isQishuiCatalogId(id)
     MusicSource.QQ -> id.length in 1..64 && id.all { it.isLetterOrDigit() && it.code < 128 } &&
@@ -252,7 +253,7 @@ internal fun Song.knownCatalogReferences(): SongCatalogReferences {
         MusicSource.NETEASE -> albumId.takeIf { it > 0 }?.toString()
         MusicSource.QQ -> platformData["album_mid"]?.takeIf { it.isNotBlank() }
             ?: platformData["album_id"]
-        MusicSource.KUGOU -> platformData["album_id"]
+        MusicSource.KUGOU, MusicSource.BODIAN -> platformData["album_id"]
         else -> null
     }?.takeIf { validCatalogId(source, it) }
     return embedded.copy(album = realId?.let {

@@ -102,7 +102,7 @@ class SearchResultsRegressionTest {
     @Test fun searchCategoriesExposePublicQqAndQishuiPlaylists() {
         for (source in MusicSource.entries) {
             val kinds = searchResultKinds(source)
-            val supported = source == MusicSource.QQ || source == MusicSource.QISHUI
+            val supported = source == MusicSource.QQ || source == MusicSource.QISHUI || source == MusicSource.BODIAN
             assertEquals(supported, SearchResultKind.PLAYLISTS in kinds)
             assertEquals(if (supported) SearchResultKind.PLAYLISTS else SearchResultKind.SONGS,
                 resolveSearchResultKind(source, SearchResultKind.PLAYLISTS))
@@ -110,9 +110,12 @@ class SearchResultsRegressionTest {
             assertEquals(source.supportsAlbumSearch, SearchResultKind.ALBUMS in kinds)
         }
         assertEquals(listOf("单曲", "歌手", "专辑", "歌单"), searchResultKinds(MusicSource.QISHUI).map { it.label(MusicSource.QISHUI) })
+        assertEquals(listOf("歌曲", "歌手", "专辑", "歌单"), searchResultKinds(MusicSource.BODIAN).map { it.label(MusicSource.BODIAN) })
         assertEquals("歌单", SearchResultKind.PLAYLISTS.label(MusicSource.QQ))
         assertTrue(MusicSource.QISHUI.supportsArtistCatalog)
         assertTrue(MusicSource.QISHUI.supportsAlbumCatalog)
+        assertTrue(MusicSource.BODIAN.supportsArtistCatalog)
+        assertTrue(MusicSource.BODIAN.supportsAlbumCatalog)
     }
 
     @Test fun publicPlaylistPagesKeepPlatformOrderAndCursorAcrossDuplicateAndEmptyPages() = runBlocking {

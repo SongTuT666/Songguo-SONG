@@ -345,37 +345,81 @@ internal class StartupPlaybackActions {
     }
 }
 
-/** Armed only by focus loss; silence can recover even a clip shorter than our sampling interval. */
+/**
+ * Armed only by focus loss; adapts quiet-settle thresholds for transient vs permanent
+ * interruptions so short-video swipes do not falsely cut in while phone/VoIP calls and
+ * leaked transient focus recover reliably.
+ */
 internal class InterruptionResumeGate {
     private var mediaId: String? = null
     private var startedAt = 0L
+    private var transientLoss = false
     private var heardOtherMedia = false
     private var quietSince: Long? = null
     val pending: Boolean get() = mediaId != null
 
-    fun arm(id: String, nowMs: Long) {
+    fun arm(id: String, nowMs: Long, transient: Boolean = false) {
         mediaId = id
         startedAt = nowMs
+        transientLoss = transient
         heardOtherMedia = false
         quietSince = null
     }
 
-    fun cancel() { mediaId = null; quietSince = null; heardOtherMedia = false }
+    fun markTransient(transient: Boolean) {
+        if (transient) transientLoss = true
+    }
+
+    fun rearmAfterRetry(nowMs: Long) {
+        if (!pending) return
+        quietSince = nowMs
+        heardOtherMedia = true
+    }
+
+    fun cancel() {
+        mediaId = null
+        quietSince = null
+        heardOtherMedia = false
+        transientLoss = false
+    }
 
     fun sample(id: String?, nowMs: Long, musicActive: Boolean, communicationActive: Boolean): Boolean {
         if (!pending) return false
         if (id != mediaId) { cancel(); return false }
         // Let our own AudioTrack drain; it must not count as the interrupting app.
-        if (nowMs - startedAt < 450L) return false
-        if (communicationActive) { quietSince = null; return false }
-        if (musicActive) { heardOtherMedia = true; quietSince = null; return false }
+        if (nowMs - startedAt < OWN_AUDIO_DRAIN_MS) return false
+        if (communicationActive) {
+            heardOtherMedia = true
+            quietSince = null
+            return false
+        }
+        if (musicActive) {
+            heardOtherMedia = true
+            quietSince = null
+            return false
+        }
         val quietStart = quietSince ?: nowMs.also { quietSince = it }
-        // A focus-loss callback itself proves an interruption. Give a new app longer to start
-        // when its AudioTrack was not observed, but never wait for an already finished short clip.
-        if (!heardOtherMedia && nowMs - startedAt < 1800L) return false
-        if (nowMs - quietStart < 900L) return false
+        if (transientLoss) {
+            // Transient loss (call, voice prompt, alarm): give Media3's native AUDIOFOCUS_GAIN
+            // and BT SCO->A2DP handoff first chance before forcing recovery.
+            if (nowMs - quietStart < TRANSIENT_QUIET_MS) return false
+        } else {
+            // Permanent focus loss (short video, another player): use a wider quiet window so
+            // scrolling/buffering gaps between short videos do not falsely blast music.
+            if (!heardOtherMedia && nowMs - startedAt < UNOBSERVED_MIN_WAIT_MS) return false
+            val neededQuiet = if (heardOtherMedia) OBSERVED_MEDIA_QUIET_MS else UNOBSERVED_QUIET_MS
+            if (nowMs - quietStart < neededQuiet) return false
+        }
         cancel()
         return true
+    }
+
+    companion object {
+        internal const val OWN_AUDIO_DRAIN_MS = 450L
+        internal const val TRANSIENT_QUIET_MS = 1_100L
+        internal const val OBSERVED_MEDIA_QUIET_MS = 1_600L
+        internal const val UNOBSERVED_MIN_WAIT_MS = 2_400L
+        internal const val UNOBSERVED_QUIET_MS = 1_200L
     }
 }
 

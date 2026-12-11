@@ -37,6 +37,9 @@ internal const val MIN_LYRICS_FONT_SIZE_SP = 18f
 internal const val MAX_LYRICS_FONT_SIZE_SP = 30f
 internal const val DEFAULT_NEIGHBOR_PREFETCH_COUNT = 3
 internal const val MAX_NEIGHBOR_PREFETCH_COUNT = 5
+internal const val DEFAULT_CROSSFADE_DURATION_SECONDS = 4
+internal const val MIN_CROSSFADE_DURATION_SECONDS = 1
+internal const val MAX_CROSSFADE_DURATION_SECONDS = 12
 internal const val ONBOARDING_SKIP_ALL_TOKEN = "*"
 
 internal fun decodeSeenOnboardingScenes(stored: String?): Set<String> =
@@ -46,7 +49,7 @@ internal fun encodeSeenOnboardingScenes(scenes: Set<String>): String =
     scenes.filter(String::isNotBlank).sorted().joinToString(",")
 
 internal enum class AudioDecoderPreference(val storedValue: String, val label: String) {
-    SYSTEM("system", "跟随系统"),
+    SYSTEM("system", "智能优化"),
     HARDWARE("hardware", "优先硬件"),
     SOFTWARE("software", "优先软件");
 
@@ -55,10 +58,22 @@ internal enum class AudioDecoderPreference(val storedValue: String, val label: S
     }
 }
 
+internal enum class AudioTransitionMode(val storedValue: String, val label: String) {
+    OFF("off", "关闭"),
+    CROSSFADE("crossfade", "交叉"),
+    AUTO_MIX("auto_mix", "智能");
+
+    companion object {
+        fun fromStored(value: String?, legacyFadeEnabled: Boolean? = null): AudioTransitionMode =
+            entries.firstOrNull { it.storedValue == value }
+                ?: if (legacyFadeEnabled == false) OFF else CROSSFADE
+    }
+}
+
 internal enum class DisplayRefreshRatePreference(val storedValue: String, val label: String) {
-    FOLLOW_DISPLAY("follow_display", "跟随屏幕"),
-    LOCKED_HIGH("locked_high", "全程高刷"),
-    POWER_SAVING_60("power_saving_60", "节能省电");
+    FOLLOW_DISPLAY("follow_display", "动态帧率"),
+    LOCKED_HIGH("locked_high", "全程高帧"),
+    POWER_SAVING_60("power_saving_60", "节能");
 
     companion object {
         fun fromStored(value: String?): DisplayRefreshRatePreference =
@@ -94,6 +109,9 @@ class SettingsRepository internal constructor(
         val AUTO_ADAPT_QUALITY_BY_NETWORK = booleanPreferencesKey("auto_adapt_quality_by_network_v1")
         val AUTO_SKIP_VIP_SONGS = booleanPreferencesKey("auto_skip_vip_songs_v1")
         val AUDIO_DECODER = stringPreferencesKey("audio_decoder_preference_v1")
+        val AUDIO_FADE_ENABLED = booleanPreferencesKey("audio_fade_enabled_v1")
+        val AUDIO_TRANSITION_MODE = stringPreferencesKey("audio_transition_mode_v1")
+        val AUDIO_CROSSFADE_DURATION_SEC = intPreferencesKey("audio_crossfade_duration_sec_v1")
         val NEIGHBOR_PREFETCH_COUNT = intPreferencesKey("neighbor_prefetch_count_v1")
         val IMMERSIVE_SHELF_OPEN = booleanPreferencesKey("immersive_shelf_open")
         val SHOW_LYRICS_TRANSLATION = booleanPreferencesKey("show_lyrics_translation")
@@ -104,6 +122,7 @@ class SettingsRepository internal constructor(
         val QQ_PLAYBACK_QUALITY = stringPreferencesKey("qq_playback_quality")
         val KUGOU_PLAYBACK_QUALITY = stringPreferencesKey("kugou_playback_quality")
         val QISHUI_PLAYBACK_QUALITY = stringPreferencesKey("qishui_playback_quality")
+        val BODIAN_PLAYBACK_QUALITY = stringPreferencesKey("bodian_playback_quality")
         val ONLY_LOGGED_IN_SEARCH_SOURCES = booleanPreferencesKey("only_logged_in_search_sources")
         val ARCHIVE_INCLUDE_SHORT_PREVIEWS = booleanPreferencesKey("archive_include_short_previews")
         val SKIP_LISTENING_DAY_REPLAY_PROMPT = booleanPreferencesKey("skip_listening_day_replay_prompt_v1")
@@ -179,6 +198,45 @@ class SettingsRepository internal constructor(
 
     internal suspend fun setAudioDecoderPreference(value: AudioDecoderPreference) {
         store.edit { it[Keys.AUDIO_DECODER] = value.storedValue }
+    }
+
+    internal val audioTransitionMode: Flow<AudioTransitionMode> = store.data.map { preferences ->
+        val raw = preferences.asMap()
+        AudioTransitionMode.fromStored(
+            value = raw[Keys.AUDIO_TRANSITION_MODE] as? String,
+            legacyFadeEnabled = raw[Keys.AUDIO_FADE_ENABLED] as? Boolean,
+        )
+    }.catch { error ->
+        if (error is java.io.IOException) emit(AudioTransitionMode.CROSSFADE) else throw error
+    }.distinctUntilChanged()
+
+    internal suspend fun setAudioTransitionMode(mode: AudioTransitionMode) {
+        store.edit {
+            it[Keys.AUDIO_TRANSITION_MODE] = mode.storedValue
+            it[Keys.AUDIO_FADE_ENABLED] = mode == AudioTransitionMode.CROSSFADE
+        }
+    }
+
+    val crossfadeDurationSeconds: Flow<Int> = store.data.map { preferences ->
+        ((preferences.asMap()[Keys.AUDIO_CROSSFADE_DURATION_SEC] as? Int) ?: DEFAULT_CROSSFADE_DURATION_SECONDS)
+            .coerceIn(MIN_CROSSFADE_DURATION_SECONDS, MAX_CROSSFADE_DURATION_SECONDS)
+    }.catch { error ->
+        if (error is java.io.IOException) emit(DEFAULT_CROSSFADE_DURATION_SECONDS) else throw error
+    }.distinctUntilChanged()
+
+    suspend fun setCrossfadeDurationSeconds(seconds: Int) {
+        store.edit {
+            it[Keys.AUDIO_CROSSFADE_DURATION_SEC] =
+                seconds.coerceIn(MIN_CROSSFADE_DURATION_SECONDS, MAX_CROSSFADE_DURATION_SECONDS)
+        }
+    }
+
+    val audioFadeEnabled: Flow<Boolean> = audioTransitionMode
+        .map { it == AudioTransitionMode.CROSSFADE }
+        .distinctUntilChanged()
+
+    suspend fun setAudioFadeEnabled(enabled: Boolean) {
+        setAudioTransitionMode(if (enabled) AudioTransitionMode.CROSSFADE else AudioTransitionMode.OFF)
     }
 
     val autoSkipVipSongs: Flow<Boolean> = store.data.map { preferences ->
@@ -434,6 +492,10 @@ class SettingsRepository internal constructor(
                     MusicSource.QISHUI,
                     preferences[Keys.QISHUI_PLAYBACK_QUALITY],
                 ),
+                MusicSource.BODIAN to decodePlaybackQuality(
+                    MusicSource.BODIAN,
+                    preferences[Keys.BODIAN_PLAYBACK_QUALITY],
+                ),
             )
         }
 
@@ -472,6 +534,7 @@ class SettingsRepository internal constructor(
             MusicSource.QQ -> Keys.QQ_PLAYBACK_QUALITY
             MusicSource.KUGOU -> Keys.KUGOU_PLAYBACK_QUALITY
             MusicSource.QISHUI -> Keys.QISHUI_PLAYBACK_QUALITY
+            MusicSource.BODIAN -> Keys.BODIAN_PLAYBACK_QUALITY
             else -> return
         }
         store.edit { preferences ->

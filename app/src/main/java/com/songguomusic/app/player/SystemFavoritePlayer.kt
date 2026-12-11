@@ -25,6 +25,9 @@ open class SystemFavoritePlayer(player: Player) : ForwardingPlayer(player) {
     private var favorite = SystemFavoriteState.Empty
     private val listeners = linkedMapOf<Player.Listener, Player.Listener>()
 
+    /** Subclasses that augment available commands (e.g. online queue navigation) transform listener events too. */
+    protected open fun transformAvailableCommands(commands: Player.Commands): Player.Commands = commands
+
     override fun getCurrentMediaItem(): MediaItem? = super.getCurrentMediaItem()?.withFavoriteRating()
 
     override fun getMediaMetadata(): MediaMetadata =
@@ -80,7 +83,7 @@ open class SystemFavoritePlayer(player: Player) : ForwardingPlayer(player) {
             override fun onLoadingChanged(isLoading: Boolean) = listener.onLoadingChanged(isLoading)
 
             override fun onAvailableCommandsChanged(availableCommands: Player.Commands) =
-                listener.onAvailableCommandsChanged(availableCommands)
+                listener.onAvailableCommandsChanged(transformAvailableCommands(availableCommands))
 
             override fun onTrackSelectionParametersChanged(parameters: TrackSelectionParameters) =
                 listener.onTrackSelectionParametersChanged(parameters)

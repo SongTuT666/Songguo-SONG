@@ -85,8 +85,10 @@ class MineViewModel @Inject constructor(
         NETEASE_SESSION, NETEASE_PLAYLISTS(catalog = MusicSource.NETEASE), NETEASE_LIKES,
         QQ_PLAYLISTS(catalog = MusicSource.QQ), KUGOU_PLAYLISTS(catalog = MusicSource.KUGOU),
         QISHUI_PLAYLISTS(catalog = MusicSource.QISHUI), QISHUI_COLLECTION(catalog = MusicSource.QISHUI),
+        BODIAN_PLAYLISTS(catalog = MusicSource.BODIAN),
         QQ_PROFILE(profile = MusicSource.QQ),
         KUGOU_PROFILE(profile = MusicSource.KUGOU), QISHUI_PROFILE(profile = MusicSource.QISHUI),
+        BODIAN_PROFILE(profile = MusicSource.BODIAN),
     }
 
     private val visibilityWork = VisibilityWorkGate<AccountWork>()
@@ -116,9 +118,10 @@ class MineViewModel @Inject constructor(
         platformAccountRepository.catalogRefreshState(MusicSource.QQ),
         platformAccountRepository.catalogRefreshState(MusicSource.KUGOU),
         platformAccountRepository.catalogRefreshState(MusicSource.QISHUI),
-    ) { netease, qq, kugou, qishui ->
+        platformAccountRepository.catalogRefreshState(MusicSource.BODIAN),
+    ) { netease, qq, kugou, qishui, bodian ->
         mapOf(MusicSource.NETEASE to netease, MusicSource.QQ to qq,
-            MusicSource.KUGOU to kugou, MusicSource.QISHUI to qishui)
+            MusicSource.KUGOU to kugou, MusicSource.QISHUI to qishui, MusicSource.BODIAN to bodian)
     }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(60_000L), emptyMap())
 
     val playlists: StateFlow<List<PlaylistEntity>> = playlistRepository.playlists
@@ -160,6 +163,8 @@ class MineViewModel @Inject constructor(
     val savedKugouStatus: StateFlow<String> = _savedKugouStatus
     private var savedKugouJob: Job? = null
     val qishuiSession: StateFlow<PlatformSession?> = platformAccountRepository.session(MusicSource.QISHUI)
+        .stateIn(viewModelScope, SharingStarted.Eagerly, null)
+    val bodianSession: StateFlow<PlatformSession?> = platformAccountRepository.session(MusicSource.BODIAN)
         .stateIn(viewModelScope, SharingStarted.Eagerly, null)
     internal val qishuiLibraryCollection: StateFlow<QishuiLibraryCollectionState?> = platformAccountRepository.qishuiLibraryCollection
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(60_000L), null)
@@ -287,6 +292,7 @@ class MineViewModel @Inject constructor(
             MusicSource.QQ to qqSession,
             MusicSource.KUGOU to kugouSession,
             MusicSource.QISHUI to qishuiSession,
+            MusicSource.BODIAN to bodianSession,
         ).forEach { (source, sessionFlow) ->
             viewModelScope.launch {
                 sessionFlow.map { session -> session?.takeIf(PlatformSession::loggedIn)?.let {
@@ -429,10 +435,10 @@ class MineViewModel @Inject constructor(
                         .onFailure { if (it is CancellationException) throw it }
                 }
             }
-            AccountWork.QQ_PLAYLISTS, AccountWork.KUGOU_PLAYLISTS, AccountWork.QISHUI_PLAYLISTS ->
+            AccountWork.QQ_PLAYLISTS, AccountWork.KUGOU_PLAYLISTS, AccountWork.QISHUI_PLAYLISTS, AccountWork.BODIAN_PLAYLISTS ->
                 refreshPlatformPlaylists(checkNotNull(work.catalog), forceRefresh = false, refreshProfile = false)
             AccountWork.QISHUI_COLLECTION -> refreshQishuiCollection(forceRefresh = false)
-            AccountWork.QQ_PROFILE, AccountWork.KUGOU_PROFILE, AccountWork.QISHUI_PROFILE ->
+            AccountWork.QQ_PROFILE, AccountWork.KUGOU_PROFILE, AccountWork.QISHUI_PROFILE, AccountWork.BODIAN_PROFILE ->
                 refreshPlatformProfile(checkNotNull(work.profile))
         }
     }
@@ -441,6 +447,7 @@ class MineViewModel @Inject constructor(
         MusicSource.QQ -> AccountWork.QQ_PLAYLISTS
         MusicSource.KUGOU -> AccountWork.KUGOU_PLAYLISTS
         MusicSource.QISHUI -> AccountWork.QISHUI_PLAYLISTS
+        MusicSource.BODIAN -> AccountWork.BODIAN_PLAYLISTS
         else -> error("Unsupported account refresh source")
     }
 
@@ -456,7 +463,7 @@ class MineViewModel @Inject constructor(
                     MusicSource.NETEASE -> {
                         neteasePlaylists.value = neteaseAccountRepository.createPlaylist(name)
                     }
-                    MusicSource.QQ, MusicSource.KUGOU, MusicSource.QISHUI -> {
+                    MusicSource.QQ, MusicSource.KUGOU, MusicSource.QISHUI, MusicSource.BODIAN -> {
                         val updated = platformAccountRepository.createPlaylist(source, name)
                         if (source != MusicSource.QISHUI) {
                             platformPlaylists.value = platformPlaylists.value + (source to updated)
@@ -574,6 +581,7 @@ class MineViewModel @Inject constructor(
         delay(500L)
         while (currentCoroutineContext().isActive) {
             platformAccountRepository.maintainKugouConceptBenefit()
+            platformAccountRepository.maintainBodianDailyCheckIn()
             val now = ZonedDateTime.now(zone)
             val nextDay = now.toLocalDate().plusDays(1).atStartOfDay(zone)
             delay(Duration.between(now, nextDay).toMillis().coerceIn(1L, 20 * 60_000L))
@@ -597,6 +605,7 @@ class MineViewModel @Inject constructor(
                 PlatformQrLoginType.KUGOU -> "请使用酷狗音乐扫码"
                 PlatformQrLoginType.KUGOU_CONCEPT -> "请使用酷狗概念版扫码"
                 PlatformQrLoginType.QISHUI -> "请使用汽水音乐扫码并确认"
+                PlatformQrLoginType.BODIAN -> "请使用波点音乐扫码并确认"
             }
             // Qishui applies account/IP throttling to repeated Passport checks. Use the current
             // conservative cadence so an untouched QR does not consume the scan-time allowance.
@@ -616,6 +625,7 @@ class MineViewModel @Inject constructor(
                             PlatformQrLoginType.KUGOU -> "已扫码，请在酷狗音乐中确认"
                             PlatformQrLoginType.KUGOU_CONCEPT -> "已扫码，请在酷狗概念版中确认"
                             PlatformQrLoginType.QISHUI -> "已扫码，请在汽水音乐中确认"
+                            PlatformQrLoginType.BODIAN -> "已扫码，请在波点音乐中确认"
                         }
                         nextPollDelay = if (type == PlatformQrLoginType.QISHUI) 2_400L else 2_000L
                     }
@@ -716,7 +726,7 @@ class MineViewModel @Inject constructor(
     }
 
     private fun refreshPlatformPlaylists(source: MusicSource, forceRefresh: Boolean, refreshProfile: Boolean = true) {
-        if (source !in setOf(MusicSource.QQ, MusicSource.KUGOU, MusicSource.QISHUI)) return
+        if (source !in setOf(MusicSource.QQ, MusicSource.KUGOU, MusicSource.QISHUI, MusicSource.BODIAN)) return
         if (source == MusicSource.QISHUI && refreshProfile) refreshQishuiCollection(forceRefresh)
         if (!forceRefresh && platformRefreshJobs[source]?.isActive == true) return
         val generation = (platformRefreshGenerations[source] ?: 0L) + 1L
