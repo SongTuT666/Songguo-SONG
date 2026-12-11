@@ -73,7 +73,6 @@ import com.songguomusic.app.data.remote.DailyRecommendationRefresh
 import com.songguomusic.app.data.remote.NeteaseAccountRepository
 import com.songguomusic.app.data.remote.NeteaseRecommendationRefresh
 import com.songguomusic.app.data.remote.PlatformAccountRepository
-import com.songguomusic.app.data.remote.QqLibraryActionException
 import com.songguomusic.app.data.remote.PlatformPlaylist
 import com.songguomusic.app.data.remote.RemoteMusicRepository
 import com.songguomusic.app.data.remote.RemotePlaylist
@@ -163,7 +162,7 @@ class DailyRecommendationViewModel @Inject constructor(
         NeteaseRecommendationCollection.valueOf(savedStateHandle.get<String>("collection").orEmpty())
     }.getOrDefault(NeteaseRecommendationCollection.DAILY) else NeteaseRecommendationCollection.DAILY
     val supportsBatchActions: Boolean = source == MusicSource.NETEASE ||
-        source == MusicSource.QQ || source == MusicSource.KUGOU
+        source == MusicSource.QQ || source == MusicSource.KUGOU || source == MusicSource.QISHUI
     private val initialNeteaseAccountId: String? = if (source == MusicSource.NETEASE) {
         neteaseAccountRepository.peekActiveAccountId()
     } else null
@@ -197,7 +196,7 @@ class DailyRecommendationViewModel @Inject constructor(
             MusicSource.NETEASE ->
                 neteaseAccountRepository.session
                     .map { it?.profile?.userId?.takeIf { id -> id > 0 }?.toString().orEmpty() }
-            MusicSource.QQ, MusicSource.KUGOU ->
+            MusicSource.QQ, MusicSource.KUGOU, MusicSource.QISHUI ->
                 platformAccountRepository.session(source)
                     .map { it?.takeIf { session -> session.loggedIn }?.userId.orEmpty() }
             else -> kotlinx.coroutines.flow.flowOf("")
@@ -477,8 +476,7 @@ class DailyRecommendationViewModel @Inject constructor(
                 AppNoticeCenter.post("账号已变化，收藏操作已停止", failure = true)
             } catch (error: Exception) {
                 notice.value = error.message ?: "收藏未完成，请重试"
-                val message = (error as? QqLibraryActionException)?.message ?: "收藏未完成，请重试"
-                AppNoticeCenter.post(message, failure = true)
+                AppNoticeCenter.postFailure("收藏未完成，请重试", error)
             } finally {
                 if (favoriteJobs[songKey] === currentCoroutineContext()[Job]) {
                     favoriteJobs.remove(songKey)
@@ -571,8 +569,7 @@ class DailyRecommendationViewModel @Inject constructor(
                 AppNoticeCenter.post("账号已变化，歌曲操作已停止", failure = true)
             } catch (error: Exception) {
                 notice.value = error.message ?: "歌曲操作未完成，请刷新后检查"
-                val message = (error as? QqLibraryActionException)?.message ?: "歌曲操作未完成，请重试"
-                AppNoticeCenter.post(message, failure = true)
+                AppNoticeCenter.postFailure("歌曲操作未完成，请重试", error)
             } finally {
                 resolvingKey.value = null
                 if (playback) playbackRequestKey.value = null
@@ -596,7 +593,7 @@ class DailyRecommendationViewModel @Inject constructor(
         if (accountId.value != expected || !loggedIn.value) throw BatchAccountChanged()
         val actualOwner = when (source) {
             MusicSource.NETEASE -> neteaseAccountRepository.session.first()?.profile?.userId?.toString()
-            MusicSource.QQ, MusicSource.KUGOU -> platformAccountRepository.session(source).first()
+            MusicSource.QQ, MusicSource.KUGOU, MusicSource.QISHUI -> platformAccountRepository.session(source).first()
                 ?.takeIf { it.loggedIn }?.userId
             else -> null
         }

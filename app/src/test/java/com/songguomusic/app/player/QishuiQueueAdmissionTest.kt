@@ -20,6 +20,7 @@ class QishuiQueueAdmissionTest {
         remoteStreamUrl = "https://example.invalid/legacy-audio", remoteHeaders = mapOf("X-Fixture" to "legacy"),
         platformData = mapOf("album_id" to "19", "playback_old" to "stale"),
         externalPlaybackUri = "https://example.invalid/external", isTrial = true)
+    private val invalidCatalog = catalog.copy(remoteId = null)
     private val other = local.copy(id = 91L, source = MusicSource.KUGOU, remoteId = "91",
         remoteStreamUrl = "https://example.invalid/neighbor")
 
@@ -50,23 +51,24 @@ class QishuiQueueAdmissionTest {
         }
     }
 
-    @Test fun selectingCatalogRowsReturnsTheirExactProviderReasonWithoutReplacingPlayback() {
-        var current = listOf(local, other) to 1
-        for (row in listOf(catalog, catalog.copy(remoteId = null))) {
-            val notices = mutableListOf<String>()
-            val accepted = inAppQueueSelection(listOf(local, row, other), 1, onUnavailable = notices::add)
-            if (accepted != null) current = accepted
-            assertNull(accepted)
-            assertEquals(listOf(requireNotNull(QishuiSongProvider.playbackUnavailableReason(row))), notices)
-            assertEquals(listOf(local, other) to 1, current)
-        }
+    @Test fun validQishuiCatalogRowsAreAdmittedWhileMissingIdsAreRejected() {
+        val (admitted, index) = requireNotNull(
+            inAppQueueSelection(listOf(local, catalog, other), 1) { error("Valid Qishui track should be admitted") },
+        )
+        assertEquals(listOf(local, catalog, other), admitted)
+        assertEquals(1, index)
+
+        val notices = mutableListOf<String>()
+        val rejected = inAppQueueSelection(listOf(local, invalidCatalog, other), 1, onUnavailable = notices::add)
+        assertNull(rejected)
+        assertEquals(listOf(requireNotNull(QishuiSongProvider.playbackUnavailableReason(invalidCatalog))), notices)
     }
 
-    @Test fun selectingAPlayableDuplicateKeepsItsOccurrenceAcrossFilteredCatalogNeighbors() {
+    @Test fun selectingAPlayableDuplicateKeepsItsOccurrenceAcrossFilteredInvalidNeighbors() {
         val first = other.copy(title = "First copy")
         val selected = other.copy(title = "Selected copy")
         assertEquals(first.stableKey, selected.stableKey)
-        val queue = listOf(catalog, first, catalog, local, selected, catalog)
+        val queue = listOf(invalidCatalog, first, invalidCatalog, local, selected, invalidCatalog)
         val (admitted, index) = requireNotNull(inAppQueueSelection(queue, 4) { error("Playable selection") })
         assertEquals(listOf(first, local, selected), admitted)
         assertEquals(2, index)
@@ -79,7 +81,7 @@ class QishuiQueueAdmissionTest {
         assertEquals(4, restoredIndex)
     }
 
-    @Test fun explicitQishuiPlaylistCannotAuthenticateALegacyForeignRowOrEvenALocalFile() {
+    @Test fun explicitQishuiPlaylistAdmitsRealQishuiTracksAndRejectsForeignRows() {
         val playlist = "QISHUI:fixture"
         val rows = listOf(other, catalog, local, other.copy(title = "Selected duplicate", isTrial = true))
         val saved = rows.map { it.restoredQueueMetadata(playlist) }
@@ -89,13 +91,22 @@ class QishuiQueueAdmissionTest {
             assertNull(row.remoteStreamUrl)
             assertFalse(row.isTrial)
             val conflict = row.conflictsWithQishuiPlaylist(playlist)
-            assertFalse(canRecordRecentQueueSelection(row, conflict, row.stableKey, null))
             assertEquals(row.source != MusicSource.QISHUI, conflict)
-            val expected = requireNotNull(queuePlaybackUnavailableReason(row, conflict))
-            for (restoring in listOf(false, true)) {
-                val notices = mutableListOf<String>()
-                assertNull(inAppQueueSelection(rows, index, playlist, restoring, notices::add))
-                assertEquals(listOf(expected), notices)
+            if (conflict) {
+                assertFalse(canRecordRecentQueueSelection(row, conflict, row.stableKey, null))
+                val expected = requireNotNull(queuePlaybackUnavailableReason(row, conflict))
+                for (restoring in listOf(false, true)) {
+                    val notices = mutableListOf<String>()
+                    assertNull(inAppQueueSelection(rows, index, playlist, restoring, notices::add))
+                    assertEquals(listOf(expected), notices)
+                }
+            } else {
+                assertNull(queuePlaybackUnavailableReason(row, conflict))
+                val (admitted, admittedIndex) = requireNotNull(inAppQueueSelection(rows, index, playlist, false) {
+                    error("Qishui row in Qishui playlist should be admitted")
+                })
+                assertEquals(listOf(catalog), admitted)
+                assertEquals(0, admittedIndex)
             }
         }
         assertNull(queuePlaybackUnavailableReason(other, other.conflictsWithQishuiPlaylist(null)))

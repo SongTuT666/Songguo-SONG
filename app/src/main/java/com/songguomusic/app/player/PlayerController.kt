@@ -6,6 +6,7 @@ import android.content.BroadcastReceiver
 import android.content.IntentFilter
 import android.app.ForegroundServiceStartNotAllowedException
 import android.os.Build
+import android.os.Handler
 import android.os.SystemClock
 import android.util.Log
 import androidx.core.content.ContextCompat
@@ -20,6 +21,9 @@ import androidx.media3.common.util.UnstableApi
 import androidx.media3.exoplayer.DefaultLoadControl
 import androidx.media3.exoplayer.DefaultRenderersFactory
 import androidx.media3.exoplayer.ExoPlayer
+import androidx.media3.exoplayer.Renderer
+import androidx.media3.exoplayer.audio.AudioRendererEventListener
+import androidx.media3.exoplayer.mediacodec.MediaCodecSelector
 import androidx.media3.exoplayer.audio.AudioSink
 import androidx.media3.exoplayer.audio.AudioTrackAudioOutputProvider
 import androidx.media3.exoplayer.audio.DefaultAudioSink
@@ -49,6 +53,7 @@ import com.songguomusic.app.data.listening.ListeningTrackMetadata
 import com.songguomusic.app.data.remote.NeteaseAccountRepository
 import com.songguomusic.app.data.remote.PlatformAccountRepository
 import com.songguomusic.app.data.remote.PlatformSession
+import com.songguomusic.app.data.remote.QishuiSongProvider
 import com.songguomusic.app.player.listening.*
 import com.songguomusic.app.player.history.HistoryPlaybackGuard
 import com.songguomusic.app.player.history.HistoryReplayEngine
@@ -61,6 +66,7 @@ import com.songguomusic.app.data.prefs.RecentSession
 import com.songguomusic.app.data.prefs.recentQueueSourceKey
 import com.songguomusic.app.data.prefs.recentSourceKey
 import com.songguomusic.app.data.prefs.SettingsRepository
+import com.songguomusic.app.data.prefs.AudioDecoderPreference
 import com.songguomusic.app.data.prefs.PlaybackInterruptionSettings
 import com.songguomusic.app.data.prefs.MAX_NEIGHBOR_PREFETCH_COUNT
 import com.songguomusic.app.data.repository.LyricsRepository
@@ -100,8 +106,10 @@ import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.drop
 import kotlinx.coroutines.flow.flowOn
 import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.flow.onEach
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import java.time.LocalDate
@@ -208,6 +216,19 @@ class PlayerController @Inject constructor(
     }
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
+    @Volatile private var cachedAudioDecoderPreference: AudioDecoderPreference? = null
+    internal val audioDecoderPreference = settingsRepository.audioDecoderPreference
+        .onEach { cachedAudioDecoderPreference = it }
+        .stateIn(scope, SharingStarted.Eagerly, null)
+    private val _activeAudioDecoder = MutableStateFlow<ActiveAudioDecoder?>(null)
+    internal val activeAudioDecoder = _activeAudioDecoder.asStateFlow()
+
+    // Lock-free volatile read on Media3's playback thread; cold-start resolves DataStore once if needed.
+    private fun decoderPreferenceForPlayback(): AudioDecoderPreference =
+        cachedAudioDecoderPreference
+            ?: audioDecoderPreference.value?.also { cachedAudioDecoderPreference = it }
+            ?: runBlocking { settingsRepository.audioDecoderPreference.first() }.also { cachedAudioDecoderPreference = it }
+
     private val checkpointWriter = OrderedPlaybackCheckpointWriter(scope)
     private val positionTickerWakeups = Channel<Unit>(Channel.CONFLATED)
     private val neighborAudioTransfer = Mutex()
@@ -238,6 +259,7 @@ class PlayerController @Inject constructor(
     private var lastListeningState: ListeningPlaybackState? = null
     private var lastListeningTime: ListeningTime? = null
     private var lastPluginPlayedItem: String? = null
+    private var lastQishuiPlayedItem: String? = null
     // Application-scoped, like this singleton. Explicit system changes must be
     // recorded while paused even when ordinary health samples are unchanged.
     private val listeningClockChanges = object : BroadcastReceiver() {
@@ -391,6 +413,7 @@ class PlayerController @Inject constructor(
             MusicSource.NETEASE to defaultPlaybackQuality(MusicSource.NETEASE),
             MusicSource.QQ to defaultPlaybackQuality(MusicSource.QQ),
             MusicSource.KUGOU to defaultPlaybackQuality(MusicSource.KUGOU),
+            MusicSource.QISHUI to defaultPlaybackQuality(MusicSource.QISHUI),
         )
     )
     val playbackQualityPreferences: StateFlow<Map<MusicSource, PlaybackQuality>> =
@@ -783,6 +806,7 @@ class PlayerController @Inject constructor(
             player.release()
         }
         playerInstance = null
+        _activeAudioDecoder.value = null
         _isPlaying.value = false
         prefetchNavigationRevision.value++
         publishMiniPlayPause()
@@ -943,7 +967,8 @@ class PlayerController @Inject constructor(
     }
 
     private fun supportsCancelableQueueResolution(source: MusicSource): Boolean =
-        source == MusicSource.NETEASE || source == MusicSource.QQ || source == MusicSource.KUGOU || source == MusicSource.PLUGIN
+        source == MusicSource.NETEASE || source == MusicSource.QQ || source == MusicSource.KUGOU ||
+            source == MusicSource.QISHUI || source == MusicSource.PLUGIN
 
     private fun ownQqVipAdvance(advance: QqVipQueueAdvance?) {
         if (qqVipAdvance === advance) return
@@ -992,7 +1017,6 @@ class PlayerController @Inject constructor(
     }
 
     private fun reportUnavailableSong(message: String) {
-        qqVipAdvance?.cancel()
         AppNoticeCenter.post(message, failure = true)
     }
 
@@ -1369,6 +1393,28 @@ class PlayerController @Inject constructor(
 
     private fun buildPlayer(): ExoPlayer {
         val renderersFactory = object : DefaultRenderersFactory(context) {
+            override fun buildAudioRenderers(
+                context: Context,
+                extensionRendererMode: Int,
+                mediaCodecSelector: MediaCodecSelector,
+                enableDecoderFallback: Boolean,
+                audioSink: AudioSink,
+                eventHandler: Handler,
+                eventListener: AudioRendererEventListener,
+                out: ArrayList<Renderer>,
+            ) {
+                out.add(PreferredAudioRenderer(
+                    context = context,
+                    adapterFactory = codecAdapterFactory,
+                    platformSelector = mediaCodecSelector,
+                    eventHandler = eventHandler,
+                    events = eventListener,
+                    sink = audioSink,
+                    preference = ::decoderPreferenceForPlayback,
+                    highPrecisionClockActive = { spectrumProcessor.hasActiveObserver },
+                ) { _activeAudioDecoder.value = it })
+            }
+
             override fun buildAudioSink(
                 context: Context,
                 enableFloatOutput: Boolean,
@@ -1408,9 +1454,10 @@ class PlayerController @Inject constructor(
         return ExoPlayer.Builder(context, renderersFactory)
             .setMediaSourceFactory(playbackMediaSourceFactory(context, httpClients))
             .setLoadControl(loadControl)
-            // Preserve the existing position-update cadence for the native/Emily clock.
-            // Dynamic scheduling is a separate behavior change from this library upgrade.
-            .experimentalSetDynamicSchedulingEnabled(false)
+            // Dynamic scheduling cuts playback-thread wakeups (~5-15x fewer in normal/background
+            // listening), while PreferredAudioRenderer clamps back to 10 ms whenever the
+            // native/Emily visual observer is active.
+            .experimentalSetDynamicSchedulingEnabled(true)
             // Until the actual timeline is known, retain the Wi-Fi policy for online playback.
             .setWakeMode(C.WAKE_MODE_NETWORK)
             .setAudioAttributes(
@@ -1494,6 +1541,17 @@ class PlayerController @Inject constructor(
                                     lastPluginPlayedItem = item
                                     scope.launch {
                                         try { musicPlugins.played(song) }
+                                        catch (cancelled: kotlinx.coroutines.CancellationException) { throw cancelled }
+                                        catch (_: Exception) { /* Playback remains owned by Media3. */ }
+                                    }
+                                }
+                            }
+                            _currentSong.value?.takeIf { it.source == MusicSource.QISHUI }?.let { song ->
+                                val item = "${queueItemUids.getOrNull(currentQueueIndex())}:${song.stableKey}"
+                                if (lastQishuiPlayedItem != item) {
+                                    lastQishuiPlayedItem = item
+                                    scope.launch {
+                                        try { platformAccounts.reportQishuiPlayed(song) }
                                         catch (cancelled: kotlinx.coroutines.CancellationException) { throw cancelled }
                                         catch (_: Exception) { /* Playback remains owned by Media3. */ }
                                     }
@@ -1724,7 +1782,7 @@ class PlayerController @Inject constructor(
             return true
         }
         val items = rows.map { it.toMediaItem() }
-        Log.d(TAG, "playQueue: ${items.size} items, start=$index, pos=$startPositionMs")
+        Log.d(TAG, "playQueue: ${items.size} items, start=$index, pos=$startPositionMs, uri=${items.getOrNull(index)?.localConfiguration?.uri}")
         player.setMediaItems(items, index, startPositionMs)
         player.prepare()
         player.play()
@@ -1829,14 +1887,13 @@ class PlayerController @Inject constructor(
     /** Insert a selected group in playlist order without starting playback. */
     fun playNextBatch(songs: List<Song>) {
         if (songs.isEmpty()) return
-        val selected = songs.filterNot { it.source == MusicSource.QISHUI }
-        if (selected.isEmpty()) {
-            rejectQishuiPlayback(songs.first())
+        songs.firstNotNullOfOrNull { queuePlaybackUnavailableReason(it) }?.let { reason ->
+            reportUnavailableSong(reason)
             return
         }
-        if (deferStartupAction(startsPlayback = false) { playNextBatch(selected) }) return
-        val identities = PlayNextQueueIdentities(queueSongs, selected)
-        val ordered = playNextBatchInsertionOrder(identities.distinctTargets(selected), queueSongs.isEmpty())
+        if (deferStartupAction(startsPlayback = false) { playNextBatch(songs) }) return
+        val identities = PlayNextQueueIdentities(queueSongs, songs)
+        val ordered = playNextBatchInsertionOrder(identities.distinctTargets(songs), queueSongs.isEmpty())
         val previousSuppression = suppressPlayNextCheckpoint
         var finished = false
         try {
@@ -2745,7 +2802,9 @@ class PlayerController @Inject constructor(
         }?.let { resolvedQueueSong(song, it, queueSongs) } ?: return@withContext false
         val cacheKey = neighborAudioKey(playable, authority) ?: return@withContext false
         val uri = playable.contentUri
-        val headers = playable.remoteHeaders.takeIf { playable.source == MusicSource.PLUGIN }.orEmpty()
+        val headers = playable.remoteHeaders.takeIf {
+            playable.source == MusicSource.PLUGIN || playable.source == MusicSource.QISHUI
+        }.orEmpty()
         val download: suspend () -> Boolean = { cacheNeighborAudio(context, httpClients, uri, headers, cacheKey) }
         val cached = neighborAudioTransfer.withLock {
             if (readNeighborAudioAuthority(playable) != authority || !stillANeighbor() || !neighborAudioHasBufferHeadroom()) {
@@ -2862,6 +2921,16 @@ class PlayerController @Inject constructor(
                     val session = platformAccounts.session(song.source).first()
                     accountFingerprint(session?.userId.orEmpty(), platformAccounts.cookieOrNull(song.source).orEmpty(),
                         session?.vipType?.toString().orEmpty(), session?.loggedIn.toString())
+                }
+                MusicSource.QISHUI -> {
+                    val session = platformAccounts.session(song.source).first()
+                    accountFingerprint(
+                        session?.userId.orEmpty(),
+                        session?.credentialGeneration.orEmpty(),
+                        session?.loggedIn.toString(),
+                        session?.vipKnown.toString(),
+                        session?.vipType?.toString().orEmpty(),
+                    )
                 }
                 MusicSource.PLUGIN -> {
                     val id = song.pluginId ?: return null
@@ -3200,7 +3269,7 @@ class PlayerController @Inject constructor(
 }
 
 private fun Song.canPrefetchNeighborAudio(): Boolean =
-    !isLocal && source != MusicSource.SPOTIFY && source != MusicSource.QISHUI && !isTrial && !usesPrivatePlaybackAccount &&
+    !isLocal && source != MusicSource.SPOTIFY && !isTrial && !usesPrivatePlaybackAccount &&
         externalPlaybackUri.isNullOrBlank() && durationMs > 0L
 
 private fun Song.neighborAudioIdentity(): String = "$stableKey\u0000${platformData["album_audio_id"].orEmpty()}"
@@ -3209,10 +3278,13 @@ private fun neighborAudioKey(song: Song, authority: String): String? {
     if (!song.canPrefetchNeighborAudio()) return null
     val raw = song.remoteStreamUrl ?: return null
     val parsed = raw.toHttpUrlOrNull()?.takeIf { it.username.isEmpty() && it.password.isEmpty() } ?: return null
-    val streamType = song.platformData["pluginStreamType"].orEmpty().lowercase()
+    val streamType = (song.platformData["pluginStreamType"] ?: song.platformData[QishuiSongProvider.QISHUI_STREAM_TYPE_KEY])
+        .orEmpty().lowercase()
     if (parsed.encodedPath.lowercase().substringAfterLast('.') in setOf("m3u", "m3u8", "mpd", "ism", "isml") ||
         streamType in setOf("hls", "dash", "smoothstreaming", "m3u8", "mpd", "application/vnd.apple.mpegurl", "application/dash+xml")) return null
-    val headers = if (song.source == MusicSource.PLUGIN) song.remoteHeaders.toSortedMap() else emptyMap()
+    val headers = if (song.source == MusicSource.PLUGIN || song.source == MusicSource.QISHUI) {
+        song.remoteHeaders.toSortedMap()
+    } else emptyMap()
     val fingerprint = accountFingerprint(*buildList {
         add(song.neighborAudioIdentity())
         add(authority)
@@ -3245,8 +3317,16 @@ private fun Song.toMediaItem(neighborCacheKey: String? = null): MediaItem =
         .setMediaId(stableKey)
         .setUri(contentUri)
         .setCustomCacheKey(neighborCacheKey)
-        .setTag(remoteHeaders.takeIf { source == MusicSource.PLUGIN }?.let(::PlaybackHttpRequest))
-        .setMimeType(pluginStreamMimeType(platformData["pluginStreamType"]))
+        .setTag(
+            remoteHeaders
+                .takeIf { source == MusicSource.PLUGIN || (source == MusicSource.QISHUI && it.isNotEmpty()) }
+                ?.let(::PlaybackHttpRequest),
+        )
+        .setMimeType(
+            pluginStreamMimeType(
+                platformData["pluginStreamType"] ?: platformData[QishuiSongProvider.QISHUI_STREAM_TYPE_KEY],
+            ),
+        )
         .setMediaMetadata(
             MediaMetadata.Builder()
                 .setTitle(title)

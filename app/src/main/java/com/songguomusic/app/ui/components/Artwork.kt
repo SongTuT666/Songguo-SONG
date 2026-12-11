@@ -1015,6 +1015,9 @@ private fun ImmersiveArtworkPainterLayer(
                 .graphicsLayer {
                     scaleX = 1.12f
                     scaleY = 1.12f
+                    if (backgroundBlurModifier !== Modifier) {
+                        compositingStrategy = CompositingStrategy.Offscreen
+                    }
                 }
                 .then(backgroundBlurModifier),
         )

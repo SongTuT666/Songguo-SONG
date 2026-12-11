@@ -159,7 +159,7 @@ internal fun commentSortFeedForPage(
 fun NeteaseCommentsSheet(
     song: Song,
     comments: List<NeteaseSongComment>,
-    totalCount: Long,
+    totalCount: Long?,
     sort: NeteaseCommentSort,
     initialLoading: Boolean,
     loadingMore: Boolean,
@@ -174,7 +174,7 @@ fun NeteaseCommentsSheet(
     onDismiss: () -> Unit,
     onSortSelected: (NeteaseCommentSort) -> Unit,
     onLoadMore: () -> Unit,
-    onSendComment: (String, Long?, Long?) -> Unit,
+    onSendComment: ((String, Long?, Long?) -> Unit)?,
     onToggleLike: ((NeteaseSongComment) -> Unit)?,
     onLoadReplies: (Long) -> Unit,
     onLoadMoreReplies: (Long) -> Unit,
@@ -377,7 +377,7 @@ fun NeteaseCommentsSheet(
 
     val submitDraft = {
         val content = draft.trim()
-        if (content.isNotEmpty() && isLoggedIn && !posting) {
+        if (content.isNotEmpty() && isLoggedIn && !posting && onSendComment != null) {
             submittedDraft = content
             submittedRevision = postedRevision
             onSendComment(
@@ -434,19 +434,21 @@ fun NeteaseCommentsSheet(
             glassColor = glassColor,
             onBackdrop = { repliesBackdrop = it },
             footer = { backdrop ->
-                CommentComposer(
-                    value = draft,
-                    onValueChange = { draft = it },
-                    loggedIn = isLoggedIn,
-                    providerName = providerName,
-                    posting = posting,
-                    replyToNickname = replyTarget?.nickname,
-                    focusRequest = replyFocusRequest,
-                    glassColor = glassColor,
-                    backdrop = backdrop,
-                    onCancelReply = { replyTarget = null },
-                    onSend = submitDraft,
-                )
+                if (onSendComment != null) {
+                    CommentComposer(
+                        value = draft,
+                        onValueChange = { draft = it },
+                        loggedIn = isLoggedIn,
+                        providerName = providerName,
+                        posting = posting,
+                        replyToNickname = replyTarget?.nickname,
+                        focusRequest = replyFocusRequest,
+                        glassColor = glassColor,
+                        backdrop = backdrop,
+                        onCancelReply = { replyTarget = null },
+                        onSend = submitDraft,
+                    )
+                }
             },
         ) {
             CommentSongHeader(
@@ -518,12 +520,12 @@ fun NeteaseCommentsSheet(
                             // owning a full-width footer. Keep only enough trailing space for
                             // the last row to scroll completely above the glass pill.
                             contentPadding = PaddingValues(
-                                bottom = commentComposerClearance(replyTarget != null),
+                                bottom = if (onSendComment == null) 12.dp else commentComposerClearance(replyTarget != null),
                             ),
                         ) {
                             itemsIndexed(
                                 items = feed.comments,
-                                key = { index, comment -> "${comment.id}:$index" },
+                                key = { index, comment -> comment.opaqueId?.let { "qq-row:$it" } ?: "${comment.id}:$index" },
                                 contentType = { _, _ -> "comment_row" },
                             ) { index, comment ->
                                 CommentRow(
@@ -539,7 +541,7 @@ fun NeteaseCommentsSheet(
                                             threadRootCommentId = comment.id,
                                         )
                                         replyFocusRequest += 1L
-                                    },
+                                    }.takeIf { onSendComment != null },
                                     onOpenReplies = {
                                         repliesTarget = comment
                                         onLoadReplies(comment.id)
@@ -611,7 +613,7 @@ fun NeteaseCommentsSheet(
             onLoadMore = { onLoadMoreReplies(owner.id) },
             onRetry = { onLoadReplies(owner.id) },
             onSendReply = { content, targetCommentId ->
-                onSendComment(content, targetCommentId, owner.id)
+                onSendComment?.invoke(content, targetCommentId, owner.id)
             },
             ownerVoicePlaying = playingVoiceCommentId == owner.id && voiceIsPlaying,
             onToggleOwnerVoice = { voice -> toggleVoiceComment(owner.id, voice) },
@@ -810,7 +812,7 @@ private fun CommentSongHeader(
 
 @Composable
 private fun CommentsToolbar(
-    totalCount: Long,
+    totalCount: Long?,
     availableSorts: List<NeteaseCommentSort>,
     pageProgress: () -> Float,
     selectedPage: () -> Int,
@@ -825,7 +827,7 @@ private fun CommentsToolbar(
         verticalAlignment = Alignment.CenterVertically,
     ) {
         Text(
-            text = "评论（${formatCompactCount(totalCount)}）",
+            text = totalCount?.let { "评论（${formatCompactCount(it)}）" } ?: "评论",
             color = CommentsText.copy(alpha = 0.92f),
             style = MaterialTheme.typography.titleSmall,
             fontWeight = FontWeight.SemiBold,
@@ -882,7 +884,7 @@ private fun CommentRow(
     voicePlaying: Boolean,
     onToggleVoice: (NeteaseVoiceComment) -> Unit,
     onToggleLike: (() -> Unit)?,
-    onReply: () -> Unit,
+    onReply: (() -> Unit)?,
     onOpenReplies: () -> Unit,
 ) {
     val replyInteractionSource = remember { MutableInteractionSource() }
@@ -890,12 +892,12 @@ private fun CommentRow(
     Row(
         modifier = Modifier
             .fillMaxWidth()
-            .clickable(
+            .then(if (onReply == null) Modifier else Modifier.clickable(
                 enabled = interactive,
                 interactionSource = replyInteractionSource,
                 indication = null,
                 onClick = onReply,
-            )
+            ))
             .padding(horizontal = 18.dp, vertical = 13.dp),
         verticalAlignment = Alignment.Top,
     ) {

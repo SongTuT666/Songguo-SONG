@@ -6,6 +6,7 @@ import androidx.hilt.navigation.compose.hiltViewModel
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.songguomusic.app.data.model.Song
 import com.songguomusic.app.data.model.MusicSource
+import com.songguomusic.app.data.model.platformRowKey
 import com.songguomusic.app.data.remote.supportsSongComments
 import com.songguomusic.app.ui.components.NeteaseCommentsSheet
 
@@ -19,8 +20,19 @@ internal fun SelectedSongCommentsSheet(
 ) {
     if (!song.supportsSongComments()) return
     val favorite = rememberPlayerSongFavorite(song, viewModel)
-    val actionScope = key(song.stableKey) { rememberCoroutineScope() }
+    val actionScope = key(song.platformRowKey()) { rememberCoroutineScope() }
     val toggleFavorite = { viewModel.togglePlayerFavorite(song, favorite, requirePlayingSong = false, scope = actionScope) }
+    if (song.source == MusicSource.QQ) {
+        QqSongCommentsSheet(
+            song = song,
+            glassColor = glassColor,
+            isFavorite = favorite?.liked,
+            onDismiss = onDismiss,
+            onToggleFavorite = toggleFavorite,
+            viewModel = hiltViewModel(key = "catalog-qq-comments"),
+        )
+        return
+    }
     if (song.source == MusicSource.KUGOU) {
         KugouSongCommentsSheet(
             song = song,
@@ -29,6 +41,17 @@ internal fun SelectedSongCommentsSheet(
             onDismiss = onDismiss,
             onToggleFavorite = toggleFavorite,
             viewModel = hiltViewModel(key = "catalog-kugou-comments"),
+        )
+        return
+    }
+    if (song.source == MusicSource.QISHUI) {
+        QishuiSongCommentsSheet(
+            song = song,
+            glassColor = glassColor,
+            isFavorite = favorite?.liked,
+            onDismiss = onDismiss,
+            onToggleFavorite = toggleFavorite,
+            viewModel = hiltViewModel(key = "catalog-qishui-comments"),
         )
         return
     }

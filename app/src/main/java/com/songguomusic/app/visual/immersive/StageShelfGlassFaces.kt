@@ -140,11 +140,12 @@ internal fun StageShelfGlassFaces(
     DisposableEffect(cache) { onDispose { cache.close() } }
     LaunchedEffect(active, visible, reducedMotion, motion, playingPlaylistKey) {
         if (!active || !visible || reducedMotion || !motion.spatialMotionEnabled || playingPlaylistKey == null) return@LaunchedEffect
-        var previous = 0L
+        var previous = withFrameNanos { it }
         while (currentCoroutineContext().isActive) {
+            delay(33L)
             withFrameNanos { now ->
-                if (previous != 0L) {
-                    val elapsed = ((now - previous) / 1_000_000_000f).coerceIn(0f, .05f)
+                val elapsed = ((now - previous) / 1_000_000_000f).coerceIn(0f, .1f)
+                if (elapsed > 0f) {
                     phase.floatValue = (phase.floatValue + elapsed / motion.manualDurationScale.coerceAtLeast(.001f) *
                         (6.2831853f / 4.8f)) % 6.2831853f
                 }

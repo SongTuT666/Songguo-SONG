@@ -494,7 +494,7 @@ internal class FavoriteStateLedger {
         return true
     }
 
-    fun acceptList(read: ReadLease, keys: Set<String>, complete: Boolean, now: Long): Boolean {
+    fun acceptList(read: ReadLease, keys: Set<String>, complete: Boolean, now: Long, currentMembers: Boolean = false): Boolean {
         val start = read.lease.revision
         if (!isCurrent(read) || start < lastCompleteRead) return false
         val previous = confirmed
@@ -516,15 +516,15 @@ internal class FavoriteStateLedger {
         for (raw in keys) {
             val key = bridges.key(raw)
             if (guard.matches(key)) continue
-            // A partial playlist can add observations and supply a better identity for an old
-            // fact. It cannot overturn an already known explicit or complete-list value.
-            if (complete) updates[key] = true
+            // A verified current member of a partial account list supersedes an older observation.
+            // Other partial sources supply hints and keep the last confirmed value.
+            if (complete || currentMembers) updates[key] = true
             else if (key.startsWith("QQ:")) updates[key] = previous?.lookup(key) ?: true
             else if (previous?.lookup(key) == null) updates[key] = true
             if (!complete) updates[key]?.let { noteChange(key, start, it) }
         }
         val values = if (complete) updates else copyWithUpdates(previous?.known.orEmpty(), updates, bridges)
-        var fullyKnown = complete || previous?.complete == true
+        var fullyKnown = complete || !currentMembers && previous?.complete == true
         // Retain original records when their values still disagree. Until a newer confirmation
         // resolves the pair, a conflicting short observation must remain unknown.
         if (protected.isNotEmpty()) {

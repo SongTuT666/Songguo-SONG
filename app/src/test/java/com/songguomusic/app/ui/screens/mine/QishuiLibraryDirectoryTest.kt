@@ -8,14 +8,19 @@ import com.songguomusic.app.data.model.MusicSource
 import com.songguomusic.app.data.prefs.qishuiPlaylistVisit
 import com.songguomusic.app.data.remote.PlatformPlaylist
 import com.songguomusic.app.data.remote.PlatformSession
+import com.songguomusic.app.data.remote.QishuiLibraryCollection
 import com.songguomusic.app.data.remote.QishuiLibraryCollectionState
 import com.songguomusic.app.data.remote.QishuiLibraryKind
 import com.songguomusic.app.data.remote.bindQishuiDirectory
+import com.songguomusic.app.data.remote.issueForItem
 import com.songguomusic.app.data.remote.qishuiDetailSnapshot
 import com.songguomusic.app.data.remote.qishuiLibraryKind
 import com.songguomusic.app.data.remote.qishuiTrackListNote
+import com.songguomusic.app.data.remote.readQishuiAccountCollections
+import com.songguomusic.app.data.remote.readQishuiAccountPlaylist
 import com.songguomusic.app.data.remote.readQishuiLibraryCollection
 import com.songguomusic.app.data.remote.readQishuiPlaylists
+import com.songguomusic.app.data.remote.withVerifiedHeartDetail
 import com.songguomusic.app.ui.screens.playlist.PlaylistPageAccount
 import com.songguomusic.app.ui.screens.playlist.qishuiDetailCountLabel
 import com.songguomusic.app.ui.screens.playlist.qishuiEntryProblem
@@ -55,7 +60,7 @@ class QishuiLibraryDirectoryTest {
             synced.copy(errorMessage = result.warning))
     }
 
-    @Test fun directoryOwnershipAndCountsStayVisibleWhenOnlyMetadataCanBeOpened() = runBlocking {
+    @Test fun nativeDirectoryEntriesOpenWithTheirOwnerAndAnyKnownCountBeforeTracksLoad() = runBlocking {
         val directory = directoryRows("""
             {"id":"11","title":"自建","owner_id":"101","media_count":0},
             {"id":"12","title":"收藏","is_collected":true,"creator":{"id":"202","nickname":"乙"}},
@@ -65,14 +70,14 @@ class QishuiLibraryDirectoryTest {
         val rows = models(directory = directory)
         assertEquals(listOf("自建", "待确认", "节选"), rows.filter { it.isMineEntry() }.map { it.name })
         assertEquals(listOf("收藏"), rows.filter { it.isCollectedPlaylist() }.map { it.name })
-        assertEquals(listOf("0 首 · 我创建的", "收藏自 乙 · 仅同步目录", "归属未确认 · 仅同步目录"), rows.take(3).map { it.rowDescription() })
+        assertEquals(listOf("0 首 · 我创建的", "收藏自 乙", "归属未确认"), rows.take(3).map { it.rowDescription() })
         assertFalse(rows[2].owned)
         assertTrue(rows.all { it.destination is PlaylistDestination.Platform })
         assertEquals(listOf("0 首", "曲数未提供", "曲数未提供", "已读取 1 / 5 首"), directory.map { it.qishuiDetailCountLabel() })
         assertNull(directory.first().qishuiTrackListNote)
         assertNotNull(directory[2].qishuiTrackListNote)
         assertTrue(rows.last().rowDescription().contains("完整曲目尚未确认"))
-        assertFalse(supportsPlaylistCreation(source))
+        assertTrue(supportsPlaylistCreation(source))
     }
 
     @Test fun mixedRowsUseTheirNativeCategoriesAndShareTheSamePlaylistDestination() = runBlocking {
@@ -104,6 +109,41 @@ class QishuiLibraryDirectoryTest {
         assertTrue((albums + artists).none { it.countsAsPlaylist })
         assertTrue(rows.all { it.destination is PlaylistDestination.Platform })
         assertEquals(rows.size, rows.distinctBy { it.stableKey }.size)
+    }
+
+    @Test fun onlyConfirmedNumericCollectionsOpenPublicDetailsAndKeepTheirScopedHistory() = runBlocking {
+        val albumId = "18446744073709551617"
+        val collection = collectionState("""
+            {"type":"album","id":"$albumId","name":"已收藏专辑","cover_url":"https://covers.example/album.jpg","release_date":1,"artists":[{"id":"71","name":"歌手"}]},
+            {"type":"artist","id":"71","name":"已收藏歌手","avatar_url":"https://covers.example/artist.jpg"},
+            {"type":"track","id":"90","name":"红心曲","album":{"id":"72","name":"署名专辑"},"artists":[{"id":"71","name":"歌手"},{"id":"73","name":"署名歌手"}]}
+        """)
+        val rows = models(collection = collection)
+        val albumRow = rows.single { it.name == "已收藏专辑" }
+        val artistRow = rows.single { it.name == "已收藏歌手" }
+        val album = (albumRow.destination as PlaylistDestination.Album).album
+        val artist = (artistRow.destination as PlaylistDestination.Artist).artist
+        assertEquals(CatalogAlbum(source, albumId, "已收藏专辑", "歌手", "https://covers.example/album.jpg", releaseDate = "1970-01-01"), album)
+        assertEquals("artist:QISHUI:71", artist.stableKey)
+        assertEquals("https://covers.example/artist.jpg", artist.artworkUrl)
+        assertEquals(listOf(QishuiLibraryKind.ALBUM, QishuiLibraryKind.ARTIST), listOf(albumRow.qishuiKind, artistRow.qishuiKind))
+        assertEquals(listOf("收藏专辑", "收藏歌手"), listOf(albumRow.rowDescription(), artistRow.rowDescription()))
+        for (group in rows.filter { it.name.startsWith("署名") }) {
+            assertTrue(group.destination is PlaylistDestination.Platform)
+            assertTrue(group.rowDescription().contains("来自收藏歌曲"))
+        }
+        assertEquals(2, rows.count { it.name.startsWith("署名") })
+        val original = requireNotNull(albumRow.qishuiPlaylist)
+        assertTrue(original.canOpenForQishuiSession(active))
+        assertFalse(original.canOpenForQishuiSession(active.copy(userId = "102")))
+        assertFalse(original.canOpenForQishuiSession(active.copy(credentialGeneration = "next")))
+        assertFalse(original.canOpenForQishuiSession(active.copy(loggedIn = false)))
+        val opened = requireNotNull(qishuiPlaylistVisit(active, original.id, active.userId, active.credentialGeneration, 10))
+        assertEquals("QISHUI:song-library:album:$albumId", opened.key)
+        assertEquals(listOf(albumRow), recentLibraryItems(listOf(opened), rows, mapOf(source to active.userId), null))
+        for (invalid in listOf("song-library:artist:71", "song-library:album:0", "71")) {
+            assertTrue(models(directory = listOf(original.copy(id = invalid))).single().destination is PlaylistDestination.Platform)
+        }
     }
 
     @Test fun eachSourceAndEachRowMustMatchBothTheSignedInOwnerAndCredentialGeneration() {
@@ -146,6 +186,45 @@ class QishuiLibraryDirectoryTest {
         assertTrue(cachedEmpty.emptyMessage.contains("上次同步结果"))
     }
 
+    @Test fun accountCollectionWarningsFollowTheAffectedTabsAndAConfirmedHeartRead() = runBlocking {
+        val row = directoryRows("""{"id":"100","type":1,"title":"红心","owner":{"id":"101"}}""").single()
+        val heart = readQishuiAccountPlaylist(row) {
+            Json.parseToJsonElement("""{"playlist":{"id":"100"},"media_resources":[],"has_more":false}""").jsonObject
+        }
+        val fetched = readQishuiAccountCollections(active.userId,
+            loadMixed = { Json.parseToJsonElement("""{"mixed_collections":[]}""").jsonObject },
+            loadArtists = { error("歌手暂不可读") }, loadLiked = { error("红心暂不可读") })
+        val state = QishuiLibraryCollectionState(active.userId, active.credentialGeneration, fetched.rows,
+            synced.copy(isCached = true, errorMessage = fetched.warning), fetched.confirmedKinds.orEmpty(), fetched.sectionWarnings)
+        fun issue(category: LibraryCategory, current: QishuiLibraryCollectionState) =
+            qishuiLibraryFeedback(category, active, synced, current.refreshFor(category), false).issue
+        assertTrue(issue(LibraryCategory.ARTISTS, state).orEmpty().contains("歌手暂不可读"))
+        assertTrue(issue(LibraryCategory.COLLECTED, state).orEmpty().contains("红心暂不可读"))
+        assertFalse(issue(LibraryCategory.ALBUMS, state).orEmpty().contains("歌手暂不可读"))
+        val updated = state.withVerifiedHeartDetail(heart, 200L)
+        assertEquals(setOf(QishuiLibraryKind.ARTIST), updated.sectionWarnings.keys)
+        assertNull(updated.issueForItem("missing-playlist"))
+        assertNull(updated.issueForItem("song-library:album:missing"))
+        assertTrue(updated.issueForItem("song-library:artist:missing").orEmpty().contains("歌手暂不可读"))
+        assertEquals(setOf(QishuiLibraryKind.LIKED_TRACKS, QishuiLibraryKind.PLAYLIST, QishuiLibraryKind.ALBUM), updated.confirmedKinds)
+        for (category in listOf(LibraryCategory.CREATED, LibraryCategory.COLLECTED, LibraryCategory.ALBUMS)) {
+            assertNull(issue(category, updated))
+            assertFalse(updated.refreshFor(category).isCached)
+        }
+        for (category in listOf(LibraryCategory.ARTISTS, LibraryCategory.RECENT)) {
+            assertTrue(issue(category, updated).orEmpty().contains("歌手暂不可读"))
+            assertFalse(issue(category, updated).orEmpty().contains("红心暂不可读"))
+        }
+        val firstRead = QishuiLibraryCollectionState(active.userId, active.credentialGeneration).withVerifiedHeartDetail(heart, 300L)
+        assertEquals(300L, firstRead.refresh.updatedAtMs)
+        assertEquals(setOf(QishuiLibraryKind.LIKED_TRACKS), firstRead.confirmedKinds)
+        assertTrue(issue(LibraryCategory.ALBUMS, firstRead).orEmpty().contains("尚未同步"))
+        assertTrue(issue(LibraryCategory.ARTISTS, firstRead).orEmpty().contains("尚未同步"))
+        val serializer = QishuiLibraryCollection.serializer()
+        assertEquals(fetched, Json.decodeFromString(serializer, Json.encodeToString(serializer, fetched)))
+        assertTrue(Json.decodeFromString(serializer, """{"rows":[],"warning":"旧记录"}""").sectionWarnings.isEmpty())
+    }
+
     @Test fun missingProfilePendingReadsErrorsAndConfirmedEmptinessRemainDistinct() {
         fun feedback(category: LibraryCategory, directory: MetadataRefreshState?, collection: MetadataRefreshState?, visits: Boolean = false) =
             qishuiLibraryFeedback(category, active, directory, collection, visits)
@@ -166,6 +245,10 @@ class QishuiLibraryDirectoryTest {
         assertNull(loading.issue)
         val failedDirectory = MetadataRefreshState(errorMessage = "读取失败")
         assertTrue(feedback(LibraryCategory.CREATED, failedDirectory, synced).issue.orEmpty().contains("歌单目录"))
+        val failedArtists = MetadataRefreshState(errorMessage = "汽水收藏歌手读取失败")
+        assertNull(feedback(LibraryCategory.CREATED, synced, failedArtists).issue)
+        assertNull(feedback(LibraryCategory.CREATED, synced, null).issue)
+        assertTrue(feedback(LibraryCategory.ARTISTS, synced, failedArtists).issue.orEmpty().contains("歌手"))
         for (category in listOf(LibraryCategory.ALBUMS, LibraryCategory.ARTISTS)) {
             val empty = feedback(category, failedDirectory, synced)
             assertNull(empty.issue)
@@ -243,8 +326,8 @@ class QishuiLibraryDirectoryTest {
 
     @Test fun genericAlbumAndArtistReadsOnlyReceiveTheirSupportedAccounts() {
         val accounts = mapOf(MusicSource.LOCAL to "local", source to "101", MusicSource.NETEASE to "n", MusicSource.QQ to "q", MusicSource.KUGOU to "")
-        assertEquals(mapOf(MusicSource.NETEASE to "n", MusicSource.QQ to "q"), onlineCollectionAccounts(accounts, null))
+        assertEquals(mapOf(source to "101", MusicSource.NETEASE to "n", MusicSource.QQ to "q"), onlineCollectionAccounts(accounts, null))
         assertEquals(mapOf(MusicSource.NETEASE to "n"), onlineCollectionAccounts(accounts, MusicSource.NETEASE))
-        assertTrue(onlineCollectionAccounts(accounts, source).isEmpty())
+        assertEquals(mapOf(source to "101"), onlineCollectionAccounts(accounts, source))
     }
 }

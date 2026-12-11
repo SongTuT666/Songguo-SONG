@@ -112,18 +112,18 @@ class SpectrumProcessor : BaseAudioProcessor() {
         val size = inputBuffer.remaining()
         if (size == 0) return
         val active = worker
-        val format = inputAudioFormat
-        val encoding = when (format.encoding) {
-            C.ENCODING_PCM_16BIT -> VisualPcmEncoding.PCM_16
-            C.ENCODING_PCM_FLOAT -> VisualPcmEncoding.PCM_FLOAT
-            else -> null
-        }
-        if (active != null && hasConsumers() && encoding != null &&
-            format.sampleRate > 0 && format.channelCount in 1..32
-        ) {
-            val timeUs = pcmTimeAtByte(inputTimeUs, inputTimeBytePosition, streamBytePosition,
-                encoding.bytesPerSample * format.channelCount, format.sampleRate)
-            active.offer(inputBuffer, streamBytePosition, generation.get(), format.sampleRate, format.channelCount, encoding, timeUs)
+        if (active != null && hasConsumers()) {
+            val format = inputAudioFormat
+            val encoding = when (format.encoding) {
+                C.ENCODING_PCM_16BIT -> VisualPcmEncoding.PCM_16
+                C.ENCODING_PCM_FLOAT -> VisualPcmEncoding.PCM_FLOAT
+                else -> null
+            }
+            if (encoding != null && format.sampleRate > 0 && format.channelCount in 1..32) {
+                val timeUs = pcmTimeAtByte(inputTimeUs, inputTimeBytePosition, streamBytePosition,
+                    encoding.bytesPerSample * format.channelCount, format.sampleRate)
+                active.offer(inputBuffer, streamBytePosition, generation.get(), format.sampleRate, format.channelCount, encoding, timeUs)
+            }
         }
         streamBytePosition += size
         passThrough.copyInput(inputBuffer)

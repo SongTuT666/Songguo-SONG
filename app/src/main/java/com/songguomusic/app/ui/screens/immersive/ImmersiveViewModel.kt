@@ -19,11 +19,9 @@ import com.songguomusic.app.data.plugins.PluginAppSource
 import com.songguomusic.app.data.remote.NeteaseAccountRepository
 import com.songguomusic.app.data.remote.PlatformAccountRepository
 import com.songguomusic.app.data.remote.PlatformPlaylist
-import com.songguomusic.app.data.remote.QishuiSongProvider
 import com.songguomusic.app.data.remote.QISHUI_DIRECTORY_GENERATION
 import com.songguomusic.app.data.remote.belongsToQishuiLibrary
 import com.songguomusic.app.data.remote.qishuiTrackListNote
-import com.songguomusic.app.ui.components.AppNoticeCenter
 import com.songguomusic.app.ui.screens.playlist.qishuiDetailCountLabel
 import com.songguomusic.app.data.remote.neteaseAuthStore
 import com.songguomusic.app.data.remote.platformAccountStore
@@ -111,8 +109,6 @@ data class StagePlaylistDetail(
 ) {
     val countLabel: String get() = when {
         loading -> "正在读取歌曲…"
-        playlist.source == MusicSource.QISHUI -> listOfNotNull(playlist.subtitle,
-            playlist.platform?.qishuiTrackListNote?.takeIf { songs.isNotEmpty() }).joinToString(" · ")
         else -> "${songs.size} 首"
     }
 }
@@ -556,19 +552,15 @@ class ImmersiveViewModel @Inject constructor(
         if (!active.value || !shelf.value || detail.value !== current) return false
         val row = current.songs.getOrNull(index) ?: return false
         if (!isCurrentPlaylist(current.playlist)) return false
-        QishuiSongProvider.playbackUnavailableReason(row)?.let { reason ->
-            AppNoticeCenter.post(reason)
-            return false
-        }
         val list = current.playlist
-        if (row.source == MusicSource.QQ) {
-            if (!player.playQqQueueSelection(current.songs, index, list.title, list.libraryOrderKey, list.artwork)) return false
+        val started = if (row.source == MusicSource.QQ) {
+            player.playQqQueueSelection(current.songs, index, list.title, list.libraryOrderKey, list.artwork)
         } else {
             player.playQueue(current.songs, index, source = list.title,
                 playlistKey = list.libraryOrderKey, playlistArtworkUrl = list.artwork)
         }
-        closeDetail()
-        return true
+        if (started) closeDetail()
+        return started
     }
     override fun onCleared() { stageArtworkCache.clear(); player.spectrumProcessor.setAnalysisEnabled(false); super.onCleared() }
 

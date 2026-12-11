@@ -31,11 +31,12 @@ class HomeSourceModulesTest {
     }
 
     @Test
-    fun qishuiTrayExcludesEveryRecommendationAndKeepsTheLibraryHint() {
+    fun qishuiSupportsHomeRecommendationsAndLoginPrompt() {
         val qishui = HomeBrowsingSource("builtin:QISHUI")
-        assertEquals(HomeBrowsingSource("builtin:LOCAL").configurableHomeModules(), qishui.configurableHomeModules())
-        assertEquals("此音源暂未提供首页推荐，可在音乐库查看已接入的内容",
+        assertEquals(HomeModule.entries, qishui.configurableHomeModules())
+        assertEquals("登录音乐账号后，这里会显示对应音源的每日推荐",
             qishui.homeRecommendationMessage(hasRecommendations = false, pluginUnavailable = false))
+        assertNull(qishui.homeRecommendationMessage(hasRecommendations = true, pluginUnavailable = false))
         assertEquals(HomeModule.entries, HomeBrowsingSource("builtin:QQ").configurableHomeModules())
     }
 

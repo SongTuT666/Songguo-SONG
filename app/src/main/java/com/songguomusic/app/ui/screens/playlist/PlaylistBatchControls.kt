@@ -118,6 +118,7 @@ internal fun PlaylistBatchBar(
     canRemove: Boolean,
     onPlayNext: () -> Unit, onCollect: () -> Unit, onRemove: () -> Unit = {},
     removeFromFavorites: Boolean = false,
+    canCollect: Boolean = true,
 ) {
     val entry = LocalViewModelStoreOwner.current as? NavBackStackEntry
     val shareActionRoleProgram = when (entry?.destination?.route) {
@@ -136,7 +137,7 @@ internal fun PlaylistBatchBar(
     val nearClosed by remember { derivedStateOf { progress.value <= .1f } }
     val showBatchControls by remember { derivedStateOf { progress.value > .12f } }
     val touchSize = PageHeaderMetrics.TouchSize
-    val actionCount = if (canRemove) 3 else 2
+    val actionCount = 1 + (if (canCollect) 1 else 0) + (if (canRemove) 1 else 0)
     val density = LocalDensity.current
     val source = LocalGlassBackgroundBackdrop.current
     val dark = !LocalGlassDarkInk.current
@@ -223,7 +224,7 @@ internal fun PlaylistBatchBar(
                     val iconSize = Modifier.width(slotWidth).height(touchSize)
                     PlaylistBatchIcon(Icons.Filled.QueueMusic, "下一首播放", "playlist_batch_next",
                         enableActions, onPlayNext, iconSize)
-                    PlaylistBatchIcon(Icons.Filled.PlaylistAdd, "收藏到歌单", "playlist_batch_collect",
+                    if (canCollect) PlaylistBatchIcon(Icons.Filled.PlaylistAdd, "收藏到歌单", "playlist_batch_collect",
                         enableActions, onCollect, iconSize, trackSource = true)
                     if (canRemove) PlaylistBatchIcon(Icons.Filled.DeleteOutline,
                         if (removeFromFavorites) "取消收藏" else "删除", "playlist_batch_remove",

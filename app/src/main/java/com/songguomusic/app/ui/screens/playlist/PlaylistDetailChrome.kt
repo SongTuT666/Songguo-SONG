@@ -230,6 +230,8 @@ internal fun canDeletePlatformPlaylist(
         MusicSource.KUGOU -> platformData["listid"]
             ?: playlistId.removePrefix(KUGOU_CLOUD_LIST_PREFIX)
                 .takeIf { playlistId.startsWith(KUGOU_CLOUD_LIST_PREFIX) }
+        MusicSource.QISHUI -> platformData["qishuiNativePlaylistId"]
+            ?.takeIf { platformData["qishuiPlaylistType"] in setOf("2", "3", "11") }
         else -> null
     }
     return deleteId.isPositiveNumericId()
@@ -921,6 +923,9 @@ internal fun RemotePlaylistDetailScaffold(
                     Icon(Icons.Filled.Cloud, contentDescription = null)
                     Spacer(Modifier.height(8.dp))
                     Text(unavailableMessage)
+                    if (loadError != null && refreshEnabled && !refreshing && onRetryLoad != null) {
+                        TextButton(onClick = onRetryLoad) { Text("重新加载") }
+                    }
                 }
             }
             else -> {
@@ -940,29 +945,20 @@ internal fun RemotePlaylistDetailScaffold(
                     songs = songs,
                     onLongPressCover = if (heroCoverUri != null && !selection.active) coverSave.requestConfirm else null,
                 )
-                if (hero.source == MusicSource.QISHUI) {
-                    PlaylistActionBar {
-                        Column(Modifier.align(Alignment.CenterStart)) {
-                            Text(hero.countLabel, style = MaterialTheme.typography.bodyMedium)
-                            if (songs.isNotEmpty()) Text("播放请前往汽水音乐 App", style = MaterialTheme.typography.bodySmall,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant)
-                        }
-                    }
-                } else {
-                    PlaylistBatchBar(
-                        selection = selection,
-                        visibleSongs = visibleSongs,
-                        countLabel = hero.countLabel,
-                        canPlay = canPlay,
-                        onPlayAll = onPlayAll,
-                        busy = batchBarBusy,
-                        canRemove = hero.canBatchRemove,
-                        onPlayNext = onBatchPlayNext,
-                        onCollect = onBatchCollect,
-                        onRemove = onBatchRemove,
-                        removeFromFavorites = hero.favorite,
-                    )
-                }
+                PlaylistBatchBar(
+                    selection = selection,
+                    visibleSongs = visibleSongs,
+                    countLabel = hero.countLabel,
+                    canPlay = canPlay,
+                    onPlayAll = onPlayAll,
+                    busy = batchBarBusy,
+                    canRemove = hero.canBatchRemove,
+                    onPlayNext = onBatchPlayNext,
+                    onCollect = onBatchCollect,
+                    onRemove = onBatchRemove,
+                    removeFromFavorites = hero.favorite,
+                    canCollect = true,
+                )
                 PlaylistGlassListCard(
                     palette = palette,
                     followSongListEnd = true,

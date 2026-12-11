@@ -76,19 +76,33 @@ import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.RectangleShape
 import androidx.compose.ui.graphics.Shape
 import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.graphics.drawscope.ContentDrawScope
 import androidx.compose.ui.graphics.drawscope.clipRect
+import androidx.compose.ui.graphics.drawscope.translate
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.layer.drawLayer
 import androidx.compose.ui.graphics.rememberGraphicsLayer
+import androidx.compose.ui.layout.Measurable
+import androidx.compose.ui.layout.MeasureResult
+import androidx.compose.ui.layout.MeasureScope
+import androidx.compose.ui.node.DrawModifierNode
+import androidx.compose.ui.node.LayoutModifierNode
+import androidx.compose.ui.node.ModifierNodeElement
+import androidx.compose.ui.node.invalidateDraw
+import androidx.compose.ui.platform.InspectorInfo
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.unit.Constraints
 import androidx.compose.ui.unit.Density
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.LayoutDirection
+import androidx.compose.ui.unit.constrainWidth
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.launch
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
 import androidx.compose.ui.zIndex
@@ -194,31 +208,294 @@ internal fun Modifier.songMetadataMarquee(
     preserveLayoutDuringDecorativePause: Boolean = false,
 ): Modifier {
     val windowFocused = androidx.compose.ui.platform.LocalWindowInfo.current.isWindowFocused
-    if (preserveLayoutDuringDecorativePause && enabled && LocalSongMotion.current.spatialMotionEnabled &&
-        (LocalGlassReveal.current?.invoke() ?: LocalGlassPanelMotion.current?.visualProgress ?: 1f) >= .995f) {
-        // Opted-in Library and account-list rows retain their node across the decorative gate.
-        // Zero iterations still measures/clips and resets a running offset asynchronously.
-        val spacing = remember { MarqueeSpacing(28.dp) }
-        return basicMarquee(
-            iterations = if (windowFocused && com.songguomusic.app.ui.motion.LocalDecorativeMotionAllowed.current) iterations else 0,
-            initialDelayMillis = 1400,
-            repeatDelayMillis = 1400,
-            spacing = spacing,
-            velocity = 26.dp,
+    val decorativeAllowed = com.songguomusic.app.ui.motion.LocalDecorativeMotionAllowed.current
+    val motion = LocalSongMotion.current
+    val clock = com.songguomusic.app.ui.motion.LocalSharedDecorativeClock.current
+    val refreshMode = com.songguomusic.app.LocalDisplayRefreshRatePreference.current
+    val paceOnDecorativeClock = refreshMode != com.songguomusic.app.data.prefs.DisplayRefreshRatePreference.LOCKED_HIGH
+    val revealReady = (LocalGlassReveal.current?.invoke() ?: LocalGlassPanelMotion.current?.visualProgress ?: 1f) >= .995f
+    val active = enabled && windowFocused && motion.spatialMotionEnabled && decorativeAllowed && revealReady && iterations > 0
+    if (preserveLayoutDuringDecorativePause && enabled && motion.spatialMotionEnabled && revealReady) {
+        return then(
+            SongPacedMarqueeElement(
+                running = active,
+                iterations = if (active) iterations else 0,
+                initialDelayMillis = 1400L,
+                repeatDelayMillis = 1400L,
+                spacingDp = 28f,
+                velocityDpPerSec = 26f / motion.manualDurationScale.coerceAtLeast(0.01f),
+                clock = clock,
+                paceOnDecorativeClock = paceOnDecorativeClock,
+            ),
         )
     }
-    return if (enabled && windowFocused && LocalSongMotion.current.spatialMotionEnabled &&
-        com.songguomusic.app.ui.motion.LocalDecorativeMotionAllowed.current &&
-        (LocalGlassReveal.current?.invoke() ?: LocalGlassPanelMotion.current?.visualProgress ?: 1f) >= .995f) {
-        basicMarquee(
-            iterations = iterations,
-            initialDelayMillis = 1400,
-            repeatDelayMillis = 1400,
-            spacing = MarqueeSpacing(28.dp),
-            velocity = 26.dp,
+    return if (active) {
+        then(
+            SongPacedMarqueeElement(
+                running = true,
+                iterations = iterations,
+                initialDelayMillis = 1400L,
+                repeatDelayMillis = 1400L,
+                spacingDp = 28f,
+                velocityDpPerSec = 26f / motion.manualDurationScale.coerceAtLeast(0.01f),
+                clock = clock,
+                paceOnDecorativeClock = paceOnDecorativeClock,
+            ),
         )
     } else {
         this
+    }
+}
+
+/**
+ * Drop-in replacement for Compose Foundation's basicMarquee.
+ * Preserves exact speed (26dp/s), spacing (28dp), delays (1400ms), RTL direction, and layout
+ * measurement with zero wakeups when non-overflowing or paused between sweeps.
+ * Follows native display VSync in FOLLOW_DISPLAY/LOCKED_HIGH and paces on SharedDecorativeClock (~30fps) in POWER_SAVING_60.
+ */
+private data class SongPacedMarqueeElement(
+    val running: Boolean,
+    val iterations: Int,
+    val initialDelayMillis: Long,
+    val repeatDelayMillis: Long,
+    val spacingDp: Float,
+    val velocityDpPerSec: Float,
+    val clock: com.songguomusic.app.ui.motion.SharedDecorativeClock?,
+    val paceOnDecorativeClock: Boolean,
+) : ModifierNodeElement<SongPacedMarqueeNode>() {
+    override fun create() = SongPacedMarqueeNode(
+        running = running,
+        iterations = iterations,
+        initialDelayMillis = initialDelayMillis,
+        repeatDelayMillis = repeatDelayMillis,
+        spacingDp = spacingDp,
+        velocityDpPerSec = velocityDpPerSec,
+        clock = clock,
+        paceOnDecorativeClock = paceOnDecorativeClock,
+    )
+
+    override fun update(node: SongPacedMarqueeNode) {
+        node.update(running, iterations, initialDelayMillis, repeatDelayMillis, spacingDp, velocityDpPerSec, clock, paceOnDecorativeClock)
+    }
+
+    override fun InspectorInfo.inspectableProperties() { name = "songPacedMarquee" }
+}
+
+private class SongPacedMarqueeNode(
+    private var running: Boolean,
+    private var iterations: Int,
+    private var initialDelayMillis: Long,
+    private var repeatDelayMillis: Long,
+    private var spacingDp: Float,
+    private var velocityDpPerSec: Float,
+    private var clock: com.songguomusic.app.ui.motion.SharedDecorativeClock?,
+    private var paceOnDecorativeClock: Boolean,
+) : Modifier.Node(), LayoutModifierNode, DrawModifierNode {
+    private var contentWidth = 0
+    private var containerWidth = 0
+    private var densityPx = 1f
+    private var offsetPx = 0f
+    private var completedIterations = 0
+    private var lastTickNanos = 0L
+    private var waitingDelay = false
+    private var subscribed = false
+    private var delayJob: Job? = null
+    private var frameJob: Job? = null
+
+    private fun advanceMarquee(nowNanos: Long): Boolean {
+        val pacePx = contentWidth + spacingDp * densityPx
+        if (!running || !isAttached || contentWidth <= containerWidth || pacePx <= 1f || waitingDelay) {
+            return false
+        }
+        if (lastTickNanos != 0L) {
+            val dtSec = ((nowNanos - lastTickNanos) / 1_000_000_000f).coerceIn(0f, 0.1f)
+            offsetPx += velocityDpPerSec * densityPx * dtSec
+            if (offsetPx >= pacePx) {
+                offsetPx = 0f
+                completedIterations++
+                lastTickNanos = 0L
+                invalidateDraw()
+                if (iterations == Int.MAX_VALUE || completedIterations < iterations) {
+                    scheduleDelay(repeatDelayMillis)
+                }
+                return false
+            }
+        }
+        lastTickNanos = nowNanos
+        invalidateDraw()
+        return true
+    }
+
+    private val onClockTick: (Long) -> Unit = { nowNanos ->
+        if (!advanceMarquee(nowNanos)) {
+            unsubscribeClock()
+        }
+    }
+
+    override fun onAttach() {
+        reconcileAnimation(reset = true)
+    }
+
+    override fun onDetach() {
+        stopAnimation()
+    }
+
+    fun update(
+        running: Boolean,
+        iterations: Int,
+        initialDelayMillis: Long,
+        repeatDelayMillis: Long,
+        spacingDp: Float,
+        velocityDpPerSec: Float,
+        clock: com.songguomusic.app.ui.motion.SharedDecorativeClock?,
+        paceOnDecorativeClock: Boolean,
+    ) {
+        val clockChanged = this.clock !== clock || this.paceOnDecorativeClock != paceOnDecorativeClock
+        val restart = this.running != running || this.iterations != iterations
+        if (clockChanged) {
+            unsubscribeClock()
+            frameJob?.cancel()
+            frameJob = null
+        }
+        this.running = running
+        this.iterations = iterations
+        this.initialDelayMillis = initialDelayMillis
+        this.repeatDelayMillis = repeatDelayMillis
+        this.spacingDp = spacingDp
+        this.velocityDpPerSec = velocityDpPerSec
+        this.clock = clock
+        this.paceOnDecorativeClock = paceOnDecorativeClock
+        if (restart) {
+            reconcileAnimation(reset = true)
+        } else if (clockChanged && isAttached && running && !waitingDelay && contentWidth > containerWidth &&
+            (iterations == Int.MAX_VALUE || completedIterations < iterations)
+        ) {
+            startScrolling()
+        }
+    }
+
+    private fun stopAnimation() {
+        delayJob?.cancel()
+        delayJob = null
+        frameJob?.cancel()
+        frameJob = null
+        waitingDelay = false
+        unsubscribeClock()
+        lastTickNanos = 0L
+        offsetPx = 0f
+        completedIterations = 0
+    }
+
+    private fun startScrolling() {
+        if (paceOnDecorativeClock && clock != null) {
+            subscribeClock()
+        } else {
+            if (frameJob?.isActive == true) return
+            lastTickNanos = 0L
+            frameJob = coroutineScope.launch {
+                while (isAttached && running && !waitingDelay && contentWidth > containerWidth &&
+                    (iterations == Int.MAX_VALUE || completedIterations < iterations)
+                ) {
+                    val keepGoing = androidx.compose.runtime.withFrameNanos { now -> advanceMarquee(now) }
+                    if (!keepGoing) break
+                }
+            }
+        }
+    }
+
+    private fun subscribeClock() {
+        if (subscribed) return
+        val target = clock ?: return
+        subscribed = true
+        lastTickNanos = 0L
+        target.addDirectListener(onClockTick)
+    }
+
+    private fun unsubscribeClock() {
+        if (!subscribed) return
+        subscribed = false
+        lastTickNanos = 0L
+        clock?.removeDirectListener(onClockTick)
+    }
+
+    private fun scheduleDelay(delayMs: Long) {
+        delayJob?.cancel()
+        frameJob?.cancel()
+        frameJob = null
+        if (!isAttached || !running || contentWidth <= containerWidth || iterations <= 0) {
+            waitingDelay = false
+            return
+        }
+        waitingDelay = true
+        delayJob = coroutineScope.launch {
+            if (delayMs > 0L) delay(delayMs)
+            waitingDelay = false
+            if (isAttached && running && contentWidth > containerWidth &&
+                (iterations == Int.MAX_VALUE || completedIterations < iterations)
+            ) {
+                startScrolling()
+            }
+        }
+    }
+
+    private fun reconcileAnimation(reset: Boolean) {
+        if (!isAttached || !running || iterations <= 0 || contentWidth <= containerWidth) {
+            val hadOffset = offsetPx != 0f
+            stopAnimation()
+            if (hadOffset) invalidateDraw()
+            return
+        }
+        if (reset) {
+            stopAnimation()
+            scheduleDelay(initialDelayMillis)
+            invalidateDraw()
+        } else if (!waitingDelay && !subscribed && frameJob?.isActive != true && (iterations == Int.MAX_VALUE || completedIterations < iterations)) {
+            scheduleDelay(initialDelayMillis)
+        }
+    }
+
+    override fun MeasureScope.measure(measurable: Measurable, constraints: Constraints): MeasureResult {
+        densityPx = density
+        val childConstraints = constraints.copy(maxWidth = Constraints.Infinity)
+        val placeable = measurable.measure(childConstraints)
+        val nextContainer = constraints.constrainWidth(placeable.width)
+        val nextContent = placeable.width
+        if (nextContent != contentWidth || nextContainer != containerWidth) {
+            val overflowChanged = (contentWidth > containerWidth) != (nextContent > nextContainer)
+            contentWidth = nextContent
+            containerWidth = nextContainer
+            if (isAttached) reconcileAnimation(reset = overflowChanged)
+        }
+        return layout(nextContainer, placeable.height) {
+            placeable.placeWithLayer(0, 0)
+        }
+    }
+
+    override fun ContentDrawScope.draw() {
+        val overflow = contentWidth > containerWidth
+        if (!overflow) {
+            drawContent()
+            return
+        }
+        val rtl = layoutDirection == LayoutDirection.Rtl
+        val spacingPx = spacingDp * density
+        val pacePx = contentWidth + spacingPx
+        val offset = offsetPx.coerceIn(0f, pacePx)
+        val dir = if (rtl) 1f else -1f
+        val firstTranslation = if (rtl) (containerWidth - contentWidth) + offset else -offset
+        clipRect(0f, 0f, size.width, size.height) {
+            translate(left = firstTranslation) {
+                this@draw.drawContent()
+            }
+            if (offset > 0.01f) {
+                val secondTranslation = firstTranslation - dir * pacePx
+                if (secondTranslation < size.width && secondTranslation + contentWidth > 0f) {
+                    translate(left = secondTranslation) {
+                        this@draw.drawContent()
+                    }
+                }
+            }
+        }
     }
 }
 

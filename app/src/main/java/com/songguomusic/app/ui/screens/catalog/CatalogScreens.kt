@@ -336,7 +336,7 @@ internal fun CatalogSongSection(
                             canRemoveFromCurrent = false,
                             onPlay = { viewModel.play(song, onOpenPlayer) },
                             onPlayNext = { viewModel.playNext(song) },
-                            onToggleFavorite = { viewModel.toggleFavorite(song, favorites.owner.takeIf { song.source == source }) },
+                            onToggleFavorite = { viewModel.toggleFavorite(song, favorites) },
                             onAddToPlaylist = { onAddToPlaylist(song) },
                             onRemoveFromCurrent = {},
                         )

@@ -1,16 +1,34 @@
 package com.songguomusic.app.ui.screens.search
 
 import com.songguomusic.app.data.cache.FavoriteSnapshot
+import com.songguomusic.app.data.model.CatalogAlbum
+import com.songguomusic.app.data.model.CatalogArtist
 import com.songguomusic.app.data.model.CatalogPage
 import com.songguomusic.app.data.model.MusicSource
 import com.songguomusic.app.data.model.Song
 import com.songguomusic.app.data.model.platformRowKey
+import com.songguomusic.app.data.model.supportsAlbumCatalog
+import com.songguomusic.app.data.model.supportsArtistCatalog
+import com.songguomusic.app.data.model.supportsAlbumSearch
+import com.songguomusic.app.data.model.supportsArtistSearch
 import com.songguomusic.app.data.remote.AccountFavoriteSnapshot
+import com.songguomusic.app.data.remote.PlatformPlaylist
 import com.songguomusic.app.data.remote.PlatformSession
+import com.songguomusic.app.data.remote.bindQishuiDirectory
 import com.songguomusic.app.data.remote.catalog.CatalogLoadException
+import com.songguomusic.app.data.remote.catalog.QISHUI_PUBLIC_PLAYLIST
 import com.songguomusic.app.data.remote.catalog.parseQqCatalogSong
 import com.songguomusic.app.data.remote.parseQqSongSearchPage
+import com.songguomusic.app.ui.screens.catalog.CatalogReturnTarget
+import com.songguomusic.app.ui.screens.catalog.artistPickerReturn
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitCancellation
+import kotlinx.coroutines.cancelAndJoin
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.jsonObject
@@ -81,18 +99,233 @@ class SearchResultsRegressionTest {
         assertEquals(3, separate.map(Song::platformRowKey).distinct().size)
     }
 
+    @Test fun searchCategoriesExposePublicQqAndQishuiPlaylists() {
+        for (source in MusicSource.entries) {
+            val kinds = searchResultKinds(source)
+            val supported = source == MusicSource.QQ || source == MusicSource.QISHUI
+            assertEquals(supported, SearchResultKind.PLAYLISTS in kinds)
+            assertEquals(if (supported) SearchResultKind.PLAYLISTS else SearchResultKind.SONGS,
+                resolveSearchResultKind(source, SearchResultKind.PLAYLISTS))
+            assertEquals(source.supportsArtistSearch, SearchResultKind.ARTISTS in kinds)
+            assertEquals(source.supportsAlbumSearch, SearchResultKind.ALBUMS in kinds)
+        }
+        assertEquals(listOf("单曲", "歌手", "专辑", "歌单"), searchResultKinds(MusicSource.QISHUI).map { it.label(MusicSource.QISHUI) })
+        assertEquals("歌单", SearchResultKind.PLAYLISTS.label(MusicSource.QQ))
+        assertTrue(MusicSource.QISHUI.supportsArtistCatalog)
+        assertTrue(MusicSource.QISHUI.supportsAlbumCatalog)
+    }
+
+    @Test fun publicPlaylistPagesKeepPlatformOrderAndCursorAcrossDuplicateAndEmptyPages() = runBlocking {
+        val key = CatalogSearchKey("民谣", MusicSource.QQ, SearchResultKind.PLAYLISTS)
+        val first = PlatformPlaylist(key.source, "401", "同名歌单")
+        val second = first.copy(id = "402")
+        val offsets = mutableListOf<Int>()
+        suspend fun read(existing: List<PlatformPlaylist>, offset: Int, response: CatalogPage<PlatformPlaylist>) =
+            requireNotNull(loadPlaylistSearchPage(key, existing, offset, isCurrent = { true }) { source, text, cursor, limit ->
+                assertEquals(key.source, source)
+                assertEquals(key.query, text)
+                assertEquals(20, limit)
+                offsets += cursor
+                response
+            })
+
+        val initial = read(emptyList(), 0, CatalogPage(listOf(first, first.copy(name = "另一次出现")), 23))
+        assertEquals(listOf(first), initial.items)
+        val repeated = read(initial.items, requireNotNull(initial.nextOffset), CatalogPage(listOf(first), 49))
+        val filtered = read(repeated.items, requireNotNull(repeated.nextOffset), CatalogPage(emptyList(), 71))
+        assertEquals(initial.items, filtered.items)
+        val last = read(filtered.items, requireNotNull(filtered.nextOffset), CatalogPage(listOf(second, first)))
+        assertEquals(listOf(first, second), last.items)
+        assertNull(last.nextOffset)
+        assertEquals(listOf(0, 23, 49, 71), offsets)
+
+        val refreshed = read(last.items, 0, CatalogPage(emptyList()))
+        assertTrue(refreshed.items.isEmpty())
+        assertNull(refreshed.nextOffset)
+        assertEquals("playlist:QQ:401", first.searchResultKey)
+        assertEquals("playlist:QISHUI:401", first.copy(source = MusicSource.QISHUI).searchResultKey)
+    }
+
+    @Test fun failedPlaylistPagesRetainVisibleRowsAndRetryAtTheFailedOffset() {
+        val key = CatalogSearchKey("夜晚", MusicSource.QISHUI, SearchResultKind.PLAYLISTS)
+        val first = PlatformPlaylist(key.source, "101", "第一份歌单", writable = false,
+            platformData = mapOf(QISHUI_PUBLIC_PLAYLIST to "true"))
+        val next = first.copy(id = "109", name = "第二份歌单")
+        var visible = CatalogPage(listOf(first), 38)
+        val offsets = mutableListOf<Int>()
+        fun readMore(fetch: () -> CatalogPage<PlatformPlaylist>) = runBlocking {
+            val page = loadPlaylistSearchPage(key, visible.items, requireNotNull(visible.nextOffset), isCurrent = { true }) {
+                _, _, offset, _ -> offsets += offset; fetch()
+            }
+            visible = requireNotNull(page)
+        }
+        assertThrows(CatalogLoadException::class.java) { readMore { throw CatalogLoadException("歌单暂时不可用") } }
+        assertThrows(CatalogLoadException::class.java) { readMore { CatalogPage(listOf(next), 38) } }
+        assertThrows(CatalogLoadException::class.java) { readMore { CatalogPage(listOf(next.copy(source = MusicSource.QQ))) } }
+        assertThrows(CatalogLoadException::class.java) { readMore { CatalogPage(listOf(next.copy(id = ""))) } }
+        assertThrows(CatalogLoadException::class.java) { readMore { CatalogPage(listOf(next.copy(platformData = emptyMap()))) } }
+        assertThrows(CatalogLoadException::class.java) { readMore { CatalogPage(listOf(next.bindQishuiDirectory("private-generation", "101"))) } }
+        assertEquals(listOf(first), visible.items)
+        assertEquals(38, visible.nextOffset)
+        readMore { CatalogPage(listOf(next)) }
+        assertEquals(List(7) { 38 }, offsets)
+        assertEquals(listOf(first, next), visible.items)
+        assertNull(visible.nextOffset)
+    }
+
+    @Test fun playlistSearchDiscardsLatePagesWhenTheSourceOrQueryChanges() = runBlocking {
+        val key = CatalogSearchKey("夜晚", MusicSource.QQ, SearchResultKind.PLAYLISTS)
+        for (changed in listOf(key.copy(source = MusicSource.QISHUI), key.copy(query = "清晨"), key.copy(kind = SearchResultKind.SONGS))) {
+            var current = key
+            val started = CompletableDeferred<Unit>()
+            val response = CompletableDeferred<CatalogPage<PlatformPlaylist>>()
+            val pending = async {
+                loadPlaylistSearchPage(key, emptyList(), 20, isCurrent = { current == key }) { _, _, _, _ ->
+                    started.complete(Unit)
+                    response.await()
+                }
+            }
+            started.await()
+            current = changed
+            response.complete(CatalogPage(listOf(PlatformPlaylist(key.source, "401", "夜间歌单"))))
+            assertNull(pending.await())
+            assertFalse(retainSearchContent(key, current, onlineEnabled = true))
+            assertNull(loadPlaylistSearchPage(key, emptyList(), 40, isCurrent = { current == key }) { _, _, _, _ ->
+                throw AssertionError("An obsolete search must not launch another page")
+            })
+        }
+    }
+
+    @Test fun publicQishuiSearchPreservesTabAndListPositionAcrossAccountChanges() = runBlocking {
+        fun scope(loggedIn: Set<MusicSource>) = resolveSearchSourceScope("builtin:QISHUI", MusicSource.QQ,
+            resolveSearchSourceOptions(false, loggedIn), emptyList(), emptySet(), null)
+        val signedOut = scope(emptySet())
+        val signedIn = scope(setOf(MusicSource.QISHUI))
+        val kind = SearchResultKind.PLAYLISTS
+        val key = signedOut.key(" 夜晚 ", kind)
+        val origin = SearchDetailReturn("home-entry", key, signedOut.browsingSelection, SearchListPosition(3, 7))
+        assertNull(signedOut.unavailableMessage)
+        assertEquals("夜晚", key.query)
+        assertEquals(key, signedIn.key("夜晚", kind))
+        assertTrue(origin.matches(origin.owner, signedIn.key("夜晚", kind), signedIn.browsingSelection))
+        assertEquals(SearchListPosition(3, 7), origin.position)
+        assertFalse(origin.matches(origin.owner, signedIn.key("晨光", kind), signedIn.browsingSelection))
+        assertFalse(origin.matches(origin.owner, signedIn.key("夜晚", SearchResultKind.SONGS), signedIn.browsingSelection))
+        assertFalse(origin.matches("other-entry", key, signedIn.browsingSelection))
+
+        val publicRow = PlatformPlaylist(key.source, "401", "夜间歌单", writable = false,
+            platformData = mapOf(QISHUI_PUBLIC_PLAYLIST to "true"))
+        val privateRow = publicRow.copy(name = "个人目录").bindQishuiDirectory("generation", "101")
+        val next = publicRow.copy(id = "402")
+        val page = loadPlaylistSearchPage(key, listOf(privateRow, publicRow), 1, isCurrent = { true }) { _, _, _, _ ->
+            CatalogPage(listOf(next))
+        }
+        assertEquals(listOf(publicRow, next), page?.items)
+        assertFalse(key.acceptsPlaylist(privateRow))
+    }
+
+    @Test fun cancelledPublicPlaylistReadReleasesOnlyItsOwnLoadingState() = runBlocking {
+        val key = CatalogSearchKey("夜晚", MusicSource.QISHUI, SearchResultKind.PLAYLISTS)
+        val loading = MutableStateFlow(true)
+        var activeGeneration = 1L
+        var failure: Throwable? = null
+        val reading = launch(start = CoroutineStart.UNDISPATCHED) {
+            try {
+                loadPlaylistSearchPage(key, emptyList(), 0, isCurrent = { true }) { _, _, _, _ -> awaitCancellation() }
+            } catch (cancelled: CancellationException) {
+                failure = cancelled
+                throw cancelled
+            } finally {
+                loading.finishSearchLoading(1L, activeGeneration)
+            }
+        }
+        activeGeneration = 2L
+        reading.cancelAndJoin()
+        assertTrue(failure is CancellationException)
+        assertTrue(loading.value)
+        loading.finishSearchLoading(2L, activeGeneration)
+        assertFalse(loading.value)
+    }
+
+    @Test fun qishuiSearchRowMenuRequiresARealTrackOrCreditedIdentity() {
+        val legacy = song(""""id":1""").copy(source = MusicSource.QISHUI, remoteId = "legacy", catalogArtists = emptyList(), catalogAlbum = null)
+        assertFalse(legacy.canPlayFromSearch())
+        assertFalse(legacy.hasSearchRowMenu(canAddToPlaylist = false))
+        val artist = CatalogArtist(legacy.source, "123", "署名歌手")
+        val album = CatalogAlbum(legacy.source, "456", "署名专辑")
+        assertTrue(legacy.copy(catalogArtists = listOf(artist)).hasSearchRowMenu(false))
+        assertTrue(legacy.copy(catalogAlbum = album).hasSearchRowMenu(false))
+        assertFalse(legacy.copy(catalogAlbum = album.copy(source = MusicSource.QQ)).hasSearchRowMenu(false))
+        val identified = legacy.copy(remoteId = "789")
+        assertTrue(identified.canPlayFromSearch())
+        assertTrue(identified.hasSearchRowMenu(false))
+        for (badId in listOf(null, "", "000", "789&redirect=foreign", "song-library:liked-tracks")) {
+            assertFalse(identified.copy(remoteId = badId).canPlayFromSearch())
+        }
+        assertTrue(identified.copy(platformData = mapOf("unplayable_reason" to "旧目录提示")).canPlayFromSearch())
+    }
+
+    @Test fun returningFromEachQishuiCategoryRestoresOnlyItsOwnQueryAndPosition() {
+        val selection = "builtin:QISHUI"
+        for (kind in listOf(SearchResultKind.ARTISTS, SearchResultKind.ALBUMS, SearchResultKind.PLAYLISTS)) {
+            val key = CatalogSearchKey("目录关键词", MusicSource.QISHUI, kind)
+            val origin = SearchDetailReturn("home-search", key, selection, SearchListPosition(9, 31))
+            assertTrue(origin.matches("home-search", key, selection))
+            assertFalse(origin.matches("home-search", key.copy(kind = SearchResultKind.SONGS), selection))
+            assertFalse(origin.matches("home-search", key.copy(query = "另一个关键词"), selection))
+            assertEquals(SearchListPosition(9, 31), origin.position)
+        }
+    }
+
+    @Test fun songMenuSavesItsSearchPositionWhenTheAlbumOrChosenArtistPageOpens() {
+        val key = CatalogSearchKey("多远都要在一起", MusicSource.QISHUI, SearchResultKind.SONGS)
+        val origin = SearchDetailReturn("home-search", key, "builtin:QISHUI", SearchListPosition(18, 37))
+        var saved: SearchDetailReturn? = null
+        val menu = CatalogReturnTarget(anchor = { null },
+            onPageOpened = origin.afterSongPageOpens(isCurrent = { true }) { saved = it })
+        val picker = menu.artistPickerReturn()
+        assertNull(saved)
+        assertNull(picker.anchor)
+        requireNotNull(picker.onPageOpened).invoke()
+        assertEquals(origin, saved)
+
+        saved = null
+        requireNotNull(menu.onPageOpened).invoke()
+        assertEquals(SearchListPosition(18, 37), saved?.position)
+        assertEquals(key, saved?.key)
+        assertEquals("home-search", saved?.owner)
+    }
+
+    @Test fun aStaleSongMenuCannotRestoreAnotherSearchAfterArtistResolution() {
+        val key = CatalogSearchKey("歌曲", MusicSource.QQ, SearchResultKind.SONGS)
+        val origin = SearchDetailReturn("standalone-search", key, "builtin:QQ", SearchListPosition(7, 12))
+        var activeKey = key
+        var saves = 0
+        fun prepare() = origin.afterSongPageOpens(isCurrent = { activeKey == key }) { saves++ }
+        val deferred = requireNotNull(prepare())
+        assertEquals(0, saves)
+        activeKey = key.copy(query = "另一首歌曲")
+        deferred()
+        assertEquals(0, saves)
+        assertNull(prepare())
+        val albumSearch = origin.copy(key = key.copy(kind = SearchResultKind.ALBUMS))
+        assertNull(albumSearch.afterSongPageOpens(isCurrent = { true }) { saves++ })
+    }
+
     @Test fun returningFromDetailsRequiresSameOwnerQueryCategoryAndBrowsingSource() {
-        val key = CatalogSearchKey("关键词", MusicSource.QQ, SearchResultKind.ARTISTS)
-        val owner = "home-entry"
-        val selection = "builtin:QQ"
-        val origin = SearchDetailReturn(owner, key, selection, SearchListPosition(index = 23, offset = 51))
-        assertTrue(origin.matches(owner, key.copy(), selection))
-        assertEquals(SearchListPosition(23, 51), origin.position)
-        assertFalse(origin.matches("library-entry", key, selection))
-        assertFalse(origin.matches(owner, key.copy(query = "新搜索"), selection))
-        assertFalse(origin.matches(owner, key.copy(kind = SearchResultKind.ALBUMS), selection))
-        assertFalse(origin.matches(owner, key.copy(source = MusicSource.KUGOU), selection))
-        assertFalse(origin.matches(owner, key, "builtin:KUGOU"))
+        for (kind in listOf(SearchResultKind.SONGS, SearchResultKind.ARTISTS, SearchResultKind.PLAYLISTS)) {
+            val key = CatalogSearchKey("关键词", MusicSource.QQ, kind)
+            val owner = "home-entry"
+            val selection = "builtin:QQ"
+            val origin = SearchDetailReturn(owner, key, selection, SearchListPosition(index = 23, offset = 51))
+            assertTrue(origin.matches(owner, key.copy(), selection))
+            assertEquals(SearchListPosition(23, 51), origin.position)
+            assertFalse(origin.matches("library-entry", key, selection))
+            assertFalse(origin.matches(owner, key.copy(query = "新搜索"), selection))
+            assertFalse(origin.matches(owner, key.copy(kind = SearchResultKind.ALBUMS), selection))
+            assertFalse(origin.matches(owner, key.copy(source = MusicSource.QISHUI), selection))
+            assertFalse(origin.matches(owner, key, "builtin:KUGOU"))
+        }
     }
 
     @Test fun favoriteLooksUpUnknownBeforeChoosingTheMutationAndUsesKnownFalseDirectly() = runBlocking {
@@ -218,7 +451,6 @@ class SearchResultsRegressionTest {
         val qishui = qq.copy(source = MusicSource.QISHUI, remoteId = "42")
         val partial = AccountFavoriteSnapshot("72", FavoriteSnapshot(emptyMap()))
         assertNull(partial.lookup(qishui, "72"))
-        assertFalse(qishui.canPlayFromSearch())
     }
 
     @Test fun qishuiCanLearnOwnerWithinOneGenerationAndQqRequiresItsRealOwner() {

@@ -109,6 +109,10 @@ import com.songguomusic.app.data.model.MusicSource
 import com.songguomusic.app.data.plugins.MusicPluginRepository
 import com.songguomusic.app.data.prefs.SettingsRepository
 import com.songguomusic.app.data.prefs.AnimationSpeed
+import com.songguomusic.app.data.prefs.AudioDecoderPreference
+import com.songguomusic.app.data.prefs.DisplayRefreshRatePreference
+import com.songguomusic.app.displayMaxRefreshRateHz
+import com.songguomusic.app.player.PlayerController
 import com.songguomusic.app.data.prefs.DEFAULT_NEIGHBOR_PREFETCH_COUNT
 import com.songguomusic.app.data.prefs.FontColorPreference
 import com.songguomusic.app.data.prefs.MAX_NEIGHBOR_PREFETCH_COUNT
@@ -141,6 +145,7 @@ internal data class ListeningCalendarSourceSettings(
 class SettingsViewModel @Inject constructor(
     private val settingsRepository: SettingsRepository,
     private val privateAccounts: PrivatePlaybackAccounts,
+    playerController: PlayerController,
     records: ListeningRecordRepository,
     plugins: MusicPluginRepository,
 ) : ViewModel() {
@@ -150,6 +155,15 @@ class SettingsViewModel @Inject constructor(
 
     fun setAnimationSpeed(speed: AnimationSpeed) {
         viewModelScope.launch { settingsRepository.setAnimationSpeed(speed) }
+    }
+
+    internal val displayRefreshRatePreference: StateFlow<DisplayRefreshRatePreference?> =
+        settingsRepository.displayRefreshRatePreference
+            .map<DisplayRefreshRatePreference, DisplayRefreshRatePreference?> { it }
+            .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000L), null)
+
+    internal fun setDisplayRefreshRatePreference(value: DisplayRefreshRatePreference) {
+        viewModelScope.launch { settingsRepository.setDisplayRefreshRatePreference(value) }
     }
 
     val fontColor: StateFlow<FontColorPreference?> = settingsRepository.fontColor
@@ -182,6 +196,13 @@ class SettingsViewModel @Inject constructor(
 
     fun setNeighborPrefetchCount(value: Int) {
         viewModelScope.launch { settingsRepository.setNeighborPrefetchCount(value) }
+    }
+
+    internal val audioDecoderPreference = playerController.audioDecoderPreference
+    internal val activeAudioDecoder = playerController.activeAudioDecoder
+
+    internal fun setAudioDecoderPreference(value: AudioDecoderPreference) {
+        viewModelScope.launch { settingsRepository.setAudioDecoderPreference(value) }
     }
 
     val autoAdaptQualityByNetwork: StateFlow<Boolean> = settingsRepository.autoAdaptQualityByNetwork
@@ -308,7 +329,7 @@ internal fun SettingsScreen(
         val active = rememberUpdatedState(pageActive)
         val overviewIdle = remember(expansion, categoryListScroll) {
             derivedStateOf {
-                active.value && expansion.category == null && expansion.progress == 0f &&
+                active.value && (expansion.progress == 0f || expansion.progress == 1f) &&
                     !expansion.isDragging && !expansion.isBackPreview && !categoryListScroll.isScrollInProgress
             }
         }
@@ -430,6 +451,31 @@ internal fun SettingsScreen(
             settingsSection(selectedCategory, "animation-speed", 12.dp) {
                 animationSpeedContent()
             }
+            settingsSection(selectedCategory, "refresh-rate", 12.dp) {
+                val refreshMode by viewModel.displayRefreshRatePreference.collectAsStateWithLifecycle()
+                val view = androidx.compose.ui.platform.LocalView.current
+                val maxHz = remember(view) { displayMaxRefreshRateHz(view) }
+                val effectiveMode = refreshMode ?: DisplayRefreshRatePreference.FOLLOW_DISPLAY
+                val description = when (effectiveMode) {
+                    DisplayRefreshRatePreference.FOLLOW_DISPLAY ->
+                        "交互、滚动、动效与沉浸对齐屏幕刷新率（当前最高 ${maxHz}Hz），静止时由系统自适应省电。"
+                    DisplayRefreshRatePreference.LOCKED_HIGH ->
+                        "全程请求屏幕最高刷新率（当前最高 ${maxHz}Hz），优先极致流畅体验。"
+                    DisplayRefreshRatePreference.POWER_SAVING_60 ->
+                        "画面与沉浸渲染上限 60Hz，装饰光效 30Hz，优先降低功耗与发热。"
+                }
+                PlaybackChoiceSetting(
+                    title = "刷新率",
+                    tag = "settings_display_refresh_rate",
+                    value = effectiveMode,
+                    options = DisplayRefreshRatePreference.entries,
+                    label = { it.label },
+                    optionId = { it.storedValue },
+                    description = description,
+                    enabled = refreshMode != null && rootCardInteractive && expansion.isDetailInteractive && readyCategory == category,
+                    onSelect = viewModel::setDisplayRefreshRatePreference,
+                )
+            }
             settingsSection(selectedCategory, "private-playback", 12.dp) {
                 val privatePlaybackEnabled by viewModel.privatePlaybackEnabled.collectAsStateWithLifecycle()
                 PlaybackSettingSwitch(
@@ -443,6 +489,18 @@ internal fun SettingsScreen(
             }
             if (selectedCategory == SettingsCategory.PLAYBACK) {
                 val playbackSettings by viewModel.playbackInterruptionSettings.collectAsStateWithLifecycle()
+                settingsSection(selectedCategory, "audio-decoder", 12.dp) {
+                    val mode by viewModel.audioDecoderPreference.collectAsStateWithLifecycle()
+                    val decoder by viewModel.activeAudioDecoder.collectAsStateWithLifecycle()
+                    PlaybackChoiceSetting(
+                        title = "音频解码", tag = "settings_audio_decoder", value = mode ?: AudioDecoderPreference.SYSTEM,
+                        options = AudioDecoderPreference.entries, label = { it.label }, optionId = { it.storedValue },
+                        description = decoder?.let { "当前解码器 · ${it.kind.label} · ${it.name}" }
+                            ?: "按歌曲格式选择，首选不可用时自动回退。",
+                        enabled = mode != null && rootCardInteractive && expansion.isDetailInteractive && readyCategory == category,
+                        onSelect = viewModel::setAudioDecoderPreference,
+                    )
+                }
                 settingsSection(selectedCategory, "auto-adapt-quality", 12.dp) {
                     val autoAdaptQuality by viewModel.autoAdaptQualityByNetwork.collectAsStateWithLifecycle()
                     PlaybackSettingSwitch(
@@ -484,8 +542,10 @@ internal fun SettingsScreen(
                 }
                 settingsSection(selectedCategory, "neighbor-prefetch", 12.dp) {
                     val count by viewModel.neighborPrefetchCount.collectAsStateWithLifecycle()
-                    NeighborPrefetchSetting(
-                        count = count,
+                    PlaybackChoiceSetting(
+                        title = "相邻歌曲预加载", tag = "settings_player_artwork_prefetch", value = count,
+                        options = (0..MAX_NEIGHBOR_PREFETCH_COUNT).toList(), label = ::neighborPrefetchLabel,
+                        optionId = Int::toString, stateLabel = if (count == 0) "关闭" else "前后各 ${neighborPrefetchLabel(count)}",
                         onSelect = viewModel::setNeighborPrefetchCount,
                         enabled = rootCardInteractive && expansion.isDetailInteractive && readyCategory == category,
                     )
@@ -697,11 +757,14 @@ private fun ColumnScope.settingsSection(category: SettingsCategory, key: String,
 }
 
 @Composable
-private fun NeighborPrefetchSetting(count: Int, onSelect: (Int) -> Unit, enabled: Boolean) {
+private fun <T> PlaybackChoiceSetting(
+    title: String, tag: String, value: T, options: List<T>, label: (T) -> String, optionId: (T) -> String,
+    enabled: Boolean, onSelect: (T) -> Unit, stateLabel: String = label(value), description: String? = null,
+) {
     var expanded by remember { mutableStateOf(false) }
-    val sourceKey = remember { "settings-neighbor-prefetch:${java.util.UUID.randomUUID()}" }
+    val sourceKey = remember(tag) { "$tag:${java.util.UUID.randomUUID()}" }
     val visual = rememberSurfaceVisual(recordOnDemand = true)
-    val choice = neighborPrefetchLabel(count)
+    val choice = label(value)
     val ink = MaterialTheme.colorScheme.onSurface
     val valueStyle = MaterialTheme.typography.bodyMedium.copy(fontFeatureSettings = "tnum")
     val menuWidth = 120.dp * LocalDensity.current.fontScale.coerceIn(1f, 1.5f)
@@ -710,17 +773,20 @@ private fun NeighborPrefetchSetting(count: Int, onSelect: (Int) -> Unit, enabled
 
     Box(Modifier.fillMaxWidth().settingsDetailSurface(RoundedCornerShape(22.dp))) {
         Row(
-            Modifier.fillMaxWidth().armSurfaceVisualOnTouch(visual).testTag("settings_player_artwork_prefetch")
-                .semantics { stateDescription = if (count == 0) choice else "前后各 $choice" }
+            Modifier.fillMaxWidth().armSurfaceVisualOnTouch(visual).testTag(tag)
+                .semantics { stateDescription = stateLabel }
                 .clickable(enabled = enabled, role = Role.Button) { expanded = true }
                 .heightIn(min = 52.dp)
                 .padding(start = 18.dp, end = 10.dp, top = 7.dp, bottom = 7.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
-            Text("相邻歌曲预加载", Modifier.weight(1f),
-                style = MaterialTheme.typography.bodyLarge, fontWeight = FontWeight.Medium)
+            Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
+                Text(title, style = MaterialTheme.typography.bodyLarge, fontWeight = FontWeight.Medium)
+                if (description != null) Text(description, style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant)
+            }
             Spacer(Modifier.width(10.dp))
-            Text(choice, Modifier.testTag("settings_player_artwork_prefetch_value"),
+            Text(choice, Modifier.testTag("${tag}_value"),
                 style = valueStyle, color = ink, maxLines = 1, softWrap = false)
             Box(Modifier.size(36.dp).surfaceControlSource(visual, listOf(sourceKey), 18.dp, embeddedIcon = true),
                 contentAlignment = Alignment.Center) {
@@ -730,12 +796,12 @@ private fun NeighborPrefetchSetting(count: Int, onSelect: (Int) -> Unit, enabled
         LiquidGlassDropdownMenu(
             expanded = enabled && expanded,
             onDismissRequest = { expanded = false },
-            modifier = Modifier.width(menuWidth).testTag("settings_player_artwork_prefetch_menu")
+            modifier = Modifier.width(menuWidth).testTag("${tag}_menu")
                 .semantics { testTagsAsResourceId = true },
             returnTargetKey = sourceKey,
             ownerInline = true,
             songRowFluidMorph = true,
-            paneTitle = "相邻歌曲预加载",
+            paneTitle = title,
             alignToAnchorEnd = true,
             anchorToReturnTarget = true,
             anchorOpensDown = true,
@@ -743,11 +809,11 @@ private fun NeighborPrefetchSetting(count: Int, onSelect: (Int) -> Unit, enabled
         ) {
             val requestExit = LocalGlassMenuExit.current
             Column(Modifier.fillMaxWidth().padding(horizontal = 6.dp).selectableGroup()) {
-                for (option in 0..MAX_NEIGHBOR_PREFETCH_COUNT) {
-                    val selected = count == option
+                for (option in options) {
+                    val selected = value == option
                     Row(
                         Modifier.fillMaxWidth().height(SettingsChoiceHeight).clip(RoundedCornerShape(11.dp))
-                            .testTag("settings_player_artwork_prefetch_option_$option")
+                            .testTag("${tag}_option_${optionId(option)}")
                             .selectable(selected = selected, role = Role.RadioButton, onClick = {
                                 val select = {
                                     onSelect(option)
@@ -759,7 +825,7 @@ private fun NeighborPrefetchSetting(count: Int, onSelect: (Int) -> Unit, enabled
                         horizontalArrangement = Arrangement.spacedBy(8.dp),
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
-                        Text(neighborPrefetchLabel(option), Modifier.weight(1f),
+                        Text(label(option), Modifier.weight(1f),
                             style = valueStyle, color = ink, maxLines = 1, softWrap = false)
                         Box(Modifier.size(16.dp), contentAlignment = Alignment.Center) {
                             if (selected) Icon(Icons.Filled.Check, contentDescription = null, tint = ink)

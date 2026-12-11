@@ -197,6 +197,9 @@ fun HomeScreen(
     val kugouLoggedIn by viewModel.kugouLoggedIn.collectAsStateWithLifecycle()
     val kugouDailyCount by viewModel.kugouDailyCount.collectAsStateWithLifecycle()
     val kugouDailySongs by viewModel.kugouDailySongs.collectAsStateWithLifecycle()
+    val qishuiLoggedIn by viewModel.qishuiLoggedIn.collectAsStateWithLifecycle()
+    val qishuiDailyCount by viewModel.qishuiDailyCount.collectAsStateWithLifecycle()
+    val qishuiDailySongs by viewModel.qishuiDailySongs.collectAsStateWithLifecycle()
     val homeModuleOrder by viewModel.homeModuleOrder.collectAsStateWithLifecycle()
     val selectedSourceKey = browsingSource?.key
     val pluginSelection by viewModel.pluginSelection.collectAsStateWithLifecycle()
@@ -213,7 +216,8 @@ fun HomeScreen(
     val dataReady = readiness.canPresentHomeSource(browsingSource, pluginReady)
     val allRecommendationCards = remember(
         neteaseLoggedIn, neteaseDailyCount, neteaseDailySongs, neteaseRadarCount, neteaseRadarSongs, neteaseRadarMosaic,
-        qqLoggedIn, qqDailyCount, kugouLoggedIn, kugouDailyCount, kugouDailySongs, mosaicSnapshots,
+        qqLoggedIn, qqDailyCount, kugouLoggedIn, kugouDailyCount, kugouDailySongs,
+        qishuiLoggedIn, qishuiDailyCount, qishuiDailySongs, mosaicSnapshots,
     ) {
         mapOf(
             RecommendationProvider.NETEASE to RecommendationVisual(RecommendationProvider.NETEASE,
@@ -236,14 +240,22 @@ fun HomeScreen(
                 if (kugouLoggedIn) dailyStatus(kugouDailyCount) else "登录后显示",
                 if (kugouLoggedIn) mosaicSnapshots[MusicSource.KUGOU]?.songs ?: kugouDailySongs else emptyList(),
                 mosaicSnapshots[MusicSource.KUGOU]?.identity.takeIf { kugouLoggedIn }),
+            RecommendationProvider.QISHUI to RecommendationVisual(RecommendationProvider.QISHUI,
+                Color(0xFF00D68F), Color(0xFF009B6B), "汽水音乐",
+                if (qishuiLoggedIn) dailyStatus(qishuiDailyCount) else "登录后显示",
+                if (qishuiLoggedIn) mosaicSnapshots[MusicSource.QISHUI]?.songs ?: qishuiDailySongs else emptyList(),
+                mosaicSnapshots[MusicSource.QISHUI]?.identity.takeIf { qishuiLoggedIn }),
         )
     }
-    val recommendations = remember(allRecommendationCards, selectedBuiltin, pluginSelected, neteaseLoggedIn, qqLoggedIn, kugouLoggedIn) {
+    val recommendations = remember(
+        allRecommendationCards, selectedBuiltin, pluginSelected, neteaseLoggedIn, qqLoggedIn, kugouLoggedIn, qishuiLoggedIn,
+    ) {
         if (pluginSelected) emptyMap() else allRecommendationCards.filterValues { card ->
             val loggedIn = when (card.musicSource) {
                 MusicSource.NETEASE -> neteaseLoggedIn
                 MusicSource.QQ -> qqLoggedIn
                 MusicSource.KUGOU -> kugouLoggedIn
+                MusicSource.QISHUI -> qishuiLoggedIn
                 else -> false
             }
             loggedIn && (selectedBuiltin == null || selectedBuiltin == card.musicSource.name)
@@ -261,7 +273,8 @@ fun HomeScreen(
     val settledArtwork = remember { mutableStateMapOf<android.net.Uri, Boolean>() }
     val initialArtwork = remember(
         neteaseLoggedIn, neteaseDailySongs, qqLoggedIn, qqDailySongs,
-        kugouLoggedIn, kugouDailySongs, recentPlayback, pluginSelected, selectedBuiltin, homeModuleOrder,
+        kugouLoggedIn, kugouDailySongs, qishuiLoggedIn, qishuiDailySongs,
+        recentPlayback, pluginSelected, selectedBuiltin, homeModuleOrder,
     ) {
         val visibleModules = homeModuleOrder.orEmpty()
         buildSet {
@@ -275,6 +288,9 @@ fun HomeScreen(
                 if (HomeModule.KUGOU_DAILY in visibleModules && kugouLoggedIn &&
                     (selectedBuiltin == null || selectedBuiltin == MusicSource.KUGOU.name))
                     kugouDailySongs.mapNotNullTo(this) { it.albumArtUri }
+                if (HomeModule.QISHUI_DAILY in visibleModules && qishuiLoggedIn &&
+                    (selectedBuiltin == null || selectedBuiltin == MusicSource.QISHUI.name))
+                    qishuiDailySongs.mapNotNullTo(this) { it.albumArtUri }
             }
             // The tray has no Home artwork callback. Wait for the lead and first preview only when shown.
             if (HomeModule.RECENT_PLAYBACK in visibleModules) {
@@ -607,6 +623,7 @@ fun HomeScreen(
                     AnimatedImmersiveEntryCard(
                         colorState = animatedPlaybackColorState,
                         enabled = onHome && isPageActive && !retiring && !editingCards,
+                        canProjectOverlay = { !homeScrollState.isScrollInProgress && !editingCards && !retiring && onHome && isPageActive && !lifted },
                     ) {
                         if (canOpen()) onOpenImmersive()
                     }
@@ -627,6 +644,15 @@ fun HomeScreen(
                 }
             }
         }
+    val homeSelectedRim = com.songguomusic.app.ui.components.chrome.LocalRootArchiveSelectedRim.current
+    if (homeSelectedRim != null) {
+        val settledHomeWall by rememberUpdatedState(isPageActive && !searchVisible && !editingCards)
+        DisposableEffect(homeSelectedRim, homeScrollState) {
+            val ready = { settledHomeWall && !homeScrollState.isScrollInProgress }
+            homeSelectedRim.wallPageReady = ready
+            onDispose { if (homeSelectedRim.wallPageReady === ready) homeSelectedRim.wallPageReady = null }
+        }
+    }
     BoundedHomeSearchBackdropRasterization(
         source = searchBackdrop,
         enabled = isBackdropExposed && LocalWindowInfo.current.isWindowFocused &&
@@ -846,7 +872,7 @@ private val homeModulesWithoutRecommendations = HomeModule.entries.filter {
 }
 
 private val HomeBrowsingSource?.supportsHomeRecommendations: Boolean
-    get() = this != null && key != "builtin:LOCAL" && key != "builtin:QISHUI"
+    get() = this != null && key != "builtin:LOCAL"
 
 internal fun HomeBrowsingSource?.configurableHomeModules(): List<HomeModule> =
     if (supportsHomeRecommendations) HomeModule.entries else homeModulesWithoutRecommendations
@@ -855,7 +881,6 @@ internal fun HomeBrowsingSource?.homeRecommendationMessage(
     hasRecommendations: Boolean,
     pluginUnavailable: Boolean,
 ): String? = when {
-    this?.key == "builtin:QISHUI" && !hasRecommendations -> "此音源暂未提供首页推荐，可在音乐库查看已接入的内容"
     !supportsHomeRecommendations -> null
     this?.key?.startsWith("plugin:") == true -> "此音源暂不可用，可在音源列表查看状态".takeIf { pluginUnavailable }
     hasRecommendations -> null
@@ -924,9 +949,10 @@ private fun HomeListeningCurveModuleCard(
 private fun AnimatedImmersiveEntryCard(
     colorState: State<Color>,
     enabled: Boolean,
+    canProjectOverlay: () -> Boolean = { true },
     onClick: () -> Unit,
 ) {
-    ImmersiveEntryCard(colorState.value, enabled, onClick)
+    ImmersiveEntryCard(colorState.value, enabled, onClick, canProjectOverlay = canProjectOverlay)
 }
 
 @Composable
@@ -1047,6 +1073,7 @@ private data class RecommendationVisual(
         RecommendationProvider.NETEASE, RecommendationProvider.NETEASE_RADAR -> MusicSource.NETEASE
         RecommendationProvider.QQ -> MusicSource.QQ
         RecommendationProvider.KUGOU -> MusicSource.KUGOU
+        RecommendationProvider.QISHUI -> MusicSource.QISHUI
         null -> MusicSource.PLUGIN
     }
     val collection: NeteaseRecommendationCollection get() = if (provider == RecommendationProvider.NETEASE_RADAR)
@@ -1112,8 +1139,11 @@ private fun RecommendationStrip(
                         .size(54.dp)
                         .clip(CircleShape)
                         .background(
-                            if (visual.provider == RecommendationProvider.KUGOU) Color(0xFF2F93F4)
-                            else Color.White.copy(alpha = 0.96f),
+                            when (visual.provider) {
+                                RecommendationProvider.KUGOU -> Color(0xFF2F93F4)
+                                RecommendationProvider.QISHUI -> Color(0xFF121618)
+                                else -> Color.White.copy(alpha = 0.96f)
+                            },
                         ),
                     contentAlignment = Alignment.Center,
                 ) {
@@ -1152,6 +1182,13 @@ private fun RecommendationStrip(
                                     scaleX = 1.08f
                                     scaleY = 1.08f
                                 },
+                        )
+                    } else if (visual.provider == RecommendationProvider.QISHUI) {
+                        coil3.compose.AsyncImage(
+                            model = R.drawable.qishui_music_app_icon,
+                            contentDescription = "汽水音乐图标",
+                            contentScale = ContentScale.Crop,
+                            modifier = Modifier.size(54.dp),
                         )
                     } else {
                         Text(visual.name.take(1), fontWeight = FontWeight.Bold, color = visual.start)

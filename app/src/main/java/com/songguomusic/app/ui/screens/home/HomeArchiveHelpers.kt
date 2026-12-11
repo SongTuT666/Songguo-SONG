@@ -99,7 +99,7 @@ internal suspend fun <T> observeQqDailyPreview(
     previews.collect { publish(it.forAccountWindow(owner, window)) }
 }
 
-internal enum class HomeContentPart { SESSION, RECENT, ORDER, NETEASE, QQ, KUGOU }
+internal enum class HomeContentPart { SESSION, RECENT, ORDER, NETEASE, QQ, KUGOU, QISHUI }
 
 internal fun canPublishRecentProjection(recentRead: Boolean, needsLegacyLookup: Boolean, localSongsRead: Boolean): Boolean =
     recentRead && (!needsLegacyLookup || localSongsRead)
@@ -119,12 +119,18 @@ internal data class HomeContentReadiness(
     val ready: Boolean get() = readyFor(null)
 
     fun readyFor(sourceKey: String?): Boolean {
-        val nativeRecommendations = setOf(HomeContentPart.NETEASE, HomeContentPart.QQ, HomeContentPart.KUGOU)
+        val nativeRecommendations = setOf(
+            HomeContentPart.NETEASE,
+            HomeContentPart.QQ,
+            HomeContentPart.KUGOU,
+            HomeContentPart.QISHUI,
+        )
         val requiredRecommendations = when {
-            sourceKey?.startsWith("plugin:") == true || sourceKey == "builtin:QISHUI" || sourceKey == "builtin:LOCAL" -> emptySet()
+            sourceKey?.startsWith("plugin:") == true || sourceKey == "builtin:LOCAL" -> emptySet()
             sourceKey == "builtin:NETEASE" -> setOf(HomeContentPart.NETEASE)
             sourceKey == "builtin:QQ" -> setOf(HomeContentPart.QQ)
             sourceKey == "builtin:KUGOU" -> setOf(HomeContentPart.KUGOU)
+            sourceKey == "builtin:QISHUI" -> setOf(HomeContentPart.QISHUI)
             else -> nativeRecommendations
         }
         val required = HomeContentPart.entries.toSet() - nativeRecommendations + requiredRecommendations

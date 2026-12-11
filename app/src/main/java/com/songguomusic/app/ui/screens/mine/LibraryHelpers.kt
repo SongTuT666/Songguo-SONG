@@ -138,7 +138,9 @@ internal fun recentLibraryItems(
         .sortedByDescending { it.visitedAt }.mapNotNull { visit ->
             when (visit.source) {
                 MusicSource.LOCAL -> byKey[visit.key] ?: localDirectory?.itemsByKey?.get(visit.key)
-                MusicSource.QISHUI -> byKey[visit.key]?.takeIf { it.source == MusicSource.QISHUI }
+                MusicSource.QISHUI -> visit.album?.takeIf { com.songguomusic.app.data.model.isQishuiCatalogId(it.id) }?.libraryItem()
+                    ?: visit.artist?.takeIf { com.songguomusic.app.data.model.isQishuiCatalogId(it.id) }?.libraryItem()
+                    ?: byKey[visit.key]?.takeIf { it.source == MusicSource.QISHUI }
                 else -> visit.album?.libraryItem() ?: visit.artist?.libraryItem() ?: byKey[visit.key]
             }
         }.distinctBy { it.stableKey }.toList()

@@ -60,9 +60,16 @@ class LibraryHistoryRepository @Inject constructor(
         source: MusicSource, id: String, openedBy: String? = null, generation: String? = null,
         openedAt: Long = System.currentTimeMillis(),
     ) {
-        if (source == MusicSource.QISHUI) {
+        if (source == MusicSource.QISHUI || source == MusicSource.QQ && openedBy != null) {
             context.libraryHistoryStore.edit { prefs ->
-                val visit = qishuiPlaylistVisit(platforms.session(source).first(), id, openedBy, generation, openedAt) ?: return@edit
+                val session = platforms.session(source).first()
+                val visit = if (source == MusicSource.QISHUI) {
+                    qishuiPlaylistVisit(session, id, openedBy, generation, openedAt) ?: return@edit
+                } else {
+                    if (session?.loggedIn != true || openedBy.isNullOrBlank() || session.userId != openedBy ||
+                        generation.isNullOrBlank() || session.credentialGeneration != generation) return@edit
+                    LibraryVisit("QQ:$id", source, openedBy, openedAt)
+                }
                 val previous = decode(prefs[visitsKey])
                 if (previous.any { it.source == source && it.accountId == visit.accountId && it.key == visit.key && it.visitedAt > openedAt }) return@edit
                 prefs[visitsKey] = codec.encodeToString(mergeLibraryVisit(previous, visit))
@@ -86,9 +93,10 @@ class LibraryHistoryRepository @Inject constructor(
     suspend fun recordAlbum(album: CatalogAlbum) = record(album.stableKey, album.source, album = album)
     suspend fun recordArtist(artist: CatalogArtist) = record(artist.stableKey, artist.source, artist = artist)
     private suspend fun record(key: String, source: MusicSource, album: CatalogAlbum? = null, artist: CatalogArtist? = null) {
-        // Qishui library albums and artists open their scoped platform rows and record the entry account there.
-        if (source == MusicSource.QISHUI) return
+        // Qishui playlists record their entry-scoped account in recordPlaylist; real albums and artists record here.
+        if (source == MusicSource.QISHUI && album == null && artist == null) return
         val account = accountId(source) ?: return
+        if (source == MusicSource.QISHUI && !validQishuiId(account)) return
         val visit = LibraryVisit(key, source, account, System.currentTimeMillis(), album, artist)
         context.libraryHistoryStore.edit { prefs ->
             prefs[visitsKey] = codec.encodeToString(mergeLibraryVisit(decode(prefs[visitsKey]), visit))

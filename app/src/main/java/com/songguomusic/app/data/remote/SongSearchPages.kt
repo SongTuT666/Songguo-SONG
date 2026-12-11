@@ -3,6 +3,7 @@ package com.songguomusic.app.data.remote
 import com.songguomusic.app.data.model.CatalogPage
 import com.songguomusic.app.data.model.MusicSource
 import com.songguomusic.app.data.model.Song
+import com.songguomusic.app.data.model.isQishuiCatalogId
 import com.songguomusic.app.data.remote.catalog.CatalogLoadException
 import com.songguomusic.app.data.remote.catalog.checkKugouCatalogResponse
 import com.songguomusic.app.data.remote.catalog.parseKugouCatalogReferences
@@ -13,6 +14,7 @@ import java.security.MessageDigest
 import kotlinx.serialization.SerializationException
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
+import kotlinx.serialization.json.JsonNull
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.contentOrNull
@@ -156,18 +158,32 @@ private fun kugouSearchSong(item: JsonObject): Song? {
     )
 }
 
+internal fun JsonObject.qishuiSearchResultsWithheld(): Boolean = listOfNotNull(this, obj("data")).any { envelope ->
+    val flag = envelope.obj("extra")?.get("empty_search")
+    if (flag == null || flag === JsonNull) false else when ((flag as? JsonPrimitive)?.contentOrNull) {
+        "0", "false" -> false
+        "1", "true" -> true
+        else -> throw CatalogLoadException("汽水音乐返回的搜索状态无效，请重试")
+    }
+}
+
 internal fun parseQishuiSongSearchPage(root: JsonObject, offset: Int, limit: Int): CatalogPage<Song> {
     val source = MusicSource.QISHUI
     try {
         qishuiBusinessSuccess(root)
-    } catch (error: IllegalStateException) {
-        throw CatalogLoadException("汽水音乐搜索暂时不可用，请重试", error)
+    } catch (rejected: QishuiBusinessRejection) {
+        throw CatalogLoadException(rejected.message ?: "汽水音乐未接受单曲搜索请求", rejected)
+    } catch (invalid: IllegalStateException) {
+        throw CatalogLoadException("汽水音乐返回的单曲搜索状态无效，请重试", invalid)
     }
+    if (root.qishuiSearchResultsWithheld()) throw CatalogLoadException("汽水音乐未提供单曲搜索结果，请稍后重试")
     val data = root.obj("data") ?: throw invalidPage(source)
     val rows = data["list"] as? JsonArray ?: throw invalidPage(source)
     val songs = rows.mapNotNull { element ->
         val item = element as? JsonObject ?: return@mapNotNull null
-        val id = item.text("item_id")?.takeIf(::validQishuiId) ?: return@mapNotNull null
+        if ("source" in item && item.text("source") != "qishui") return@mapNotNull null
+        if ("media_type" in item && item.text("media_type") != "music") return@mapNotNull null
+        val id = (item["item_id"] as? JsonPrimitive)?.contentOrNull?.takeIf(::isQishuiCatalogId) ?: return@mapNotNull null
         val title = (item["title"] as? JsonPrimitive)?.takeIf { it.isString }?.contentOrNull
             ?.trim()?.takeIf(String::isNotEmpty) ?: return@mapNotNull null
         val albumId = item.text("collection_id").orEmpty()

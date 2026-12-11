@@ -1,15 +1,28 @@
 package com.songguomusic.app.ui.screens.catalog
 
 import android.net.Uri
+import android.os.Build
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.pager.rememberPagerState
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Refresh
+import androidx.compose.material.icons.outlined.Info
+import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.Icon
+import androidx.compose.material3.MaterialTheme
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
@@ -18,24 +31,43 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.unit.dp
 import androidx.hilt.navigation.compose.hiltViewModel
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.songguomusic.app.data.model.CatalogArtist
+import com.songguomusic.app.data.model.MusicSource
 import com.songguomusic.app.data.model.Song
+import com.songguomusic.app.ui.components.GlassIconButton
+import com.songguomusic.app.ui.components.LocalCoverBackdrop
+import com.songguomusic.app.ui.components.LocalGlassBackgroundBackdrop
+import com.songguomusic.app.ui.components.LocalGlassDarkInk
 import com.songguomusic.app.ui.components.PageCardMetrics
 import com.songguomusic.app.ui.components.PageHeaderMetrics
+import com.songguomusic.app.ui.components.SoftLiquidActiveTint
+import com.songguomusic.app.ui.components.SoftLiquidGlyph
+import com.songguomusic.app.ui.components.SoftLiquidIcon
+import com.songguomusic.app.ui.components.clearLiquidGlass
+import com.songguomusic.app.ui.components.chrome.ProvideSongChromePlaybackMaterial
+import com.songguomusic.app.ui.components.chrome.rememberSongChromeNavigationMaterial
+import com.songguomusic.app.ui.components.chrome.songChromePlaybackMaterial
+import com.songguomusic.app.ui.glass.GlassRenderRole
+import com.songguomusic.app.ui.motion.LocalSongMotion
+import com.songguomusic.app.ui.components.favoriteCelebration
+import com.songguomusic.app.ui.components.rememberFavoriteCelebration
 import com.songguomusic.app.ui.motion.rememberPlayerLaunchWithoutSongOrigin
 import com.songguomusic.app.ui.screens.home.animateListeningCardPalette
 import com.songguomusic.app.ui.screens.home.deriveAmbientCollectionPalette
+import com.songguomusic.app.ui.screens.playlist.PlaylistPlayAllControl
 import com.songguomusic.app.ui.screens.playlist.PlaylistDetailHero
 import com.songguomusic.app.ui.screens.playlist.PlaylistDetailScene
 import com.songguomusic.app.ui.screens.playlist.PlaylistDetailTopBar
 import com.songguomusic.app.ui.screens.playlist.PlaylistGlassListCard
 import com.songguomusic.app.ui.screens.playlist.PlaylistOverflowAction
-import com.songguomusic.app.ui.screens.playlist.PlaylistPlayAllControl
 import com.songguomusic.app.ui.screens.playlist.SongCollectionRefresh
 
 /** Direct artist references and song-resolved artists share the same collage and controls. */
@@ -45,6 +77,7 @@ fun CatalogArtistScreen(
     onOpenPlayer: () -> Unit,
     playbackGlassColor: Color = Color(0xFF33573E),
     viewModel: CatalogArtistViewModel = hiltViewModel(),
+    collectionViewModel: CatalogArtistCollectionViewModel = hiltViewModel(),
     onOpenCollectionPlayer: () -> Unit = onOpenPlayer,
     initialArtist: CatalogArtist? = null,
 ) {
@@ -52,6 +85,8 @@ fun CatalogArtistScreen(
     val songs by viewModel.songs.collectAsStateWithLifecycle()
     val playbackBusy by viewModel.playbackBusy.collectAsStateWithLifecycle()
     val artist = profile.artist ?: initialArtist
+    val profileLoading = profile.loading || (profile.artist == null && initialArtist != null)
+    val collectionState by collectionViewModel.state.collectAsStateWithLifecycle()
     val artistArtworkUri = remember(artist?.artworkUrl) {
         artist?.artworkUrl?.takeIf(String::isNotBlank)?.let(Uri::parse)
     }
@@ -67,6 +102,15 @@ fun CatalogArtistScreen(
     val canPlay = songs.items.isNotEmpty() && !playbackBusy
     val playAll = rememberPlayerLaunchWithoutSongOrigin { viewModel.playLoaded(onStarted = onOpenCollectionPlayer) }
     val shuffle = rememberPlayerLaunchWithoutSongOrigin { viewModel.playLoaded(true, onOpenCollectionPlayer) }
+
+    LaunchedEffect(artist?.stableKey, profileLoading) {
+        if (artist == null) {
+            collectionViewModel.bind(null)
+        } else if (!profileLoading) {
+            kotlinx.coroutines.delay(300L)
+            collectionViewModel.bind(artist)
+        }
+    }
 
 
     PlaylistDetailScene(
@@ -108,10 +152,10 @@ fun CatalogArtistScreen(
                 searchLabel = "搜索歌曲或专辑",
                 showSearch = artist != null,
                 glassControls = true,
-                overflowActions = listOf(
-                    PlaylistOverflowAction("随机播放", enabled = canPlay, onClick = shuffle),
-                    PlaylistOverflowAction("重新加载", enabled = !profile.loading, onClick = viewModel::reload),
-                ),
+                overflowActions = buildList {
+                    add(PlaylistOverflowAction("随机播放", enabled = canPlay, onClick = shuffle))
+                    add(PlaylistOverflowAction("重新加载", enabled = !profile.loading, onClick = viewModel::reload))
+                },
             )
             if (artist == null) {
                 PlaylistGlassListCard(palette, Modifier.weight(1f)
@@ -145,13 +189,20 @@ fun CatalogArtistScreen(
                 }
                 Row(Modifier.fillMaxWidth().padding(
                     start = PageCardMetrics.HorizontalPadding - PageHeaderMetrics.ButtonSurfaceInset,
-                    end = PageCardMetrics.HorizontalPadding - PageHeaderMetrics.ButtonSurfaceInset,
+                    end = PageCardMetrics.HorizontalPadding,
                     top = 10.dp,
                     bottom = 10.dp,
                 ).heightIn(min = 52.dp).testTag("catalog_artist_actions"), verticalAlignment = Alignment.CenterVertically) {
-                    PlaylistPlayAllControl(count, canPlay, playAll, buttonTag = "catalog_artist_play_all")
-                    CatalogDescriptionButton("歌手简介", descriptionMotion::open, descriptionMotion.sourceKey,
-                        Modifier.testTag("catalog_artist_description_button"))
+                    PlaylistPlayAllControl(count, canPlay, playAll, "catalog_artist_play_all")
+                    ArtistCollectionInfoCapsule(
+                        artist = artist,
+                        collection = collectionState.takeIf { it.artistKey == artist.stableKey }
+                            ?: ArtistCollectionUiState(artistKey = artist.stableKey, checking = true),
+                        identityReady = !profileLoading,
+                        onCollection = { collectionViewModel.act(artist.stableKey) },
+                        onDescription = descriptionMotion::open,
+                        descriptionSourceKey = descriptionMotion.sourceKey,
+                    )
                 }
                 CatalogSectionCard(
                     labels = listOf(catalogSongsTitle(artist.source, true), "专辑"),
@@ -185,6 +236,101 @@ fun CatalogArtistScreen(
         }
         addTarget?.let { target ->
             CatalogPlaylistDialog(target, palette.accent, viewModel) { addTarget = null }
+        }
+    }
+}
+
+@Composable
+private fun ArtistCollectionInfoCapsule(
+    artist: CatalogArtist,
+    collection: ArtistCollectionUiState,
+    identityReady: Boolean,
+    onCollection: () -> Unit,
+    onDescription: () -> Unit,
+    descriptionSourceKey: String,
+) {
+    val wall = LocalGlassBackgroundBackdrop.current ?: LocalCoverBackdrop.current
+    val motion = LocalSongMotion.current
+    val dark = !LocalGlassDarkInk.current
+    val favoriteFeedback = rememberFavoriteCelebration("${artist.stableKey}:${collection.owner.orEmpty()}", collection.collected)
+    val descriptionSource = rememberCatalogDescriptionSource(descriptionSourceKey, dark)
+    ProvideSongChromePlaybackMaterial(
+        source = wall,
+        dark = dark,
+        reducedMotion = !motion.spatialMotionEnabled,
+    ) {
+        val material = rememberSongChromeNavigationMaterial()
+        val capsule = remember { RoundedCornerShape(percent = 50) }
+        val busy = collection.checking || collection.mutating || !identityReady
+        val label = when {
+            collection.mutating -> "正在同步歌手收藏"
+            busy -> "正在读取歌手收藏状态"
+            collection.collected == true -> "取消收藏这位歌手"
+            collection.collected == false -> "收藏这位歌手"
+            collection.owner == null -> "登录${artist.source.displayName}后同步歌手收藏"
+            else -> "重新读取歌手收藏状态"
+        }
+        Box(Modifier.width(PageHeaderMetrics.TouchSize * 2).height(PageHeaderMetrics.TouchSize)) {
+            Box(
+                Modifier.align(Alignment.Center).fillMaxWidth().height(PageHeaderMetrics.ButtonSurfaceSize)
+                    .then(descriptionSource.shellModifier())
+                    .then(descriptionSource.boundsModifier()),
+            ) {
+                Box(
+                    Modifier.matchParentSize().then(
+                        if (Build.VERSION.SDK_INT >= 31 && material != null)
+                            Modifier.songChromePlaybackMaterial(capsule)
+                        else Modifier.clearLiquidGlass(capsule, role = GlassRenderRole.CONTROL),
+                    ).clip(capsule),
+                )
+                Row(
+                    Modifier.matchParentSize().then(descriptionSource.foregroundModifier()),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Box(Modifier.weight(1f).height(PageHeaderMetrics.ButtonSurfaceSize), contentAlignment = Alignment.Center) {
+                        when {
+                            busy -> CircularProgressIndicator(Modifier.size(19.dp), strokeWidth = 2.dp)
+                            collection.collected == null -> Icon(
+                                Icons.Filled.Refresh,
+                                null,
+                                Modifier.size(PageHeaderMetrics.IconSize),
+                                tint = MaterialTheme.colorScheme.onSurface,
+                            )
+                            else -> SoftLiquidIcon(
+                                if (collection.collected) SoftLiquidGlyph.FAVORITE_FILLED else SoftLiquidGlyph.FAVORITE_OUTLINE,
+                                tint = if (collection.collected) SoftLiquidActiveTint else MaterialTheme.colorScheme.onSurface,
+                                contentDescription = null,
+                                modifier = Modifier.size(PageHeaderMetrics.IconSize).favoriteCelebration(favoriteFeedback),
+                            )
+                        }
+                    }
+                    Box(Modifier.weight(1f).height(PageHeaderMetrics.ButtonSurfaceSize), contentAlignment = Alignment.Center) {
+                        Icon(
+                            Icons.Outlined.Info,
+                            "歌手简介",
+                            Modifier.size(PageHeaderMetrics.IconSize),
+                            tint = MaterialTheme.colorScheme.onSurface,
+                        )
+                    }
+                }
+            }
+            Row(Modifier.fillMaxSize(), verticalAlignment = Alignment.CenterVertically) {
+                GlassIconButton(
+                    onClick = { favoriteFeedback.toggle(collection.collected, onCollection) },
+                    enabled = !busy,
+                    trackSource = false,
+                    modifier = Modifier.size(PageHeaderMetrics.TouchSize)
+                        .testTag("catalog_artist_collection_button")
+                        .semantics { contentDescription = label },
+                ) {}
+                GlassIconButton(
+                    onClick = onDescription,
+                    trackSource = false,
+                    modifier = Modifier.size(PageHeaderMetrics.TouchSize)
+                        .then(descriptionSource.hitModifier())
+                        .testTag("catalog_artist_description_button"),
+                ) {}
+            }
         }
     }
 }

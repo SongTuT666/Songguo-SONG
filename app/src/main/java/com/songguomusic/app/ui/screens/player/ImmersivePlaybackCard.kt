@@ -29,6 +29,7 @@ import com.songguomusic.app.ui.motion.surfaceIdentity
 import com.songguomusic.app.ui.motion.LocalSongMotion
 import com.songguomusic.app.ui.motion.LocalSurfaceSource
 import com.songguomusic.app.ui.motion.SurfaceAnchor
+import com.songguomusic.app.ui.motion.armSurfaceVisualOnTouch
 import com.songguomusic.app.ui.motion.rememberSurfaceVisual
 import com.songguomusic.app.ui.motion.visibleSurfaceAnchor
 import com.songguomusic.app.ui.components.chrome.ProvideSongChromePlaybackMaterial
@@ -98,9 +99,9 @@ internal fun ImmersivePlaybackCard(
     val queueMetadataMayAnimate by remember(queueTrack) {
         derivedStateOf { queueTrack?.sourceMetadataMayAnimate() != false }
     }
-    val queueBarVisual = rememberSurfaceVisual()
-    val queueBarForeground = rememberSurfaceVisual()
-    val queueTrackContent = rememberSurfaceVisual()
+    val queueBarVisual = rememberSurfaceVisual(recordOnDemand = true)
+    val queueBarForeground = rememberSurfaceVisual(recordOnDemand = true)
+    val queueTrackContent = rememberSurfaceVisual(recordOnDemand = true)
     val nativeQueueBar = rememberGraphicsLayer()
     val nativeQueueForeground = rememberGraphicsLayer()
     val surfaceSource = LocalSurfaceSource.current
@@ -184,7 +185,11 @@ internal fun ImmersivePlaybackCard(
         object : Shape {
             override fun createOutline(size: Size, layoutDirection: androidx.compose.ui.unit.LayoutDirection,
                 density: androidx.compose.ui.unit.Density): androidx.compose.ui.graphics.Outline {
-                val frame = cardScreenBounds?.let { playbackBarLink?.frame(it, with(density) { 20.dp.toPx() }) }
+                val link = playbackBarLink
+                if (link == null || link.progress() >= 0.999f) {
+                    return nativeShape.createOutline(size, layoutDirection, density)
+                }
+                val frame = cardScreenBounds?.let { link.frame(it, with(density) { 20.dp.toPx() }) }
                 return (frame?.let(::SurfaceFrameShape) ?: nativeShape).createOutline(size, layoutDirection, density)
             }
         }
@@ -208,6 +213,8 @@ internal fun ImmersivePlaybackCard(
     })
     SideEffect {
         queueBarVisual.foreground = queueBarForeground
+        queueBarForeground.recordingOwner = queueBarVisual
+        queueTrackContent.recordingOwner = queueBarVisual
         queueBarVisual.fixedGlassDark = materialDark
         queueTrackCoordinates?.takeIf { it.isAttached }?.let { coordinates ->
             queueTrack?.reportSource(song?.stableKey, coordinates, queueBarVisual, queueTrackContent)
@@ -232,6 +239,12 @@ internal fun ImmersivePlaybackCard(
             playbackBarLink?.bindDestination(bounds, rowHeightPx, density.density)
         }
         .then(if (playbackBarLink == null) Modifier else Modifier.graphicsLayer {
+            if (playbackBarLink.progress() >= 0.999f) {
+                scaleX = 1f; scaleY = 1f
+                translationX = 0f; translationY = 0f
+                clip = false
+                return@graphicsLayer
+            }
             val destination = cardScreenBounds ?: return@graphicsLayer
             val frame = playbackBarLink.frame(destination, 20.dp.toPx()) ?: return@graphicsLayer
             scaleX = frame.scale; scaleY = frame.scale
@@ -259,10 +272,17 @@ internal fun ImmersivePlaybackCard(
         ))
         // Record inside the Home-to-stage projection: a queue source is the
         // actual native immersive card, with its screen pose supplied above.
+        .armSurfaceVisualOnTouch(queueBarVisual)
         .onGloballyPositioned { queueBarCoordinates[0] = it }
         .drawWithContent {
+            val linkSettled = playbackBarLink == null || playbackBarLink.progress() >= 0.999f
+            if (linkSettled && !queueBarVisual.shouldRecordNow()) {
+                drawContent()
+                queueBarVisual.markVisibleDraw()
+                return@drawWithContent
+            }
             val nativeBounds = Rect(Offset.Zero, size)
-            val frame = cardScreenBounds?.let { playbackBarLink?.frame(it, with(density) { 20.dp.toPx() }) }
+            val frame = if (linkSettled) null else cardScreenBounds?.let { playbackBarLink?.frame(it, with(density) { 20.dp.toPx() }) }
             val nativeClip = frame?.localClip ?: nativeBounds
             val worldSize = readQueueAnchor()?.bounds?.size ?: size
             val pixels = IntSize(worldSize.width.roundToInt().coerceAtLeast(1),
@@ -373,6 +393,10 @@ internal fun ImmersivePlaybackCard(
         Box(Modifier.matchParentSize().immersiveGlassLight(LocalPlaybackLight.current, shape))
     }
     Column(Modifier.fillMaxWidth().drawWithContent {
+        if (!queueBarForeground.shouldRecordNow()) {
+            drawContent()
+            return@drawWithContent
+        }
         nativeQueueForeground.record { this@drawWithContent.drawContent() }
         drawLayer(nativeQueueForeground)
     }
@@ -510,7 +534,16 @@ internal fun ImmersivePlaybackCard(
     }
 
     val commentsSong = song
-    if (showCommentsSheet && commentsSong?.source == MusicSource.KUGOU) {
+    if (showCommentsSheet && commentsSong?.source == MusicSource.QQ) {
+        QqSongCommentsSheet(
+            song = commentsSong,
+            glassColor = playerGlassColor,
+            isFavorite = favorite?.liked,
+            onDismiss = { showCommentsSheet = false },
+            onToggleFavorite = { viewModel.togglePlayerFavorite(commentsSong, favorite) },
+            viewModel = hiltViewModel(key = "immersive-qq-comments"),
+        )
+    } else if (showCommentsSheet && commentsSong?.source == MusicSource.KUGOU) {
         KugouSongCommentsSheet(
             song = commentsSong,
             glassColor = playerGlassColor,

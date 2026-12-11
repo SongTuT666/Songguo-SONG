@@ -456,11 +456,13 @@ class MineViewModel @Inject constructor(
                     MusicSource.NETEASE -> {
                         neteasePlaylists.value = neteaseAccountRepository.createPlaylist(name)
                     }
-                    MusicSource.QQ, MusicSource.KUGOU -> {
+                    MusicSource.QQ, MusicSource.KUGOU, MusicSource.QISHUI -> {
                         val updated = platformAccountRepository.createPlaylist(source, name)
-                        platformPlaylists.value = platformPlaylists.value + (source to updated)
+                        if (source != MusicSource.QISHUI) {
+                            platformPlaylists.value = platformPlaylists.value + (source to updated)
+                        }
                     }
-                    MusicSource.QISHUI, MusicSource.SPOTIFY, MusicSource.PLUGIN -> {
+                    MusicSource.SPOTIFY, MusicSource.PLUGIN -> {
                         error("${source.displayName}暂不支持在应用内创建歌单")
                     }
                 }

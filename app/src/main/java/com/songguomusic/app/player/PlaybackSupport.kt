@@ -377,9 +377,15 @@ internal fun inAppQueueSelection(
         onUnavailable(reason)
         return null
     }
-    if (restoringSavedQueue || songs.none { it.source == MusicSource.QISHUI }) return songs to index
-    val newIndex = songs.subList(0, index).count { it.source != MusicSource.QISHUI }
-    return songs.filterNot { it.source == MusicSource.QISHUI } to newIndex
+    if (restoringSavedQueue || songs.none { queuePlaybackUnavailableReason(it, it.conflictsWithQishuiPlaylist(playlistKey)) != null }) {
+        return songs to index
+    }
+    val newIndex = songs.subList(0, index).count {
+        queuePlaybackUnavailableReason(it, it.conflictsWithQishuiPlaylist(playlistKey)) == null
+    }
+    return songs.filter {
+        queuePlaybackUnavailableReason(it, it.conflictsWithQishuiPlaylist(playlistKey)) == null
+    } to newIndex
 }
 
 /** A QQ metadata row without a stream would otherwise fall back to a local MediaStore URI. */

@@ -194,7 +194,6 @@ class RemoteMusicRepository @Inject constructor(
         song: Song,
         qualityOverride: PlaybackQuality? = null,
     ): PlaybackResolution {
-        if (song.source == MusicSource.QISHUI) return QishuiSongProvider.resolve(song)
         if (song.source == MusicSource.PLUGIN) {
             return try {
                 val quality = when (qualityOverride) {
@@ -267,7 +266,9 @@ class RemoteMusicRepository @Inject constructor(
             PlaybackAuthorizationScope(primaryAccount, primaryCookie, primarySvip, privateEnabled,
                 privateCredential?.userId, privateCredential?.cookie,
                 platformCredentialGeneration = generation,
-                platformVipType = activePlatform?.takeIf { it.source == MusicSource.QQ && it.vipKnown }?.vipType))
+                platformVipType = activePlatform?.takeIf {
+                    (it.source == MusicSource.QQ || it.source == MusicSource.QISHUI) && it.vipKnown
+                }?.vipType))
         return PlaybackResolutionSnapshot(identity, primaryAccount, primaryCookie, primarySvip, generation,
             privateEnabled, privateCredential)
     }

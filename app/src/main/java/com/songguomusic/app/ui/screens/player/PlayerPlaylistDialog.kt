@@ -11,6 +11,7 @@ import com.songguomusic.app.data.model.MusicSource
 import com.songguomusic.app.data.model.Song
 import com.songguomusic.app.data.model.platformRowKey
 import com.songguomusic.app.data.remote.PlatformPlaylist
+import com.songguomusic.app.data.remote.isQishuiWritable
 import com.songguomusic.app.data.remote.qqDirectoryId
 import com.songguomusic.app.ui.components.NeteaseAddToPlaylistDialog
 import com.songguomusic.app.ui.components.PlatformAddToPlaylistDialog
@@ -83,7 +84,7 @@ internal fun <T, K> PlayerPlaylistDirectory<T>.currentRow(current: PlayerPlaylis
 
 internal fun PlatformPlaylist.writableForPlayerSong(song: Song): Boolean =
     writable && source == song.source && when (source) {
-        MusicSource.QISHUI -> false
+        MusicSource.QISHUI -> isQishuiWritable()
         MusicSource.QQ -> qqDirectoryId(this) != null
         MusicSource.KUGOU -> owned && (favorite || platformData["listid"]?.let { it.isNotBlank() && it.all(Char::isDigit) } == true)
         MusicSource.PLUGIN -> !song.pluginId.isNullOrBlank() && platformData["pluginId"] == song.pluginId

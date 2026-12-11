@@ -187,6 +187,7 @@ import com.songguomusic.app.ui.motion.referenceCardSmoothPhase
 import com.songguomusic.app.ui.motion.surfaceControlSource
 import com.songguomusic.app.ui.motion.surfaceReturnTarget
 import com.songguomusic.app.ui.screens.catalog.catalogArtistLink
+import com.songguomusic.app.ui.components.OfficialTrackMenuItems
 import com.songguomusic.app.ui.screens.catalog.CatalogSongMenuItems
 import com.songguomusic.app.ui.theme.DeepBackground
 import com.songguomusic.app.ui.theme.NeonCyan
@@ -580,7 +581,33 @@ fun NowPlayingScreen(
             .onSizeChanged { playerRootHeightPx = it.height }
             .onGloballyPositioned { playerCoordinates[0] = it },
     ) {
-        Box(Modifier.fillMaxSize().then(artworkCapture)) {
+        val artworkSettledOffscreen = upperStage == PlayerUpperStage.ARTWORK &&
+            !upperStageTransition.isRunning &&
+            coverPresentation?.active?.value != true &&
+            homeBackgroundProgress.value <= 0.001f
+        Box(
+            Modifier
+                .fillMaxSize()
+                .drawWithContent {
+                    // Flatten static multi-layer artwork + mirrors + scrims into one GPU texture while settled.
+                    val layer = commentsBodyBackdrop?.layer
+                    if (layer != null && !layer.isReleased) {
+                        val w = size.width
+                        val h = size.height
+                        val bounded = w.isFinite() && h.isFinite() && w > 0f && h > 0f &&
+                            w <= 4096f && h <= 4096f &&
+                            kotlin.math.ceil(w.toDouble()).toLong() * kotlin.math.ceil(h.toDouble()).toLong() * 4L <= 20L * 1024L * 1024L
+                        val target = if (artworkSettledOffscreen && bounded) {
+                            androidx.compose.ui.graphics.layer.CompositingStrategy.Offscreen
+                        } else {
+                            androidx.compose.ui.graphics.layer.CompositingStrategy.Auto
+                        }
+                        if (layer.compositingStrategy != target) layer.compositingStrategy = target
+                    }
+                    drawContent()
+                }
+                .then(artworkCapture),
+        ) {
             if (upperStageTransition.currentState.usesHomeBackground || upperStage.usesHomeBackground) {
                 val customBackground = LocalCustomPageBackground.current
                 Box(Modifier.matchParentSize().pageSceneBackground(customBackground)
@@ -1039,7 +1066,15 @@ fun NowPlayingScreen(
     }
 
     val commentsSong = song
-    if (showCommentsSheet && commentsSong?.source == MusicSource.KUGOU) {
+    if (showCommentsSheet && commentsSong?.source == MusicSource.QQ) {
+        QqSongCommentsSheet(
+            song = commentsSong,
+            glassColor = playerGlassColor,
+            isFavorite = favorite?.liked,
+            onDismiss = { showCommentsSheet = false },
+            onToggleFavorite = { viewModel.togglePlayerFavorite(commentsSong, favorite) },
+        )
+    } else if (showCommentsSheet && commentsSong?.source == MusicSource.KUGOU) {
         KugouSongCommentsSheet(
             song = commentsSong,
             glassColor = playerGlassColor,
@@ -1047,6 +1082,14 @@ fun NowPlayingScreen(
             onDismiss = { showCommentsSheet = false },
             onToggleFavorite = { viewModel.togglePlayerFavorite(commentsSong, favorite) },
             rasterizeRepliesBackdrop = true,
+        )
+    } else if (showCommentsSheet && commentsSong?.source == MusicSource.QISHUI) {
+        QishuiSongCommentsSheet(
+            song = commentsSong,
+            glassColor = playerGlassColor,
+            isFavorite = favorite?.liked,
+            onDismiss = { showCommentsSheet = false },
+            onToggleFavorite = { viewModel.togglePlayerFavorite(commentsSong, favorite) },
         )
     } else if (showCommentsSheet && commentsSong?.source == MusicSource.NETEASE) {
         val commentsUiState = viewModel.commentsUiState.collectAsStateWithLifecycle()
@@ -1272,6 +1315,7 @@ internal fun SongInformationRow(
                                         onClick = { onQualityMenuChange(true) },
                                         modifier = Modifier.testTag(if (compact) "immersive_playback_quality_chip" else "playback_quality_chip"),
                                         returnTargetKey = qualityMenuKey,
+                                        lightweightSurface = compact,
                                     )
                                 }
                                 PlaybackQualityMenu(
@@ -1637,6 +1681,7 @@ internal fun PlayerMoreAction(
                         leadingIcon = { Icon(Icons.Filled.Add, contentDescription = null) },
                         onClick = { openChild(playlistKey, onAddToPlaylist) },
                     )
+                    OfficialTrackMenuItems(song, onDismiss = { onMenuChange(false) })
                 }
                 if (openPlayerAction) {
                     DropdownMenuItem(
@@ -2025,6 +2070,9 @@ private fun AppleMusicProgressBar(
                                 scaleX = sx
                                 scaleY = sy
                                 alpha = (clampedLift * 1.25f).coerceIn(0f, 1f)
+                            }
+                            .drawWithContent {
+                                if (handle.value > 0.001f) drawContent()
                             }
                             .demoLiquidGlass(CircleShape, stableLensParameters)
                             .then(dropletOverlayModifier),

@@ -80,8 +80,8 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.util.lerp
 import com.kyant.backdrop.Backdrop
+import com.kyant.backdrop.backdrops.LayerBackdrop
 import com.kyant.backdrop.backdrops.layerBackdrop
-import com.kyant.backdrop.backdrops.rememberCombinedBackdrop
 import com.kyant.backdrop.backdrops.rememberLayerBackdrop
 import com.songguomusic.app.ui.components.AccountCardFusion
 import androidx.compose.ui.graphics.Shape
@@ -257,7 +257,14 @@ internal fun SongChromeNavigationLens(
     val tapFeedbackIndex: (() -> Int)? = if (followPageSelection) ({ if (elastic) touchedTab else -1 }) else null
     val recordSelection = material != null && material.quality != SongChromeQuality.Efficient && !fullyCompact
     val tabsBackdrop = rememberLayerBackdrop()
-    val selectionBackdrop = material?.source?.let { rememberCombinedBackdrop(it.forArchiveRimConsumer(ArchiveRimConsumer.Lens), tabsBackdrop) }
+    // Plain non-snapshot counter so updating during replica draw never triggers a draw invalidation loop.
+    val replicaDrawRevision = remember { longArrayOf(0L) }
+    val selectionBackdrop = material?.source?.let { primary ->
+        val tagged = primary.forArchiveRimConsumer(ArchiveRimConsumer.Lens)
+        remember(tagged, tabsBackdrop, replicaDrawRevision) {
+            ChromeCombinedSelectionBackdrop(tagged, tabsBackdrop) { replicaDrawRevision[0] }
+        }
+    }
 
     fun commit(index: Int, revealOnly: Boolean = false) {
         if (!enabled) return
@@ -474,7 +481,12 @@ internal fun SongChromeNavigationLens(
                 NavigationItems(selectedIndex, items, itemTestTag, itemContent, collapse, verticalCollapse, compact, false, expandedWidthPx,
                     motion, replica = true, showDirectSelection = false, onActivate = {},
                     settingsAction = trailingSettings, settingsVisual = settingsVisual, tapFeedbackIndex = tapFeedbackIndex,
-                    modifier = Modifier.alpha(0f).layerBackdrop(tabsBackdrop)
+                    modifier = Modifier.alpha(0f)
+                        .drawWithContent {
+                            drawContent()
+                            replicaDrawRevision[0]++
+                        }
+                        .layerBackdrop(tabsBackdrop)
                         .readyNavigationSource(material.source)
                         .chromeReferenceGlass(material.source.forArchiveRimConsumer(ArchiveRimConsumer.Replica),
                             material.quality, material.dark, NavigationCapsule,
@@ -562,6 +574,41 @@ internal fun SongChromeNavigationLens(
 }
 
 /** The existing page mapping must be ready before either new optical input draws. */
+private class ChromeCombinedSelectionBackdrop(
+    private val primary: Backdrop,
+    private val secondary: LayerBackdrop,
+    private val secondaryRevision: () -> Long,
+) : Backdrop, ChromeBackdropRecordingCache {
+    override val isCoordinatesDependent: Boolean = primary.isCoordinatesDependent || secondary.isCoordinatesDependent
+
+    override fun androidx.compose.ui.graphics.drawscope.DrawScope.drawBackdrop(
+        density: androidx.compose.ui.unit.Density,
+        coordinates: LayoutCoordinates?,
+        layerBlock: (androidx.compose.ui.graphics.GraphicsLayerScope.() -> Unit)?,
+    ) {
+        with(primary) { drawBackdrop(density, coordinates, layerBlock) }
+        with(secondary) { drawBackdrop(density, coordinates, layerBlock) }
+    }
+
+    override fun androidx.compose.ui.graphics.drawscope.DrawScope.canReuseRecordedBackdrop(
+        state: ChromeBackdropRecordingState,
+        coordinates: LayoutCoordinates?,
+        bufferSize: androidx.compose.ui.unit.IntSize,
+        opticalScale: Float,
+        contentSize: androidx.compose.ui.geometry.Size,
+        apronPadding: Float,
+    ): Boolean {
+        val cacheable = primary as? ChromeBackdropRecordingCache ?: return false
+        val rev = secondaryRevision()
+        val prevRev = state.combinedRevision
+        val primaryMatches = with(cacheable) {
+            canReuseRecordedBackdrop(state, coordinates, bufferSize, opticalScale, contentSize, apronPadding)
+        }
+        state.combinedRevision = rev
+        return primaryMatches && prevRev == rev
+    }
+}
+
 private fun Modifier.readyNavigationSource(source: Backdrop): Modifier = composed {
     var coordinates by remember { mutableStateOf<LayoutCoordinates?>(null) }
     this.onGloballyPositioned { coordinates = it }.drawWithContent {

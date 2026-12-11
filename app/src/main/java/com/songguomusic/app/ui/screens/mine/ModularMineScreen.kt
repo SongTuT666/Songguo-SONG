@@ -275,16 +275,14 @@ fun MineScreen(
                 LibraryCategory.COLLECTED -> unifiedPlaylists.filter { it.isCollectedPlaylist() }
                 LibraryCategory.ALBUMS, LibraryCategory.ARTISTS -> {
                     val online = collectionState.entries.takeIf { collectionState.requestKey == collectionKey }.orEmpty()
-                    val albums = category == LibraryCategory.ALBUMS
-                    val kind = if (albums) QishuiLibraryKind.ALBUM else QishuiLibraryKind.ARTIST
-                    val qishui = unifiedPlaylists.filter { it.qishuiKind == kind }
-                    val local = if (albums) localDirectory?.albums else localDirectory?.artists
-                    online + qishui + local.orEmpty()
+                    val local = if (category == LibraryCategory.ALBUMS) localDirectory?.albums else localDirectory?.artists
+                    online + local.orEmpty()
                 }
             }
             entries.filter { effectivePlaylistSource == null || it.source == effectivePlaylistSource }
         }
     }
+    val activeLibraryRows by rememberUpdatedState(if (isPageActive) visiblePlaylists else emptyList())
     val visiblePlaylistKeys = remember(visiblePlaylists) { visiblePlaylists.map(UnifiedPlaylistUiModel::stableKey) }
     LaunchedEffect(browsingSourceReady, selectedPluginId, category, onlineAccounts, isPageActive, collectionRevision) {
         if (isPageActive && browsingSourceReady && selectedPluginId == null) collections.load(category, onlineAccounts)
@@ -341,16 +339,22 @@ fun MineScreen(
     val qishuiAccountId = accountIds[MusicSource.QISHUI]
     val hasQishuiVisits = remember(visits, qishuiAccountId) {
         qishuiAccountId != null && visits.any {
-            it.source == MusicSource.QISHUI && it.accountId == qishuiAccountId && it.album == null && it.artist == null
+            it.source == MusicSource.QISHUI && it.accountId == qishuiAccountId
         }
     }
-    val qishuiFeedback = if (browsingSourceReady && includesQishui) qishuiLibraryFeedback(
-        category, qishuiSession, catalogRefreshStates[MusicSource.QISHUI], qishuiCollection?.refresh, hasQishuiVisits,
+    val qishuiFeedback = if (browsingSourceReady && includesQishui &&
+        category !in listOf(LibraryCategory.ALBUMS, LibraryCategory.ARTISTS)
+    ) qishuiLibraryFeedback(
+        category, qishuiSession, catalogRefreshStates[MusicSource.QISHUI], qishuiCollection?.refreshFor(category), hasQishuiVisits,
     ) else null
     val retryQishui = { viewModel.forceRefreshPlatformPlaylists(MusicSource.QISHUI) }
     val qishuiRetryEnabled = isPageActive && MusicSource.QISHUI !in accountLoadingSources
     val libraryMessages = if (selectedPluginId != null) {
         listOfNotNull(pluginLibraryState.error.takeIf { pluginStateCurrent && visiblePlaylists.isNotEmpty() })
+    } else if (category == LibraryCategory.CREATED || category == LibraryCategory.COLLECTED) {
+        listOfNotNull(catalogRefreshStates[MusicSource.QQ]?.errorMessage?.takeIf {
+            browsingSourceReady && qqSession?.loggedIn == true && (selectedBuiltin == MusicSource.QQ || browsingSelection == null)
+        })
     } else {
         collectionState.messages.takeIf {
             collectionState.requestKey == collectionKey && category in listOf(LibraryCategory.ALBUMS, LibraryCategory.ARTISTS)
@@ -460,12 +464,8 @@ fun MineScreen(
                             pluginCreationSupported = pluginCreationSupported,
                             creationAvailable = browsingSourceReady && !builtinLoginRequired,
                             onCreatePlaylist = { source ->
-                                if (source == MusicSource.QISHUI) {
-                                    viewModel.reportPlaylistCreationUnavailable(source)
-                                } else {
-                                    createPanel?.takeIf { it.closing && it.canReopen }?.reopen()
-                                    createTargetSource = source
-                                }
+                                createPanel?.takeIf { it.closing && it.canReopen }?.reopen()
+                                createTargetSource = source
                             },
                         )
                     }
@@ -548,16 +548,32 @@ fun MineScreen(
                 itemCount = visiblePlaylists.size,
                 palette = listeningPalette,
                 onOpen = { item ->
-                    when (val destination = item.destination) {
-                        PlaylistDestination.LocalLibrary -> onOpenLibrary()
-                        is PlaylistDestination.LocalPlaylist -> if (needsLocalPermission) requestAudioPermission() else onOpenPlaylist(destination.id)
-                        is PlaylistDestination.NeteasePlaylist -> onOpenNeteasePlaylist(destination.id)
-                        is PlaylistDestination.Platform -> onOpenPlatformPlaylist(destination.playlist)
-                        is PlaylistDestination.Album -> if (destination.album.source == MusicSource.LOCAL) onOpenLocalAlbum(destination.album)
-                            else catalogNavigation.openAlbum(destination.album)
-                        is PlaylistDestination.Artist -> if (destination.artist.source == MusicSource.LOCAL) onOpenLocalArtist(destination.artist)
-                            else catalogNavigation.openArtist(destination.artist)
-                        null -> Unit
+                    val destination = item.destination
+                    fun open() {
+                        when (destination) {
+                            PlaylistDestination.LocalLibrary -> onOpenLibrary()
+                            is PlaylistDestination.LocalPlaylist -> if (needsLocalPermission) requestAudioPermission() else onOpenPlaylist(destination.id)
+                            is PlaylistDestination.NeteasePlaylist -> onOpenNeteasePlaylist(destination.id)
+                            is PlaylistDestination.Platform -> onOpenPlatformPlaylist(destination.playlist)
+                            is PlaylistDestination.Album -> if (destination.album.source == MusicSource.LOCAL) onOpenLocalAlbum(destination.album)
+                                else catalogNavigation.openAlbum(destination.album)
+                            is PlaylistDestination.Artist -> if (destination.artist.source == MusicSource.LOCAL) onOpenLocalArtist(destination.artist)
+                                else catalogNavigation.openArtist(destination.artist)
+                            null -> Unit
+                        }
+                    }
+                    val row = item.qishuiPlaylist
+                    if (row == null) open() else collections.openQishuiLibraryEntry(row) {
+                        val catalogKey = when (destination) {
+                            is PlaylistDestination.Album -> destination.album.stableKey
+                            is PlaylistDestination.Artist -> destination.artist.stableKey
+                            else -> null
+                        }
+                        if (item !in activeLibraryRows || catalogKey != null && catalogNavigation.isCurrentDetail(catalogKey)) {
+                            return@openQishuiLibraryEntry false
+                        }
+                        open()
+                        catalogKey != null && catalogNavigation.isCurrentDetail(catalogKey)
                     }
                 },
                 onRename = { it.localEntity?.let { entity ->

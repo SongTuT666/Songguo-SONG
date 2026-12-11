@@ -16,6 +16,9 @@ private val qqMusicJson = "application/json; charset=utf-8".toMediaType()
 internal const val QQ_PLAYLIST_BASE_WRITE = "music.musicasset.PlaylistBaseWrite"
 internal const val QQ_PLAYLIST_DETAIL_WRITE = "music.musicasset.PlaylistDetailWrite"
 
+internal fun qqMusicTicketCookie(owner: String, ticket: String) =
+    "uin=$owner; qqmusic_uin=$owner; qm_keyst=$ticket; qqmusic_key=$ticket"
+
 internal fun qqMusicLibraryRequest(
     cookie: String,
     owner: String,
@@ -37,7 +40,11 @@ internal fun qqMusicLibraryRequest(
         }
     val payload = buildJsonObject {
         put("comm", buildJsonObject {
+            put("ct", 24)
+            put("cv", 0)
             put("format", "json")
+            put("platform", "yqq")
+            put("tmeAppID", "qqmusic")
             put("uin", musicId)
             put("authst", ticket)
             put("tmeLoginType", loginType)
@@ -49,11 +56,10 @@ internal fun qqMusicLibraryRequest(
             put("param", params)
         })
     }
-    // These aliases carry the exact ID and ticket returned by this user's QQ Music login.
-    val musicCookies = "uin=$musicId; qqmusic_uin=$musicId; qm_keyst=$ticket; qqmusic_key=$ticket"
     return Request.Builder().url("https://u.y.qq.com/cgi-bin/musicu.fcg")
-        .header("User-Agent", "SongguoMusic")
-        .header("Cookie", musicCookies)
+        .header("Cookie", qqMusicTicketCookie(musicId.toString(), ticket))
+        .header("Origin", "https://y.qq.com")
+        .header("Referer", "https://y.qq.com/")
         .post(payload.toString().toRequestBody(qqMusicJson))
         .build()
 }
@@ -64,10 +70,9 @@ internal fun qqPublishedPlaylistId(playlist: PlatformPlaylist): Long =
 internal fun qqTrackWriteRequest(cookie: String, owner: String, playlist: PlatformPlaylist, song: Song, adding: Boolean): Request {
     val directory = qqDirectoryId(playlist)?.toLongOrNull()
     check(directory != null && playlist.writable && playlist.platformData["qq_owner"] == owner) { "QQ 歌单归属无法核对，请刷新" }
-    if (playlist.favorite || directory == 201L) throw QqFavoriteWriteUnavailable()
     val songId = song.qqSongIdentifiers().id?.toLongOrNull() ?: error("QQ 未提供可核对的数字歌曲 ID")
-    val catalogType = song.platformData["songtype"]?.toIntOrNull()?.takeIf { it >= 0 }
-        ?: error("QQ 未提供可核对的歌曲类型")
+    val catalogType = if (directory == 201L && "songtype" !in song.platformData) 0
+        else song.platformData["songtype"]?.toIntOrNull()?.takeIf { it >= 0 } ?: error("QQ 未提供可核对的歌曲类型")
     val type = when (catalogType) {
         0, 1 -> 0
         5, 111, 112, 113 -> catalogType
@@ -75,8 +80,10 @@ internal fun qqTrackWriteRequest(cookie: String, owner: String, playlist: Platfo
     }
     val params = buildJsonObject {
         put("dirId", directory)
-        put("tid", qqPublishedPlaylistId(playlist))
-        put("bFmtUtf8", true)
+        if (directory != 201L) {
+            put("tid", qqPublishedPlaylistId(playlist))
+            put("bFmtUtf8", true)
+        }
         put("v_songInfo", buildJsonArray {
             add(buildJsonObject {
                 put("songId", songId)
@@ -85,7 +92,34 @@ internal fun qqTrackWriteRequest(cookie: String, owner: String, playlist: Platfo
         })
     }
     val method = if (adding) "AddSonglist" else "DelSonglist"
-    return qqMusicLibraryRequest(cookie, owner, QQ_PLAYLIST_DETAIL_WRITE, method, params)
+    return if (directory == 201L) qqAccountMusicuRequest(cookie, owner, QQ_PLAYLIST_DETAIL_WRITE, method, params)
+        else qqMusicLibraryRequest(cookie, owner, QQ_PLAYLIST_DETAIL_WRITE, method, params)
+}
+
+/** Submit once. Only the requested state observed after the submission confirms success. */
+internal suspend fun confirmQqTrackWrite(
+    target: Boolean,
+    write: suspend () -> QqWriteReceipt,
+    readBack: suspend () -> Boolean?,
+    waitForSync: (suspend () -> Unit)? = null,
+    unconfirmed: (QqWriteReceipt, Boolean?) -> Nothing = ::unconfirmedQqPlaylistWrite,
+) {
+    val receipt = try { write() } catch (_: java.io.IOException) { QqWriteReceipt.UNKNOWN }
+    if (receipt == QqWriteReceipt.REJECTED) unconfirmed(receipt, null)
+    var lastObserved: Boolean? = null
+    val confirmed = readQqMutationResult(read = {
+        val observed = readBack()
+        if (observed != null) lastObserved = observed
+        observed?.takeIf { it == target }
+    }, waitForSync = waitForSync)
+    if (confirmed == null) unconfirmed(receipt, lastObserved)
+}
+
+private fun unconfirmedQqPlaylistWrite(receipt: QqWriteReceipt, observed: Boolean?): Nothing {
+    check(receipt != QqWriteReceipt.REJECTED) { "QQ 拒绝了歌单操作，请核对账号与歌单权限" }
+    observed?.let { throw QqReadbackConflict(it) }
+    error(if (receipt == QqWriteReceipt.ACCEPTED) "QQ 已受理请求，歌单状态暂时无法核对，请稍后刷新"
+        else "QQ 未返回明确回执，歌单状态暂时无法核对，请稍后刷新")
 }
 
 internal suspend fun <T : Any> readQqMutationResult(

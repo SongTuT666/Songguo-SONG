@@ -313,6 +313,7 @@ internal fun TopLevelSearchChrome(
                         currentVisibilityChanged(false)
                     },
                     onOpenPlayer = onOpenPlayer,
+                    onOpenPublicPlaylist = com.songguomusic.app.ui.screens.catalog.rememberSourceCatalogNavigation().openPublicPlaylist,
                     viewModel = searchViewModel,
                     searchFieldSideInset = sideInset,
                     searchFieldStartInset = sideInset,

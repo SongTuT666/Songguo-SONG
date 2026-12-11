@@ -1,8 +1,10 @@
 package com.songguomusic.app.data.remote
 
 import com.songguomusic.app.data.cache.FavoriteStateLedger
+import com.songguomusic.app.data.cache.MetadataResponseException
 import com.songguomusic.app.data.model.MusicSource
 import com.songguomusic.app.util.RecentAccessIndex
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.runBlocking
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonObject
@@ -81,21 +83,44 @@ class QishuiAccountDataTest {
         val read = previous.beginRead()
         previous.acceptList(read, setOf("QISHUI:2"), complete = true, now = 1)
         previous.endRead(read)
-        val known = previous.confirmed
         val partial = previous.beginRead()
-        assertFalse(observations.accept(previous, partial, "2", now = 2))
+        assertTrue(observations.accept(previous, partial, now = 2))
+        assertFalse(requireNotNull(previous.confirmed).complete)
+        assertNull(previous.lookup("QISHUI:absent"))
+        val known = previous.confirmed
         val failure = runCatching {
             applyQishuiFavorite(QishuiFavoriteAction.TOGGLE, null, { observations.liked("2") }) { error("unexpected write") }
         }.exceptionOrNull()
-        assertEquals("汽水音乐未能确认这首歌的红心状态", failure?.message)
+        assertTrue(failure is QishuiBusinessRejection)
+        assertEquals("汽水音乐未能确认这首歌的红心状态，请在音乐库刷新收藏歌曲", failure?.message)
+        val unavailable = assertThrows(QishuiBusinessRejection::class.java) { runBlocking {
+            applyQishuiFavorite(QishuiFavoriteAction.LIKE, false, { error("remote detail") }) { error("unexpected write") }
+        } }
+        assertEquals(failure?.message, unavailable.message)
+        assertThrows(CancellationException::class.java) { runBlocking {
+            applyQishuiFavorite(QishuiFavoriteAction.LIKE, false, { throw CancellationException("switched") }) { error("unexpected write") }
+        } }
         assertEquals(known, previous.confirmed)
-        assertTrue(observations.accept(previous, partial, "1", now = 3))
         assertEquals(true, previous.lookup("QISHUI:1"))
         assertEquals(true, previous.lookup("QISHUI:2"))
         previous.bind("")
         previous.bind("101")
-        assertFalse(observations.accept(previous, partial, "1", now = 4))
+        assertFalse(observations.accept(previous, partial, now = 4))
         assertNull(previous.lookup("QISHUI:1"))
+    }
+
+    @Test fun verifiedReadRefusalsKeepTheirStatusAndNeverIssueAWrite() {
+        var writes = 0
+        for (cause in listOf(QishuiBusinessRejection.declined(71), MetadataResponseException(403, "raw remote body"),
+            MetadataResponseException(401, "raw remote body"), MetadataResponseException(429, "raw remote body"))) {
+            val rejected = assertThrows(QishuiBusinessRejection::class.java) { runBlocking {
+                applyQishuiFavorite(QishuiFavoriteAction.TOGGLE, true, { throw cause }) { writes++ }
+            } }
+            if (cause is QishuiBusinessRejection) assertEquals(cause, rejected)
+            else assertTrue(rejected.message.orEmpty().contains("HTTP ${(cause as MetadataResponseException).statusCode}"))
+            assertFalse(rejected.message.orEmpty().contains("raw remote body"))
+        }
+        assertEquals(0, writes)
     }
 
     @Test fun emptyCollectionsCanConfirmAbsenceButIncompletePagesCannot() {
@@ -134,56 +159,99 @@ class QishuiAccountDataTest {
         var known: Boolean? = null
         var reads = 0
         val writes = mutableListOf<Boolean>()
-        val observed = readQishuiFavorites { root("""{"media_list":[{"type":"track","id":"42"}],"has_more":false}""") }
+        var remote = true
         suspend fun action(type: QishuiFavoriteAction): Boolean = applyQishuiFavorite(type, known, {
             reads++
-            observed.liked("42")
-        }) { writes.add(it) }.also { known = it }
+            remote
+        }) { target ->
+            writes.add(target)
+            remote = target
+        }.also { known = it }
         assertTrue(action(QishuiFavoriteAction.READ))
+        assertTrue(action(QishuiFavoriteAction.READ))
+        assertEquals(1, reads)
         assertTrue(writes.isEmpty())
         assertFalse(action(QishuiFavoriteAction.TOGGLE))
         assertTrue(action(QishuiFavoriteAction.TOGGLE))
         assertTrue(action(QishuiFavoriteAction.LIKE))
         assertFalse(action(QishuiFavoriteAction.UNLIKE))
         assertFalse(action(QishuiFavoriteAction.UNLIKE))
-        assertEquals(1, reads)
-        assertEquals(listOf(false, true, false), writes)
+        remote = true // Another client liked the track after the last read.
+        assertFalse(action(QishuiFavoriteAction.UNLIKE))
+        assertEquals(7, reads)
+        assertEquals(listOf(false, true, false, false), writes)
     }
 
     @Test fun ambiguousReceiptExpiresTheCheckAndTheNextExplicitUnlikeReadsBeforeWriting() = runBlocking {
         var time = 1L
         val recent = RecentAccessIndex<String>(32, 30_000L) { time }
-        val track = QishuiFavoriteChecks(recent, "login-A", "42")
-        val otherTrack = QishuiFavoriteChecks(recent, "login-A", "43")
-        val sameIdNewLogin = QishuiFavoriteChecks(recent, "login-B", "42")
-        track.recordRead(complete = true)
-        assertTrue(otherTrack.isRecent())
-        assertFalse(sameIdNewLogin.isRecent())
+        val checks = QishuiFavoriteChecks(recent, "login-A")
+        val newLogin = QishuiFavoriteChecks(recent, "login-B")
+        checks.recordRead(QishuiFavoriteCollection(setOf("42"), true))
+        assertTrue(checks.isRecent("43"))
+        assertFalse(newLogin.isRecent("42"))
         val ledger = FavoriteStateLedger().apply { bind("101") }
         val lease = ledger.beginRead()
         val liked = readQishuiFavorites { root("""{"media_list":[{"type":"track","id":"42"}],"has_more":false}""") }
-        assertTrue(liked.accept(ledger, lease, "42", time))
+        assertTrue(liked.accept(ledger, lease, time))
         ledger.endRead(lease)
-        val mutation = ledger.beginMutation("QISHUI:42", false)
+        val mutation = ledger.beginMutation("QISHUI:42", false, showPending = false)
+        assertEquals(true, ledger.lookup("QISHUI:42"))
         val confirmed = runCatching { requireQishuiWriteSuccess(root("""{"data":{}}""")) }.isSuccess
         assertFalse(confirmed)
         ledger.finishMutation(mutation, confirmed, ++time)
-        track.finishWrite(confirmed)
-        assertFalse(track.isRecent())
-        assertFalse(otherTrack.isRecent())
+        checks.finishWrite("42", confirmed)
+        assertFalse(checks.isRecent("42"))
+        assertFalse(checks.isRecent("43"))
         assertEquals(true, ledger.lookup("QISHUI:42"))
         var reads = 0
-        val updated = applyQishuiFavorite(QishuiFavoriteAction.UNLIKE, ledger.lookup("QISHUI:42").takeIf { track.isRecent() }, {
+        val updated = applyQishuiFavorite(QishuiFavoriteAction.UNLIKE, ledger.lookup("QISHUI:42").takeIf { checks.isRecent("42") }, {
             reads++
             readQishuiFavorites { root("""{"media_list":[],"has_more":false}""") }.liked("42")
         }) { error("read already confirmed the unlike") }
         assertFalse(updated)
         assertEquals(1, reads)
-        track.finishWrite(confirmed = true)
-        assertTrue(track.isRecent())
-        assertFalse(otherTrack.isRecent())
+        checks.finishWrite("42", confirmed = true)
+        assertTrue(checks.isRecent("42"))
+        assertFalse(checks.isRecent("43"))
         time += 30_000L
-        assertFalse(track.isRecent())
+        assertFalse(checks.isRecent("42"))
+    }
+
+    @Test fun freshPartialMembershipSupersedesAnOldAbsenceAndKeepsNewerWrites() {
+        val ledger = FavoriteStateLedger().apply { bind("101") }
+        val recent = RecentAccessIndex<String>(32, 30_000L) { 1L }
+        val checks = QishuiFavoriteChecks(recent, "login-A")
+        val other = QishuiFavoriteChecks(recent, "login-B")
+        other.finishWrite("another", true)
+        val full = ledger.beginRead()
+        val all = QishuiFavoriteCollection(setOf("old"), true)
+        assertTrue(all.accept(ledger, full, 1))
+        checks.recordRead(all)
+        ledger.endRead(full)
+        assertEquals(false, ledger.lookup("QISHUI:new"))
+        checks.finishWrite("old", true)
+        val partial = ledger.beginRead()
+        val seen = QishuiFavoriteCollection(setOf("new", "second"), false)
+        assertTrue(seen.accept(ledger, partial, 2))
+        checks.recordRead(seen)
+        ledger.endRead(partial)
+        assertEquals(true, ledger.lookup("QISHUI:new"))
+        assertEquals(true, ledger.lookup("QISHUI:old"))
+        assertNull(ledger.lookup("QISHUI:absent"))
+        assertTrue(checks.isRecent("new"))
+        assertTrue(checks.isRecent("second"))
+        assertFalse(checks.isRecent("old"))
+        assertFalse(checks.isRecent("absent"))
+        val earlier = ledger.beginRead()
+        val change = ledger.beginMutation("QISHUI:new", false, showPending = false)
+        assertTrue(ledger.finishMutation(change, success = true, now = 3))
+        assertTrue(seen.accept(ledger, earlier, 4))
+        assertEquals(false, ledger.lookup("QISHUI:new"))
+        ledger.endRead(earlier)
+        checks.recordRead(null)
+        assertFalse(checks.isRecent("new"))
+        assertTrue(other.isRecent("another"))
     }
 
     @Test fun writesRequirePositiveBusinessAcknowledgementAndRejectContradictoryReceipts() {
@@ -229,7 +297,7 @@ class QishuiAccountDataTest {
             var displayed = cached
             assertThrows(IllegalStateException::class.java) {
                 runBlocking { displayed = readQishuiPlaylists("101") { cursor ->
-                    if (cursor.isEmpty()) root("""{"playlists":[{"id":"2","name":"同步中"}],"next_cursor":"next"}""") else root(last)
+                    if (cursor.isEmpty()) root("""{"playlists":[{"id":"2","name":"同步中"}],"has_more":true,"next_cursor":"next"}""") else root(last)
                 } }
             }
             assertEquals(cached, displayed)

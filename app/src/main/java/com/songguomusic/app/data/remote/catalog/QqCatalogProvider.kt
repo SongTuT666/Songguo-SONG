@@ -1,5 +1,6 @@
 package com.songguomusic.app.data.remote.catalog
 
+import com.songguomusic.app.BuildConfig
 import com.songguomusic.app.data.model.CatalogAlbum
 import com.songguomusic.app.data.model.CatalogAlbumDetail
 import com.songguomusic.app.data.model.CatalogArtist
@@ -13,6 +14,9 @@ import com.songguomusic.app.data.model.platformRowKey
 import com.songguomusic.app.data.model.qqMusicMid as qqMid
 import com.songguomusic.app.data.model.qqSongIdentifiers
 import com.songguomusic.app.data.model.readQqSongIdentifiers
+import com.songguomusic.app.data.remote.PlatformPlaylist
+import com.songguomusic.app.data.remote.QqMusicuRejected
+import com.songguomusic.app.data.remote.qqMusicuData
 import java.security.MessageDigest
 import javax.inject.Inject
 import javax.inject.Singleton
@@ -36,10 +40,10 @@ class QqCatalogProvider @Inject constructor(private val http: CatalogHttp) : Cat
         if (keyword.isEmpty()) return CatalogPage(emptyList(), total = 0)
         val start = offset.coerceAtLeast(0)
         val size = limit.coerceIn(1, 100)
-        val data = request("music.search.SearchCgiService", "DoSearchForQQMusicDesktop", buildJsonObject {
+        val data = request("music.search.SearchCgiService", "DoSearchForQQMusicMobile", buildJsonObject {
             put("query", keyword)
             put("num_per_page", size)
-            put("page_num", start / size + 1)
+            put("page_num", start.toLong() / size + 1L)
             put("search_type", 1)
         }, search = true)
         return parseQqArtistSearchPage(data, start, size)
@@ -50,13 +54,60 @@ class QqCatalogProvider @Inject constructor(private val http: CatalogHttp) : Cat
         if (keyword.isEmpty()) return CatalogPage(emptyList(), total = 0)
         val start = offset.coerceAtLeast(0)
         val size = limit.coerceIn(1, 100)
-        val data = request("music.search.SearchCgiService", "DoSearchForQQMusicDesktop", buildJsonObject {
+        val data = request("music.search.SearchCgiService", "DoSearchForQQMusicMobile", buildJsonObject {
             put("query", keyword)
             put("num_per_page", size)
             put("page_num", start.toLong() / size + 1L)
             put("search_type", 2)
         }, search = true)
         return parseQqAlbumSearchPage(data, start, size)
+    }
+
+    suspend fun searchPlaylists(query: String, offset: Int, limit: Int): CatalogPage<PlatformPlaylist> {
+        val keyword = query.trim()
+        if (keyword.isEmpty()) return CatalogPage(emptyList(), total = 0)
+        val start = offset.coerceAtLeast(0)
+        val size = limit.coerceIn(1, 100)
+        val root = postEnvelope(
+            module = "music.search.SearchCgiService",
+            method = "DoSearchForQQMusicMobile",
+            param = buildJsonObject {
+                put("search_type", 3)
+                put("query", keyword)
+                put("page_num", start.toLong() / size + 1)
+                put("num_per_page", size)
+            },
+            comm = qqCatalogComm(search = true),
+            publicAppRequest = false,
+        )
+        return parseQqPublicPlaylistSearch(root, start, size)
+    }
+
+    suspend fun publicPlaylist(id: String): Pair<PlatformPlaylist, List<Song>> {
+        val playlistId = qqPublicPlaylistId(id) ?: throw CatalogLoadException("缺少有效的 QQ 音乐公开歌单编号")
+        val document = http.get(
+            url = "$QQ_PUBLIC_PLAYLIST_DOCUMENT&disstid=$playlistId",
+            referer = "https://y.qq.com/",
+            headers = mapOf("User-Agent" to QQ_CATALOG_USER_AGENT),
+        )
+        return readQqPublicPlaylist(playlistId, document) { start, size ->
+            postEnvelope(
+                module = "music.srfDissInfo.DissInfo",
+                method = "CgiGetDiss",
+                param = buildJsonObject {
+                    put("disstid", playlistId)
+                    put("dirid", 0)
+                    put("song_begin", start)
+                    put("song_num", size)
+                    put("onlysonglist", start != 0)
+                    put("orderlist", true)
+                    put("userinfo", true)
+                    put("tag", true)
+                },
+                comm = qqCatalogComm(),
+                publicAppRequest = false,
+            ).also { qqCatalogResponseData(it) }
+        }
     }
 
     override suspend fun getArtist(artist: CatalogArtist): CatalogArtistDetail {
@@ -170,20 +221,27 @@ class QqCatalogProvider @Inject constructor(private val http: CatalogHttp) : Cat
     }
 
     /** Public track metadata only. Account writes can request a missing MID or number here. */
-    internal suspend fun resolveSongIdentifiers(song: Song): QqSongIdentifiers {
+    internal suspend fun resolveSongIdentifiers(song: Song): QqSongIdentifiers =
+        resolveSongIdentifiers(song, publicAppRequest = false)
+
+    internal suspend fun resolveSongIdentifiers(song: Song, publicAppRequest: Boolean): QqSongIdentifiers {
         val known = song.qqSongIdentifiers()
         if (known.id != null && known.mid != null) return known
-        return trackDetail(song, known).qqSongIdentifiers()
+        return trackDetail(song, known, publicAppRequest).qqSongIdentifiers()
     }
 
     internal suspend fun playlistWriteMetadata(song: Song): Song = trackDetail(song)
 
-    private suspend fun trackDetail(song: Song, known: QqSongIdentifiers = song.qqSongIdentifiers()): Song {
+    private suspend fun trackDetail(
+        song: Song,
+        known: QqSongIdentifiers = song.qqSongIdentifiers(),
+        publicAppRequest: Boolean = false,
+    ): Song {
         if (known.mid == null && known.id == null) throw qqInvalidCatalog()
         val data = request("music.pf_song_detail_svr", "get_song_detail_yqq", buildJsonObject {
             if (known.mid != null) put("song_mid", known.mid) else put("song_id", requireNotNull(known.id).toLong())
             put("song_type", song.platformData["songtype"]?.toIntOrNull() ?: 0)
-        })
+        }, publicAppRequest = publicAppRequest)
         if (data.qqObj("track_info") == null) throw qqInvalidCatalog()
         val parsed = parseQqCatalogSong(data) ?: throw qqInvalidCatalog()
         val received = parsed.qqSongIdentifiers()
@@ -216,21 +274,34 @@ class QqCatalogProvider @Inject constructor(private val http: CatalogHttp) : Cat
         return parsed to qqCatalogText(info.qqText("desc").orEmpty())
     }
 
-    private suspend fun request(module: String, method: String, param: JsonObject, search: Boolean = false): JsonObject {
-        val root = http.postJson(QQ_CATALOG_URL, buildJsonObject {
-            put("comm", buildJsonObject {
-                put("ct", if (search) 19 else 24)
-                put("cv", if (search) 1859 else 0)
-                put("uin", 0)
-            })
+    private suspend fun request(
+        module: String, method: String, param: JsonObject, search: Boolean = false, publicAppRequest: Boolean = false,
+    ): JsonObject = qqCatalogResponseData(postEnvelope(module, method, param, qqCatalogComm(search), publicAppRequest))
+
+    private fun qqCatalogComm(search: Boolean = false): JsonObject = buildJsonObject {
+        put("ct", if (search) 19 else 24)
+        put("cv", if (search) 1859 else 0)
+        put("uin", 0)
+    }
+
+    internal suspend fun requestEnvelope(module: String, method: String, param: JsonObject, comm: JsonObject): JsonObject =
+        postEnvelope(module, method, param, comm, publicAppRequest = true).also { qqCatalogResponseData(it) }
+
+    private suspend fun postEnvelope(
+        module: String, method: String, param: JsonObject, comm: JsonObject, publicAppRequest: Boolean,
+    ): JsonObject = http.postJson(
+        url = QQ_CATALOG_URL,
+        payload = buildJsonObject {
+            put("comm", comm)
             put("req", buildJsonObject {
                 put("module", module)
                 put("method", method)
                 put("param", param)
             })
-        }, referer = "https://y.qq.com/", headers = mapOf("User-Agent" to QQ_CATALOG_USER_AGENT))
-        return qqCatalogResponseData(root)
-    }
+        },
+        referer = if (publicAppRequest) null else "https://y.qq.com/",
+        headers = if (publicAppRequest) QQ_PUBLIC_APP_HEADERS else mapOf("User-Agent" to QQ_CATALOG_USER_AGENT),
+    )
 
     private fun requireArtist(artist: CatalogArtist) {
         if (artist.source != source || qqMid(artist.id) == null) throw CatalogLoadException("缺少有效的 QQ 音乐歌手标识")
@@ -360,12 +431,13 @@ internal fun parseQqCatalogAlbum(item: JsonObject, artists: List<CatalogArtist> 
     if (name.isBlank()) return null
     return CatalogAlbum(
         source = MusicSource.QQ, id = id, name = name,
-        artistName = qqCatalogText(item.qqFirstText("singerName", "singername").orEmpty())
+        artistName = qqCatalogText(item.qqFirstText("singerName", "singername", "singer").orEmpty())
             .ifBlank { artists.joinToString("/") { it.name } },
-        artworkUrl = (item.qqText("pmid") ?: mid)?.let(::qqAlbumArtwork),
+        artworkUrl = (item.qqText("pmid") ?: mid)?.let(::qqAlbumArtwork)
+            ?: item.qqFirstText("pic", "picurl")?.let(::qqHttpsUrl),
         secondaryId = numericId,
-        releaseDate = item.qqFirstText("publishDate", "time_public"),
-        songCount = item.qqCount("totalNum") ?: item.qqCount("songNum"), artists = artists,
+        releaseDate = item.qqFirstText("publishDate", "publish_date", "time_public"),
+        songCount = item.qqCount("totalNum") ?: item.qqCount("songNum") ?: item.qqCount("song_num"), artists = artists,
     )
 }
 
@@ -384,17 +456,23 @@ internal fun parseQqArtistDetail(data: JsonObject, requested: CatalogArtist): Ca
 }
 
 internal fun parseQqArtistSearchPage(data: JsonObject, offset: Int, limit: Int): CatalogPage<CatalogArtist> {
-    val rows = data.qqObj("body")?.qqObj("singer")?.qqArray("list") ?: throw qqInvalidCatalog()
+    val body = data.qqObj("body") ?: throw qqInvalidCatalog()
+    val rows = body.qqArray("singer")
+        ?: body.qqObj("singer")?.qqArray("list")
+        ?: throw qqInvalidCatalog()
     val size = limit.coerceIn(1, 100)
     val start = offset.coerceAtLeast(0)
     val selected = rows.drop(start % size)
     val artists = selected.mapNotNull { (it as? JsonObject)?.let(::parseQqCatalogArtist) }
     qqRequireParsedRows(selected, artists)
-    return qqCatalogPage(artists.distinctBy { it.stableKey }, start, selected.size, size, data.qqObj("meta")?.qqCount("sum"))
+    return qqNumberedSearchPage(artists.distinctBy(CatalogArtist::stableKey), start, size, rows.size, data.qqObj("meta"))
 }
 
 internal fun parseQqAlbumSearchPage(data: JsonObject, offset: Int, limit: Int): CatalogPage<CatalogAlbum> {
-    val rows = data.qqObj("body")?.qqObj("album")?.qqArray("list") ?: throw qqInvalidCatalog()
+    val body = data.qqObj("body") ?: throw qqInvalidCatalog()
+    val rows = body.qqArray("item_album")
+        ?: body.qqObj("album")?.qqArray("list")
+        ?: throw qqInvalidCatalog()
     val size = limit.coerceIn(1, 100)
     val start = offset.coerceAtLeast(0)
     val selected = rows.drop(start % size)
@@ -405,19 +483,44 @@ internal fun parseQqAlbumSearchPage(data: JsonObject, offset: Int, limit: Int): 
             .ifEmpty {
                 // Search can flatten the singer's genuine MID/name beside albumMID.
                 val mid = qqMid(item.qqFirstText("singerMID", "singerMid"))
-                val name = item.qqFirstText("singerName", "singername")?.let(::qqCatalogText)
+                val name = item.qqFirstText("singerName", "singername", "singer")?.let(::qqCatalogText)
                 if (mid != null && !name.isNullOrBlank()) listOf(CatalogArtist(MusicSource.QQ, mid, name,
-                    artworkUrl = qqArtistArtwork(mid), secondaryId = item.qqPositiveId("singerID", "singerId")))
+                    artworkUrl = qqArtistArtwork(mid), secondaryId = item.qqPositiveId("singerID", "singerId", "singer_id")))
                 else emptyList()
             }.distinctBy(CatalogArtist::stableKey)
         parseQqCatalogAlbum(item, artists)
     }
     qqRequireParsedRows(selected, albums)
-    val total = data.qqObj("meta")?.qqCount("sum")
-    val end = start.toLong() + selected.size
-    val more = selected.isNotEmpty() && (total?.let { end < it } ?: (rows.size >= size))
-    return CatalogPage(albums.distinctBy(CatalogAlbum::stableKey),
-        end.takeIf { more && it <= Int.MAX_VALUE }?.toInt(), total)
+    return qqNumberedSearchPage(albums.distinctBy(CatalogAlbum::stableKey), start, size, rows.size, data.qqObj("meta"))
+}
+
+/** QQ search accepts page numbers. Short or partially hidden results still occupy their requested window. */
+internal fun <T> qqNumberedSearchPage(
+    items: List<T>, offset: Int, limit: Int, rawCount: Int, meta: JsonObject?,
+): CatalogPage<T> {
+    val total = meta?.qqSearchCount("sum")
+    val nextPage = meta?.qqSearchNextPage()
+    val pageStart = (offset - offset % limit).toLong()
+    val boundary = pageStart + limit
+    if (rawCount > limit || (rawCount > 0 && total != null && pageStart + rawCount > total)) throw qqInvalidCatalog()
+    if (rawCount == 0 && nextPage != -1 && (total?.let { offset < it } ?: ((nextPage ?: 0) > 0))) throw qqInvalidCatalog()
+
+    val more = if (nextPage == -1) false else total?.let { boundary < it } ?: nextPage?.let { it > 0 } ?: (rawCount == limit)
+    if (!more) return CatalogPage(items, total = total)
+    if (nextPage == 0 || rawCount == 0) throw qqInvalidCatalog()
+    val next = nextPage?.let { (it - 1L) * limit } ?: boundary
+    if (next <= offset || next > Int.MAX_VALUE || (total != null && next >= total)) throw qqInvalidCatalog()
+    return CatalogPage(items, next.toInt(), total)
+}
+
+internal fun JsonObject.qqSearchCount(field: String): Int? {
+    if (field !in this) return null
+    return qqText(field)?.toIntOrNull()?.takeIf { it >= 0 } ?: throw qqInvalidCatalog()
+}
+
+private fun JsonObject.qqSearchNextPage(): Int? {
+    if ("nextpage" !in this) return null
+    return qqText("nextpage")?.toIntOrNull()?.takeIf { it >= -1 } ?: throw qqInvalidCatalog()
 }
 
 internal fun parseQqCatalogSongPage(
@@ -434,15 +537,12 @@ internal fun parseQqCatalogSongPage(
     return qqCatalogPage(songs.distinctBy(Song::platformRowKey), offset, rows.size, limit, data.qqCount(totalKey))
 }
 
-internal fun qqCatalogResponseData(root: JsonObject): JsonObject {
-    if (root.qqText("code")?.toIntOrNull() != 0) throw CatalogLoadException("QQ 音乐资料暂时不可用，请稍后重试")
-    val response = root.qqObj("req") ?: throw qqInvalidCatalog()
-    if (response.qqText("code")?.toIntOrNull() != 0) throw CatalogLoadException("QQ 音乐暂未开放这项资料，请稍后重试")
-    val data = response.qqObj("data") ?: throw qqInvalidCatalog()
-    data.qqText("code")?.toIntOrNull()?.takeIf { it != 0 }?.let {
-        throw CatalogLoadException("QQ 音乐资料暂时不可用，请稍后重试")
-    }
-    return data
+internal fun qqCatalogResponseData(root: JsonObject): JsonObject = try {
+    qqMusicuData(root)
+} catch (rejected: QqMusicuRejected) {
+    throw CatalogLoadException("QQ 音乐暂未开放这项资料，请稍后重试", rejected)
+} catch (_: IllegalStateException) {
+    throw qqInvalidCatalog()
 }
 
 internal fun <T> qqCatalogPage(items: List<T>, offset: Int, consumed: Int, limit: Int, total: Int?): CatalogPage<T> {
@@ -458,9 +558,9 @@ private fun qqRequireParsedRows(rows: List<*>, parsed: List<*>) {
 
 private fun JsonObject.qqTrackField(key: String) = (this[key] as? JsonPrimitive)
     ?.takeIf { it.isString || it.longOrNull != null }?.contentOrNull
-private fun JsonObject.qqObj(key: String) = this[key] as? JsonObject
-private fun JsonObject.qqArray(key: String) = this[key] as? JsonArray
-private fun JsonObject.qqText(key: String) = (this[key] as? JsonPrimitive)?.contentOrNull
+internal fun JsonObject.qqObj(key: String) = this[key] as? JsonObject
+internal fun JsonObject.qqArray(key: String) = this[key] as? JsonArray
+internal fun JsonObject.qqText(key: String) = (this[key] as? JsonPrimitive)?.contentOrNull
 private fun JsonObject.qqFirstMid(vararg keys: String) = keys.firstNotNullOfOrNull { key ->
     (this[key] as? JsonPrimitive)?.takeIf(JsonPrimitive::isString)?.contentOrNull?.let(::qqMid)
 }
@@ -474,7 +574,7 @@ private fun qqAlbumIdentity(value: String?): String? = qqMid(value)
 private fun qqImageId(value: String) = value.takeIf { it.isNotBlank() && it.length <= 96 && it.all { char -> char.isLetterOrDigit() || char == '_' } }
 private fun qqArtistArtwork(mid: String) = qqImageId(mid)?.let { "https://y.gtimg.cn/music/photo_new/T001R500x500M000$it.jpg" }
 private fun qqAlbumArtwork(mid: String) = qqImageId(mid)?.let { "https://y.gtimg.cn/music/photo_new/T002R500x500M000$it.jpg" }
-private fun qqHttpsUrl(value: String): String? = when {
+internal fun qqHttpsUrl(value: String): String? = when {
     value.startsWith("https://") -> value
     value.startsWith("http://") -> "https://${value.removePrefix("http://")}"
     value.startsWith("//") -> "https:$value"
@@ -482,7 +582,7 @@ private fun qqHttpsUrl(value: String): String? = when {
 }
 private val QQ_EM_TAG_REGEX = Regex("(?i)</?em(?:\\s[^>]*)?>")
 
-private fun qqCatalogText(value: String): String = value
+internal fun qqCatalogText(value: String): String = value
     .replace(QQ_EM_TAG_REGEX, "")
     .replace("&quot;", "\"").replace("&#39;", "'").replace("&apos;", "'")
     .replace("&lt;", "<").replace("&gt;", ">").replace("&nbsp;", " ").replace("&amp;", "&").trim()
@@ -493,5 +593,8 @@ private fun qqStableId(value: String): Long {
     return id and Long.MAX_VALUE
 }
 private fun qqInvalidCatalog() = CatalogLoadException("QQ 音乐返回的资料不完整，请稍后重试")
+private val QQ_PUBLIC_APP_HEADERS = mapOf("User-Agent" to "SongguoMusic/${BuildConfig.VERSION_NAME}")
+private const val QQ_PUBLIC_PLAYLIST_DOCUMENT = "https://c.y.qq.com/qzone/fcg-bin/fcg_ucc_getcdinfo_byids_cp.fcg" +
+    "?format=json&outCharset=utf-8&type=1&json=1&utf8=1&onlysong=0&new_format=1"
 private const val QQ_CATALOG_URL = "https://u.y.qq.com/cgi-bin/musicu.fcg"
 private const val QQ_CATALOG_USER_AGENT = "Mozilla/5.0 (Linux; Android 14) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0 Mobile Safari/537.36"

@@ -329,7 +329,13 @@ class ExperimentalMusicProviders @Inject constructor(
             requestedQuality,
             playbackCookie,
         )
-        MusicSource.QISHUI -> QishuiSongProvider.resolve(song)
+        MusicSource.QISHUI -> QishuiSongProvider.resolve(
+            calls = client,
+            json = json,
+            song = song,
+            requestedQuality = requestedQuality,
+            cookie = accounts.cookieOrNull(MusicSource.QISHUI),
+        )
         else -> RemoteMusicRepository.PlaybackResolution(song)
     }
 
@@ -417,7 +423,23 @@ class ExperimentalMusicProviders @Inject constructor(
             try {
                 val response = postJson(QQ_API, payload, cookie, coroutineContext[Job])
                 val resolution = parseQqPlaybackResponse(track, requestedQuality, candidates, response, expectedUin)
-                finishQqPlaybackResolution(song, track, resolution, sameCredentials = accounts.cookieOrNull(MusicSource.QQ) == cookie)
+                val current = finishQqPlaybackResolution(song, track, resolution, sameCredentials = accounts.cookieOrNull(MusicSource.QQ) == cookie)
+                if (Log.isLoggable("SongQqPlayback", Log.DEBUG)) {
+                    val reply = response["req_0"] as? JsonObject
+                    val data = reply?.get("data") as? JsonObject
+                    val rows = data?.get("midurlinfo") as? JsonArray
+                    val results = rows.orEmpty().take(candidates.size).map { item ->
+                        val row = item as? JsonObject
+                        val full = !row?.qqVkeyText("purl").isNullOrEmpty()
+                        val preview = !row?.qqVkeyText("opi30surl").isNullOrEmpty()
+                        "${row?.qqVkeyCode("result")}/$full/$preview"
+                    }
+                    Log.i("SongQqPlayback", "song=$songMid file=$mediaMid type=$songType login=$hasMusicLogin pay=${track.qqPlaybackPayFlag()} " +
+                        "requested=$requestedQuality actual=${current.song?.resolvedPlaybackQuality} trial=${current.song?.isTrial} " +
+                        "code=${response.qqVkeyCode("code")}/${reply?.qqVkeyCode("code")}/${data?.qqVkeyCode("retcode")} " +
+                        "verify=${data?.qqVkeyCode("verify_type")} result/full/preview=$results")
+                }
+                current
             } catch (cancelled: CancellationException) {
                 throw cancelled
             } catch (error: Exception) {

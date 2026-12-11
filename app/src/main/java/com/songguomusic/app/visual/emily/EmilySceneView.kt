@@ -32,7 +32,9 @@ import androidx.webkit.WebMessageCompat
 import androidx.webkit.WebViewCompat
 import androidx.webkit.WebViewFeature
 import com.songguomusic.app.BuildConfig
+import com.songguomusic.app.DisplayRefreshRateRuntime
 import com.songguomusic.app.createRendererWebView
+import com.songguomusic.app.data.prefs.DisplayRefreshRatePreference
 import com.songguomusic.app.diagnostics.RenderPipelineDiagnostics
 import com.songguomusic.app.visual.immersive.StagePipelineDiagnostics
 import com.songguomusic.app.data.model.Song
@@ -430,6 +432,17 @@ class EmilySceneView(
             false // The original JS pointer/drag/inertia implementation receives every event.
         }
     }
+
+    private val refreshRateListener: (DisplayRefreshRatePreference) -> Unit = { mode ->
+        main.post {
+            if (!disposed && ready) {
+                dispatch("setTargetFps", emilyTargetFpsFor(mode).toString())
+            }
+        }
+    }
+
+    private fun emilyTargetFpsFor(mode: DisplayRefreshRatePreference): Int =
+        if (mode == DisplayRefreshRatePreference.POWER_SAVING_60) 60 else 0
 
     // N200: process-local benchmark controls; release cannot enable observation or
     // change layer policy through this bridge. All View reads/writes stay on main.
@@ -896,6 +909,7 @@ class EmilySceneView(
 
     fun dispose() {
         if (disposed) return
+        DisplayRefreshRateRuntime.removeListener(refreshRateListener)
         parkedDrawingBufferTicket.set(null)
         requestedActive = false
         stopPresentationPreparation()
@@ -1311,6 +1325,8 @@ class EmilySceneView(
                 if (disposed || ready) return@post
                 ready = true
                 seedPending = true
+                DisplayRefreshRateRuntime.addListener(refreshRateListener)
+                dispatch("setTargetFps", emilyTargetFpsFor(DisplayRefreshRateRuntime.mode).toString())
                 dispatch("subscribeState", (this@EmilySceneView.onState != null).toString())
                 dispatch("settings", settingsJson)
                 dispatch("lyrics", lyricsJson ?: "null")

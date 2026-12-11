@@ -1,9 +1,14 @@
 package com.songguomusic.app.data.remote
 
 import com.songguomusic.app.data.model.MusicSource
+import com.songguomusic.app.data.model.PlaybackQuality
+import com.songguomusic.app.data.model.availablePlaybackQualities
+import com.songguomusic.app.data.model.resolvedPlaybackQuality
+import com.songguomusic.app.data.model.unavailablePlaybackQualities
 import com.songguomusic.app.data.remote.catalog.CatalogLoadException
 import kotlinx.coroutines.runBlocking
 import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonObject
 import okhttp3.OkHttpClient
 import okhttp3.Protocol
 import okhttp3.Request
@@ -11,6 +16,7 @@ import okhttp3.Response
 import okhttp3.ResponseBody.Companion.toResponseBody
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertThrows
 import org.junit.Assert.assertTrue
@@ -42,6 +48,31 @@ class QishuiSongProviderTest {
         }
     }
 
+    private fun seoTrackFixture(
+        trackId: String = "82001",
+        trackDurationMs: Long = 198_000L,
+        videoDurationSec: Double = 198.0,
+        videoModelType: Int = 1,
+        spadeA: String = "",
+        includeFlac: Boolean = false,
+        urlHost: String = "v1-luna.douyinvod.com",
+    ): String {
+        val highUrl = "https://$urlHost/high.m4a"
+        val stdUrl = "https://$urlHost/std.m4a"
+        val medUrl = "https://$urlHost/med.m4a"
+        val flacEntry = if (includeFlac) {
+            """,{"main_url":"https://$urlHost/lossless.flac","video_meta":{"quality":"lossless","bitrate":920000,"codec_type":"flac","size":25000000},"encrypt_info":{"spade_a":"$spadeA"}}"""
+        } else ""
+        val videoModel = """{"video_duration":$videoDurationSec,"video_list":[
+            {"main_url":"$highUrl","video_meta":{"quality":"highest","bitrate":257000,"codec_type":"aac","size":6400000},"encrypt_info":{"spade_a":"$spadeA"}},
+            {"main_url":"$stdUrl","video_meta":{"quality":"higher","bitrate":129000,"codec_type":"aac","size":3200000},"encrypt_info":{"spade_a":"$spadeA"}},
+            {"main_url":"$medUrl","video_meta":{"quality":"medium","bitrate":65000,"codec_type":"aac","size":1600000},"encrypt_info":{"spade_a":"$spadeA"}}
+            $flacEntry
+        ]}"""
+        val escapedModel = videoModel.replace("\\", "\\\\").replace("\"", "\\\"").replace("\n", "")
+        return """{"status_code":0,"seo_track":{"track":{"id":"$trackId","name":"曲目甲","duration":$trackDurationMs}},"track_player":{"video_model_type":$videoModelType,"video_model":"$escapedModel"}}"""
+    }
+
     @Test fun publicSearchPreservesTheRecordingAndNeverSendsAnAccountIdentity() {
         lateinit var sent: Request
         val keyword = "汽水 & B+C?"
@@ -69,7 +100,7 @@ class QishuiSongProviderTest {
         assertNull(page.nextOffset)
     }
 
-    @Test fun unknownMediaAndSharingFieldsCannotAuthorizeAudioOrLaunchPlayback() {
+    @Test fun searchNeverCopiesOpaquePlayUrlsIntoCatalogRows() {
         val page = search("""{"status_code":0,"data":{"list":[{
             "item_id":82002,"title":"曲目乙","url":"https://other.invalid/file.mp3",
             "play_url":"https://other.invalid/full.mp3","download_url":"https://other.invalid/download",
@@ -83,35 +114,149 @@ class QishuiSongProviderTest {
         assertNull(song.path)
         assertTrue(song.remoteHeaders.isEmpty())
         assertTrue(song.platformData.isEmpty())
-        val result = QishuiSongProvider.resolve(song)
-        assertNull(result.song)
-        assertFalse(result.externalStarted)
-        assertEquals(QishuiSongProvider.playbackUnavailableReason(song), result.message)
-        assertTrue(result.message.orEmpty().contains("官方 App"))
+        assertNull(QishuiSongProvider.playbackUnavailableReason(song))
     }
 
-    @Test fun restoredFullAndPreviewUrlsAreBothRejectedEvenWithOldTransportMetadata() {
+    @Test fun invalidTrackIdsAreRejectedBeforeNetworkResolution() = runBlocking {
         val catalogSong = search().items.single()
-        for (wasTrial in listOf(false, true)) {
-            val restored = catalogSong.copy(
-                remoteStreamUrl = "https://expired.invalid/old-track",
-                remoteHeaders = mapOf("Authorization" to "expired-test-value"),
-                externalPlaybackUri = "https://expired.invalid/old-share",
-                platformData = mapOf("download_url" to "https://other.invalid/file", "privilege" to "1"),
-                isTrial = wasTrial,
+        val requests = mutableListOf<Request>()
+        val client = OkHttpClient.Builder().addInterceptor { chain ->
+            requests += chain.request()
+            Response.Builder().request(chain.request()).protocol(Protocol.HTTP_1_1).code(500)
+                .message("Unexpected network").body("".toResponseBody()).build()
+        }.build()
+        try {
+            for (missing in listOf(null, "", "0", "000", "song-library:liked-tracks", "https://other.invalid/123")) {
+                val noId = catalogSong.copy(remoteId = missing)
+                val result = QishuiSongProvider.resolve(client, Json, noId)
+                assertTrue(result.message.orEmpty().contains("曲目标识"))
+                assertNull(result.song)
+                assertNotNull(QishuiSongProvider.playbackUnavailableReason(noId))
+            }
+            assertTrue(requests.isEmpty())
+            assertNull(QishuiSongProvider.playbackUnavailableReason(catalogSong.copy(source = MusicSource.QQ)))
+        } finally {
+            client.dispatcher.executorService.shutdown()
+            client.connectionPool.evictAll()
+        }
+    }
+
+    @Test fun resolveSelectsRequestedUnencryptedQualityAndReportsAvailability() {
+        val song = search().items.single()
+        val root = Json.parseToJsonElement(seoTrackFixture()) as JsonObject
+
+        val high = QishuiSongProvider.parsePlaybackResponse(song, PlaybackQuality.HIGH, root, Json)
+        val highSong = requireNotNull(high.song)
+        assertEquals("https://v1-luna.douyinvod.com/high.m4a", highSong.remoteStreamUrl)
+        assertEquals(PlaybackQuality.HIGH, highSong.resolvedPlaybackQuality)
+        assertEquals("m4a", highSong.platformData[QishuiSongProvider.QISHUI_STREAM_TYPE_KEY])
+        assertFalse(highSong.isTrial)
+        assertEquals(setOf(PlaybackQuality.HIGH, PlaybackQuality.STANDARD), highSong.availablePlaybackQualities)
+        assertEquals(setOf(PlaybackQuality.LOSSLESS), highSong.unavailablePlaybackQualities)
+        assertFalse("Cookie" in highSong.remoteHeaders.keys)
+
+        val std = QishuiSongProvider.parsePlaybackResponse(song, PlaybackQuality.STANDARD, root, Json)
+        assertEquals("https://v1-luna.douyinvod.com/std.m4a", requireNotNull(std.song).remoteStreamUrl)
+        assertEquals(PlaybackQuality.STANDARD, requireNotNull(std.song).resolvedPlaybackQuality)
+
+        val losslessFallback = QishuiSongProvider.parsePlaybackResponse(song, PlaybackQuality.LOSSLESS, root, Json)
+        assertEquals(PlaybackQuality.HIGH, requireNotNull(losslessFallback.song).resolvedPlaybackQuality)
+        assertTrue(losslessFallback.message.orEmpty().contains("极高"))
+    }
+
+    @Test fun previewTracksAreMarkedAsTrialWithPreviewDuration() {
+        val song = search().items.single()
+        val root = Json.parseToJsonElement(
+            seoTrackFixture(videoDurationSec = 60.001, videoModelType = 2),
+        ) as JsonObject
+        val resolution = QishuiSongProvider.parsePlaybackResponse(song, PlaybackQuality.HIGH, root, Json)
+        val resolved = requireNotNull(resolution.song)
+        assertTrue(resolved.isTrial)
+        assertEquals(60_001L, resolved.durationMs)
+        assertTrue(resolution.message.orEmpty().contains("60 秒试听"))
+    }
+
+    @Test fun encryptedSpadeACandidatesAreNeverPlayedOrCracked() {
+        val song = search().items.single()
+        val root = Json.parseToJsonElement(seoTrackFixture(spadeA = "cenc-key-token")) as JsonObject
+        val resolution = QishuiSongProvider.parsePlaybackResponse(song, PlaybackQuality.HIGH, root, Json)
+        assertNull(resolution.song)
+        assertFalse(resolution.externalStarted)
+        assertEquals(QishuiSongProvider.ENCRYPTED_ONLY_UNAVAILABLE, resolution.message)
+    }
+
+    @Test fun resolvePrefersLightweightTrackV2WithoutRedundantFallbackRequests() = runBlocking {
+        val song = search().items.single()
+        val paths = mutableListOf<String>()
+        val client = OkHttpClient.Builder().addInterceptor { chain ->
+            val req = chain.request()
+            paths += "${req.url.host}${req.url.encodedPath}"
+            Response.Builder().request(req).protocol(Protocol.HTTP_1_1).code(200)
+                .message("OK").body(seoTrackFixture(videoDurationSec = 60.001, videoModelType = 2).toResponseBody()).build()
+        }.build()
+        try {
+            val result = QishuiSongProvider.resolve(client, Json, song, PlaybackQuality.HIGH, cookie = "sessionid=abc")
+            val resolved = requireNotNull(result.song)
+            assertTrue(resolved.isTrial)
+            assertEquals(60_001L, resolved.durationMs)
+            assertTrue(result.message.orEmpty().contains("网页接口当前仅提供 60 秒试听"))
+            assertEquals(listOf("api.qishui.com/luna/h5/track_v2"), paths)
+        } finally {
+            client.dispatcher.executorService.shutdown()
+            client.connectionPool.evictAll()
+        }
+    }
+
+    @Test fun resolveFallsBackToSeoTrackOnlyWhenTrackV2Fails() = runBlocking {
+        val song = search().items.single()
+        val requests = mutableListOf<Pair<String, String?>>()
+        val client = OkHttpClient.Builder().addInterceptor { chain ->
+            val req = chain.request()
+            requests += "${req.url.host}${req.url.encodedPath}" to req.header("Cookie")
+            val failPrimary = req.url.encodedPath == "/luna/h5/track_v2"
+            Response.Builder().request(req).protocol(Protocol.HTTP_1_1)
+                .code(if (failPrimary) 503 else 200)
+                .message("Test")
+                .body((if (failPrimary) "" else seoTrackFixture()).toResponseBody()).build()
+        }.build()
+        try {
+            val result = QishuiSongProvider.resolve(client, Json, song, PlaybackQuality.HIGH, cookie = "sessionid=abc")
+            assertNotNull(result.song)
+            assertFalse(requireNotNull(result.song).isTrial)
+            assertEquals(
+                listOf(
+                    "api.qishui.com/luna/h5/track_v2" to "sessionid=abc",
+                    "api.qishui.com/luna/h5/seo_track" to "sessionid=abc",
+                ),
+                requests,
             )
-            val result = QishuiSongProvider.resolve(restored)
-            assertNull(result.song)
-            assertNull(result.observedSong)
-            assertFalse(result.externalStarted)
-            assertEquals(QishuiSongProvider.playbackUnavailableReason(catalogSong), result.message)
+        } finally {
+            client.dispatcher.executorService.shutdown()
+            client.connectionPool.evictAll()
         }
-        for (missing in listOf(null, "", "0")) {
-            val noId = catalogSong.copy(remoteId = missing)
-            assertTrue(QishuiSongProvider.resolve(noId).message.orEmpty().contains("曲目标识"))
-            assertNull(QishuiSongProvider.resolve(noId).song)
+    }
+
+    @Test fun cookieIsSentOnlyToFirstPartyApiAndNeverToDouyinFallback() = runBlocking {
+        val song = search().items.single()
+        val hostsAndCookies = mutableListOf<Pair<String, String?>>()
+        val client = OkHttpClient.Builder().addInterceptor { chain ->
+            val req = chain.request()
+            hostsAndCookies += req.url.host to req.header("Cookie")
+            val body = if (req.url.host == "api.qishui.com") "" else seoTrackFixture()
+            val code = if (req.url.host == "api.qishui.com") 502 else 200
+            Response.Builder().request(req).protocol(Protocol.HTTP_1_1).code(code)
+                .message("Test").body(body.toResponseBody()).build()
+        }.build()
+        try {
+            val result = QishuiSongProvider.resolve(client, Json, song, PlaybackQuality.HIGH, cookie = "sessionid=abc")
+            assertNotNull(result.song)
+            assertTrue(hostsAndCookies.any { it == ("api.qishui.com" to "sessionid=abc") })
+            assertTrue(hostsAndCookies.filter { it.first == "beta-luna.douyin.com" }.all { it.second == null })
+            assertEquals("beta-luna.douyin.com" to null, hostsAndCookies.last())
+        } finally {
+            client.dispatcher.executorService.shutdown()
+            client.connectionPool.evictAll()
         }
-        assertNull(QishuiSongProvider.playbackUnavailableReason(catalogSong.copy(source = MusicSource.QQ)))
     }
 
     @Test fun deniedCatalogRequestsCannotReturnSongsFromAnOtherwiseReadableBody() {

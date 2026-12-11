@@ -209,6 +209,8 @@ class ImmersiveSceneView(context: Context) : TextureView(context), TextureView.S
         private var finished = false
         @Volatile private var surfaceWidth = initialWidth
         @Volatile private var surfaceHeight = initialHeight
+        private var appliedBufferW = 0
+        private var appliedBufferH = 0
         private var display: EGLDisplay = EGL14.EGL_NO_DISPLAY
         private var eglContext: EGLContext = EGL14.EGL_NO_CONTEXT
         private var eglSurface: EGLSurface = EGL14.EGL_NO_SURFACE
@@ -267,9 +269,15 @@ class ImmersiveSceneView(context: Context) : TextureView(context), TextureView.S
                     }
                     if (stopped) break
                     if (renderer == null) {
-                        createEgl()
                         val initial = input.get()
-                        renderer = ImmersiveRenderer(backgroundOnly = !initial.renderMusicStage && initial.shelfCards.isEmpty())
+                        val initBgOnly = !initial.renderMusicStage && initial.shelfCards.isEmpty()
+                        val initW = if (initBgOnly) (surfaceWidth / 4).coerceAtLeast(180) else surfaceWidth.coerceAtLeast(1)
+                        val initH = if (initBgOnly) (surfaceHeight / 4).coerceAtLeast(320) else surfaceHeight.coerceAtLeast(1)
+                        surface.setDefaultBufferSize(initW, initH)
+                        appliedBufferW = initW
+                        appliedBufferH = initH
+                        createEgl()
+                        renderer = ImmersiveRenderer(backgroundOnly = initBgOnly)
                         backgroundIdle.reset()
                         seenCover = -1L
                         seenInput = -1L
@@ -310,6 +318,30 @@ class ImmersiveSceneView(context: Context) : TextureView(context), TextureView.S
                         continue
                     }
                     val frameTimeNanos = if (requestedActive) {
+                        // Sleep off-main-thread between 30fps ambient background frames instead of
+                        // waking the UI thread's Choreographer at 120Hz only to discard 3 of 4 ticks.
+                        if (backgroundOnly && frame.playing && !frame.reducedMotion &&
+                            renderer?.backgroundOnly == true && lastFrameTimeNanos != 0L &&
+                            warmRevision.get() == seenWarm && revision == seenInput &&
+                            coverRevision.get() == seenCover
+                        ) {
+                            val remainingNs = (lastFrameTimeNanos + BACKGROUND_PLAYING_FRAME_INTERVAL_NANOS - 4_000_000L) - System.nanoTime()
+                            if (remainingNs > 2_000_000L) {
+                                synchronized(gate) {
+                                    if (!stopped && windowActive && requestedActive &&
+                                        warmRevision.get() == seenWarm &&
+                                        inputRevision.get() == seenInput &&
+                                        coverRevision.get() == seenCover
+                                    ) {
+                                        try {
+                                            gate.wait(remainingNs / 1_000_000L, (remainingNs % 1_000_000L).toInt())
+                                        } catch (_: InterruptedException) {
+                                        }
+                                    }
+                                }
+                                if (stopped || !windowActive) continue
+                            }
+                        }
                         val diagnostics = StagePipelineDiagnostics.begin(PipelineEvent.FRAME_WAIT)
                         val displayTime = try {
                             framePacer.awaitFrame(canAwaitDisplayFrame)
@@ -361,11 +393,18 @@ class ImmersiveSceneView(context: Context) : TextureView(context), TextureView.S
                         else ((frameTimeNanos - lastFrameTimeNanos) / 1_000_000_000f).coerceIn(0.001f, 0.05f)
                     lastFrameTimeNanos = frameTimeNanos
                     val targetRenderer = renderer
+                    val renderW = if (latestBackgroundOnly) (surfaceWidth / 4).coerceAtLeast(180) else surfaceWidth.coerceAtLeast(1)
+                    val renderH = if (latestBackgroundOnly) (surfaceHeight / 4).coerceAtLeast(320) else surfaceHeight.coerceAtLeast(1)
+                    if (appliedBufferW != renderW || appliedBufferH != renderH) {
+                        surface.setDefaultBufferSize(renderW, renderH)
+                        appliedBufferW = renderW
+                        appliedBufferH = renderH
+                    }
                     val renderDiagnostics = if (targetRenderer != null)
                         StagePipelineDiagnostics.begin(PipelineEvent.RENDER, frame) else 0L
                     var renderCompleted = false
                     try {
-                        targetRenderer?.render(frame, surfaceWidth.coerceAtLeast(1), surfaceHeight.coerceAtLeast(1), delta,
+                        targetRenderer?.render(frame, renderW, renderH, delta,
                             snapLyrics = !requestedActive || resuming)
                         renderCompleted = targetRenderer != null
                     } finally {
@@ -468,7 +507,7 @@ class ImmersiveSceneView(context: Context) : TextureView(context), TextureView.S
     }
 
     companion object {
-        private const val BACKGROUND_PLAYING_FRAME_INTERVAL_NANOS = 30_000_000L
+        private const val BACKGROUND_PLAYING_FRAME_INTERVAL_NANOS = 48_000_000L
     }
 }
 

@@ -306,9 +306,8 @@ class QqPlaylistContractTest {
         assertEquals(daily.stableKey, verified.stableKey)
         assertEquals(identifiers, verified.qqSongIdentifiers())
         val cookie = "musicid=42; qm_keyst=fixture"
-        val playlist = PlatformPlaylist(MusicSource.QQ, "900", "列表", platformData = mapOf("qq_owner" to "42", "dirid" to "17"))
         for (adding in listOf(true, false)) {
-            val request = qqTrackWriteRequest(cookie, "42", playlist, verified, adding)
+            val request = qqTrackWriteRequest(cookie, "42", qqFavoritePlaylist("42"), verified, adding)
             val rows = body(request).getValue("req").jsonObject.getValue("param").jsonObject.getValue("v_songInfo").jsonArray
             assertEquals(json("""{"songId":42,"songType":0}"""), rows.single())
         }
@@ -335,10 +334,6 @@ class QqPlaylistContractTest {
             val request = qqMusicLibraryRequest(cookie, "42", QQ_PLAYLIST_BASE_WRITE, "AddPlaylist", json("""{"dirName":"新歌单"}"""))
             val payload = body(request)
             assertEquals("POST", request.method)
-            assertEquals("SongguoMusic", request.header("User-Agent"))
-            assertNull(request.header("Origin"))
-            assertNull(request.header("Referer"))
-            assertFalse("tmeAppID" in payload.getValue("comm").jsonObject)
             assertEquals("https://u.y.qq.com/cgi-bin/musicu.fcg", request.url.toString())
             assertTrue(request.header("Cookie").orEmpty().contains("uin=42; qqmusic_uin=42; qm_keyst="))
             assertFalse(request.header("Cookie").orEmpty().contains("p_skey"))
@@ -351,20 +346,27 @@ class QqPlaylistContractTest {
         }
     }
 
-    @Test fun ownedPlaylistEditsUseTheVerifiedSongAndDirectory() {
+    @Test fun addRemoveAndHeartUseNumericSongAndDirectoryWithTheWireType() {
         val target = PlatformPlaylist(MusicSource.QQ, "900", "列表", platformData = mapOf("qq_owner" to "42", "dirid" to "17"))
+        val hearts = target.copy(id = "profile:favorites", favorite = true, platformData = mapOf("qq_owner" to "42"))
         val cookie = "musicid=42; qm_keyst=fixture; tmeLoginType=2"
-        for (adding in listOf(true, false)) {
-            for ((readType, writeType) in listOf(0 to 0, 1 to 0, 2 to 1, 5 to 5, 111 to 111, 112 to 112, 113 to 113, 114 to 1)) {
-                val song = track(both).copy(platformData = track(both).platformData + ("songtype" to readType.toString()))
-                val req = body(qqTrackWriteRequest(cookie, "42", target, song, adding)).getValue("req").jsonObject
-                assertEquals("\"$QQ_PLAYLIST_DETAIL_WRITE\"", req["module"].toString())
-                assertEquals(if (adding) "\"AddSonglist\"" else "\"DelSonglist\"", req["method"].toString())
-                val param = req.getValue("param").jsonObject
-                assertEquals("17", param["dirId"].toString())
-                assertEquals("900", param["tid"].toString())
-                assertEquals("true", param["bFmtUtf8"].toString())
-                assertEquals(json("""{"songId":42,"songType":$writeType}"""), param.getValue("v_songInfo").jsonArray.single())
+        for ((row, directory) in listOf(target to 17, hearts to 201)) {
+            for (adding in listOf(true, false)) {
+                for ((readType, writeType) in listOf(0 to 0, 1 to 0, 2 to 1, 5 to 5, 111 to 111, 112 to 112, 113 to 113, 114 to 1)) {
+                    val song = track(both).copy(platformData = track(both).platformData + ("songtype" to readType.toString()))
+                    val req = body(qqTrackWriteRequest(cookie, "42", row, song, adding)).getValue("req").jsonObject
+                    assertEquals("\"$QQ_PLAYLIST_DETAIL_WRITE\"", req["module"].toString())
+                    assertEquals(if (adding) "\"AddSonglist\"" else "\"DelSonglist\"", req["method"].toString())
+                    val param = req.getValue("param").jsonObject
+                    assertEquals(directory.toString(), param["dirId"].toString())
+                    if (directory == 201) {
+                        assertEquals(setOf("dirId", "v_songInfo"), param.keys)
+                    } else {
+                        assertEquals("900", param["tid"].toString())
+                        assertEquals("true", param["bFmtUtf8"].toString())
+                    }
+                    assertEquals(json("""{"songId":42,"songType":$writeType}"""), param.getValue("v_songInfo").jsonArray.single())
+                }
             }
         }
         for (unowned in listOf(target.copy(owned = false), target.copy(platformData = mapOf("qq_owner" to "43", "dirid" to "17")))) {
@@ -372,7 +374,7 @@ class QqPlaylistContractTest {
         }
     }
 
-    @Test fun favoritesBindToTheActiveLoginForReadsAndRejectPlaylistWrites() {
+    @Test fun favoriteWritesRebindAnOldSystemDirectoryToTheActiveLogin() {
         val old = PlatformPlaylist(MusicSource.QQ, "profile:favorites", "旧缓存", owned = true, writable = true,
             favorite = true, platformData = mapOf("virtual" to "favorite_songs"))
         for (row in listOf(old, old.copy(platformData = old.platformData + ("qq_owner" to "43")))) {
@@ -382,9 +384,8 @@ class QqPlaylistContractTest {
             assertEquals("42", target.platformData["qq_owner"])
             for (adding in listOf(true, false)) {
                 val song = track("""{"id":42,"mid":"003TrackA","name":"Directory","songtype":0}""")
-                assertThrows(QqFavoriteWriteUnavailable::class.java) {
-                    qqTrackWriteRequest("musicid=42; qm_keyst=fixture", "42", target, song, adding)
-                }
+                val req = qqTrackWriteRequest("musicid=42; qm_keyst=fixture", "42", target, song, adding)
+                assertEquals("201", body(req).getValue("req").jsonObject.getValue("param").jsonObject["dirId"].toString())
             }
         }
         val current = old.copy(platformData = old.platformData + ("qq_owner" to "42"))

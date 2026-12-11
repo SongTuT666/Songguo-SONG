@@ -10,9 +10,12 @@ import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.core.content.ContextCompat
 import androidx.core.view.doOnPreDraw
+import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.getValue
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.songguomusic.app.data.prefs.AnimationSpeed
+import com.songguomusic.app.data.prefs.DisplayRefreshRatePreference
 import com.songguomusic.app.data.prefs.FontColorPreference
 import com.songguomusic.app.data.prefs.SettingsRepository
 import com.songguomusic.app.ui.AppRoot
@@ -50,14 +53,21 @@ class MainActivity : ComponentActivity() {
                 .collectAsStateWithLifecycle(initialValue = null)
             val fontColor: FontColorPreference? by settingsRepository.fontColor
                 .collectAsStateWithLifecycle(initialValue = null)
-            MineradioTheme(
-                animationSpeed = animationSpeed?.multiplier ?: 1f,
-                customFontColorArgb = fontColor?.argb,
-            ) {
-                AppRoot(
-                    measureHomeStartup = savedInstanceState == null,
-                    motionSettingsReady = animationSpeed != null && fontColor != null,
-                )
+            val displayRefreshRate: DisplayRefreshRatePreference by settingsRepository.displayRefreshRatePreference
+                .collectAsStateWithLifecycle(initialValue = DisplayRefreshRatePreference.FOLLOW_DISPLAY)
+            SideEffect {
+                DisplayRefreshRateRuntime.update(displayRefreshRate)
+            }
+            CompositionLocalProvider(LocalDisplayRefreshRatePreference provides displayRefreshRate) {
+                MineradioTheme(
+                    animationSpeed = animationSpeed?.multiplier ?: 1f,
+                    customFontColorArgb = fontColor?.argb,
+                ) {
+                    AppRoot(
+                        measureHomeStartup = savedInstanceState == null,
+                        motionSettingsReady = animationSpeed != null && fontColor != null,
+                    )
+                }
             }
         }
     }

@@ -36,7 +36,6 @@ import androidx.compose.ui.unit.dp
 import com.songguomusic.app.data.model.MusicSource
 import com.songguomusic.app.data.model.Song
 import com.songguomusic.app.data.model.platformRowKey
-import com.songguomusic.app.data.remote.QishuiSongProvider
 import com.songguomusic.app.ui.screens.catalog.CatalogSongMenuItems
 import com.songguomusic.app.ui.motion.rememberSongPlayerLaunch
 import com.songguomusic.app.ui.motion.rememberSurfaceVisual
@@ -61,8 +60,8 @@ fun AccountPlaylistSongRow(
     favoriteStatusKnown: Boolean = true,
     vipBadgeSong: Song = song,
 ) {
-    val qishuiNotice = QishuiSongProvider.playbackUnavailableReason(song)
-    val unavailableReason = song.platformData["unplayable_reason"]?.takeIf { song.source != MusicSource.QQ && qishuiNotice == null }
+    val qishui = song.source == MusicSource.QISHUI
+    val unavailableReason = song.platformData["unplayable_reason"]?.takeIf { song.source != MusicSource.QQ && !qishui }
     val rowKey = remember(song) { song.platformRowKey() }
     val playerOriginToken = remember(rowKey, song.albumArtUri) { Any() }
     val launchPlayer = rememberSongPlayerLaunch(song, onPlay, playerOriginToken)
@@ -73,11 +72,8 @@ fun AccountPlaylistSongRow(
             .height(musicListRowHeight())
             .then(if (selectionMode) Modifier else Modifier.clickable(
                 enabled = !busy && canStartPlayback(),
-                onClickLabel = if (qishuiNotice != null) "查看播放说明" else null,
             ) {
-                if (canStartPlayback()) {
-                    if (qishuiNotice != null) AppNoticeCenter.post(qishuiNotice) else launchPlayer()
-                }
+                if (canStartPlayback()) launchPlayer()
             })
             .padding(
                 start = MusicListRowMetrics.ArtworkStartPadding,
@@ -159,7 +155,6 @@ fun AccountPlaylistSongRow(
                 },
             )
         }
-        if (qishuiNotice != null) return@Row
         Box {
             var menuOpen by remember(rowKey) { mutableStateOf(false) }
             val moreKey = remember(rowKey) { "account-playlist-row-more:${AccountPlaylistRowMoreId.incrementAndGet()}" }
@@ -197,6 +192,7 @@ fun AccountPlaylistSongRow(
                     },
                 )
                 CatalogSongMenuItems(song = song, onDismiss = { menuOpen = false })
+                OfficialTrackMenuItems(song, onDismiss = { menuOpen = false })
                 if (canRemoveFromCurrent) {
                     DropdownMenuItem(
                         text = { Text("从当前歌单删除") },

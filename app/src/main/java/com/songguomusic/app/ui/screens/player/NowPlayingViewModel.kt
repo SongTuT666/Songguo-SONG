@@ -857,7 +857,15 @@ class NowPlayingViewModel @Inject constructor(
     internal fun addPlatformToPlaylist(playlist: PlatformPlaylist, song: Song, owner: String) {
         if (!playlist.writableForPlayerSong(song)) return
         addPlayerPlaylist(song, owner, playlist.name) {
-            platformAccountRepository.addToPlaylist(playlist, song, expectedOwner = song.writeOwner(owner))
+            if (song.source == MusicSource.QISHUI) {
+                platformAccountRepository.addToPlaylist(
+                    playlist = playlist,
+                    song = song,
+                    expectedCredentialGeneration = owner.takeIf(String::isNotBlank),
+                )
+            } else {
+                platformAccountRepository.addToPlaylist(playlist, song, expectedOwner = song.writeOwner(owner))
+            }
         }
     }
 

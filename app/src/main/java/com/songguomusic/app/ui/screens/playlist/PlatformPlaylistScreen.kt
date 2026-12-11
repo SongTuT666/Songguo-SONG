@@ -25,7 +25,9 @@ import androidx.lifecycle.viewModelScope
 import com.songguomusic.app.data.model.MusicSource
 import com.songguomusic.app.data.model.Song
 import com.songguomusic.app.data.model.hasPlatformFavoriteKey
+import com.songguomusic.app.data.model.isQishuiCatalogId
 import com.songguomusic.app.data.model.platformRowKey
+import com.songguomusic.app.data.remote.catalog.PublicPlaylistCatalog
 import com.songguomusic.app.data.remote.PlatformAccountRepository
 import com.songguomusic.app.data.remote.PlatformPlaylist
 import com.songguomusic.app.data.remote.RemoteMusicRepository
@@ -77,6 +79,13 @@ internal fun PlaylistPageAccount.qishuiEntryProblem(openedFor: PlaylistPageAccou
     else -> null
 }
 
+internal fun PlaylistPageAccount.qqEntryProblem(expectedOwner: String?, expectedGeneration: String?): String? = when {
+    owner.isNullOrBlank() || credentialGeneration.isNullOrBlank() -> "请登录 QQ 音乐后重新打开"
+    expectedOwner != null && owner != expectedOwner || expectedGeneration != null && credentialGeneration != expectedGeneration ->
+        "QQ 音乐账号已切换，请返回音乐库重新打开"
+    else -> null
+}
+
 internal fun PlatformPlaylist.qishuiDetailCountLabel(): String {
     val readCount = qishuiTracks?.size
     return when {
@@ -88,6 +97,21 @@ internal fun PlatformPlaylist.qishuiDetailCountLabel(): String {
     }
 }
 
+internal fun playlistPlaybackUnavailableReason(song: Song, playlistKey: String): String? {
+    if (song.source == MusicSource.QISHUI && isQishuiCatalogId(song.remoteId.orEmpty())) return null
+    return queuePlaybackUnavailableReason(song, song.conflictsWithQishuiPlaylist(playlistKey))
+}
+
+internal fun playlistBatchPlaybackMessage(ready: Int, total: Int, firstBlockedReason: String?): String {
+    if (ready == 0 && firstBlockedReason != null) return firstBlockedReason
+    val summary = when (ready) {
+        0 -> "所选歌曲暂时无法播放，未修改播放队列"
+        total -> "已将 $ready 首歌曲按原顺序设为下一首"
+        else -> "已加入下一首 $ready/$total 首，其余歌曲暂时无法播放"
+    }
+    return if (firstBlockedReason == null) summary else "$summary。$firstBlockedReason"
+}
+
 private class PlaylistAddSelection(val songs: List<Song>, val batch: Boolean)
 
 @androidx.annotation.OptIn(androidx.media3.common.util.UnstableApi::class)
@@ -96,16 +120,34 @@ class PlatformPlaylistViewModel @Inject constructor(
     private val libraryHistory: com.songguomusic.app.data.prefs.LibraryHistoryRepository,
     savedStateHandle: SavedStateHandle,
     private val accountRepository: PlatformAccountRepository,
+    private val publicCatalog: PublicPlaylistCatalog,
     private val remoteMusicRepository: RemoteMusicRepository,
     private val playerController: PlayerController,
 ) : ViewModel() {
     private val source = MusicSource.valueOf(checkNotNull(savedStateHandle["source"]))
     private val playlistId: String = checkNotNull(savedStateHandle["playlistId"])
-    internal val unavailablePlaylistMessage = if (source == MusicSource.QISHUI) QISHUI_LIBRARY_ITEM_MISSING else "歌单不可用，请确认账号登录状态"
-    private val openedAt = savedStateHandle.get<Long>("qishuiOpenedAt") ?: System.currentTimeMillis().also {
-        if (source == MusicSource.QISHUI) savedStateHandle["qishuiOpenedAt"] = it
+    internal val publicPlaylist = savedStateHandle.get<Boolean>("fromPlaylistSearch") == true &&
+        source in setOf(MusicSource.QQ, MusicSource.QISHUI)
+    private val privateQishuiPlaylist = source == MusicSource.QISHUI && !publicPlaylist
+    private val legacyLibrarySearch = publicPlaylist && source == MusicSource.QISHUI &&
+        (savedStateHandle.get<String>("qishuiOwner") != null || savedStateHandle.get<String>("qishuiGeneration") != null)
+    private val privateQqPlaylist = source == MusicSource.QQ && !publicPlaylist
+    private var qqEntryOwner = savedStateHandle.get<String>("qqOwner")
+    private var qqEntryGeneration = savedStateHandle.get<String>("qqGeneration")
+    private val publicSummary = if (publicPlaylist) savedStateHandle.get<String>("qqTitle")?.takeIf(String::isNotBlank)?.let { title ->
+        PlatformPlaylist(source, playlistId, title, trackCount = savedStateHandle.get<Int>("qqCount") ?: -1,
+            artworkUrl = savedStateHandle.get<String>("qqCover").orEmpty(), writable = false, owned = false,
+            creatorName = savedStateHandle.get<String>("qqCreator").orEmpty())
+    } else null
+    internal val unavailablePlaylistMessage = when {
+        publicPlaylist -> "暂时无法读取这张公开歌单，请重试"
+        source == MusicSource.QISHUI -> QISHUI_LIBRARY_ITEM_MISSING
+        else -> "歌单不可用，请确认账号登录状态"
     }
-    private var qishuiEntryAccount: PlaylistPageAccount? = if (source == MusicSource.QISHUI) {
+    private val openedAt = savedStateHandle.get<Long>("qishuiOpenedAt") ?: System.currentTimeMillis().also {
+        if (privateQishuiPlaylist) savedStateHandle["qishuiOpenedAt"] = it
+    }
+    private var qishuiEntryAccount: PlaylistPageAccount? = if (privateQishuiPlaylist) {
         val owner = savedStateHandle.get<String>("qishuiOwner")
         val generation = savedStateHandle.get<String>("qishuiGeneration")
         if (owner == null && generation == null) null else PlaylistPageAccount(owner, generation)
@@ -135,7 +177,7 @@ class PlatformPlaylistViewModel @Inject constructor(
     val resolvingIndex = MutableStateFlow<Int?>(null)
     val notice = MutableStateFlow<String?>(null)
     val loadError = MutableStateFlow<String?>(null)
-    val cachedRefreshError = accountRepository.playlistRefreshState(source, playlistId).map { state ->
+    val cachedRefreshError = if (publicPlaylist) kotlinx.coroutines.flow.flowOf(null) else accountRepository.playlistRefreshState(source, playlistId).map { state ->
         if (!state.isRefreshing && state.errorMessage != null) "${source.displayName}歌单刷新失败，请重试" else null
     }.distinctUntilChanged()
     internal fun favoriteLookup(owner: String?, favoritePlaylist: Boolean): Flow<(Song) -> Boolean?> = when (source) {
@@ -163,30 +205,34 @@ class PlatformPlaylistViewModel @Inject constructor(
         .distinctUntilChanged()
 
     init {
-        if (source != MusicSource.QISHUI) viewModelScope.launch {
+        if (source != MusicSource.QQ && source != MusicSource.QISHUI) viewModelScope.launch {
             delay(420L)
             libraryHistory.recordPlaylist(source, playlistId)
         }
         viewModelScope.launch {
-            var qishuiVisitRecorded = savedStateHandle.get<Boolean>("qishuiVisitRecorded") == true
+            var privateVisitRecorded = savedStateHandle.get<Boolean>("qishuiVisitRecorded") == true ||
+                savedStateHandle.get<Boolean>("qqVisitRecorded") == true
             pageAccounts.collectLatest { account ->
                 val switched = pageAccount.value != null
-                ++loadRequest
+                val keepPublicDetail = publicPlaylist && switched
                 ++writableRequest
                 pageAccount.value = account
-                playlist.value = null
-                songs.value = emptyList()
-                loadError.value = null
+                if (!keepPublicDetail) {
+                    ++loadRequest
+                    playlist.value = publicSummary
+                    songs.value = emptyList()
+                    loadError.value = null
+                    loading.value = false
+                    refreshing.value = false
+                }
                 notice.value = null
-                loading.value = false
-                refreshing.value = false
                 writablePlaylists.value = emptyList()
                 playlistsError.value = null
                 playlistsLoading.value = false
                 resolvingIndex.value = null
                 deletingPlaylist.value = false
                 batchBusy.value = false
-                if (source == MusicSource.QISHUI) {
+                if (privateQishuiPlaylist) {
                     if (qishuiEntryAccount == null) {
                         // Older routes carry only the ID. Bind them once, including a signed-out first appearance.
                         qishuiEntryAccount = account
@@ -198,16 +244,32 @@ class PlatformPlaylistViewModel @Inject constructor(
                         return@collectLatest
                     }
                 }
+                if (privateQqPlaylist) {
+                    account.qqEntryProblem(qqEntryOwner, qqEntryGeneration)?.let { message ->
+                        loadError.value = message
+                        return@collectLatest
+                    }
+                    qqEntryOwner = account.owner
+                    qqEntryGeneration = account.credentialGeneration
+                    savedStateHandle["qqOwner"] = account.owner
+                    savedStateHandle["qqGeneration"] = account.credentialGeneration
+                }
+                if (publicPlaylist) {
+                    if (legacyLibrarySearch) loadError.value = "请返回搜索，从公开结果重新打开歌单"
+                    else if (!keepPublicDetail) load()
+                    return@collectLatest
+                }
                 if (account.owner == null) return@collectLatest
                 load(forceRefresh = switched, refreshMetadata = switched)
                 coroutineScope {
-                    if (source == MusicSource.QISHUI && !qishuiVisitRecorded) launch {
+                    if ((privateQqPlaylist || source == MusicSource.QISHUI) && !privateVisitRecorded) launch {
                         delay(420L)
-                        playlist.filterNotNull().first { it.id == playlistId && it.belongsToQishuiLibrary(account.owner, account.credentialGeneration) }
+                        playlist.filterNotNull().first { row -> row.id == playlistId &&
+                            (privateQqPlaylist || row.belongsToQishuiLibrary(account.owner, account.credentialGeneration)) }
                         if (isCurrent(account)) {
                             libraryHistory.recordPlaylist(source, playlistId, account.owner, account.credentialGeneration, openedAt)
-                            qishuiVisitRecorded = true
-                            savedStateHandle["qishuiVisitRecorded"] = true
+                            privateVisitRecorded = true
+                            savedStateHandle[if (privateQqPlaylist) "qqVisitRecorded" else "qishuiVisitRecorded"] = true
                         }
                     }
                     accountRepository.observePlaylistSongs(source, playlistId).collect { snapshot ->
@@ -226,7 +288,7 @@ class PlatformPlaylistViewModel @Inject constructor(
                 }
             }
         }
-        viewModelScope.launch {
+        if (!publicPlaylist) viewModelScope.launch {
             accountRepository.playlistMutations.collectLatest { mutation ->
                 if (mutation.source == source && mutation.playlistId == playlistId && !batchBusy.value && !refreshing.value) load()
             }
@@ -234,7 +296,12 @@ class PlatformPlaylistViewModel @Inject constructor(
     }
 
     internal fun canRefreshAccount(account: PlaylistPageAccount?): Boolean =
-        source != MusicSource.QISHUI || account != null && account.qishuiEntryProblem(qishuiEntryAccount) == null
+        when {
+            privateQqPlaylist -> account != null && account.qqEntryProblem(qqEntryOwner, qqEntryGeneration) == null
+            legacyLibrarySearch -> false
+            privateQishuiPlaylist -> account != null && account.qishuiEntryProblem(qishuiEntryAccount) == null
+            else -> true
+        }
 
     internal fun refresh() {
         if (loading.value || refreshing.value || batchBusy.value || deletingPlaylist.value || resolvingIndex.value != null) return
@@ -242,7 +309,7 @@ class PlatformPlaylistViewModel @Inject constructor(
     }
 
     private fun load(forceRefresh: Boolean = false, refreshMetadata: Boolean = false, userRefresh: Boolean = false) {
-        val account = pageAccount.value?.takeIf { it.owner != null } ?: return
+        val account = pageAccount.value?.takeIf { publicPlaylist || it.owner != null } ?: return
         if (!canRefreshAccount(account)) return
         val request = ++loadRequest
         loading.value = songs.value.isEmpty()
@@ -250,12 +317,22 @@ class PlatformPlaylistViewModel @Inject constructor(
         loadError.value = null
         viewModelScope.launch {
             try {
-                if (!isCurrent(account) || request != loadRequest) return@launch
+                if (request != loadRequest) return@launch
+                if (publicPlaylist) {
+                    val (detail, rows) = publicCatalog.detail(source, playlistId)
+                    if (request == loadRequest) {
+                        playlist.value = detail
+                        songs.value = rows
+                    }
+                    return@launch
+                }
+                if (!isCurrent(account)) return@launch
                 val resolvedMeta = accountRepository.playlistMetadata(source, playlistId, forceRefresh = refreshMetadata)
                 if (!isCurrent(account) || request != loadRequest) return@launch
                 if (source == MusicSource.QISHUI) {
                     check(resolvedMeta.belongsToQishuiLibrary(account.owner, account.credentialGeneration)) { "汽水目录归属已变化" }
-                    // Both directories publish their own rows and completeness notes through observePlaylistSongs.
+                    // The account repository also publishes hydrated tracks through the account-scoped snapshot.
+                    accountRepository.loadPlaylistSongs(resolvedMeta, forceRefresh = forceRefresh, allowStaleOnFailure = false)
                     return@launch
                 }
                 if (playlist.value == null) playlist.value = resolvedMeta
@@ -263,9 +340,10 @@ class PlatformPlaylistViewModel @Inject constructor(
             } catch (cancelled: CancellationException) {
                 throw cancelled
             } catch (error: Exception) {
-                if (isCurrent(account) && request == loadRequest) {
+                if (request == loadRequest && (publicPlaylist || isCurrent(account))) {
                     if (error is QishuiLibraryItemMissing) return@launch
-                    val message = playlistLoadErrorMessage(error, source.displayName)
+                    val message = if (publicPlaylist && error is com.songguomusic.app.data.remote.catalog.CatalogLoadException)
+                        error.message ?: unavailablePlaylistMessage else playlistLoadErrorMessage(error, source.displayName)
                     loadError.value = message
                     notice.value = message
                     if (userRefresh || songs.value.isNotEmpty()) AppNoticeCenter.post(message, failure = true)
@@ -290,7 +368,7 @@ class PlatformPlaylistViewModel @Inject constructor(
     }
 
     private fun unavailablePlaybackReason(song: Song): String? =
-        queuePlaybackUnavailableReason(song, song.conflictsWithQishuiPlaylist("${source.name}:$playlistId"))
+        playlistPlaybackUnavailableReason(song, "${source.name}:$playlistId")
 
     fun playAll(shuffle: Boolean? = null, onStarted: () -> Unit) {
         val index = collectionPlaybackStartIndex(songs.value.size, playerController.playMode.value, shuffle) ?: return
@@ -301,12 +379,13 @@ class PlatformPlaylistViewModel @Inject constructor(
         if (resolvingIndex.value != null || batchBusy.value) return
         val snapshot = songs.value
         val song = snapshot.getOrNull(index) ?: return
+        if (source == MusicSource.QISHUI) clearNotice()
         unavailablePlaybackReason(song)?.let { message ->
-            AppNoticeCenter.post(message)
+            AppNoticeCenter.post(message, failure = true)
             return
         }
         val rowKey = song.platformRowKey()
-        song.platformData["unplayable_reason"]?.takeUnless { song.source == MusicSource.QQ }?.let {
+        song.platformData["unplayable_reason"]?.takeUnless { song.source == MusicSource.QQ || song.source == MusicSource.QISHUI }?.let {
             notice.value = it
             return
         }
@@ -333,7 +412,9 @@ class PlatformPlaylistViewModel @Inject constructor(
                 val currentSongs = songs.value
                 if (currentSongs.getOrNull(index)?.platformRowKey() != rowKey) return@launch
                 if (playable == null) {
-                    notice.value = resolution.message ?: "当前账号暂不支持播放这首歌"
+                    val message = resolution.message ?: "当前账号暂不支持播放这首歌"
+                    notice.value = message
+                    if (source == MusicSource.QISHUI) AppNoticeCenter.post(message, failure = true)
                     return@launch
                 }
                 val sourceLabel = playlist.value?.name ?: source.displayName
@@ -349,6 +430,19 @@ class PlatformPlaylistViewModel @Inject constructor(
                 if (started) {
                     resolution.message?.let { notice.value = it }
                     onStarted()
+                } else if (source == MusicSource.QISHUI) {
+                    val message = "歌曲信息已变化，请重新选择"
+                    notice.value = message
+                    AppNoticeCenter.post(message, failure = true)
+                }
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (error: Exception) {
+                if (source != MusicSource.QISHUI) throw error
+                if (isCurrent(account)) {
+                    val message = "暂时无法读取汽水音乐播放信息，请重试"
+                    notice.value = message
+                    AppNoticeCenter.post(message, failure = true)
                 }
             } finally {
                 if (pageAccount.value === account) resolvingIndex.value = null
@@ -358,7 +452,11 @@ class PlatformPlaylistViewModel @Inject constructor(
 
     fun playNext(song: Song) {
         if (batchBusy.value || resolvingIndex.value != null || deletingPlaylist.value) return
-        unavailablePlaybackReason(song)?.let { AppNoticeCenter.post(it); return }
+        if (source == MusicSource.QISHUI) clearNotice()
+        unavailablePlaybackReason(song)?.let { message ->
+            AppNoticeCenter.post(message, failure = true)
+            return
+        }
         val rowKey = song.platformRowKey()
         val index = songs.value.indexOfFirst { it.platformRowKey() == rowKey }.takeIf { it >= 0 } ?: return
         val account = pageAccount.value ?: return
@@ -376,16 +474,26 @@ class PlatformPlaylistViewModel @Inject constructor(
                     val message = resolution.message ?: if (resolution.deniesQqVip(song, songs.value)) {
                         "当前 QQ 音乐账号没有这首歌的会员播放权益"
                     } else "当前歌曲暂时无法播放"
-                    if (song.source == MusicSource.QQ) AppNoticeCenter.post(message, failure = true) else notice.value = message
+                    if (song.source == MusicSource.QQ || song.source == MusicSource.QISHUI) AppNoticeCenter.post(message, failure = true) else notice.value = message
                     return@launch
                 }
                 val playable = selectedPlaybackResult(song, resolved) ?: run {
-                    AppNoticeCenter.post("QQ 音乐返回的播放资料与所选歌曲不符，请重试", failure = true)
+                    val message = "${song.source.displayName}返回的播放资料与所选歌曲不符，请重试"
+                    AppNoticeCenter.post(message, failure = true)
                     return@launch
                 }
                 playerController.playNext(playable)
                 val message = "《${song.title}》已设为下一首"
-                if (song.source == MusicSource.QQ) AppNoticeCenter.post(message) else notice.value = message
+                if (song.source == MusicSource.QQ || song.source == MusicSource.QISHUI) AppNoticeCenter.post(message) else notice.value = message
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (error: Exception) {
+                if (source != MusicSource.QISHUI) throw error
+                if (isCurrent(account)) {
+                    val message = "暂时无法读取汽水音乐播放信息，请重试"
+                    notice.value = message
+                    AppNoticeCenter.post(message, failure = true)
+                }
             } finally {
                 if (pageAccount.value === account) resolvingIndex.value = null
             }
@@ -393,7 +501,7 @@ class PlatformPlaylistViewModel @Inject constructor(
     }
 
     private fun selectedPlaybackResult(row: Song, playable: Song): Song? =
-        if (row.source == MusicSource.QQ) resolvedQueueSong(row, playable, songs.value) else playable
+        if (row.source == MusicSource.QQ || row.source == MusicSource.QISHUI) resolvedQueueSong(row, playable, songs.value) else playable
 
     internal fun containsDisplayedTracks(tracks: List<Song>): Boolean {
         if (tracks.size == 1) return displayedIndex(tracks.first()) != null
@@ -417,13 +525,19 @@ class PlatformPlaylistViewModel @Inject constructor(
                 if (!isCurrent(account) || displayedIndex(song) == null) return@launch
                 accountRepository.removeFromPlaylist(target, song, expectedOwner = accountForWrite(account))
                 if (isCurrent(account)) {
-                    notice.value = if (source == MusicSource.PLUGIN) "已从《${target.name}》移除，歌单已刷新"
+                    val message = if (source == MusicSource.PLUGIN) "已从《${target.name}》移除，歌单已刷新"
                         else "已从${source.displayName}云端移除，歌单已自动刷新"
+                    notice.value = message
+                    if (source == MusicSource.QISHUI) AppNoticeCenter.post(message)
                 }
             } catch (cancelled: CancellationException) {
                 throw cancelled
             } catch (error: Exception) {
-                if (isCurrent(account)) notice.value = error.message ?: "移除歌曲失败"
+                if (isCurrent(account)) {
+                    val message = error.message ?: "移除歌曲失败"
+                    notice.value = message
+                    if (source == MusicSource.QISHUI) AppNoticeCenter.post(message, failure = true)
+                }
             } finally {
                 if (pageAccount.value === account) resolvingIndex.value = null
             }
@@ -525,6 +639,7 @@ class PlatformPlaylistViewModel @Inject constructor(
         if (account == null || pageAccount.value !== account || batchBusy.value || resolvingIndex.value != null || deletingPlaylist.value) return
         val tracks = selected.distinctBy(Song::platformRowKey)
         if (tracks.isEmpty()) return
+        if (source == MusicSource.QISHUI) clearNotice()
         val playerGuard = playerController.captureHistoryPlaybackGuard()
         batchBusy.value = true
         viewModelScope.launch {
@@ -544,16 +659,26 @@ class PlatformPlaylistViewModel @Inject constructor(
                         val resolution = remoteMusicRepository.resolvePlayback(song)
                         val playable = resolution.song
                         if (playable == null) {
-                            if (firstBlockedReason == null && resolution.deniesQqVip(song, songs.value)) {
-                                firstBlockedReason = resolution.message ?: "当前 QQ 音乐账号没有这首歌的会员播放权益"
+                            if (firstBlockedReason == null) {
+                                firstBlockedReason = when {
+                                    song.source == MusicSource.QISHUI -> resolution.message ?: "汽水音乐未提供这首歌的可播音源"
+                                    resolution.deniesQqVip(song, songs.value) -> resolution.message ?: "当前 QQ 音乐账号没有这首歌的会员播放权益"
+                                    else -> null
+                                }
                             }
                             continue
                         }
-                        selectedPlaybackResult(song, playable)?.let(readySongs::add)
+                        val next = selectedPlaybackResult(song, playable)
+                        if (next != null) readySongs += next
+                        else if (song.source == MusicSource.QISHUI && firstBlockedReason == null) {
+                            firstBlockedReason = "汽水音乐返回的播放资料与所选歌曲不符，请重试"
+                        }
                     } catch (cancelled: CancellationException) {
                         throw cancelled
                     } catch (_: Exception) {
-                        // Other selected songs can still be resolved legitimately.
+                        if (song.source == MusicSource.QISHUI && firstBlockedReason == null) {
+                            firstBlockedReason = "暂时无法读取汽水音乐播放信息，请重试"
+                        }
                     }
                 }
                 currentCoroutineContext().ensureActive()
@@ -563,16 +688,11 @@ class PlatformPlaylistViewModel @Inject constructor(
                     return@launch
                 }
                 if (readySongs.isNotEmpty()) playerController.playNextBatch(readySongs.toList())
-                val summary = when (readySongs.size) {
-                    0 -> "所选歌曲暂时无法播放，未修改播放队列"
-                    tracks.size -> "已将 ${readySongs.size} 首歌曲按原顺序设为下一首"
-                    else -> "已加入下一首 ${readySongs.size}/${tracks.size} 首，其余歌曲暂时无法播放"
-                }
-                if (firstBlockedReason != null) {
+                val message = playlistBatchPlaybackMessage(readySongs.size, tracks.size, firstBlockedReason)
+                if (firstBlockedReason != null || source == MusicSource.QISHUI) {
                     notice.value = null
-                    AppNoticeCenter.post(if (readySongs.isEmpty()) firstBlockedReason else "$summary。$firstBlockedReason",
-                        failure = readySongs.isEmpty())
-                } else notice.value = summary
+                    AppNoticeCenter.post(message, failure = readySongs.isEmpty())
+                } else notice.value = message
                 if (readySongs.size == tracks.size) onCompleted()
             } catch (cancelled: CancellationException) {
                 throw cancelled
@@ -687,7 +807,11 @@ class PlatformPlaylistViewModel @Inject constructor(
             } catch (cancelled: CancellationException) {
                 throw cancelled
             } catch (error: Exception) {
-                if (isCurrent(account)) notice.value = error.message ?: "删除${target.source.displayName}歌单失败"
+                if (isCurrent(account)) {
+                    val message = error.message ?: "删除${target.source.displayName}歌单失败"
+                    notice.value = message
+                    if (target.source == MusicSource.QISHUI) AppNoticeCenter.post(message, failure = true)
+                }
             } finally {
                 if (pageAccount.value === account) deletingPlaylist.value = false
             }
@@ -712,7 +836,7 @@ fun PlatformPlaylistScreen(
     val requestError by viewModel.loadError.collectAsStateWithLifecycle()
     val cachedRefreshError by viewModel.cachedRefreshError.collectAsStateWithLifecycle(initialValue = null)
     val loadError = requestError ?: cachedRefreshError.takeIf { account?.owner != null && !loading && !refreshing }
-    val trackListNote = playlist?.takeIf { it.source == MusicSource.QISHUI }?.qishuiTrackListNote
+    val trackListNote = playlist?.takeIf { !viewModel.publicPlaylist && it.source == MusicSource.QISHUI }?.qishuiTrackListNote
     val emptyTrackMessage = if (songs.isEmpty()) listOfNotNull(trackListNote, loadError).distinct().takeIf { it.isNotEmpty() }
         ?.joinToString("\n") else loadError
     val resolvingIndexState = viewModel.resolvingIndex.collectAsStateWithLifecycle()
@@ -770,18 +894,25 @@ fun PlatformPlaylistScreen(
     val playerOrigins = LocalSongPlayerOrigins.current
     val hero = playlist?.let { current ->
         val countLabel = when {
-            current.source == MusicSource.QISHUI -> current.qishuiDetailCountLabel()
+            current.source == MusicSource.QISHUI -> when {
+                songs.isNotEmpty() -> "${songs.size} 首"
+                current.trackCount >= 0 -> "${current.trackCount} 首"
+                else -> "曲数未提供"
+            }
+            viewModel.publicPlaylist && current.trackCount < 0 -> "曲数未提供"
             (current.platformData["unavailable_track_count"]?.toIntOrNull() ?: 0) > 0 -> "${songs.size} / ${current.trackCount} 首可用"
             else -> "${current.trackCount.takeIf { it > 0 } ?: songs.size} 首"
         }
-        val heroDetails = listOfNotNull(countLabel, trackListNote?.takeIf { songs.isNotEmpty() },
-            "刷新失败".takeIf { loadError != null && songs.isNotEmpty() }).joinToString(" · ")
+        val heroDetails = listOfNotNull(
+            countLabel,
+            "刷新失败".takeIf { loadError != null && songs.isNotEmpty() && current.source != MusicSource.QISHUI },
+        ).joinToString(" · ")
         RemotePlaylistHeroSpec(
             artworkUri = current.artworkUrl.takeIf(String::isNotBlank)?.let(Uri::parse),
             fallbackSeed = "${current.source.name}:${current.id}",
             title = current.name,
             source = current.source,
-            accountAvatarUri = accountAvatarUri,
+            accountAvatarUri = accountAvatarUri.takeUnless { viewModel.publicPlaylist },
             creatorLabel = current.creatorName,
             sourceSelection = musicSourceMarkSelection(current.source, current.platformData["pluginId"]),
             sourceLabel = current.platformData["pluginName"]?.takeIf(String::isNotBlank) ?: current.source.displayName,
@@ -811,7 +942,7 @@ fun PlatformPlaylistScreen(
         onSearchQueryChange = { searchQuery = it },
         onBack = onBack,
         overflowActions = buildList {
-            if (playlist?.source != MusicSource.QISHUI) add(
+            add(
                 PlaylistOverflowAction(
                     label = "随机播放",
                     enabled = songs.isNotEmpty() && !operationBusy,
@@ -845,7 +976,7 @@ fun PlatformPlaylistScreen(
             }
         },
         unavailableMessage = loadError ?: viewModel.unavailablePlaylistMessage,
-        canPlay = playlist?.source != MusicSource.QISHUI && songs.isNotEmpty() && !operationBusy,
+        canPlay = songs.isNotEmpty() && !operationBusy,
         batchBarBusy = operationBusy,
         rowSelectionEnabled = !operationBusy,
         onPlayAll = playAll,
@@ -948,7 +1079,7 @@ fun PlatformPlaylistScreen(
 
 private fun PlatformPlaylist.canBatchRemoveSongs(): Boolean =
     if (source == MusicSource.PLUGIN) platformData["pluginCanRemove"] == "true"
-    else writable && (!favorite || (owned && source in setOf(MusicSource.QQ, MusicSource.KUGOU)))
+    else writable && (!favorite || (owned && source in setOf(MusicSource.QQ, MusicSource.KUGOU, MusicSource.QISHUI)))
 
 private fun PlatformPlaylist.matchesSource(song: Song): Boolean = source == song.source &&
     (source != MusicSource.PLUGIN || platformData["pluginId"] == song.pluginId)

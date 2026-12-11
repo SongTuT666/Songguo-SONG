@@ -541,26 +541,27 @@ class NeteaseAccountRepository @Inject constructor(
         }
         val raw = cryptoClient.collectionPage(current.cookie, artists, offset)
         var result = parseNeteaseCollection(raw, artists, offset)
-        if (expectedOwner != null && !artists) {
-            val rows = raw["data"] as? JsonArray ?: error("网易云专辑目录响应不完整")
+        if (expectedOwner != null) {
+            val label = if (artists) "歌手" else "专辑"
+            val rows = raw["data"] as? JsonArray ?: error("网易云${label}目录响应不完整")
             check(rows.all { row ->
                 ((row as? JsonObject)?.get("id") as? JsonPrimitive)?.contentOrNull?.toLongOrNull()?.let { it > 0 } == true
-            }) { "网易云专辑目录包含未识别的专辑，暂时无法确认收藏状态" }
+            }) { "网易云${label}目录包含未识别的条目，暂时无法确认收藏状态" }
             val flags = listOf("hasMore", "more").filter(raw::containsKey)
             check(flags.all { (raw[it] as? JsonPrimitive)?.contentOrNull in setOf("true", "false", "1", "0") }) {
-                "网易云专辑目录分页无法确认"
+                "网易云${label}目录分页无法确认"
             }
             check(flags.map { (raw[it] as? JsonPrimitive)?.contentOrNull in setOf("true", "1") }.distinct().size <= 1) {
-                "网易云专辑目录分页标记不一致"
+                "网易云${label}目录分页标记不一致"
             }
             val more = flags.firstOrNull()?.let { (raw[it] as? JsonPrimitive)?.contentOrNull }
-            check(rows.isNotEmpty() || more !in setOf("true", "1")) { "网易云专辑目录分页不完整" }
+            check(rows.isNotEmpty() || more !in setOf("true", "1")) { "网易云${label}目录分页不完整" }
             if (more == null) {
                 val total = ((raw["count"] as? JsonPrimitive)?.contentOrNull?.toLongOrNull())?.takeIf { it >= 0L }
-                    ?: error("网易云未返回完整专辑分页依据，暂时无法确认收藏状态")
+                    ?: error("网易云未返回完整${label}分页依据，暂时无法确认收藏状态")
                 val end = offset.toLong() + rows.size
-                check(rows.isNotEmpty() || end >= total) { "网易云专辑目录分页不完整" }
-                check(end <= Int.MAX_VALUE) { "网易云专辑目录分页超出支持范围" }
+                check(rows.isNotEmpty() || end >= total) { "网易云${label}目录分页不完整" }
+                check(end <= Int.MAX_VALUE) { "网易云${label}目录分页超出支持范围" }
                 result = result.copy(nextOffset = end.toInt().takeIf { end < total })
             }
         }
@@ -575,6 +576,15 @@ class NeteaseAccountRepository @Inject constructor(
         check(current.profile.userId.toString() == expectedOwner) { "网易云音乐账号已变化，请重新读取" }
         val response = albumCollectionClient.setAlbumCollected(current.cookie, albumId, desired)
         check(response.code == 200) { "网易云音乐未确认专辑收藏操作，请先重新读取收藏状态" }
+        check(session.first()?.profile?.userId == current.profile.userId) { "网易云音乐账号已变化，请重新读取" }
+    }
+
+    internal suspend fun setArtistCollected(artistId: Long, desired: Boolean, expectedOwner: String) {
+        require(artistId > 0L && expectedOwner.isNotBlank()) { "缺少有效的歌手或账号标识" }
+        val current = session.first() ?: error("请先登录网易云音乐")
+        check(current.profile.userId.toString() == expectedOwner) { "网易云音乐账号已变化，请重新读取" }
+        val response = albumCollectionClient.setArtistCollected(current.cookie, artistId, desired)
+        check(response.code == 200) { "网易云音乐未确认歌手收藏操作，请先重新读取收藏状态" }
         check(session.first()?.profile?.userId == current.profile.userId) { "网易云音乐账号已变化，请重新读取" }
     }
 
@@ -1807,6 +1817,18 @@ private class NeteaseCryptoClient(
                 path = if (desired) "/api/album/sub" else "/api/album/unsub",
                 sessionCookie = cookie,
                 payload = buildJsonObject { put("id", JsonPrimitive(albumId)) },
+            ))
+        }
+
+    suspend fun setArtistCollected(cookie: String, artistId: Long, desired: Boolean): NeteaseMutationResponse =
+        withContext(Dispatchers.IO) {
+            json.decodeFromString(weapiPost(
+                path = if (desired) "/api/artist/sub" else "/api/artist/unsub",
+                sessionCookie = cookie,
+                payload = buildJsonObject {
+                    put("artistId", JsonPrimitive(artistId))
+                    put("artistIds", JsonPrimitive("[$artistId]"))
+                },
             ))
         }
 

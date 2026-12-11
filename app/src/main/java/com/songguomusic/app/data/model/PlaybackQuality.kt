@@ -59,6 +59,7 @@ val PlaybackQualitySources = setOf(
     MusicSource.NETEASE,
     MusicSource.QQ,
     MusicSource.KUGOU,
+    MusicSource.QISHUI,
 )
 
 fun MusicSource.supportsPlaybackQuality(): Boolean = this in PlaybackQualitySources
@@ -66,6 +67,7 @@ fun MusicSource.supportsPlaybackQuality(): Boolean = this in PlaybackQualitySour
 fun defaultPlaybackQuality(source: MusicSource): PlaybackQuality = when (source) {
     MusicSource.NETEASE -> PlaybackQuality.HI_RES
     MusicSource.QQ, MusicSource.KUGOU -> PlaybackQuality.LOSSLESS
+    MusicSource.QISHUI -> PlaybackQuality.HIGH
     else -> PlaybackQuality.STANDARD
 }
 
@@ -89,6 +91,13 @@ fun normalizePlaybackQuality(source: MusicSource, quality: PlaybackQuality): Pla
         PlaybackQuality.NAC,
         -> PlaybackQuality.HI_RES
         else -> quality
+    }
+    MusicSource.QISHUI -> when (quality) {
+        PlaybackQuality.LOSSLESS,
+        PlaybackQuality.HIGH,
+        PlaybackQuality.STANDARD,
+        -> quality
+        else -> PlaybackQuality.LOSSLESS
     }
     else -> PlaybackQuality.STANDARD
 }
@@ -144,6 +153,11 @@ fun playbackQualityOptions(source: MusicSource): List<PlaybackQualityOption> = w
         PlaybackQualityOption(PlaybackQuality.HIGH, "高品音质", "320kbps", membershipLabel = "豪华VIP"),
         PlaybackQualityOption(PlaybackQuality.STANDARD, "标准音质", "128kbps", membershipLabel = "免费"),
     )
+    MusicSource.QISHUI -> listOf(
+        PlaybackQualityOption(PlaybackQuality.LOSSLESS, "无损音质", "FLAC"),
+        PlaybackQualityOption(PlaybackQuality.HIGH, "极高 HQ", "256kbps AAC"),
+        PlaybackQualityOption(PlaybackQuality.STANDARD, "标准", "128kbps AAC"),
+    )
     else -> emptyList()
 }
 
@@ -197,6 +211,12 @@ fun playbackQualityShortLabel(source: MusicSource, quality: PlaybackQuality): St
         PlaybackQuality.HIGH -> "HQ"
         PlaybackQuality.STANDARD -> "STD"
         else -> "Hi-Res"
+    }
+    MusicSource.QISHUI -> when (normalizePlaybackQuality(source, quality)) {
+        PlaybackQuality.LOSSLESS -> "SQ"
+        PlaybackQuality.HIGH -> "HQ"
+        PlaybackQuality.STANDARD -> "STD"
+        else -> "HQ"
     }
     else -> ""
 }

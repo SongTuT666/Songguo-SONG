@@ -4,8 +4,11 @@ import androidx.compose.runtime.Immutable
 import com.songguomusic.app.data.cache.MetadataRefreshState
 import com.songguomusic.app.data.db.PlaylistEntity
 import com.songguomusic.app.data.prefs.MineModule
+import com.songguomusic.app.data.model.CatalogAlbum
+import com.songguomusic.app.data.model.CatalogArtist
 import com.songguomusic.app.data.model.MusicSource
 import com.songguomusic.app.data.model.LibraryCategory
+import com.songguomusic.app.data.model.isQishuiCatalogId
 import com.songguomusic.app.data.remote.NeteaseSession
 import com.songguomusic.app.data.remote.PlatformPlaylist
 import com.songguomusic.app.data.remote.PlatformSession
@@ -17,6 +20,7 @@ import com.songguomusic.app.data.remote.mergeQishuiLibraryRows
 import com.songguomusic.app.data.remote.qishuiFromLikedTracks
 import com.songguomusic.app.data.remote.qishuiInCollection
 import com.songguomusic.app.data.remote.qishuiLibraryKind
+import com.songguomusic.app.data.remote.qishuiNativePlaylistId
 import com.songguomusic.app.data.remote.qishuiOwnership
 import com.songguomusic.app.data.remote.qishuiTrackListAvailable
 import com.songguomusic.app.data.remote.qishuiTrackListNote
@@ -38,8 +42,8 @@ internal data class MusicAccountUiModel(
 )
 
 internal sealed interface PlaylistDestination {
-    data class Album(val album: com.songguomusic.app.data.model.CatalogAlbum) : PlaylistDestination
-    data class Artist(val artist: com.songguomusic.app.data.model.CatalogArtist) : PlaylistDestination
+    data class Album(val album: CatalogAlbum) : PlaylistDestination
+    data class Artist(val artist: CatalogArtist) : PlaylistDestination
     data object LocalLibrary : PlaylistDestination
     data class LocalPlaylist(val id: Long) : PlaylistDestination
     data class NeteasePlaylist(val id: Long) : PlaylistDestination
@@ -89,10 +93,11 @@ internal data class UnifiedPlaylistUiModel(
     val countsAsPlaylist: Boolean = true,
     val owned: Boolean = true,
     val descriptionOverride: String? = null,
+    val qishuiCatalogEntry: PlatformPlaylist? = null,
 )
 
-private val UnifiedPlaylistUiModel.qishuiPlaylist: PlatformPlaylist?
-    get() = (destination as? PlaylistDestination.Platform)?.playlist?.takeIf { it.source == MusicSource.QISHUI }
+internal val UnifiedPlaylistUiModel.qishuiPlaylist: PlatformPlaylist?
+    get() = qishuiCatalogEntry ?: (destination as? PlaylistDestination.Platform)?.playlist?.takeIf { it.source == MusicSource.QISHUI }
 
 internal val UnifiedPlaylistUiModel.qishuiKind: QishuiLibraryKind? get() = qishuiPlaylist?.qishuiLibraryKind
 
@@ -128,7 +133,7 @@ internal fun playlistCreationTarget(selectedSource: MusicSource?): MusicSource =
     selectedSource ?: MusicSource.LOCAL
 
 internal fun supportsPlaylistCreation(source: MusicSource): Boolean =
-    source in setOf(MusicSource.LOCAL, MusicSource.NETEASE, MusicSource.KUGOU, MusicSource.QQ)
+    source in setOf(MusicSource.LOCAL, MusicSource.NETEASE, MusicSource.KUGOU, MusicSource.QQ, MusicSource.QISHUI)
 
 /** Refresh the selected account, or every connected account while the combined tab is visible. */
 internal fun accountPlaylistRefreshTargets(
@@ -286,10 +291,28 @@ internal fun buildMusicAccountModels(
 internal fun PlatformSession.hasQishuiLibraryIdentity(): Boolean =
     source == MusicSource.QISHUI && loggedIn && validQishuiId(userId) && credentialGeneration.isNotBlank()
 
+internal fun PlatformPlaylist.canOpenForQishuiSession(session: PlatformSession?): Boolean =
+    session != null && session.hasQishuiLibraryIdentity() && belongsToQishuiLibrary(session.userId, session.credentialGeneration)
+
 internal fun QishuiLibraryCollectionState.forSession(session: PlatformSession?): QishuiLibraryCollectionState? =
     takeIf { session != null && session.hasQishuiLibraryIdentity() && accountId == session.userId && generation == session.credentialGeneration }
 
 internal data class QishuiLibraryFeedback(val emptyMessage: String, val issue: String? = null)
+
+/** Both saved entities and credits from the heart list contribute to the album and artist tabs. */
+internal fun QishuiLibraryCollectionState.refreshFor(category: LibraryCategory): MetadataRefreshState {
+    if (sectionWarnings.isEmpty() || refresh.isRefreshing) return refresh
+    val kinds = when (category) {
+        LibraryCategory.COLLECTED -> listOf(QishuiLibraryKind.PLAYLIST, QishuiLibraryKind.LIKED_TRACKS)
+        LibraryCategory.ALBUMS -> listOf(QishuiLibraryKind.ALBUM, QishuiLibraryKind.LIKED_TRACKS)
+        LibraryCategory.ARTISTS -> listOf(QishuiLibraryKind.ARTIST, QishuiLibraryKind.LIKED_TRACKS)
+        LibraryCategory.RECENT -> QishuiLibraryKind.entries
+        LibraryCategory.CREATED -> emptyList()
+    }
+    val issues = kinds.mapNotNull(sectionWarnings::get).distinct()
+    return refresh.copy(isCached = refresh.isCached && kinds.any { it !in confirmedKinds },
+        errorMessage = issues.takeIf { it.isNotEmpty() }?.joinToString("\n"))
+}
 
 internal fun qishuiLibraryFeedback(
     category: LibraryCategory, session: PlatformSession?, directory: MetadataRefreshState?,
@@ -309,7 +332,7 @@ internal fun qishuiLibraryFeedback(
         if (category != LibraryCategory.ALBUMS && category != LibraryCategory.ARTISTS) {
             add("汽水歌单目录" to (directory ?: MetadataRefreshState()))
         }
-        add("汽水收藏" to (collection ?: MetadataRefreshState()))
+        if (category != LibraryCategory.CREATED) add("汽水收藏" to (collection ?: MetadataRefreshState()))
     }
     val refreshing = reads.any { it.second.isRefreshing }
     val problems = reads.mapNotNull { (label, state) ->
@@ -341,8 +364,29 @@ internal fun qishuiLibraryFeedback(
     return QishuiLibraryFeedback(if (reads.any { it.second.isCached }) "$empty（上次同步结果）" else empty)
 }
 
+private fun PlatformPlaylist.qishuiCatalogDestination(): PlaylistDestination? {
+    if (source != MusicSource.QISHUI || !qishuiInCollection || qishuiFromLikedTracks ||
+        qishuiOwnership != QishuiPlaylistOwnership.COLLECTED) return null
+    val prefix = when (qishuiLibraryKind) {
+        QishuiLibraryKind.ALBUM -> "song-library:album:"
+        QishuiLibraryKind.ARTIST -> "song-library:artist:"
+        else -> return null
+    }
+    if (!id.startsWith(prefix)) return null
+    val nativeId = id.removePrefix(prefix).takeIf(::isQishuiCatalogId) ?: return null
+    val cover = artworkUrl.takeIf(String::isNotBlank)
+    val count = trackCount.takeIf { it >= 0 }
+    return if (qishuiLibraryKind == QishuiLibraryKind.ALBUM) {
+        PlaylistDestination.Album(CatalogAlbum(source, nativeId, name, artistName = creatorName, artworkUrl = cover,
+            releaseDate = platformData["releaseDate"], songCount = count))
+    } else {
+        PlaylistDestination.Artist(CatalogArtist(source, nativeId, name, artworkUrl = cover, songCount = count))
+    }
+}
+
 private fun PlatformPlaylist.qishuiLibraryItem(): UnifiedPlaylistUiModel {
     val kind = qishuiLibraryKind
+    val catalog = qishuiCatalogDestination()
     val detail = buildList {
         if (trackCount >= 0) add("$trackCount 首")
         add(when (kind) {
@@ -356,13 +400,16 @@ private fun PlatformPlaylist.qishuiLibraryItem(): UnifiedPlaylistUiModel {
                 else -> "我收藏的"
             }
         })
-        if (!qishuiTrackListAvailable) add("仅同步目录") else qishuiTrackListNote?.let(::add)
+        if (catalog == null) {
+            if (qishuiTrackListAvailable) qishuiTrackListNote?.let(::add)
+            else if (qishuiNativePlaylistId == null) add("仅同步目录")
+        }
     }.joinToString(" · ")
     return UnifiedPlaylistUiModel(
         stableKey = "QISHUI:$id", source = source, name = name, songCount = trackCount, artworkUrl = artworkUrl,
-        destination = PlaylistDestination.Platform(this), owned = qishuiOwnership == QishuiPlaylistOwnership.OWNED,
+        destination = catalog ?: PlaylistDestination.Platform(this), owned = qishuiOwnership == QishuiPlaylistOwnership.OWNED,
         countsAsPlaylist = kind == QishuiLibraryKind.PLAYLIST || kind == QishuiLibraryKind.LIKED_TRACKS,
-        descriptionOverride = detail,
+        descriptionOverride = detail, qishuiCatalogEntry = if (catalog != null) this else null,
     )
 }
 

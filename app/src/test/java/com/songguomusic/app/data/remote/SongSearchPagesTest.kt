@@ -1,6 +1,8 @@
 package com.songguomusic.app.data.remote
 
 import com.songguomusic.app.data.remote.catalog.CatalogLoadException
+import com.songguomusic.app.data.remote.catalog.parseQqAlbumSearchPage
+import com.songguomusic.app.data.remote.catalog.parseQqArtistSearchPage
 import com.songguomusic.app.data.remote.catalog.parseQqCatalogSongPage
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.jsonObject
@@ -68,6 +70,25 @@ class SongSearchPagesTest {
         assertThrows(CatalogLoadException::class.java) { qq("{}", """{"nextpage":2}""", offset = 20) }
     }
 
+    @Test fun qqArtistAndAlbumSearchAdvanceFullPageWindowsEvenWhenRowsAreMissing() {
+        val rows = """{"mid":"M11","name":"第一项"},{"mid":"M12","name":"第二项"}"""
+        fun data(rows: String, meta: String) = obj("""{"body":{"singer":{"list":[$rows]},"album":{"list":[$rows]}},"meta":$meta}""")
+        val short = data(rows, """{"sum":95}""")
+        val jump = data(rows, """{"sum":95,"nextpage":4}""")
+        val last = data(rows, """{"sum":83,"nextpage":0}""")
+        val repeated = data(rows, """{"sum":95,"nextpage":2}""")
+        for (page in listOf(parseQqArtistSearchPage(short, 21, 20), parseQqAlbumSearchPage(short, 21, 20))) {
+            assertEquals(1, page.items.size)
+            assertEquals(40, page.nextOffset)
+        }
+        assertEquals(60, parseQqArtistSearchPage(jump, 20, 20).nextOffset)
+        assertEquals(60, parseQqAlbumSearchPage(jump, 20, 20).nextOffset)
+        assertNull(parseQqArtistSearchPage(last, 80, 20).nextOffset)
+        assertNull(parseQqAlbumSearchPage(last, 80, 20).nextOffset)
+        assertThrows(CatalogLoadException::class.java) { parseQqArtistSearchPage(repeated, 20, 20) }
+        assertThrows(CatalogLoadException::class.java) { parseQqAlbumSearchPage(repeated, 20, 20) }
+    }
+
     @Test fun qqCatalogKeepsConflictingPairsAndCountsDuplicateAndInvalidRows() {
         val rows = """[
             {"songInfo":{"id":42,"mid":"M42","name":"原曲"}},
@@ -117,8 +138,14 @@ class SongSearchPagesTest {
 
     @Test fun qishuiRejectsFailedEnvelopeAndUnusableContinuation() {
         assertTrue(qishui("""{"status_code":0,"data":{"list":[]}}""").items.isEmpty())
+        val declined = assertThrows(CatalogLoadException::class.java) { qishui("""{"status_code":14,"data":{"list":[]}}""") }
+        assertTrue(declined.message.orEmpty().contains("14"))
+        val withheld = assertThrows(CatalogLoadException::class.java) {
+            qishui("""{"data":{"extra":{"empty_search":1},"list":[],"has_more":false}}""")
+        }
+        assertTrue(withheld.message.orEmpty().contains("未提供单曲搜索结果"))
         for (body in listOf(
-            """{"status_code":14,"data":{"list":[]}}""", """{"data":{"list":[],"base_resp":{"status_code":13}}}""",
+            """{"extra":{"empty_search":[]},"data":{"list":[]}}""", """{"data":{"list":[],"base_resp":{"status_code":13}}}""",
             """{"status_code":0,"data":{}}""", """{"data":{"list":{},"has_more":false}}""",
             """{"data":{"list":[],"has_more":true}}""", """{"data":{"list":[],"has_more":true,"next_offset":20}}""",
             """{"data":{"list":[],"next_offset":"invalid"}}""", """{"data":{"list":[],"has_more":"unknown"}}""",

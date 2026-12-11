@@ -218,6 +218,9 @@ class HomeViewModel @Inject constructor(
     val kugouLoggedIn = MutableStateFlow(false)
     val kugouDailyCount = MutableStateFlow<Int?>(null)
     val kugouDailySongs = MutableStateFlow<List<Song>>(emptyList())
+    val qishuiLoggedIn = MutableStateFlow(false)
+    val qishuiDailyCount = MutableStateFlow<Int?>(null)
+    val qishuiDailySongs = MutableStateFlow<List<Song>>(emptyList())
     internal val recommendationPlaying = MutableStateFlow<RecommendationProvider?>(null)
     internal val recommendationPlaybackNotice = MutableStateFlow<String?>(null)
     private var recommendationPlayJob: Job? = null
@@ -531,6 +534,7 @@ class HomeViewModel @Inject constructor(
         observeNeteaseRadar()
         observePlatformDaily(MusicSource.QQ, qqLoggedIn, qqDailyCount, qqDailySongs)
         observePlatformDaily(MusicSource.KUGOU, kugouLoggedIn, kugouDailyCount, kugouDailySongs)
+        observePlatformDaily(MusicSource.QISHUI, qishuiLoggedIn, qishuiDailyCount, qishuiDailySongs)
     }
 
     /** Radar is a separate display load; it never extends Home's initial contentReady gate. */
@@ -612,12 +616,23 @@ class HomeViewModel @Inject constructor(
         count: MutableStateFlow<Int?>,
         songs: MutableStateFlow<List<Song>>,
     ) {
-        val contentPart = if (source == MusicSource.QQ) HomeContentPart.QQ else HomeContentPart.KUGOU
+        val contentPart = when (source) {
+            MusicSource.QQ -> HomeContentPart.QQ
+            MusicSource.QISHUI -> HomeContentPart.QISHUI
+            else -> HomeContentPart.KUGOU
+        }
         viewModelScope.launch {
             var currentAccountId = ""
             combine(
                 platformAccountRepository.session(source)
-                    .map { it?.let { session -> if (session.loggedIn) session.userId else "" } ?: "" },
+                    .map { session ->
+                        if (session == null || !session.loggedIn) ""
+                        else if (source == MusicSource.QISHUI) {
+                            session.userId.ifBlank {
+                                session.credentialGeneration.takeIf(String::isNotBlank)?.let { "pending:$it" }.orEmpty()
+                            }
+                        } else session.userId
+                    },
                 recommendationWindow,
             ) { accountId, window -> accountId to window }
                 .distinctUntilChanged()
@@ -630,6 +645,22 @@ class HomeViewModel @Inject constructor(
                         count.value = null
                         songs.value = emptyList()
                         contentLoaded(contentPart)
+                        return@collectLatest
+                    }
+                    if (source == MusicSource.QISHUI && active.startsWith("pending:")) {
+                        try {
+                            val loaded = platformAccountRepository.loadDailySongs(source)
+                            if (loaded.isNotEmpty() && songs.value.isEmpty()) {
+                                songs.value = loaded
+                                count.value = loaded.size
+                            }
+                        } catch (cancelled: CancellationException) {
+                            throw cancelled
+                        } catch (_: Exception) {
+                            if (songs.value.isEmpty()) count.value = -1
+                        } finally {
+                            contentLoaded(contentPart)
+                        }
                         return@collectLatest
                     }
                     if (currentAccountId != active || source == MusicSource.QQ) {

@@ -37,6 +37,7 @@ import androidx.compose.ui.unit.dp
 import androidx.hilt.navigation.compose.hiltViewModel
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.songguomusic.app.data.model.CatalogAlbum
+import com.songguomusic.app.data.model.MusicSource
 import com.songguomusic.app.data.model.Song
 import com.songguomusic.app.ui.components.GlassIconButton
 import com.songguomusic.app.ui.components.PageHeaderMetrics
@@ -59,12 +60,12 @@ import com.songguomusic.app.ui.motion.rememberPlayerLaunchWithoutSongOrigin
 import com.songguomusic.app.ui.motion.LocalAlbumCoverEntry
 import com.songguomusic.app.ui.screens.home.animateListeningCardPalette
 import com.songguomusic.app.ui.screens.home.deriveAmbientCollectionPalette
+import com.songguomusic.app.ui.screens.playlist.PlaylistPlayAllControl
 import com.songguomusic.app.ui.screens.playlist.PlaylistDetailHero
 import com.songguomusic.app.ui.screens.playlist.PlaylistDetailScene
 import com.songguomusic.app.ui.screens.playlist.PlaylistDetailTopBar
 import com.songguomusic.app.ui.screens.playlist.PlaylistGlassListCard
 import com.songguomusic.app.ui.screens.playlist.PlaylistOverflowAction
-import com.songguomusic.app.ui.screens.playlist.PlaylistPlayAllControl
 import com.songguomusic.app.ui.screens.playlist.SongCollectionRefresh
 
 /** Both direct album references and same-source song resolution use this one album surface. */
@@ -102,9 +103,10 @@ fun CatalogAlbumScreen(
     val shuffle = rememberPlayerLaunchWithoutSongOrigin { viewModel.playLoaded(true, onOpenCollectionPlayer) }
 
     LaunchedEffect(album?.stableKey, profileLoading) {
-        // Wait for the platform's canonical album identity and let the page transition settle
-        // before querying cloud album collection status.
-        if (!profileLoading) {
+        if (album == null) {
+            collectionViewModel.bind(null)
+        } else if (!profileLoading) {
+            // Wait for the canonical identity before reading this account's album collection.
             kotlinx.coroutines.delay(300L)
             collectionViewModel.bind(album)
         }
@@ -157,11 +159,11 @@ fun CatalogAlbumScreen(
                 modifier = Modifier.testTag("catalog_album_topbar"),
                 showSearch = false,
                 glassControls = true,
-                overflowActions = listOf(
-                    PlaylistOverflowAction("随机播放", enabled = canPlay, onClick = shuffle),
-                    coverSave.overflowAction,
-                    PlaylistOverflowAction("重新加载", enabled = !profileLoading, onClick = viewModel::reload),
-                ),
+                overflowActions = buildList {
+                    add(PlaylistOverflowAction("随机播放", enabled = canPlay, onClick = shuffle))
+                    add(coverSave.overflowAction)
+                    add(PlaylistOverflowAction("重新加载", enabled = !profileLoading, onClick = viewModel::reload))
+                },
             )
             if (album == null) {
                 PlaylistGlassListCard(palette, Modifier.weight(1f)
@@ -239,7 +241,7 @@ private fun AlbumPlayBar(
         bottom = 10.dp,
     )
         .heightIn(min = 52.dp).testTag("catalog_album_actions"), verticalAlignment = Alignment.CenterVertically) {
-        PlaylistPlayAllControl(count, canPlay, onPlay, buttonTag = "catalog_album_play_all")
+        PlaylistPlayAllControl(count, canPlay, onPlay, "catalog_album_play_all")
         AlbumCollectionInfoCapsule(album, collection, collectionIdentityReady, onCollection, onDescription,
             descriptionSourceKey)
     }

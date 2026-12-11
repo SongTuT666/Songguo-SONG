@@ -170,15 +170,15 @@ class RecentPlaybackRestoreTest {
         }
     }
 
-    @Test fun qishuiHistoryRejectsCatalogForeignAndLocalRowsBeforeResolutionOrPlayback() {
+    @Test fun qishuiHistoryRejectsInvalidForeignAndLocalRowsBeforeResolutionOrPlayback() {
         val local = target.copy(source = MusicSource.LOCAL, remoteId = null)
         val external = target.copy(source = MusicSource.SPOTIFY, externalPlaybackUri = "spotify:track:fixture")
-        val catalog = target.copy(source = MusicSource.QISHUI, remoteId = "22", remoteStreamUrl = "https://example.invalid/old")
+        val invalidCatalog = target.copy(source = MusicSource.QISHUI, remoteId = null, remoteStreamUrl = "https://example.invalid/old")
         val mismatched = "歌曲来源与已保存的汽水歌单不一致，请从歌曲原音源重新选择"
         for ((row, playlistKey, reason) in listOf(
             Triple(local, "QISHUI:7", mismatched),
             Triple(external, "QISHUI:7", mismatched),
-            Triple(catalog, null, requireNotNull(QishuiSongProvider.playbackUnavailableReason(catalog))),
+            Triple(invalidCatalog, null, requireNotNull(QishuiSongProvider.playbackUnavailableReason(invalidCatalog))),
         )) {
             val saved = session.copy(songIds = listOf(row.id), songs = listOf(row), index = 0, playlistKey = playlistKey)
             val failure = assertThrows(IllegalStateException::class.java) {
@@ -191,6 +191,14 @@ class RecentPlaybackRestoreTest {
             }
             assertEquals(reason, failure.message)
         }
+        val validCatalog = target.copy(source = MusicSource.QISHUI, remoteId = "22", remoteStreamUrl = "https://example.invalid/old")
+        val savedValid = session.copy(songIds = listOf(validCatalog.id), songs = listOf(validCatalog), index = 0, playlistKey = "QISHUI:7")
+        val resolved = runBlocking {
+            restoreRecentPlayback(savedValid, { error("Unexpected local lookup") }, { row ->
+                PlaybackResolution(row.copy(remoteStreamUrl = "https://v1-luna.douyinvod.com/track.m4a"))
+            }, { true }) { _, playable -> playable?.remoteStreamUrl == "https://v1-luna.douyinvod.com/track.m4a" }
+        }
+        assertTrue(resolved)
     }
 
     @Test fun validSelectedNeighborInAMixedHistoryResolvesOnlyItsOwnRecording() = runBlocking {

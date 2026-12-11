@@ -1,5 +1,6 @@
 package com.songguomusic.app.data.remote
 
+import com.songguomusic.app.data.cache.MetadataRefreshState
 import com.songguomusic.app.data.model.MusicSource
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.runBlocking
@@ -16,14 +17,405 @@ import org.junit.Test
 class QishuiLibraryReadTest {
     private fun response(raw: String) = Json.parseToJsonElement(raw).jsonObject
 
+    private suspend fun nativeLikes(count: Int? = null): PlatformPlaylist {
+        val countField = count?.let { ",\"count_tracks\":$it" }.orEmpty()
+        val directory = readQishuiDirectory("42") { response("""{"playlists":[
+            {"id":"100","public_title":"红心","owner":{"id":"42","public_name":"自己"},"type":1$countField}]}""") }
+        return qishuiLikedPlaylist(directory.rows, "42").bindQishuiDirectory("g", "42")
+    }
+
+    @Test fun nativeDirectoryUsesSessionOwnerAndTypeAndStopsAtPcTerminalCursor() = runBlocking {
+        val calls = mutableListOf<String>()
+        val rows = readQishuiDirectory("42") { cursor ->
+            calls += cursor
+            response("""{"playlists":[
+                {"id":"100","type":1,"public_title":"心","owner":{"id":"42","public_name":"本人"}},
+                {"id":"101","type":4,"title":"抖音","owner":{"id":"42"}},
+                {"id":"102","type":11,"title":"我的","owner":{"id":"42"},"count_tracks":0,"resource_cnt":{"track_cnt":3}},
+                {"id":"103","type":1,"title":"同名红心","owner":{"id":"7"},"state":{"is_collected":true}},
+                {"id":"104","type":42,"title":"其他","owner":{"id":"42"}}],"next_cursor":"terminal"}""")
+        }.rows
+        assertEquals(listOf(""), calls)
+        val liked = qishuiLikedPlaylist(rows, "42")
+        assertEquals(QISHUI_LIKED_VIEW_ID, liked.id)
+        assertEquals("100", liked.qishuiNativePlaylistId)
+        assertEquals("本人", liked.creatorName)
+        assertEquals(3, rows.single { it.id == "102" }.trackCount)
+        assertEquals(QishuiPlaylistOwnership.COLLECTED, rows.single { it.id == "103" }.qishuiOwnership)
+        assertEquals(QishuiPlaylistOwnership.UNKNOWN, rows.single { it.id == "104" }.qishuiOwnership)
+        assertFalse(rows.single { it.id == "101" }.favorite)
+        assertThrows(IllegalStateException::class.java) { qishuiLikedPlaylist(rows, "7") }
+        val conflict = readQishuiDirectory("42") { response("""{"playlists":[{"id":"1","title":"甲","type":1,"owner":{"id":"42"}},
+            {"id":"2","title":"乙","type":1,"owner":{"id":"42"}}]}""") }
+        assertNotNull(conflict.warning)
+        assertThrows(IllegalStateException::class.java) { qishuiLikedPlaylist(conflict.rows, "42") }
+        Unit
+    }
+
+    @Test fun onlyTheObservedUnambiguousHeartDirectoryCanSurviveUnrelatedRowErrors() = runBlocking {
+        val previous = listOf(readQishuiAccountPlaylist(nativeLikes(1)) {
+            response("""{"playlist":{"id":"100"},"media_resources":[{"entity":{"track":{"id":"saved"}}}],"has_more":false}""")
+        })
+        val known = """{"id":"100","type":1,"title":"红心","owner":{"id":"42"}}"""
+        suspend fun partial(other: String) = readQishuiDirectory("42") { response("""{"playlists":[$known,$other],"has_more":false}""") }
+        val unrelated = partial("""{"type":2,"owner":{"id":"42"}}""")
+        assertNotNull(unrelated.warning)
+        assertFalse(unrelated.usedPreviousRows(unrelated.retainingDirectoryRows(emptyList())))
+        assertTrue(unrelated.usedPreviousRows(unrelated.retainingDirectoryRows(previous)))
+        assertEquals("100", qishuiLikedPlaylist(unrelated.retainingDirectoryRows(previous), "42").qishuiNativePlaylistId)
+        val missingPage = readQishuiDirectory("42") { cursor ->
+            if (cursor.isEmpty()) response("""{"playlists":[$known],"has_more":true,"next_cursor":"2"}""") else error("续页未能读取")
+        }
+        val conflict = partial("""{"id":"101","type":1,"title":"另一个","owner":{"id":"42"}}""")
+        for (read in listOf(missingPage, conflict, partial("""{"type":1}"""), partial("""{}"""))) {
+            val retained = read.retainingDirectoryRows(previous)
+            val row = retained.single { it.favorite }
+            assertEquals(listOf("saved"), row.qishuiTracks?.map { it.remoteId })
+            assertNull(row.qishuiFavoriteObservation().liked("saved"))
+            val failed = assertThrows(QishuiBusinessRejection::class.java) { qishuiLikedPlaylist(retained, "42") }
+            assertTrue(failed.message.orEmpty().contains("在音乐库刷新歌单目录"))
+        }
+        val empty = readQishuiDirectory("42") { response("""{"playlists":[]}""") }
+        assertTrue(empty.retainingDirectoryRows(previous).isEmpty())
+    }
+
+    @Test fun ordinaryDirectoryRowOpensItsOwnNativeDetailAndRefreshReplacesTheOldOrder() = runBlocking {
+        val requests = mutableListOf<Pair<String, Map<String, String>>>()
+        var emptied = false
+        val reader = QishuiAccountPlaylists("42", "g") { path, query ->
+            requests += path to query
+            when (path) {
+                "/luna/pc/me/playlist" -> response("""{"playlists":[
+                    {"id":"100","type":1,"title":"红心","owner":{"id":"42"}},
+                    {"id":"101","type":3,"title":"自建","owner":{"id":"42"},"count_tracks":1,"tracks":[{"id":"9","name":"旧节选"}]}]}""")
+                "/luna/pc/playlist/detail" -> {
+                    assertEquals("101", query["playlist_id"])
+                    assertEquals("100", query["count"])
+                    when {
+                        emptied -> response("""{"playlist":{"id":"101"},"media_resources":[],"has_more":false}""")
+                        query["cursor"] == "" -> response("""{"playlist":{"id":"101","public_title":"云端名称","count_tracks":6,"owner":{"id":"42","nickname":"创建者"}},
+                            "media_resources":[{"type":"track","entity":{"track":{"id":"11","name":"甲"},"track_wrapper":null}}],"has_more":true,"next_cursor":"page+/="}""")
+                        query["cursor"] == "page+/=" -> response("""{"media_resources":[{"entity":{"track_wrapper":{"track":{"id":"12","name":"乙"}}}}],"has_more":false}""")
+                        else -> error("unexpected cursor")
+                    }
+                }
+                else -> error("unexpected path")
+            }
+        }
+        suspend fun find(cached: List<PlatformPlaylist>, force: Boolean) = requireNotNull(resolveQishuiLibraryItem(
+            "101", "42", "g", cached, emptyList(), force, loadDirectory = { reader.directory().rows },
+            loadCollection = { error("普通歌单详情不依赖其他收藏分区") }))
+        val row = find(emptyList(), false)
+        assertTrue(row.owned)
+        assertFalse(row.favorite)
+        assertEquals(listOf("9"), row.qishuiTracks?.map { it.remoteId })
+        assertNull(availableQishuiPlaylistSongs(row, null, false))
+        val detail = reader.detail(row)
+        assertEquals("云端名称", detail.name)
+        assertEquals("创建者", detail.creatorName)
+        assertEquals(listOf("11", "12"), detail.qishuiTracks?.map { it.remoteId })
+        assertEquals(2, detail.trackCount)
+        assertNull(detail.qishuiTrackListNote)
+        val cached = CachedPlatformSongs(10, detail to requireNotNull(detail.qishuiTracks), "42", qishuiDirectoryRow = row)
+        assertEquals(cached.value, availableQishuiPlaylistSongs(row, cached, false, now = 11))
+        assertNull(availableQishuiPlaylistSongs(row, cached, true, now = 11))
+        assertNull(availableQishuiPlaylistSongs(row, cached.copy(accountId = "another"), false, now = 11))
+        assertNull(availableQishuiPlaylistSongs(row, cached, false, now = 700_000))
+        emptied = true
+        val refreshed = reader.detail(find(listOf(row), true).copy(qishuiTracks = detail.qishuiTracks))
+        assertEquals(0, refreshed.trackCount)
+        assertTrue(requireNotNull(refreshed.qishuiTracks).isEmpty())
+        assertNull(refreshed.qishuiTrackListNote)
+        assertEquals(listOf("", "", "page+/=", "", ""), requests.map { it.second["cursor"] })
+        assertEquals(listOf("50", "100", "100", "50", "100"), requests.map { it.second["count"] })
+        assertThrows(CancellationException::class.java) { runBlocking { reader.detail(row.bindQishuiDirectory("new", "42")) } }
+        assertEquals(5, requests.size)
+    }
+
+    @Test fun optionalDirectoryCountsKeepNamedOrdinaryPlaylistsAndEmbeddedZeroStillOpens() = runBlocking {
+        val directory = readQishuiDirectory("42") { response("""{"playlists":[
+            {"id":"101","type":2,"title":"自建","count_tracks":"bad","owner":{"id":"42"}},
+            {"id":"102","type":11,"public_title":"我的另一张","count_tracks":0,"tracks":[],"owner":{"id":"42"}},
+            {"id":"103","type":4,"title":"抖音","owner":{"id":"42"}}]}""") }
+        assertNull(directory.warning)
+        assertEquals(listOf("101", "102", "103"), directory.rows.map { it.qishuiNativePlaylistId })
+        assertEquals(-1, directory.rows.first().trackCount)
+        val zero = directory.rows[1].bindQishuiDirectory("g", "42")
+        assertNull(availableQishuiPlaylistSongs(zero, null, false))
+        assertEquals(1, readQishuiAccountPlaylist(zero) { response("""{"playlist":{"id":"102"},"media_resources":[{"entity":{"track":{"id":"7"}}}],"has_more":false}""") }.trackCount)
+        val album = readQishuiLibraryCollection("42", entitiesOnly = true) { response("""{"mixed_collections":[{"item_type":"album","album":{"id":"9","name":"碟","count_tracks":0}}]}""") }.rows.single()
+            .bindQishuiDirectory("g", "42")
+        val saved = resolveQishuiLibraryItem(album.id, "42", "g", emptyList(), emptyList(), true,
+            loadDirectory = { error("专辑不走歌单目录") }, loadCollection = { listOf(album) })
+        assertEquals(album, saved)
+        assertNull(album.qishuiNativePlaylistId)
+        assertTrue(requireNotNull(availableQishuiPlaylistSongs(album, null, true)).second.isEmpty())
+    }
+
+    @Test fun staleSeedsAndVideosCannotConfirmAHeartButAnIdentifiedTerminalReadCan() = runBlocking {
+        val row = nativeLikes(2)
+        val earlier = readQishuiAccountPlaylist(row) { response("""{"playlist":{"id":"100"},"media_resources":[
+            {"entity":{"track":{"id":"8"}}},{"entity":{"track":{"id":"9","album":{"id":"3","name":"旧专辑"}}}}],"has_more":false}""") }
+        val partial = readQishuiAccountPlaylist(earlier) { cursor ->
+            if (cursor.isEmpty()) response("""{"media_resources":[{"entity":{"track":{"id":"7"}}}],"has_more":true,"next_cursor":"next"}""")
+            else error("续页失败")
+        }
+        assertEquals(listOf("7", "8", "9"), partial.qishuiTracks?.map { it.remoteId })
+        assertEquals(true, partial.qishuiFavoriteObservation().liked("7"))
+        assertNull(partial.qishuiFavoriteObservation().liked("9"))
+        assertNull(partial.qishuiFavoriteObservation().liked("6"))
+        val onlyVideo = readQishuiAccountPlaylist(row) { response("""{"media_resources":[{"type":"video","entity":{"video":{"id":"6"}}},{"entity":{"track":{"id":"7"}}}],"has_more":false}""") }
+        assertNull(onlyVideo.qishuiFavoriteObservation().liked("9"))
+        val empty = readQishuiAccountPlaylist(earlier) { response("""{"playlist":{"playlist_id":"100","owner":{"id":"42"}},"media_resources":[],"has_more":false}""") }
+        assertEquals(false, empty.qishuiFavoriteObservation().liked("9"))
+        val mixedCounts = readQishuiAccountPlaylist(row) { response("""{"playlist":{"id":"100","count_tracks":3,"resource_cnt":{"track_cnt":1}},
+            "media_resources":[{"entity":{"track":{"id":"7"}}}],"has_more":false}""") }
+        assertEquals(true, mixedCounts.qishuiFavoriteObservation().liked("7"))
+        assertEquals(false, mixedCounts.qishuiFavoriteObservation().liked("9"))
+        assertThrows(IllegalStateException::class.java) { runBlocking {
+            readQishuiAccountPlaylist(row) { response("""{"playlist":{"id":"100","playlist_id":"different"},"media_resources":[],"has_more":false}""") }
+        } }
+        val replacement = readQishuiDirectory("42") { response("""{"playlists":[{"id":"200","type":1,"title":"新红心歌单","owner":{"id":"42"}}]}""") }
+            .rows.single().bindQishuiDirectory("g", "42")
+        assertEquals(replacement, mergeQishuiLibraryRows(listOf(replacement), listOf(earlier)).single())
+        val newPartial = readQishuiAccountPlaylist(replacement) { cursor ->
+            if (cursor.isEmpty()) response("""{"playlist":{"id":"200"},"media_resources":[{"entity":{"track":{"id":"10"}}}],"has_more":true,"next_cursor":"next"}""")
+            else error("续页失败")
+        }
+        val previousRows = replaceQishuiLikedDetails(emptyList(), earlier)
+        assertTrue(previousRows.any { it.name == "旧专辑" && it.qishuiFromLikedTracks })
+        val refreshedRows = replaceQishuiLikedDetails(previousRows, newPartial)
+        assertFalse(refreshedRows.any { it.name == "旧专辑" })
+        val retained = refreshedRows.single { it.favorite }
+        assertEquals(listOf("10"), retained.qishuiTracks?.map { it.remoteId })
+        assertNull(retained.qishuiFavoriteObservation().liked("9"))
+    }
+
+    @Test fun heartWritesReadBackOnceAfterAmbiguousDeliveryAndHonorExplicitRejection() = runBlocking {
+        val row = nativeLikes(1)
+        val detail = readQishuiAccountPlaylist(row) { response("""{"playlist":{"id":"100"},"media_resources":[{"entity":{"track":{"id":"9"}}}],"has_more":false}""") }
+        val retainedOnly = readQishuiAccountPlaylist(detail) { error("详情暂不可用") }
+        var writes = 0
+        var reads = 0
+        suspend fun change(receipt: String?, result: PlatformPlaylist): PlatformPlaylist = confirmQishuiFavoriteWrite("9", true, write = {
+            writes++
+            if (receipt == null) throw java.io.IOException("连接中断") else response(receipt)
+        }, read = { reads++; result })
+        assertEquals(detail, change(null, detail))
+        assertEquals(1, writes)
+        assertEquals(1, reads)
+        val unknown = assertThrows(QishuiBusinessRejection::class.java) { runBlocking { change(null, retainedOnly) } }
+        assertEquals("汽水红心操作结果未确认，请在音乐库刷新收藏歌曲", unknown.message)
+        val accepted = assertThrows(QishuiBusinessRejection::class.java) { runBlocking { change("""{"status_code":0}""", retainedOnly) } }
+        assertEquals("汽水已接收请求，红心更改尚未确认，请在音乐库刷新收藏歌曲", accepted.message)
+        val rejected = assertThrows(QishuiBusinessRejection::class.java) { runBlocking {
+            change("""{"status":"invalid","message":"remote detail","status_info":{"status_code":403}}""", detail)
+        } }
+        assertEquals("汽水音乐未接受该请求（业务码 403）", rejected.message)
+        assertEquals(4, writes)
+        assertEquals(3, reads)
+        val badRead = assertThrows(QishuiBusinessRejection::class.java) { runBlocking {
+            confirmQishuiFavoriteWrite("9", true, write = { writes++; response("{}") }, read = { reads++; error("remote detail") })
+        } }
+        assertEquals(unknown.message, badRead.message)
+        val http = assertThrows(QishuiBusinessRejection::class.java) { runBlocking {
+            confirmQishuiFavoriteWrite("9", true, write = { writes++; throw QishuiBusinessRejection.httpDenied(403) }, read = { reads++; detail })
+        } }
+        assertEquals("汽水音乐未授权本次红心操作（HTTP 403）", http.message)
+        assertThrows(CancellationException::class.java) { runBlocking {
+            confirmQishuiFavoriteWrite("9", true, write = { writes++; null }, read = { reads++; throw CancellationException("账号已切换") })
+        } }
+        assertEquals(7, writes)
+        assertEquals(5, reads)
+    }
+
+    @Test fun authenticatedDetailPagesReadBothTrackEnvelopesAndNativeUnits() = runBlocking {
+        val calls = mutableListOf<String>()
+        val detail = readQishuiAccountPlaylist(nativeLikes(2)) { cursor ->
+            calls += cursor
+            if (cursor.isEmpty()) response("""{"playlist":{"id":"100","type":1,"owner":{"id":"42"}},"media_resources":[
+                {"type":"track","entity":{"track":{"id":"1","name":"甲","duration":234567,"album":{"id":"3","name":"碟","release_date":1446739200},
+                 "artists":[{"id":"4","name":"艺人","url_avatar":{"urls":["https://p6.example/img/"],"uri":"bucket/pic","template_prefix":"tpl"}}]}}},
+                {"type":"video","entity":{"video":{"id":"v"}}}],"has_more":true,"next_cursor":"p+/="}""")
+            else response("""{"media_resources":[{"type":"track","entity":{"track_wrapper":{"track":{"id":"2","name":"乙"}}}}],"has_more":false}""")
+        }
+        assertEquals(listOf("", "p+/="), calls)
+        assertEquals(listOf("1", "2"), detail.qishuiTracks?.map { it.remoteId })
+        val song = requireNotNull(detail.qishuiTracks).first()
+        assertEquals(234567L, song.durationMs)
+        assertEquals("2015-11-06", song.catalogAlbum?.releaseDate)
+        assertTrue(song.catalogArtists.single().artworkUrl.orEmpty().startsWith("https://p6.example/img/bucket/pic~tpl-"))
+        assertEquals("https://p3.example/complete.jpg?token=original", qishuiArtwork(response("""{"urls":["https://p6.example/img/","https://p3.example/complete.jpg?token=original"],"uri":"bucket/old","template_prefix":"tpl"}""")))
+        val partialCredits = requireNotNull(qishuiAccountSong(response("""{"id":"1","name":"合唱","artists":[{"id":"4","name":"甲"},{"id":"invalid","name":"乙"}]}""")))
+        assertEquals("甲 / 乙", partialCredits.artist)
+        assertTrue(partialCredits.catalogArtists.isEmpty())
+        assertTrue(detail.qishuiFavoriteObservation().allItemsRecognized)
+        assertEquals(false, detail.qishuiFavoriteObservation().liked("absent"))
+    }
+
+    @Test fun nativeLikedDetailRequiresValidIdentityProgressAndEmptyEvidence() = runBlocking {
+        val row = nativeLikes()
+        val empty = readQishuiAccountPlaylist(row) { response("""{"playlist":{"playlist_id":"100"},"next_cursor":"0"}""") }
+        assertEquals(0, empty.trackCount)
+        assertEquals(false, empty.qishuiFavoriteObservation().liked("absent"))
+        for (body in listOf("""{"playlist":{"id":"wrong"},"has_more":false}""",
+            """{"playlist":{"id":"100","owner":{"id":"another"}},"has_more":false}""",
+            """{"playlist":{"id":"100","type":4},"has_more":false}""", """{"status_info":{}}""")) {
+            assertThrows(IllegalStateException::class.java) { runBlocking { readQishuiAccountPlaylist(row) { response(body) } } }
+        }
+        val partial = readQishuiAccountPlaylist(nativeLikes(3)) { cursor ->
+            if (cursor.isEmpty()) response("""{"media_resources":[{"entity":{"track":{"id":"old"}}}],"has_more":true,"next_cursor":"page"}""")
+            else response("""{"media_resources":[{"entity":{"track":{"id":"new"}}}],"has_more":true,"next_cursor":"page"}""")
+        }
+        assertNotNull(partial.qishuiTrackListNote)
+        assertEquals(true, partial.qishuiFavoriteObservation().liked("new"))
+        assertNull(partial.qishuiFavoriteObservation().liked("absent"))
+        val short = readQishuiAccountPlaylist(nativeLikes(3)) { response("""{"media_resources":[{"entity":{"track":{"id":"1"}}}],"has_more":false}""") }
+        assertNull(short.qishuiFavoriteObservation().liked("absent"))
+        val fallback = readQishuiAccountPlaylist(short) { error("服务暂不可用") }
+        assertEquals(listOf("1"), fallback.qishuiTracks?.map { it.remoteId })
+        assertNotNull(fallback.qishuiTrackListNote)
+    }
+
+    @Test fun missingResourcesNeedAnIdentifiedTerminalPageToConfirmRemoval() = runBlocking {
+        suspend fun partialOrComplete(count: Int?, last: String, identifyFirst: Boolean = true): PlatformPlaylist {
+            val row = nativeLikes(count)
+            val header = if (identifyFirst) "\"playlist\":{\"id\":\"100\"}," else ""
+            val cursors = mutableListOf<String>()
+            val detail = readQishuiAccountPlaylist(row) { cursor ->
+                cursors += cursor
+                when (cursor) {
+                    "" -> response("""{$header"media_resources":[{"entity":{"track":{"id":"7"}}}],"has_more":true,"next_cursor":"second"}""")
+                    "second" -> response(last)
+                    else -> error("unexpected page")
+                }
+            }
+            assertEquals(listOf("", "second"), cursors)
+            return detail
+        }
+
+        for (count in listOf(1, null)) {
+            val partial = partialOrComplete(count, """{"status_info":{}}""")
+            assertEquals(listOf("7"), partial.qishuiTracks?.map { it.remoteId })
+            assertNotNull(partial.qishuiTrackListNote)
+            assertEquals(true, partial.qishuiFavoriteObservation().liked("7"))
+            assertNull(partial.qishuiFavoriteObservation().liked("9"))
+            assertThrows(QishuiBusinessRejection::class.java) { runBlocking {
+                confirmQishuiFavoriteWrite("9", false, write = { response("""{"status_code":0}""") }, read = { partial })
+            } }
+        }
+        for (last in listOf("""{"status_info":{},"next_cursor":null}""",
+            """{"status_info":{},"has_more":true,"next_cursor":0}""",
+            """{"has_more":false,"next_cursor":"advancing"}""",
+            """{"playlist":{"id":"other"},"has_more":false}""")) {
+            assertNull(partialOrComplete(1, last).qishuiFavoriteObservation().liked("9"))
+        }
+        val anonymous = partialOrComplete(1, """{"has_more":false}""", identifyFirst = false)
+        assertEquals(true, anonymous.qishuiFavoriteObservation().liked("7"))
+        assertNull(anonymous.qishuiFavoriteObservation().liked("9"))
+        val anonymousCount = readQishuiAccountPlaylist(nativeLikes(2)) { response("""{"playlist":{"count_tracks":0},"media_resources":[],"has_more":false}""") }
+        assertNull(anonymousCount.qishuiFavoriteObservation().liked("9"))
+        for (last in listOf("""{"has_more":false}""", """{"status_info":{},"next_cursor":0}""")) {
+            val confirmed = partialOrComplete(1, last)
+            assertFalse(requireNotNull(confirmed.qishuiFavoriteObservation().liked("9")))
+            assertNull(confirmed.qishuiTrackListNote)
+        }
+        val declaredEmpty = readQishuiAccountPlaylist(nativeLikes()) { response("""{"playlist":{"id":"100","count_tracks":0}}""") }
+        assertEquals(false, declaredEmpty.qishuiFavoriteObservation().liked("9"))
+    }
+
+    @Test fun savedEntitiesAndLikedTrackCreditsAreReadAndRemovedIndependently() = runBlocking {
+        val liked = readQishuiAccountPlaylist(nativeLikes(1)) { response("""{"media_resources":[{"entity":{"track":{"id":"t","artists":[{"id":"4","name":"署名"}]}}}],"has_more":false}""") }
+        val first = readQishuiAccountCollections("42", loadMixed = { response("""{"mixed_collections":[
+            {"item_type":"album","album":{"id":"a","name":"收藏的碟","release_date":1446739200}},
+            {"item_type":"playlist","playlist":{"id":"p","public_title":"收藏的单","owner":{"id":"7"},"state":{"is_collected":true}}}],"total_num":2}""") },
+            loadArtists = { response("""{"artists":[{"id":"s","name":"收藏的艺人"}],"has_more":false}""") }, loadLiked = { liked })
+        assertNull(first.warning)
+        assertEquals(QishuiLibraryKind.entries.toSet(), first.confirmedKinds)
+        assertEquals("p", first.rows.single { it.id == "p" }.qishuiNativePlaylistId)
+        val album = first.rows.single { it.qishuiLibraryKind == QishuiLibraryKind.ALBUM }
+        assertEquals("2015-11-06", album.platformData["releaseDate"])
+        assertNull(album.qishuiNativePlaylistId)
+        assertTrue(first.rows.single { it.id == "song-library:artist:4" }.qishuiFromLikedTracks)
+        assertTrue(first.rows.single { it.id == "song-library:artist:s" }.qishuiInCollection)
+        var requested = false
+        assertThrows(IllegalStateException::class.java) { runBlocking { readQishuiAccountPlaylist(album) { requested = true; error("unexpected") } } }
+        assertFalse(requested)
+        val cleared = readQishuiAccountPlaylist(nativeLikes(0)) { response("""{"playlist":{"id":"100"},"media_resources":[],"has_more":false}""") }
+        val later = readQishuiAccountCollections("42", loadMixed = { error("会话没有权限") },
+            loadArtists = { response("""{"artists":[],"has_more":false}""") }, loadLiked = { cleared })
+        assertTrue(later.warning.orEmpty().contains("会话没有权限"))
+        val retained = later.retainingPartial(first.rows)
+        assertTrue(retained.any { it.id == album.id })
+        assertFalse(retained.any { it.qishuiLibraryKind == QishuiLibraryKind.ARTIST })
+        assertEquals(false, retained.single { it.favorite }.qishuiFavoriteObservation().liked("t"))
+        val missingLikes = readQishuiAccountCollections("42", loadMixed = { response("""{"status_info":{}}""") },
+            loadArtists = { response("""{"artists":[]}""") }, loadLiked = { error("红心歌单未确认") })
+        assertFalse(missingLikes.confirmedKinds.orEmpty().contains(QishuiLibraryKind.LIKED_TRACKS))
+        assertTrue(missingLikes.rows.isEmpty())
+        val previous = missingLikes.retainingPartial(first.rows).single { it.favorite }
+        assertFalse(previous.qishuiFavoriteObservation().allItemsRecognized)
+        assertNull(readQishuiFavorites { response("""{"mixed_collections":[],"has_more":false}""") }.liked("t"))
+    }
+
+    @Test fun savedEntityContinuationsKeepObservedAndCachedRowsUntilAnExplicitEnd() = runBlocking {
+        val heart = readQishuiAccountPlaylist(nativeLikes(0)) {
+            response("""{"playlist":{"id":"100","count_tracks":0}}""")
+        }
+        val previous = readQishuiAccountCollections("42",
+            loadMixed = { response("""{"mixed_collections":[{"item_type":"playlist","playlist":{"id":"old","title":"旧单"}}]}""") },
+            loadArtists = { response("""{"artists":[{"id":"9","name":"旧歌手"}]}""") }, loadLiked = { heart })
+        suspend fun refresh(last: String) = readQishuiAccountCollections("42",
+            loadMixed = { cursor -> if (cursor.isEmpty()) response("""{"mixed_collections":[{"item_type":"playlist","playlist":{"id":"seen","title":"本次歌单"}}],"has_more":true,"next_cursor":"next"}""") else response(last) },
+            loadArtists = { cursor -> if (cursor.isEmpty()) response("""{"artists":[{"id":"8","name":"本次歌手"}],"has_more":true,"next_cursor":"next"}""") else response(last) },
+            loadLiked = { heart })
+        for (last in listOf("""{"status_info":{}}""", """{"status_code":0}""", """{"status_code":0,"next_cursor":null}""",
+            """{"status_code":0,"has_more":false,"next_cursor":"further"}""")) {
+            val partial = refresh(last)
+            assertEquals(setOf(QishuiLibraryKind.LIKED_TRACKS), partial.confirmedKinds)
+            assertTrue(partial.sectionWarnings.keys.containsAll(listOf(QishuiLibraryKind.PLAYLIST, QishuiLibraryKind.ARTIST)))
+            val ids = partial.retainingPartial(previous.rows).map { it.id }
+            assertTrue(ids.containsAll(listOf("old", "seen", "song-library:artist:8", "song-library:artist:9")))
+        }
+        for (last in listOf("""{"has_more":false}""", """{"next_cursor":"0"}""")) {
+            val complete = refresh(last)
+            assertNull(complete.warning)
+            assertEquals(QishuiLibraryKind.entries.toSet(), complete.confirmedKinds)
+            val ids = complete.retainingPartial(previous.rows).map { it.id }
+            assertTrue("seen" in ids && "song-library:artist:8" in ids)
+            assertFalse("old" in ids || "song-library:artist:9" in ids)
+        }
+        val firstEmpty = readQishuiAccountCollections("42", { response("""{"status_info":{}}""") },
+            { response("""{"status_code":0}""") }, { heart })
+        assertNull(firstEmpty.warning)
+        assertEquals(QishuiLibraryKind.entries.toSet(), firstEmpty.confirmedKinds)
+    }
+
+    @Test fun detailCacheNeedsItsCurrentDirectoryRowAndCredentialGeneration() = runBlocking {
+        val row = readQishuiDirectory("42") { response("""{"playlists":[{"id":"p","title":"我的","owner":{"id":"42"},"type":2}]}""") }
+            .rows.single().bindQishuiDirectory("g", "42")
+        val detail = readQishuiAccountPlaylist(row) { response("""{"playlist":{"id":"p"},"media_resources":[{"entity":{"track":{"id":"t"}}}],"has_more":false}""") }
+        val cache = CachedPlatformSongs(10, detail to requireNotNull(detail.qishuiTracks), "42", qishuiDirectoryRow = row)
+        val active = PlatformSession(MusicSource.QISHUI, loggedIn = true, writeReady = true, userId = "42", credentialGeneration = "g")
+        val done = MetadataRefreshState(updatedAtMs = 10)
+        val otherSections = QishuiLibraryCollectionState("42", "g", refresh = done)
+        assertEquals(listOf("t"), qishuiDetailSnapshot("p", active, listOf(row), done, otherSections, cache).value?.second?.map { it.remoteId })
+        assertTrue(qishuiDetailSnapshot("p", active, listOf(row.copy(trackCount = 8)), done, otherSections, cache).value?.second.orEmpty().isEmpty())
+        assertNull(qishuiDetailSnapshot("p", active.copy(credentialGeneration = "new"), listOf(row), done, otherSections, cache).value)
+        val removed = qishuiDetailSnapshot("p", active, emptyList(), done, otherSections, cache)
+        assertNull(removed.value)
+        assertEquals("g", removed.confirmedAbsentGeneration)
+    }
+
     @Test fun accountRequestPreservesOpaqueCursorAndUsesOnlyDirectoryParameters() {
-        val url = qishuiAccountUrl("/luna/pc/user/playlist", mapOf("user_id" to "account", "cursor" to "p+/=& next", "count" to "50"))
+        val url = qishuiAccountUrl("/luna/pc/me/playlist", mapOf("aid" to "386088", "version_code" to "30020100", "cursor" to "p+/=& next", "count" to "50"))
         assertEquals("https", url.scheme)
         assertEquals("api.qishui.com", url.host)
-        assertEquals("/luna/pc/user/playlist", url.encodedPath)
-        assertEquals(setOf("user_id", "cursor", "count"), url.queryParameterNames)
+        assertEquals("/luna/pc/me/playlist", url.encodedPath)
+        assertEquals(setOf("aid", "version_code", "cursor", "count"), url.queryParameterNames)
         assertEquals("p+/=& next", url.queryParameter("cursor"))
-        assertEquals(emptySet<String>(), qishuiAccountUrl("/luna/pc/me", emptyMap()).queryParameterNames)
+        val mixed = qishuiAccountUrl("/luna/pc/me/collection/mixed", mapOf("count" to "50"), listOf("album", "playlist"))
+        assertEquals(listOf("album", "playlist"), mixed.queryParameterValues("item_types"))
     }
 
     @Test fun directoryIdentityRequiresTheProfilesUserIdAndLegacyProfilesCanStillBeRead() {

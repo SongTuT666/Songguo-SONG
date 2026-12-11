@@ -39,13 +39,13 @@ internal enum class SettingsCategory(
 ) {
     APPEARANCE(
         title = "外观与动效",
-        description = "页面背景、字体颜色与动画速率",
-        sectionKeys = setOf("home-background", "font-color", "animation-speed"),
+        description = "背景、字体颜色、动效与刷新率",
+        sectionKeys = setOf("home-background", "font-color", "animation-speed", "refresh-rate"),
     ),
     PLAYBACK(
         title = "播放与搜索",
         description = "音质、续播、预加载与搜索源",
-        sectionKeys = setOf("private-playback", "auto-adapt-quality", "auto-skip-vip-songs", "resume-after-interruption",
+        sectionKeys = setOf("private-playback", "audio-decoder", "auto-adapt-quality", "auto-skip-vip-songs", "resume-after-interruption",
             "concurrent-playback", "neighbor-prefetch", "background-playback", "logged-in-sources"),
     ),
     PLUGINS(

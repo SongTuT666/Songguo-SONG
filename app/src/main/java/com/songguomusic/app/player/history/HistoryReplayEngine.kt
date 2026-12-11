@@ -3,6 +3,8 @@ package com.songguomusic.app.player.history
 import com.songguomusic.app.data.listening.ListeningTrackMetadata
 import com.songguomusic.app.data.model.MusicSource
 import com.songguomusic.app.data.model.Song
+import com.songguomusic.app.data.model.isQishuiCatalogId
+import com.songguomusic.app.data.remote.QishuiSongProvider
 import com.songguomusic.app.player.listening.TrackIdentity
 import com.songguomusic.app.player.qqQueueTrackIndex
 import java.time.LocalDate
@@ -224,7 +226,9 @@ class HistoryReplayEngine(
             // without remoteId. Other sources may use a UI hash as Song.id and cannot recover it.
             if (source == null || (identity.isFallback && source != MusicSource.NETEASE) || !validReplayId(source, identity.id)) {
                 HistoryResourceResolution(message = "记录缺少可核验的原平台歌曲标识，无法安全回听", failure = HistoryResourceFailure.INVALID_ID)
-            } else if (source == MusicSource.SPOTIFY || source == MusicSource.QISHUI) {
+            } else if (source == MusicSource.QISHUI) {
+                HistoryResourceResolution(message = QishuiSongProvider.AUDIO_UNAVAILABLE, failure = HistoryResourceFailure.UNSUPPORTED)
+            } else if (source == MusicSource.SPOTIFY) {
                 HistoryResourceResolution(message = "${source.displayName}目前不能在松果 SONG 内回听，请在原平台查找", failure = HistoryResourceFailure.UNSUPPORTED)
             } else HistoryResourceResolution(Song(
                 id = identity.id.toLongOrNull() ?: identity.id.hashCode().toLong(),
@@ -257,7 +261,8 @@ private fun validReplayId(source: MusicSource, id: String): Boolean = when (sour
     MusicSource.NETEASE -> id.all(Char::isDigit) && (id.toLongOrNull() ?: 0) > 0
     MusicSource.QQ -> id.length in 1..64 && id.all { it.code < 128 && it.isLetterOrDigit() }
     MusicSource.KUGOU -> id.length == 32 && id.all { it in '0'..'9' || it.lowercaseChar() in 'a'..'f' }
-    MusicSource.SPOTIFY, MusicSource.QISHUI, MusicSource.PLUGIN -> id.length in 1..512 && id.isNotBlank()
+    MusicSource.QISHUI -> isQishuiCatalogId(id)
+    MusicSource.SPOTIFY, MusicSource.PLUGIN -> id.length in 1..512 && id.isNotBlank()
     else -> false
 }
 
