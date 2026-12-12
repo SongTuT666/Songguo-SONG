@@ -595,7 +595,10 @@ class MineViewModel @Inject constructor(
         platformQrPollingJob = viewModelScope.launch {
             platformQrStatus.value = "正在生成二维码…"
             val ticket = runCatching { platformQrLoginRepository.create(type) }.getOrElse {
-                platformQrStatus.value = it.message ?: "二维码生成失败，请检查网络"
+                currentCoroutineContext().ensureActive()
+                platformQrStatus.value = if (type == PlatformQrLoginType.QISHUI) {
+                    "汽水二维码生成失败，请检查网络或系统 WebView 后刷新"
+                } else it.message ?: "二维码生成失败，请检查网络"
                 return@launch
             }
             platformQrTicket.value = ticket
@@ -607,16 +610,19 @@ class MineViewModel @Inject constructor(
                 PlatformQrLoginType.QISHUI -> "请使用汽水音乐扫码并确认"
                 PlatformQrLoginType.BODIAN -> "请使用波点音乐扫码并确认"
             }
-            // Qishui applies account/IP throttling to repeated Passport checks. Use the current
-            // conservative cadence so an untouched QR does not consume the scan-time allowance.
-            var nextPollDelay = if (type == PlatformQrLoginType.QISHUI) 6_000L else 2_000L
+            // Keep the same Passport session while the user confirms in the Qishui app.
+            var nextPollDelay = if (type == PlatformQrLoginType.QISHUI) 2_500L else 2_000L
             while (System.currentTimeMillis() < ticket.expiresAt) {
                 delay(nextPollDelay)
                 when (val result = runCatching { platformQrLoginRepository.check(ticket) }
-                    .getOrElse { PlatformQrLoginResult.Failed(it.message ?: "网络异常，正在重试…") }) {
+                    .getOrElse {
+                        currentCoroutineContext().ensureActive()
+                        PlatformQrLoginResult.Failed(if (type == PlatformQrLoginType.QISHUI)
+                            "汽水登录暂未确认，正在重试…" else it.message ?: "网络异常，正在重试…")
+                    }) {
                     PlatformQrLoginResult.Waiting -> {
                         platformQrStatus.value = "等待扫码…"
-                        nextPollDelay = if (type == PlatformQrLoginType.QISHUI) 10_000L else 2_000L
+                        nextPollDelay = if (type == PlatformQrLoginType.QISHUI) 3_000L else 2_000L
                     }
                     PlatformQrLoginResult.Scanned -> {
                         platformQrStatus.value = when (type) {
@@ -641,14 +647,15 @@ class MineViewModel @Inject constructor(
                     }
                     is PlatformQrLoginResult.Failed -> {
                         platformQrStatus.value = result.message
-                        nextPollDelay = when {
-                            type != PlatformQrLoginType.QISHUI -> 2_000L
-                            "限流" in result.message || "频繁" in result.message -> 90_000L
-                            else -> 12_000L
+                        if (!result.retryable) {
+                            platformQrLoginRepository.discard(ticket)
+                            return@launch
                         }
+                        nextPollDelay = if (type == PlatformQrLoginType.QISHUI) 5_000L else 2_000L
                     }
                 }
             }
+            platformQrLoginRepository.discard(ticket)
             platformQrStatus.value = "二维码已过期，请刷新"
         }
     }

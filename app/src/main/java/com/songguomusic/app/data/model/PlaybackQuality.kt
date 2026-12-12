@@ -350,6 +350,7 @@ fun Song.withPlaybackQuality(
 fun Song.withoutResolvedPlaybackQuality(): Song = copy(
     remoteStreamUrl = null,
     remoteHeaders = emptyMap(),
+    qishuiPlayback = null,
     platformData = platformData - setOf(
         PLAYBACK_REQUESTED_QUALITY_KEY,
         PLAYBACK_RESOLVED_QUALITY_KEY,

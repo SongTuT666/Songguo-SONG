@@ -136,12 +136,16 @@ class PlaybackService : MediaSessionService() {
             favorites.observe(playerController.currentSong).collect {
                 if (favoriteState.target != it.target) favoriteCommandToken = java.util.UUID.randomUUID().toString()
                 favoriteState = it
+                // Media3 1.11.1 snapshots the current button layout into platform PlaybackState
+                // when notification commands change. Install the new icon/token first, otherwise
+                // a stationary player can keep the previous action (or none) until the next event.
+                session.setMediaButtonPreferences(favoriteButtons())
+                val commands = favoriteCommands()
                 for ((controller, connection) in favoriteConnections.toMap()) {
                     if (it.liked != null) it.target?.let(connection.history::publish)
-                    session.setAvailableCommands(controller, favoriteCommands(), connection.playerCommands)
+                    session.setAvailableCommands(controller, commands, connection.playerCommands)
                 }
                 sessionPlayer?.updateFavoriteState(it)
-                session.setMediaButtonPreferences(favoriteButtons())
             }
         }
     }

@@ -20,9 +20,13 @@ import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertThrows
 import org.junit.Assert.assertTrue
+import org.junit.Before
 import org.junit.Test
 
 class QishuiSongProviderTest {
+    @Before fun resetTrackV2Cooldown() {
+        QishuiSongProvider.resetTrackV2CooldownForTest()
+    }
     private val catalog = """{"status_code":0,"data":{"list":[{
         "item_id":"82001","title":"曲目甲","author_info":{"name":"歌手甲"},
         "collection_id":"72","collection_name":"专辑甲","duration":198,
@@ -173,6 +177,7 @@ class QishuiSongProviderTest {
         val resolved = requireNotNull(resolution.song)
         assertTrue(resolved.isTrial)
         assertEquals(60_001L, resolved.durationMs)
+        assertEquals("198000", resolved.platformData[QishuiSongProvider.QISHUI_FULL_DURATION_MS_KEY])
         assertTrue(resolution.message.orEmpty().contains("60 秒试听"))
     }
 
@@ -192,14 +197,13 @@ class QishuiSongProviderTest {
             val req = chain.request()
             paths += "${req.url.host}${req.url.encodedPath}"
             Response.Builder().request(req).protocol(Protocol.HTTP_1_1).code(200)
-                .message("OK").body(seoTrackFixture(videoDurationSec = 60.001, videoModelType = 2).toResponseBody()).build()
+                .message("OK").body(seoTrackFixture().toResponseBody()).build()
         }.build()
         try {
-            val result = QishuiSongProvider.resolve(client, Json, song, PlaybackQuality.HIGH, cookie = "sessionid=abc")
+            val result = QishuiSongProvider.resolve(client, Json, song, PlaybackQuality.HIGH)
             val resolved = requireNotNull(result.song)
-            assertTrue(resolved.isTrial)
-            assertEquals(60_001L, resolved.durationMs)
-            assertTrue(result.message.orEmpty().contains("网页接口当前仅提供 60 秒试听"))
+            assertFalse(resolved.isTrial)
+            assertEquals(198_000L, resolved.durationMs)
             assertEquals(listOf("api.qishui.com/luna/h5/track_v2"), paths)
         } finally {
             client.dispatcher.executorService.shutdown()
@@ -213,7 +217,7 @@ class QishuiSongProviderTest {
         val client = OkHttpClient.Builder().addInterceptor { chain ->
             val req = chain.request()
             requests += "${req.url.host}${req.url.encodedPath}" to req.header("Cookie")
-            val failPrimary = req.url.encodedPath == "/luna/h5/track_v2"
+            val failPrimary = req.url.encodedPath != "/luna/h5/seo_track"
             Response.Builder().request(req).protocol(Protocol.HTTP_1_1)
                 .code(if (failPrimary) 503 else 200)
                 .message("Test")
@@ -225,6 +229,7 @@ class QishuiSongProviderTest {
             assertFalse(requireNotNull(result.song).isTrial)
             assertEquals(
                 listOf(
+                    "api.qishui.com/luna/track" to "sessionid=abc",
                     "api.qishui.com/luna/h5/track_v2" to "sessionid=abc",
                     "api.qishui.com/luna/h5/seo_track" to "sessionid=abc",
                 ),
@@ -267,6 +272,135 @@ class QishuiSongProviderTest {
         assertFalse(malformed.message.orEmpty().contains("unusable response"))
     }
 
+    private fun resolveAccount(
+        seen: MutableList<Request>,
+        response: (Request) -> Pair<Int, String>,
+    ) = runBlocking {
+        val client = OkHttpClient.Builder().addInterceptor { chain ->
+            val request = chain.request()
+            seen += request
+            val (code, body) = response(request)
+            Response.Builder().request(request).protocol(Protocol.HTTP_1_1).code(code)
+                .message("Fixture").body(body.toResponseBody()).build()
+        }.build()
+        try {
+            QishuiSongProvider.resolve(client, Json, search().items.single(), PlaybackQuality.HIGH, "sessionid=test")
+        } finally {
+            client.dispatcher.executorService.shutdown()
+            client.connectionPool.evictAll()
+        }
+    }
+
+    @Test fun accountFirstUsesOnlyTheSelectedTrackAndDoesNotForwardCredentialsToMedia() {
+        val seen = mutableListOf<Request>()
+        val grant = seoTrackFixture().replace("\"seo_track\":{", "").replace("}},\"track_player\"", "},\"track_player\"")
+        val resolved = requireNotNull(resolveAccount(seen) { 200 to grant }.song)
+        val request = seen.single()
+        assertEquals("GET", request.method)
+        assertEquals("api.qishui.com", request.url.host)
+        assertEquals("/luna/track", request.url.encodedPath)
+        assertEquals(setOf("track_id", "aid", "media_type", "device_platform"), request.url.queryParameterNames)
+        assertEquals("82001", request.url.queryParameter("track_id"))
+        assertEquals("386088", request.url.queryParameter("aid"))
+        assertEquals("track", request.url.queryParameter("media_type"))
+        assertEquals("web", request.url.queryParameter("device_platform"))
+        assertEquals("sessionid=test", request.header("Cookie"))
+        assertEquals("QISHUI:82001", resolved.stableKey)
+        assertEquals(setOf("User-Agent"), resolved.remoteHeaders.keys)
+        assertFalse(resolved.isTrial)
+        assertFalse(resolved.platformData.containsKey(QishuiSongProvider.QISHUI_FULL_DURATION_MS_KEY))
+    }
+
+    @Test fun accountTrackCanOmitDefaultStatusWhenMatchingTrackAndReceiptArePresent() {
+        val seen = mutableListOf<Request>()
+        val grant = seoTrackFixture().replace("\"status_code\":0", "\"status_info\":{\"log_id\":\"receipt\"}")
+        val result = resolveAccount(seen) { 200 to grant }
+        assertFalse(requireNotNull(result.song).isTrial)
+        assertEquals("/luna/track", seen.single().url.encodedPath)
+    }
+
+    @Test fun playbackTransportRejectsAutoRedirectsAndImplicitCookies() {
+        val base = OkHttpClient()
+        val restricted = QishuiSongProvider.playbackClient(base)
+        assertTrue(base.followRedirects)
+        assertFalse(restricted.followRedirects)
+        assertFalse(restricted.followSslRedirects)
+        assertEquals(okhttp3.CookieJar.NO_COOKIES, restricted.cookieJar)
+    }
+
+    @Test fun previewIsKeptUntilSameTrackFullGrantArrives() {
+        val seen = mutableListOf<Request>()
+        val trial = seoTrackFixture(videoDurationSec = 60.001, videoModelType = 2)
+        val full = resolveAccount(seen) {
+            200 to if (it.url.encodedPath == "/luna/track") trial else seoTrackFixture()
+        }
+        assertFalse(requireNotNull(full.song).isTrial)
+        assertEquals(listOf("/luna/track", "/luna/h5/track_v2"), seen.map { it.url.encodedPath })
+        seen.clear()
+        val preview = resolveAccount(seen) { 200 to trial }
+        assertTrue(requireNotNull(preview.song).isTrial)
+        assertEquals(60_001L, requireNotNull(preview.song).durationMs)
+        assertTrue(preview.message.orEmpty().contains("60 秒试听"))
+        assertTrue(seen.all { it.url.host == "api.qishui.com" })
+    }
+
+    @Test fun deniedOrUnrelatedGrantsNeverReachPlayerInfoOrAnotherEndpoint() {
+        val grant = """{"status_code":0,"track":{"id":"82001"},"track_player":{
+            "url_player_info":"https://vod.volcengineapi.com/playinfo?id=82001"}}"""
+        for ((status, body) in listOf(
+            403 to grant, 401 to grant, 429 to grant,
+            200 to grant.replace("status_code\":0", "status_code\":7"),
+            200 to grant.replace("\"82001\"", "\"99999\""),
+            200 to grant.replace("\"82001\"", "\"82001\",\"status\":1"),
+            200 to grant.replace("\"82001\"", "\"82001\",\"can_play\":false"),
+            200 to grant.replace("\"82001\"", "\"82001\",\"display_hint\":{\"view_only_msg\":\"禁止播放\"}"),
+        )) {
+            val seen = mutableListOf<Request>()
+            val result = resolveAccount(seen) { status to body }
+            assertNull(result.song)
+            assertEquals("/luna/track", seen.single().url.encodedPath)
+        }
+    }
+
+    @Test fun protectedOrUnidentifiedMediaIsNeverPassedToMedia3() {
+        val song = search().items.single()
+        for (body in listOf(
+            seoTrackFixture(spadeA = "protected").replace("spade_a", "PlayAuth"),
+            seoTrackFixture(spadeA = "true").replace("spade_a", "encrypt"),
+            seoTrackFixture().replace("\"id\":\"82001\"", "\"not_id\":\"82001\""),
+            seoTrackFixture(urlHost = "example.invalid"),
+        )) {
+            val parsed = QishuiSongProvider.parsePlaybackResponse(
+                song, PlaybackQuality.HIGH, Json.parseToJsonElement(body) as JsonObject, Json,
+            )
+            assertNull(parsed.song)
+        }
+    }
+
+    @Test fun playerInfoOnlyComparesTheSelectedRenditionAndPrefersAnAuthorizedCompleteTrack() {
+        val song = search().items.single()
+        val root = Json.parseToJsonElement("""{"status_code":0,"track":{"id":"82001","duration":198000},"track_player":{}}""") as JsonObject
+        fun resolveRows(vararg rows: String) = QishuiSongProvider.parsePlayerInfoFallback(
+            song, PlaybackQuality.HIGH, root,
+            Json.parseToJsonElement("""{"Result":{"Data":{"PlayInfoList":[${rows.joinToString()}]}}}""") as JsonObject,
+        )?.song
+        val high = """{"Quality":"highest","Format":"m4a","Duration":30,"MainPlayUrl":"https://v1-luna.douyinvod.com/high.m4a"}"""
+        val standard = """{"Quality":"standard","Format":"m4a","Duration":198,"MainPlayUrl":"https://v1-luna.douyinvod.com/standard.m4a"}"""
+        val full = requireNotNull(resolveRows(high, standard))
+        assertFalse(full.isTrial)
+        assertEquals(PlaybackQuality.STANDARD, full.resolvedPlaybackQuality)
+        assertEquals(setOf(PlaybackQuality.STANDARD), full.availablePlaybackQualities)
+        assertEquals(198_000L, full.durationMs)
+        val short = requireNotNull(resolveRows(high, standard.replace("198", "60")))
+        assertTrue(short.isTrial)
+        assertEquals(30_000L, short.durationMs)
+        assertEquals("198000", short.platformData[QishuiSongProvider.QISHUI_FULL_DURATION_MS_KEY])
+        assertNull(resolveRows(standard.replace("198", "289")))
+        assertNull(resolveRows(standard.replace("\"Duration\":198,", "")))
+        assertNull(resolveRows(standard.replace("\"Duration\"", "\"TrackID\":\"888\",\"Duration\"")))
+        assertNull(resolveRows(standard.replace("\"Duration\"", "\"Encrypt\":1,\"Duration\"")))
+    }
+
     @Test fun malformedRowsKeepTheirCursorPositionsWithoutInventingTitlesOrDurations() {
         val page = search("""{"data":{"list":[
             {"item_id":"1","title":false},
@@ -276,5 +410,56 @@ class QishuiSongProviderTest {
         assertEquals(listOf("2", "3"), page.items.map { it.remoteId })
         assertEquals(listOf(0L, 0L), page.items.map { it.durationMs })
         assertEquals(23, page.nextOffset)
+    }
+
+    @Test fun urlPlayerInfoFallbackResolvesPlainStreamsWithoutCookieAndSkipsEncrypted() = runBlocking {
+        val song = search().items.single()
+        val seenCookies = mutableMapOf<String, String?>()
+        val trackBody = """{"status_code":0,"track":{"id":"82001","name":"曲目甲","duration":198000},"track_player":{"video_model_type":1,"url_player_info":"https://vod.volcengineapi.com/playinfo?id=82001"}}"""
+        val playerInfoBody = """{"Result":{"Data":{"PlayInfoList":[
+            {"Quality":"lossless","Format":"flac","Bitrate":920000,"Duration":198.0,"PlayAuth":"encrypted-spade","MainPlayUrl":"https://v1-luna.douyinvod.com/enc.flac"},
+            {"Quality":"highest","Format":"m4a","Bitrate":257000,"Duration":198.0,"PlayAuth":"","MainPlayUrl":"https://v1-luna.douyinvod.com/plain_high.m4a"}
+        ]}}}"""
+        val client = OkHttpClient.Builder().addInterceptor { chain ->
+            val req = chain.request()
+            seenCookies[req.url.host] = req.header("Cookie")
+            val body = if (req.url.host == "vod.volcengineapi.com") playerInfoBody else trackBody
+            Response.Builder().request(req).protocol(Protocol.HTTP_1_1).code(200)
+                .message("OK").body(body.toResponseBody()).build()
+        }.build()
+        try {
+            val result = QishuiSongProvider.resolve(client, Json, song, PlaybackQuality.LOSSLESS, cookie = "sessionid=secret")
+            val resolved = requireNotNull(result.song)
+            assertEquals("https://v1-luna.douyinvod.com/plain_high.m4a", resolved.remoteStreamUrl)
+            assertEquals(PlaybackQuality.HIGH, resolved.resolvedPlaybackQuality)
+            assertFalse(resolved.isTrial)
+            assertEquals("sessionid=secret", seenCookies["api.qishui.com"])
+            assertNull(seenCookies["vod.volcengineapi.com"])
+        } finally {
+            client.dispatcher.executorService.shutdown()
+            client.connectionPool.evictAll()
+        }
+    }
+
+    @Test fun emptyTrackV2ResponseCooldownSkipsRedundantCallsOnSubsequentResolve() = runBlocking {
+        val song = search().items.single()
+        val calls = mutableListOf<String>()
+        val client = OkHttpClient.Builder().addInterceptor { chain ->
+            val req = chain.request()
+            calls += req.url.encodedPath
+            val body = if (req.url.encodedPath == "/luna/h5/track_v2") "" else seoTrackFixture()
+            Response.Builder().request(req).protocol(Protocol.HTTP_1_1).code(200)
+                .message("OK").body(body.toResponseBody()).build()
+        }.build()
+        try {
+            val first = QishuiSongProvider.resolve(client, Json, song, PlaybackQuality.HIGH)
+            assertNotNull(first.song)
+            val second = QishuiSongProvider.resolve(client, Json, song, PlaybackQuality.HIGH)
+            assertNotNull(second.song)
+            assertEquals(listOf("/luna/h5/track_v2", "/luna/h5/seo_track", "/luna/h5/seo_track"), calls)
+        } finally {
+            client.dispatcher.executorService.shutdown()
+            client.connectionPool.evictAll()
+        }
     }
 }

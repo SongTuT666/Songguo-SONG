@@ -68,6 +68,7 @@ private val favoriteSessionSources = listOf(MusicSource.QQ, MusicSource.KUGOU, M
 
 internal fun queueFavoriteStates(
     songs: Flow<List<Song>>, localIds: Flow<Set<Long>>, netease: NeteaseAccountRepository, platform: PlatformAccountRepository,
+    includePending: Boolean = true,
 ): Flow<QueueFavoriteFrame> {
     val sessions = combine(favoriteSessionSources.map { source ->
         platform.session(source).map { source to it?.takeIf(PlatformSession::loggedIn) }
@@ -94,7 +95,7 @@ internal fun queueFavoriteStates(
                 MusicSource.QQ, MusicSource.KUGOU, MusicSource.QISHUI, MusicSource.BODIAN -> {
                     val account = accounts[song.source]
                     val user = account?.userId?.takeIf(String::isNotBlank)
-                    QueueSongFavorite(user, account?.credentialGeneration?.takeIf(String::isNotBlank), snapshots[song.source]?.lookup(song, user))
+                    QueueSongFavorite(user, account?.credentialGeneration?.takeIf(String::isNotBlank), snapshots[song.source]?.lookup(song, user, includePending))
                 }
             }
             song.platformRowKey() to state
@@ -133,7 +134,7 @@ internal suspend fun toggleDisplayedFavorite(
                 MusicSource.QISHUI -> check(displayed.owner != null || displayed.credentialGeneration != null) { "请先登录$sourceName" }
                 else -> Unit
             }
-            val updated = platform.toggleFavoriteFromUi(song, displayed.owner, displayed.credentialGeneration)
+            val updated = platform.toggleFavoriteFromUi(song, displayed.owner, displayed.credentialGeneration, displayed.liked)
             favoriteResult(sourceName, updated)
         }
     }

@@ -243,7 +243,7 @@ internal fun canEditPlatformPlaylist(
     owned: Boolean,
     writable: Boolean,
     favorite: Boolean,
-): Boolean = source == MusicSource.BODIAN && owned && writable && !favorite
+): Boolean = (source == MusicSource.BODIAN || source == MusicSource.QISHUI) && owned && writable && !favorite
 
 private fun String?.isPositiveNumericId(): Boolean {
     val normalized = this?.trim().orEmpty()

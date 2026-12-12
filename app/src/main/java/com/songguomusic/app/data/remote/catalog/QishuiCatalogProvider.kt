@@ -90,13 +90,11 @@ class QishuiCatalogSearch @Inject constructor(private val http: CatalogHttp) {
             val root = readAnonymousCatalog(qishuiAccountUrl("/luna/pc/albums/$id", mapOf("ignore_tracks" to "true")))
             root.obj("album_info")?.album()?.takeIf { it.id == id }
         }
-        if (direct.isNotEmpty()) return direct
-
         val artistId = entities
             .firstOrNull { it.contentType == "artist" && isQishuiCatalogId(it.entityId) }
             ?.entityId
-        if (artistId != null) {
-            val fromArtist = try {
+        val fromArtist = if (artistId != null && direct.size < 3) {
+            try {
                 val root = readAnonymousCatalog(
                     qishuiAccountUrl("/luna/pc/artists/$artistId/albums", mapOf("cursor" to "", "count" to "20")),
                 )
@@ -106,8 +104,11 @@ class QishuiCatalogSearch @Inject constructor(private val http: CatalogHttp) {
             } catch (_: Exception) {
                 emptyList()
             }
-            if (fromArtist.isNotEmpty()) return fromArtist
+        } else {
+            emptyList()
         }
+        val combined = (fromArtist + direct).distinctBy(CatalogAlbum::id).take(limit)
+        if (combined.isNotEmpty()) return combined
 
         val trackIds = entities
             .filter { it.contentType == "track" && isQishuiCatalogId(it.entityId) }

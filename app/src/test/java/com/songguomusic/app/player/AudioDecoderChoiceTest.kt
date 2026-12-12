@@ -4,6 +4,7 @@ import androidx.datastore.preferences.core.PreferenceDataStoreFactory
 import androidx.datastore.preferences.core.edit
 import androidx.datastore.preferences.core.intPreferencesKey
 import androidx.datastore.preferences.core.stringPreferencesKey
+import androidx.media3.common.Player
 import com.songguomusic.app.data.prefs.AudioDecoderPreference
 import com.songguomusic.app.data.prefs.AudioTransitionMode
 import com.songguomusic.app.data.prefs.DEFAULT_CROSSFADE_DURATION_SECONDS
@@ -141,6 +142,18 @@ class AudioDecoderChoiceTest {
         }
         assertEquals(SettingsCategory.PLAYBACK, SettingsCategory.forSection("audio-decoder"))
         assertEquals(SettingsCategory.PLAYBACK, SettingsCategory.forSection("audio-fade"))
+    }
+
+    @Test fun livePcmIsNotReopenedOnVisualizerExitOrOverlapCompletion() {
+        for (state in listOf(Player.STATE_READY, Player.STATE_BUFFERING)) {
+            assertEquals(true, deferAudioOffloadEnable(true, false, true, state))
+            assertEquals(false, deferAudioOffloadEnable(false, false, true, state))
+            assertEquals(false, deferAudioOffloadEnable(true, true, true, state))
+            assertEquals(false, deferAudioOffloadEnable(true, false, false, state))
+        }
+        for (state in listOf(Player.STATE_IDLE, Player.STATE_ENDED)) {
+            assertEquals(false, deferAudioOffloadEnable(true, false, true, state))
+        }
     }
 
     @Test fun audioOffloadPolicyAndDecoderDisplayLabels() {

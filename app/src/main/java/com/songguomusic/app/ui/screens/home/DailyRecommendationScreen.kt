@@ -87,6 +87,7 @@ import com.songguomusic.app.ui.components.paintOnlyRetiringScene
 import com.songguomusic.app.ui.components.NeteaseAddToPlaylistDialog
 import com.songguomusic.app.ui.components.PlatformAddToPlaylistDialog
 import com.songguomusic.app.ui.screens.catalog.CatalogSongFavorites
+import com.songguomusic.app.ui.screens.catalog.platformSongFavorites
 import com.songguomusic.app.ui.screens.player.PlayerPlaylistPicker
 import com.songguomusic.app.ui.screens.player.currentRow
 import com.songguomusic.app.ui.screens.player.playerPlaylistDirectory
@@ -416,33 +417,47 @@ class DailyRecommendationViewModel @Inject constructor(
     }
 
     internal fun songFavorites(owner: String?): Flow<CatalogSongFavorites> = flow {
-        val account = CatalogSongFavorites(source, owner)
         if (owner == null) {
-            emit(account)
+            emit(CatalogSongFavorites(source))
+            return@flow
+        }
+        if (source != MusicSource.NETEASE) {
+            emitAll(platformSongFavorites(source, platformAccountRepository.session(source),
+                platformAccountRepository.favoriteSnapshots, displayedOwner = owner) {
+                platformAccountRepository.restoreLiked(source)
+            })
             return@flow
         }
         coroutineScope {
             launch {
                 try {
                     checkBatchOwner(owner)
-                    if (source == MusicSource.NETEASE) neteaseAccountRepository.refreshLikedSongs()
-                    else platformAccountRepository.restoreLiked(source)
+                    neteaseAccountRepository.refreshLikedSongs()
                 } catch (cancelled: CancellationException) {
                     throw cancelled
                 } catch (_: Exception) {
                     // Confirmed rows stay visible after a failed background read.
                 }
             }
-            if (source == MusicSource.NETEASE) {
-                val confirmed = account.copy(neteaseLookup = neteaseAccountRepository::cachedLiked)
-                emitAll(neteaseAccountRepository.favoriteRevision.map { confirmed.copy(neteaseRevision = it) })
-            } else {
-                emitAll(platformAccountRepository.favoriteSnapshots.map { account.copy(platform = it[source]) })
-            }
+            val confirmed = CatalogSongFavorites(source, owner, neteaseLookup = neteaseAccountRepository::cachedLiked)
+            emitAll(neteaseAccountRepository.favoriteRevision.map { confirmed.copy(neteaseRevision = it) })
         }
     }
 
-    internal fun toggleFavorite(song: Song, owner: String?) {
+    internal suspend fun prepareDailyHearts(rows: List<Song>, owner: String, generation: String) {
+        if (owner != accountId.value || source != MusicSource.QISHUI || favoritePendingKeys.value.isNotEmpty()) return
+        try {
+            platformAccountRepository.prepareQishuiDailyHearts(rows, owner, generation)
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (_: Exception) {
+            // A tap can retry a failed read. Never turn an unknown row into an unliked one.
+        }
+    }
+
+    internal fun toggleFavorite(song: Song, displayed: CatalogSongFavorites) {
+        val owner = displayed.owner
+        if (displayed.source != source || (source == MusicSource.QISHUI && displayed.credentialGeneration.isNullOrBlank())) return
         val songKey = song.platformRowKey()
         if (owner == null || owner != accountId.value || song.source != source || !loggedIn.value ||
             batchBusy.value || songKey in favoritePendingKeys.value) return
@@ -464,7 +479,10 @@ class DailyRecommendationViewModel @Inject constructor(
                     checkBatchOwner(owner)
                     notice.value = if (liked) "已从网易云我喜欢移除" else "已添加到网易云我喜欢"
                 } else {
-                    val nowLiked = platformAccountRepository.toggleFavoriteFromUi(song, expectedOwner = owner)
+                    val nowLiked = platformAccountRepository.toggleFavoriteFromUi(
+                        song, expectedOwner = owner, expectedCredentialGeneration = displayed.credentialGeneration,
+                        displayedLiked = displayed.lookup(song),
+                    )
                     checkBatchOwner(owner)
                     notice.value = if (nowLiked) "已添加到${song.source.displayName}我喜欢" else "已从${song.source.displayName}我喜欢移除"
                 }
@@ -756,9 +774,9 @@ fun DailyRecommendationScreen(
     } else songs
     val favorites = key(viewModel, accountId) {
         val states = remember { viewModel.songFavorites(accountId) }
-        states.collectAsStateWithLifecycle(initialValue = CatalogSongFavorites(viewModel.source, accountId)).value
+        states.collectAsStateWithLifecycle(initialValue = CatalogSongFavorites(viewModel.source)).value
     }
-    val toggleFavorite: (Song) -> Unit = { song -> viewModel.toggleFavorite(song, accountId) }
+    val toggleFavorite: (Song) -> Unit = { song -> viewModel.toggleFavorite(song, favorites) }
     val batchAvailable = viewModel.supportsBatchActions
     val coverShelfEnabled = viewModel.source == MusicSource.NETEASE &&
         viewModel.collection == NeteaseRecommendationCollection.DAILY
@@ -781,6 +799,15 @@ fun DailyRecommendationScreen(
     val refreshAvailable = loggedIn && !batchBusy && !selection.active && !cdMoreExpanded &&
         addTarget == null && batchAddTarget == null
     val activeAccount = accountId
+    val generation = favorites.credentialGeneration
+    if (viewModel.source == MusicSource.QISHUI && activeAccount != null && generation != null && songs.isNotEmpty()) {
+        val lifecycle = LocalLifecycleOwner.current.lifecycle
+        LaunchedEffect(viewModel, lifecycle, activeAccount, generation, songs) {
+            lifecycle.repeatOnLifecycle(Lifecycle.State.RESUMED) {
+                viewModel.prepareDailyHearts(songs, activeAccount, generation)
+            }
+        }
+    }
     if (viewModel.source == MusicSource.QQ && activeAccount != null && refreshAvailable) {
         val lifecycle = LocalLifecycleOwner.current.lifecycle
         LaunchedEffect(viewModel, lifecycle, activeAccount) {

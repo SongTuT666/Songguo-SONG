@@ -32,20 +32,28 @@ internal fun isQishuiPublicPlaylistId(id: String): Boolean = validQishuiId(id) &
 private fun invalidPublicPlaylist() = CatalogLoadException("汽水音乐返回的公开歌单资料不完整，请重试")
 
 private val playlistIdQuery = Regex("""歌单\s*ID\s*[:：]\s*(.*)""", RegexOption.IGNORE_CASE)
+private val rawNumericPlaylistId = Regex("""^\d{15,22}$""")
 private val shareHosts = setOf("music.douyin.com", "qishui.douyin.com", "qishui.com", "www.qishui.com")
 private val printablePlaylistId = Regex("[A-Za-z0-9_-]{1,512}")
 
 /** Extract the ID locally. Never request a pasted URL or forward its tracking parameters. */
 private fun exactPlaylistId(query: String): String? {
-    val explicit = playlistIdQuery.matchEntire(query)?.groupValues?.get(1)
-    val id = if (explicit != null) explicit.trim() else {
-        if (!query.startsWith("https://", true) && !query.startsWith("http://", true)) return null
-        val url = query.toHttpUrlOrNull()
-        if (url == null || !url.isHttps || url.host !in shareHosts || url.port != 443 ||
-            url.username.isNotEmpty() || url.password.isNotEmpty() || "playlist" !in url.pathSegments) {
-            throw CatalogLoadException("请粘贴包含歌单编号的汽水音乐歌单链接")
+    val trimmed = query.trim()
+    val explicit = playlistIdQuery.matchEntire(trimmed)?.groupValues?.get(1)
+    val id = when {
+        explicit != null -> explicit.trim()
+        rawNumericPlaylistId.matches(trimmed) -> trimmed
+        else -> {
+            if (!trimmed.startsWith("https://", true) && !trimmed.startsWith("http://", true)) return null
+            val url = trimmed.toHttpUrlOrNull()
+            if (url == null || !url.isHttps || url.host !in shareHosts || url.port != 443 ||
+                url.username.isNotEmpty() || url.password.isNotEmpty() || "playlist" !in url.pathSegments) {
+                throw CatalogLoadException("请粘贴包含歌单编号的汽水音乐歌单链接")
+            }
+            url.queryParameterValues("playlist_id").singleOrNull()
+                ?: url.pathSegments.getOrNull(url.pathSegments.indexOf("playlist") + 1)
+                    ?.takeIf(String::isNotBlank)
         }
-        url.queryParameterValues("playlist_id").singleOrNull()
     }
     return id?.takeIf { printablePlaylistId.matches(it) && isQishuiPublicPlaylistId(it) && it.any { c -> c != '0' } }
         ?: throw CatalogLoadException("汽水歌单编号无效，请核对后重新搜索")
@@ -76,7 +84,7 @@ class QishuiPublicPlaylists @Inject constructor(private val http: CatalogHttp) {
             .filter { it.contentType == "playlist" && isQishuiPublicPlaylistId(it.entityId) }
             .map { it.entityId }
             .distinct()
-            .take(minOf(limit, 8))
+            .take(minOf(limit, 12))
         if (ids.isEmpty()) return emptyList()
         return coroutineScope {
             ids.map { id ->

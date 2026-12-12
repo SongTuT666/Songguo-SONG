@@ -406,17 +406,28 @@ internal suspend fun <T> readQishuiHeartState(read: suspend () -> T): T = try {
     throw QishuiBusinessRejection.stateUnavailable()
 }
 
+/** A tap with no known membership must wait for a real read. Never infer a like from an unknown row. */
+internal data class QishuiHeartTap(
+    val previous: Boolean?,
+    val target: Boolean? = previous?.not(),
+    val request: Any = Any(),
+)
+
 internal suspend fun applyQishuiFavorite(
     action: QishuiFavoriteAction,
     checked: Boolean?,
     read: suspend () -> Boolean?,
+    tap: QishuiHeartTap? = null,
     write: suspend (Boolean) -> Unit,
 ): Boolean {
-    val current = checked.takeIf { action == QishuiFavoriteAction.READ } ?: readQishuiHeartState(read)
-        ?: throw QishuiBusinessRejection.stateUnavailable()
+    // Only a UI intent matching this login's fresh verified observation can skip the pre-read.
+    // Explicit writes (playlist and system ratings) retain their cross-device reconciliation.
+    val current = checked?.takeIf {
+        action == QishuiFavoriteAction.READ || (action == QishuiFavoriteAction.TOGGLE && tap?.previous == it)
+    } ?: readQishuiHeartState(read) ?: throw QishuiBusinessRejection.stateUnavailable()
     val target = when (action) {
         QishuiFavoriteAction.READ -> return current
-        QishuiFavoriteAction.TOGGLE -> !current
+        QishuiFavoriteAction.TOGGLE -> tap?.target ?: !current
         QishuiFavoriteAction.LIKE -> true
         QishuiFavoriteAction.UNLIKE -> false
     }
@@ -568,6 +579,7 @@ private fun qishuiPlaylist(raw: JsonElement, accountId: String, mixedId: String?
             put(QISHUI_DIRECTORY_OWNER, accountId)
             put(NATIVE_PLAYLIST_ID, id)
             if (nativeType != null) put(PLAYLIST_TYPE, nativeType.toString())
+            item.text("desc", "description")?.let { put("description", it) }
             if (liked) {
                 put(LIBRARY_KIND, QishuiLibraryKind.LIKED_TRACKS.name)
                 counts.minimumQishuiCount()?.takeIf { it != count }?.let { put(MINIMUM_NATIVE_COUNT, it.toString()) }

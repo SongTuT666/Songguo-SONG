@@ -1,13 +1,22 @@
 package com.songguomusic.app.player
 
+import androidx.media3.common.Player
+import androidx.media3.exoplayer.ExoPlayer
 import com.songguomusic.app.data.model.MusicSource
 import com.songguomusic.app.data.model.Song
 import com.songguomusic.app.data.prefs.AudioTransitionMode
+import java.lang.reflect.Proxy
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withTimeout
+import kotlinx.coroutines.yield
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
+@androidx.annotation.OptIn(androidx.media3.common.util.UnstableApi::class)
 class PlaybackAudioFadeControllerTest {
     private fun testSong(
         id: Long,
@@ -50,6 +59,146 @@ class PlaybackAudioFadeControllerTest {
             assertEquals(1f, gIn * gIn + gOut * gOut, 1e-4f)
             prevIn = gIn
             prevOut = gOut
+        }
+    }
+
+    /** The fake deck intentionally sends no isPlaying callback when play() repeats. */
+    private class Deck(var playing: Boolean = true) {
+        var released = false
+        val gains = mutableListOf(1f)
+        val player = Proxy.newProxyInstance(
+            ExoPlayer::class.java.classLoader, arrayOf(ExoPlayer::class.java),
+        ) { _, method, args ->
+            when (method.name) {
+                "getVolume" -> gains.last()
+                "setVolume" -> gains.add(args!![0] as Float)
+                "isPlaying", "getPlayWhenReady" -> playing
+                "getPlaybackState" -> Player.STATE_READY
+                "play" -> { playing = true }
+                "pause", "stop" -> { playing = false }
+                "release" -> { released = true }
+                "addListener", "removeListener" -> Unit
+                else -> error("Unexpected deck call: " + method.name)
+            }
+        } as ExoPlayer
+    }
+
+    private class Overlap(scope: CoroutineScope, ready: Boolean = true) {
+        var now = 0L
+        val fade = PlaybackAudioFadeController(scope, nowMs = { now }, logOverlapStart = {})
+        val outgoing = Deck()
+        val incoming = Deck(ready)
+        val primary = incoming.player
+
+        suspend fun startAt(elapsedMs: Long) {
+            fade.beginManualOverlapCrossfade(outgoing.player, primary, fadeOutMs = 2_000L, fadeInMs = 2_000L)
+            now = elapsedMs
+            await { outgoing.player.volume == equalPowerFadeOutGain(elapsedMs / 2_000f) }
+        }
+
+        suspend fun freeze() {
+            assertTrue(fade.pauseActiveCrossfade(primary))
+            assertFalse(fade.canContinueManualOverlap(primary))
+            now += AUDIO_FADE_CROSSFADE_PAUSE_MS
+            await { !fade.isFadingOutToPause }
+            assertTrue(fade.isOverlapCrossfadeActive)
+            assertFalse(fade.canContinueManualOverlap(primary))
+            assertFalse(primary.isPlaying)
+            assertEquals(0f, primary.volume, 0f)
+        }
+
+        suspend fun finishRamp() {
+            assertTrue(fade.isRampActive)
+            now += 1_000L
+            await { !fade.isRampActive }
+            assertEquals(1f, primary.volume, 0f)
+        }
+
+        suspend fun await(done: () -> Boolean) {
+            withTimeout(3_000L) {
+                while (!done()) delay(1L)
+            }
+        }
+    }
+
+    @Test fun replacingFrozenDecksRetiresOldWriterEvenWhenResolutionStartedDuringOverlap() = runBlocking {
+        for (continueManual in listOf(false, true)) {
+            val scene = Overlap(this)
+            scene.startAt(600L)
+            scene.freeze()
+            scene.fade.armTimelineFadeIn(scene.primary, AUDIO_FADE_MANUAL_SWITCH_IN_MS, continueManual)
+            assertTrue(scene.outgoing.released)
+            assertFalse(scene.fade.isOverlapCrossfadeActive)
+            scene.primary.play()
+            scene.fade.onPlaybackStarted(scene.primary)
+            scene.finishRamp()
+        }
+    }
+
+    @Test fun rebuildingEmptyPrimaryAfterPauseUsesAudibleResumeFloor() = runBlocking {
+        val scene = Overlap(this, ready = false)
+        scene.startAt(400L)
+        assertTrue(scene.fade.canContinueManualOverlap(scene.primary))
+        scene.fade.armTimelineFadeIn(scene.primary, AUDIO_FADE_MANUAL_SWITCH_IN_MS, continueManualOverlap = true)
+        assertFalse(scene.outgoing.released)
+        scene.freeze()
+        scene.fade.armTimelineFadeIn(scene.primary, AUDIO_FADE_RESUME_MS, resume = true)
+        assertTrue(scene.outgoing.released)
+        assertEquals(AUDIO_FADE_RESUME_START_GAIN, scene.primary.volume, 0f)
+        scene.primary.play()
+        scene.fade.onPlaybackStarted(scene.primary)
+        scene.finishRamp()
+    }
+
+    @Test fun resumingLateOverlapKeepsItsGainWhenRejoiningTheBlend() = runBlocking {
+        val scene = Overlap(this)
+        scene.startAt(1_900L)
+        scene.freeze()
+        assertTrue(scene.fade.resumeActiveCrossfade(scene.primary))
+        val writesBeforeRamp = scene.incoming.gains.size
+        scene.now += AUDIO_FADE_CROSSFADE_RESUME_MS
+        scene.await { scene.incoming.gains.size >= writesBeforeRamp + 2 }
+        val expected = equalPowerFadeInGain(.95f)
+        assertTrue(scene.incoming.gains.drop(writesBeforeRamp).all { it >= expected - .0001f })
+        assertFalse(scene.outgoing.released)
+        scene.now += 200L
+        scene.await { !scene.fade.isOverlapCrossfadeActive }
+        assertTrue(scene.outgoing.released)
+        assertEquals(1f, scene.primary.volume, 0f)
+    }
+
+    @Test fun reversingPauseInLastFramesCannotPauseTheSurvivingDeckLater() = runBlocking {
+        val scene = Overlap(this)
+        scene.startAt(1_980L)
+        assertTrue(scene.fade.pauseActiveCrossfade(scene.primary))
+        yield()
+        assertTrue(scene.fade.resumeActiveCrossfade(scene.primary))
+        scene.now += AUDIO_FADE_CROSSFADE_PAUSE_MS
+        yield()
+        assertFalse(scene.fade.isOverlapCrossfadeActive)
+        assertTrue(scene.outgoing.released)
+        assertTrue(scene.primary.isPlaying)
+    }
+
+    @Test fun stillPlayingSeekAndRepeatPlayConsumeOnlyTheirOwnPendingRampOnce() = runBlocking {
+        val scene = Overlap(this)
+        val other = Deck()
+        for (resume in listOf(false, true)) {
+            if (resume) scene.fade.armResumeFadeIn(scene.primary)
+            else scene.fade.armFadeIn(scene.primary, AUDIO_FADE_MANUAL_SWITCH_IN_MS)
+            scene.fade.startPendingFadeIfPlaying(other.player)
+            assertFalse(scene.fade.isRampActive)
+            scene.primary.pause()
+            scene.fade.startPendingFadeIfPlaying(scene.primary)
+            assertFalse(scene.fade.isRampActive)
+            scene.primary.play()
+            scene.primary.play()
+            scene.fade.startPendingFadeIfPlaying(scene.primary)
+            scene.finishRamp()
+            scene.primary.volume = 0f
+            scene.fade.startPendingFadeIfPlaying(scene.primary)
+            assertFalse(scene.fade.isRampActive)
+            assertEquals(0f, scene.primary.volume, 0f)
         }
     }
 
@@ -182,22 +331,28 @@ class PlaybackAudioFadeControllerTest {
 
     @androidx.annotation.OptIn(androidx.media3.common.util.UnstableApi::class)
     @Test fun pauseAndResumeFadeEnvelopesAreSmoothAndFollowCrossfadeMode() {
-        assertTrue(AUDIO_FADE_PAUSE_MS in 380L..550L)
-        assertTrue(AUDIO_FADE_RESUME_MS in 420L..620L)
-        assertTrue(AUDIO_FADE_CROSSFADE_PAUSE_MS in 300L..480L)
-        assertTrue(AUDIO_FADE_CROSSFADE_RESUME_MS in 320L..520L)
+        // Pause fade-out stays untouched (450 ms single-track, 380 ms mid-crossfade).
+        assertEquals(450L, AUDIO_FADE_PAUSE_MS)
+        assertEquals(380L, AUDIO_FADE_CROSSFADE_PAUSE_MS)
+        // Play/Resume fade-in is shortened (~180 ms) and starts from an audible non-zero floor.
+        assertTrue(AUDIO_FADE_RESUME_MS in 140L..240L)
+        assertTrue(AUDIO_FADE_CROSSFADE_RESUME_MS in 140L..240L)
+        assertTrue(AUDIO_FADE_RESUME_START_GAIN in 0.25f..0.50f)
         assertEquals(1_200L, manualCrossfadeWindowMs(1))
         assertEquals(2_000L, manualCrossfadeWindowMs(2))
         assertEquals(2_200L, manualCrossfadeWindowMs(4))
         assertEquals(2_200L, manualCrossfadeWindowMs(12))
 
-        // Perceptual single-track curve: smoother loudness taper than sine/cosine on linear AudioTrack.
+        // Pause perceptual curve unchanged; play/resume starts non-zero and swells briskly to 1.0.
         assertEquals(0f, perceptualFadeInGain(0f), 1e-5f)
         assertEquals(1f, perceptualFadeInGain(1f), 1e-5f)
         assertEquals(1f, perceptualFadeOutGain(0f), 1e-5f)
         assertEquals(0f, perceptualFadeOutGain(1f), 1e-5f)
         assertTrue(perceptualFadeOutGain(0.5f) < 0.30f)
         assertTrue(perceptualFadeInGain(0.5f) < 0.30f)
+        assertEquals(AUDIO_FADE_RESUME_START_GAIN, playResumeFadeInGain(0f), 1e-5f)
+        assertTrue(playResumeFadeInGain(0.5f) > 0.70f)
+        assertEquals(1f, playResumeFadeInGain(1f), 1e-5f)
 
         val scope = kotlinx.coroutines.CoroutineScope(kotlinx.coroutines.Dispatchers.Unconfined)
         val controller = PlaybackAudioFadeController(scope)

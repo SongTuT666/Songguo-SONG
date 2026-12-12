@@ -6,10 +6,12 @@ import android.os.Handler
 import android.util.Log
 import androidx.media3.common.Format
 import androidx.media3.common.MimeTypes
+import androidx.media3.common.Player
 import androidx.media3.common.TrackSelectionParameters
 import androidx.media3.common.util.UnstableApi
 import androidx.media3.exoplayer.DecoderReuseEvaluation
 import androidx.media3.exoplayer.FormatHolder
+import androidx.media3.exoplayer.analytics.AnalyticsListener
 import androidx.media3.exoplayer.audio.AudioRendererEventListener
 import androidx.media3.exoplayer.audio.AudioSink
 import androidx.media3.exoplayer.audio.MediaCodecAudioRenderer
@@ -90,6 +92,42 @@ internal fun shouldUseAudioOffload(
     visualObserverActive: Boolean = false,
 ): Boolean = (preference == AudioDecoderPreference.SYSTEM || preference == AudioDecoderPreference.HARDWARE) &&
     sdk >= 29 && !visualObserverActive
+
+/** Returning from the visualizer or completing a blend must not reopen live PCM output. */
+internal fun deferAudioOffloadEnable(
+    enabling: Boolean, explicitChoice: Boolean, playWhenReady: Boolean, state: Int,
+): Boolean = enabling && !explicitChoice && playWhenReady &&
+    (state == Player.STATE_READY || state == Player.STATE_BUFFERING)
+
+/** Per-deck, main-thread counters. Keep no exceptions, media, device names or account data. */
+@UnstableApi
+internal class DeckOutputDiagnostics : AnalyticsListener {
+    private var initialized = 0
+    private var released = 0
+    private var lastOffload: Boolean? = null
+    private var underruns = 0
+    private var sinkErrors = 0
+
+    override fun onAudioTrackInitialized(eventTime: AnalyticsListener.EventTime, audioTrackConfig: AudioSink.AudioTrackConfig) {
+        initialized++
+        lastOffload = audioTrackConfig.offload
+    }
+
+    override fun onAudioTrackReleased(eventTime: AnalyticsListener.EventTime, audioTrackConfig: AudioSink.AudioTrackConfig) {
+        released++
+    }
+
+    override fun onAudioUnderrun(eventTime: AnalyticsListener.EventTime, bufferSize: Int, bufferSizeMs: Long, elapsedSinceLastFeedMs: Long) {
+        underruns++
+    }
+
+    override fun onAudioSinkError(eventTime: AnalyticsListener.EventTime, audioSinkError: Exception) {
+        sinkErrors++
+    }
+
+    fun describe(): String = "tracksCreated=$initialized tracksReleased=$released lastTrackOffload=$lastOffload " +
+        "underruns=$underruns sinkErrors=$sinkErrors"
+}
 
 @UnstableApi
 internal fun buildAudioOffloadPreferences(useOffload: Boolean): TrackSelectionParameters.AudioOffloadPreferences =
@@ -172,6 +210,9 @@ internal class PreferredAudioRenderer(
     companion object {
         internal const val MSG_REAPPLY_DECODER = 0x534F4E47
     }
+
+    val outputDiagnostics = DeckOutputDiagnostics()
+    var offloadDeferred = false
 
     private var appliedPreference = AudioDecoderPreference.SYSTEM
     private var requiresSecure = false

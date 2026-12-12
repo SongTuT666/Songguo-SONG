@@ -260,9 +260,24 @@ internal fun pinnedNeteaseTransportCookie(cookie: String?): String = cookie.orEm
 
 internal const val PRIVATE_PLAYBACK_MARKER = "private_playback_account"
 internal val Song.usesPrivatePlaybackAccount: Boolean get() = platformData[PRIVATE_PLAYBACK_MARKER] == "1"
-internal fun Song.withoutAccountPlaybackResolution(): Song = copy(remoteStreamUrl = null, isTrial = false,
-    platformData = platformData.filterKeys { !it.startsWith("playback_") && !it.startsWith("netease_quality_catalog_") &&
-        it != "netease_play_quality_level" && it != PRIVATE_PLAYBACK_MARKER })
+internal fun Song.withoutAccountPlaybackResolution(): Song {
+    val qishui = source == MusicSource.QISHUI
+    val originalDuration = if (qishui) platformData[QishuiSongProvider.QISHUI_FULL_DURATION_MS_KEY]
+        ?.toLongOrNull()?.takeIf { it in 1..86_400_000L } else null
+    return copy(
+        remoteStreamUrl = null,
+        isTrial = false,
+        durationMs = originalDuration ?: durationMs,
+        remoteHeaders = if (qishui) emptyMap() else remoteHeaders,
+        qishuiPlayback = null,
+        platformData = platformData.filterKeys {
+            !it.startsWith("playback_") && !it.startsWith("netease_quality_catalog_") &&
+                it != "netease_play_quality_level" && it != PRIVATE_PLAYBACK_MARKER &&
+                (!qishui || (it != QishuiSongProvider.QISHUI_FULL_DURATION_MS_KEY &&
+                    it != QishuiSongProvider.QISHUI_STREAM_TYPE_KEY))
+        },
+    )
+}
 
 /** Deliberately not a data class: diagnostics must never stringify credentials. */
 internal class PrivatePlaybackCredential(val source: MusicSource, val userId: String, val cookie: String)

@@ -17,7 +17,9 @@ import androidx.media3.exoplayer.source.MediaSource
 import com.songguomusic.app.BuildConfig
 import com.songguomusic.app.data.model.MusicSource
 import com.songguomusic.app.data.model.Song
+import com.songguomusic.app.data.model.QishuiPlaybackSession
 import com.songguomusic.app.data.model.hasPlatformFavoriteKey
+import com.songguomusic.app.data.model.isQishuiCatalogId
 import com.songguomusic.app.data.model.platformRowKey
 import com.songguomusic.app.data.model.neteaseServiceId
 import com.songguomusic.app.ui.queueFavoriteStates
@@ -38,7 +40,10 @@ import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.async
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.job
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.selects.select
 import kotlinx.coroutines.supervisorScope
 import kotlinx.coroutines.delay
@@ -47,11 +52,12 @@ import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.buffer
+import kotlinx.coroutines.flow.channelFlow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.flatMapLatest
 import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.flow.map
-import kotlinx.coroutines.flow.onStart
 import kotlinx.coroutines.flow.distinctUntilChanged
 import okhttp3.HttpUrl
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
@@ -165,22 +171,87 @@ internal fun systemSongIsFavorite(
     else -> song.hasPlatformFavoriteKey(platform)
 }
 
+private fun SystemFavoriteTarget.canReadMembership(song: Song): Boolean {
+    if (owner.isNullOrBlank() || songKey != song.stableKey || rowKey != song.platformRowKey()) return false
+    return when (song.source) {
+        MusicSource.NETEASE -> song.neteaseServiceId() != null
+        MusicSource.QISHUI -> !generation.isNullOrBlank() && isQishuiCatalogId(song.remoteId.orEmpty())
+        MusicSource.QQ, MusicSource.KUGOU, MusicSource.BODIAN -> true
+        else -> false
+    }
+}
+
+/** Service lifetime is independent of the activity. Only repository observations can set a rating. */
+@OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)
+internal fun observeSystemFavorites(
+    songs: Flow<Song?>,
+    states: (Song) -> Flow<SystemFavoriteState>,
+    restore: suspend (Song) -> Unit,
+    refresh: suspend (Song) -> Unit,
+    waitForForeground: suspend () -> Unit = { delay(1_200L) },
+): Flow<SystemFavoriteState> = songs.distinctUntilChanged { old, new ->
+    old?.stableKey == new?.stableKey && old?.platformRowKey() == new?.platformRowKey()
+}.flatMapLatest { song ->
+    if (song == null) return@flatMapLatest flowOf(SystemFavoriteState.Empty)
+    channelFlow {
+        send(SystemFavoriteState.Empty)
+        val latest = MutableStateFlow(SystemFavoriteState.Empty)
+        var lookup: Job? = null
+        states(song).distinctUntilChanged().collect { state ->
+            if (latest.value.target != state.target) {
+                lookup?.cancel()
+                lookup = null
+            }
+            latest.value = state
+            send(state)
+            // Keep the completed job as a one-attempt marker until this item or login leaves.
+            // A confirmation for the same target must not cancel its own disk persistence.
+            if (lookup == null && state.liked == null && state.target?.canReadMembership(song) == true) {
+                lookup = launch {
+                    try {
+                        restore(song)
+                    } catch (_: Exception) {
+                        currentCoroutineContext().ensureActive()
+                    }
+                    // The foreground player's normal check starts at 700 ms. In-flight reads
+                    // additionally share the repositories' per-account/recording freshness locks.
+                    waitForForeground()
+                    if (latest.value != state) return@launch
+                    try {
+                        refresh(song)
+                    } catch (_: Exception) {
+                        currentCoroutineContext().ensureActive()
+                        // Keep observing. Failure does not establish a negative rating.
+                    }
+                }
+            }
+        }
+    }
+}.buffer(0).distinctUntilChanged()
+
 class MediaSessionFavorites @Inject constructor(
     private val local: PlaylistRepository,
     private val netease: NeteaseAccountRepository,
     private val platform: PlatformAccountRepository,
 ) {
     private fun stateFor(song: Song): Flow<SystemFavoriteState> =
-        queueFavoriteStates(flowOf(listOf(song)), local.favoriteIdsForUi, netease, platform).map { frame ->
+        queueFavoriteStates(flowOf(listOf(song)), local.favoriteIdsForUi, netease, platform, includePending = false).map { frame ->
             val row = frame[song] ?: return@map SystemFavoriteState.Empty
             SystemFavoriteState(SystemFavoriteTarget(song.stableKey, song.platformRowKey(), row.owner, row.credentialGeneration), row.liked)
         }
 
-    @OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)
-    internal fun observe(song: Flow<Song?>): Flow<SystemFavoriteState> = song.flatMapLatest { current ->
-        if (current == null) flowOf(SystemFavoriteState.Empty)
-        else stateFor(current).onStart { emit(SystemFavoriteState.Empty) }
-    }.distinctUntilChanged()
+    internal fun observe(song: Flow<Song?>): Flow<SystemFavoriteState> = observeSystemFavorites(
+        songs = song,
+        states = ::stateFor,
+        restore = { current ->
+            if (current.source == MusicSource.NETEASE) netease.restoreLikedSongs()
+            else platform.restoreLiked(current.source)
+        },
+        refresh = { current ->
+            if (current.source == MusicSource.NETEASE) netease.refreshLikedSongs()
+            else platform.refreshLiked(current)
+        },
+    )
 
     internal suspend fun setLiked(song: Song, displayed: SystemFavoriteTarget, liked: Boolean, stillCurrent: () -> Boolean) {
         val current = stateFor(song).first()
@@ -418,6 +489,10 @@ internal fun PlaybackResolution.qqVipDeniedMetadata(row: Song, queue: List<Song>
 internal fun PlaybackResolution.deniesQqVip(row: Song, queue: List<Song>): Boolean =
     qqVipDeniedMetadata(row, queue) != null
 
+internal fun sameQishuiPlaybackAccount(first: PlatformSession?, second: PlatformSession?): Boolean =
+    first?.loggedIn == second?.loggedIn && first?.credentialGeneration == second?.credentialGeneration &&
+        first?.userId == second?.userId
+
 internal fun sameQqPlaybackAccount(first: PlatformSession?, second: PlatformSession?): Boolean =
     first?.userId == second?.userId && first?.loggedIn == second?.loggedIn &&
         first?.credentialGeneration == second?.credentialGeneration && first?.vipKnown == second?.vipKnown &&
@@ -605,7 +680,10 @@ internal fun playbackDataSourceFactory(context: Context, clients: SongHttpClient
     DefaultDataSource.Factory(context, OkHttpDataSource.Factory(clients.playback))
 
 /** Kept only in the live MediaItem; account headers never enter saved queues. */
-internal class PlaybackHttpRequest(val headers: Map<String, String>) {
+internal class PlaybackHttpRequest(
+    val headers: Map<String, String>,
+    val qishuiPlayback: QishuiPlaybackSession? = null,
+) {
     override fun toString(): String = "PlaybackHttpRequest(redacted)"
 }
 
@@ -624,6 +702,9 @@ internal fun playbackMediaSourceFactory(context: Context, clients: SongHttpClien
                 val client = scopedPlaybackRequestClient(clients, transport.headers.keys)
                 DefaultDataSource.Factory(context, OkHttpDataSource.Factory(client)
                     .setDefaultRequestProperties(transport.headers))
+            }
+            transport?.qishuiPlayback?.let {
+                return authorizedQishuiMediaSource(mediaItem, upstream, it)
             }
             val source = if (cacheKey == null) upstream else neighborCachedPlaybackSource(context, cacheKey, upstream)
             return DefaultMediaSourceFactory(context).setDataSourceFactory(source)

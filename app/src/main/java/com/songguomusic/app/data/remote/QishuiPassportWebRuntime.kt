@@ -12,7 +12,7 @@ import android.webkit.WebSettings
 import android.webkit.WebView
 import android.webkit.WebViewClient
 import dagger.hilt.android.qualifiers.ApplicationContext
-import java.io.InputStream
+import java.util.concurrent.TimeUnit
 import java.security.MessageDigest
 import java.security.SecureRandom
 import java.util.Base64
@@ -22,6 +22,7 @@ import javax.inject.Inject
 import javax.inject.Singleton
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.sync.Mutex
@@ -29,6 +30,8 @@ import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
 import okhttp3.FormBody
+import okhttp3.OkHttpClient
+import okhttp3.Request
 import okhttp3.HttpUrl.Companion.toHttpUrl
 import okio.Buffer
 import org.json.JSONObject
@@ -74,6 +77,7 @@ class QishuiPassportWebRuntime @Inject constructor(
 
     @Volatile private var webView: WebView? = null
     @Volatile private var pageWaiter: PageWaiter? = null
+    @Volatile private var scripts: Map<String, ByteArray> = emptyMap()
     @Volatile private var ready = false
     @Volatile private var encryptedBrowserInfo = ""
 
@@ -153,11 +157,11 @@ class QishuiPassportWebRuntime @Inject constructor(
         val signed = responseUrl.toHttpUrlOrNullSafe()
         val aBogus = signed?.queryParameter("a_bogus").orEmpty()
         val signedMsToken = signed?.queryParameter("msToken").orEmpty()
-        check(aBogus.length == 44 && signedMsToken == identity.msToken) {
+        check(signed?.isHttps == true && signed.host == "api.qishui.com" &&
+            signed.encodedPath == pathname && aBogus.isNotBlank() && signedMsToken.isNotBlank()) {
             "汽水登录安全参数注入失败，请更新 Android System WebView 后重试"
         }
         check(status in 200..399) { "汽水登录服务 HTTP $status" }
-        Log.i(LOG_TAG, "Passport signed request ok path=$pathname aBogusLength=${aBogus.length}")
         QishuiPassportWebResponse(
             status = status,
             body = result.optString("body"),
@@ -187,6 +191,23 @@ class QishuiPassportWebRuntime @Inject constructor(
 
     private suspend fun ensureReady(): Unit = initMutex.withLock {
         if (ready && encryptedBrowserInfo.isNotBlank()) return@withLock
+        // Load both versioned Passport dependencies before the WebView navigates.
+        // No app cookies, account headers, redirects, shared disk cache or partial result.
+        if (scripts.isEmpty()) scripts = withContext(Dispatchers.IO) {
+            val client = OkHttpClient.Builder()
+                .followRedirects(false)
+                .followSslRedirects(false)
+                .callTimeout(15, TimeUnit.SECONDS)
+                .build()
+            listOf(
+                PassportScript(SDK_GLUE_URL, OFFICIAL_GLUE_URL, 94515,
+                    "42f03c3d8f25c3b4f8c499b456999377b1a9d7c5238a0a95d252d6a64ae91b13"),
+                PassportScript(OFFICIAL_BDMS_URL, OFFICIAL_BDMS_URL, 238184,
+                    "dd918a8d2028d68b47407e205eae01d9d674daa51013bc6c5efc0573e4b0a8e0"),
+            ).map { script ->
+                async { script.path to script.fetch(client) }
+            }.awaitAll().toMap()
+        }
         createWebViewIfNeeded()
         loadPage(SEED_URL)
         evaluateJavascript(
@@ -250,16 +271,35 @@ class QishuiPassportWebRuntime @Inject constructor(
         }
     }
 
+    private class PassportScript(
+        val path: String, val url: String, val size: Int, val sha256: String,
+    ) {
+        fun fetch(client: OkHttpClient): ByteArray {
+            val request = Request.Builder().url(url).build()
+            return client.newCall(request).execute().use { response ->
+                check(response.code == 200) { "汽水登录组件暂时不可用，请稍后重试" }
+                val source = response.body.source()
+                val bytes = source.readByteArray(size.toLong())
+                check(source.exhausted() && MessageDigest.getInstance("SHA-256").digest(bytes).toHexString() == sha256) {
+                    "汽水登录组件校验失败，请更新松果"
+                }
+                bytes
+            }
+        }
+    }
+
     private fun interceptedAsset(url: String): WebResourceResponse? {
-        val asset = when {
-            url == SEED_URL -> "qishui_auth/security_seed.html" to "text/html"
-            url == HOST_URL -> "qishui_auth/security_host.html" to "text/html"
-            url == SDK_GLUE_URL -> "qishui_auth/sdk-glue.js" to "application/javascript"
-            url.startsWith(OFFICIAL_BDMS_URL) -> "qishui_auth/bdms.js" to "application/javascript"
+        val path = url.substringBefore('?')
+        if (path == SDK_GLUE_URL || path == OFFICIAL_BDMS_URL) {
+            val bytes = scripts[path] ?: return WebResourceResponse("application/javascript", "UTF-8", null)
+            return WebResourceResponse("application/javascript", "UTF-8", bytes.inputStream())
+        }
+        val page = when (url) {
+            SEED_URL -> "qishui_auth/security_seed.html"
+            HOST_URL -> "qishui_auth/security_host.html"
             else -> return null
         }
-        val stream: InputStream = runCatching { context.assets.open(asset.first) }.getOrNull() ?: return null
-        return WebResourceResponse(asset.second, "UTF-8", stream)
+        return WebResourceResponse("text/html", "UTF-8", context.assets.open(page))
     }
 
     private suspend fun loadPage(url: String) {
@@ -366,6 +406,8 @@ class QishuiPassportWebRuntime @Inject constructor(
         const val SEED_URL = "$API_BASE${AUTH_PATH}security_seed.html"
         const val HOST_URL = "$API_BASE${AUTH_PATH}security_host.html"
         const val SDK_GLUE_URL = "$API_BASE${AUTH_PATH}sdk-glue.js"
+        const val OFFICIAL_GLUE_URL =
+            "https://lf-headquarters-speed.yhgfb-cn-static.com/obj/rc-client-security/web/glue/1.0.0.36/sdk-glue.js"
         const val OFFICIAL_BDMS_URL =
             "https://lf-headquarters-speed.yhgfb-cn-static.com/obj/rc-client-security/web/stable/1.0.0.41/bdms.js"
         const val AID = "386088"

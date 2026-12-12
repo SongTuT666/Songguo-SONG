@@ -219,12 +219,15 @@ class RemoteMusicRepository @Inject constructor(
                 playbackResolutionCache.peek(identity)?.let { return@executeCurrent it }
                 resolvePlaybackUncoordinated(identity.song, qualityOverride, snapshot).also { resolved ->
                     val resolvedSong = resolved.song
+                    if (song.source == MusicSource.QISHUI &&
+                        capturePlaybackSnapshot(song, qualityOverride).identity != identity) return@also
                     if (song.source == MusicSource.QQ && (resolvedSong != null || resolved.observedSong != null)) {
                         // QQ performs I/O with the live login. Confirm the captured scope before publishing metadata or transport.
                         if (capturePlaybackSnapshot(song, qualityOverride).identity != identity) return@also
                         qqBadgeObservations.record(snapshot.primaryAccount, snapshot.platformCredentialGeneration, identity.song, resolved)
                     }
-                    if (resolvedSong != null && !resolvedSong.isTrial && !resolvedSong.remoteStreamUrl.isNullOrBlank()) {
+                    if (resolvedSong != null && !resolvedSong.isTrial && resolvedSong.qishuiPlayback == null &&
+                        !resolvedSong.remoteStreamUrl.isNullOrBlank()) {
                         playbackResolutionCache.put(identity, resolved)
                     }
                 }

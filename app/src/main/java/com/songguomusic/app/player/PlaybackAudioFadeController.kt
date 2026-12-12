@@ -23,12 +23,13 @@ import kotlinx.coroutines.launch
 private const val CROSSFADE_LOG_TAG = "SongguoCrossfade"
 
 // Smooth, musical fade envelopes gated together under the Crossfade setting.
-// Single-track pause/resume use perceptual power curves over 450-520 ms so loudness glides
-// smoothly across Android's linear AudioTrack volume scale without an abrupt tail drop.
+// Pause keeps the 450 ms perceptual power-curve taper to 0; Play/Resume uses a brisk 180 ms
+// swell from a non-zero audible floor (0.36) so pressing Play responds immediately without pop.
 internal const val AUDIO_FADE_PAUSE_MS = 450L
-internal const val AUDIO_FADE_RESUME_MS = 520L
+internal const val AUDIO_FADE_RESUME_MS = 180L
+internal const val AUDIO_FADE_RESUME_START_GAIN = 0.36f
 internal const val AUDIO_FADE_CROSSFADE_PAUSE_MS = 380L
-internal const val AUDIO_FADE_CROSSFADE_RESUME_MS = 420L
+internal const val AUDIO_FADE_CROSSFADE_RESUME_MS = 180L
 internal const val AUDIO_FADE_MANUAL_CROSSFADE_MIN_MS = 1_200L
 internal const val AUDIO_FADE_MANUAL_CROSSFADE_MAX_MS = 2_200L
 internal const val AUDIO_FADE_MANUAL_SWITCH_OUT_MS = 240L
@@ -55,12 +56,30 @@ internal fun equalPowerFadeOutGain(progress: Float): Float {
 }
 
 /**
- * Perceptual fade-in curve for single-track Play/Resume (`t^2.2`):
- * avoids the sudden initial loudness jump caused by linear/sine gain on human hearing.
+ * Perceptual fade-in curve for track introductions starting from silence (`t^2.2`):
+ * avoids a sudden initial loudness jump from 0 on linear AudioTrack gain.
  */
 internal fun perceptualFadeInGain(progress: Float): Float {
     val t = if (progress.isFinite()) progress.coerceIn(0f, 1f) else 1f
     return t.toDouble().pow(2.2).toFloat().coerceIn(0f, 1f)
+}
+
+/** Smooth ease-out interpolation factor (`1 - (1 - t)^1.6`) for snappy play/resume swell. */
+internal fun resumeSwellFactor(progress: Float): Float {
+    val t = if (progress.isFinite()) progress.coerceIn(0f, 1f) else 1f
+    return (1.0 - (1.0 - t.toDouble()).pow(1.6)).toFloat().coerceIn(0f, 1f)
+}
+
+/**
+ * Play/Resume envelope starting from a non-zero audible floor ([AUDIO_FADE_RESUME_START_GAIN])
+ * and blooming smoothly to `1.0` so pressing Play feels instant rather than delayed.
+ */
+internal fun playResumeFadeInGain(
+    progress: Float,
+    startGain: Float = AUDIO_FADE_RESUME_START_GAIN,
+): Float {
+    val floor = startGain.coerceIn(0f, 1f)
+    return (floor + (1f - floor) * resumeSwellFactor(progress)).coerceIn(0f, 1f)
 }
 
 /**
@@ -179,6 +198,7 @@ internal fun trackOutroFadeGain(
 internal class PlaybackAudioFadeController(
     private val scope: CoroutineScope,
     private val nowMs: () -> Long = { SystemClock.elapsedRealtime() },
+    private val logOverlapStart: (String) -> Unit = { Log.i(CROSSFADE_LOG_TAG, it) },
 ) {
     private class PreArmedIncomingDeck(
         val key: String,
@@ -201,7 +221,10 @@ internal class PlaybackAudioFadeController(
 
     private var rampJob: Job? = null
     private var generation = 0L
-    private var pendingFadeInMs: Long? = null
+    private class PendingFadeIn(
+        val player: Player, val durationMs: Long, val startGain: Float, val useResumeCurve: Boolean,
+    )
+    private var pendingFadeIn: PendingFadeIn? = null
     private var outroAttenuated = false
 
     // Pre-armed next-track deck (only allocated during the ~3.5s pre-arm lead before crossfade).
@@ -229,8 +252,25 @@ internal class PlaybackAudioFadeController(
     val isOverlapCrossfadeActive: Boolean
         get() = crossfadeJob?.isActive == true || crossfadePaused || outgoingPlayer != null
 
-    fun isManualOverlapFor(player: Player?): Boolean =
-        player != null && crossfadePrimary === player && isOverlapCrossfadeActive
+    /** A paused overlap still owns its decks, but no longer has a loop to lift a new item from zero. */
+    fun canContinueManualOverlap(player: Player?): Boolean =
+        player != null && crossfadePrimary === player && !crossfadePaused && !isFadingOutToPause &&
+            crossfadeJob?.isActive == true
+
+    /** Each new timeline must have exactly one owner for the incoming gain. */
+    fun armTimelineFadeIn(
+        player: Player,
+        durationMs: Long,
+        continueManualOverlap: Boolean = false,
+        resume: Boolean = false,
+    ) {
+        if (continueManualOverlap && canContinueManualOverlap(player)) {
+            player.volume = 0f
+            return
+        }
+        cancelAll(player, restoreVolume = false)
+        if (resume) armResumeFadeIn(player, durationMs) else armFadeIn(player, durationMs)
+    }
 
     fun setTransitionMode(newMode: AudioTransitionMode, activePlayer: Player?) {
         if (transitionMode == newMode) return
@@ -336,7 +376,7 @@ internal class PlaybackAudioFadeController(
         generation++
         rampJob?.cancel()
         rampJob = null
-        pendingFadeInMs = null
+        pendingFadeIn = null
         isFadingOutToPause = false
         outroAttenuated = false
 
@@ -382,7 +422,7 @@ internal class PlaybackAudioFadeController(
         outgoing.addListener(endWatcher)
 
         val token = ++generation
-        Log.i(CROSSFADE_LOG_TAG, "event=ab_crossfade_start overlapMs=$overlapMs key=$key")
+        logOverlapStart("event=ab_crossfade_start overlapMs=$overlapMs key=$key")
         launchOverlapLoop(token, incoming, startOutVol)
         return true
     }
@@ -417,7 +457,7 @@ internal class PlaybackAudioFadeController(
 
         rampJob?.cancel()
         rampJob = null
-        pendingFadeInMs = null
+        pendingFadeIn = null
         isFadingOutToPause = false
         outroAttenuated = false
         preArmFailedKey = null
@@ -453,7 +493,7 @@ internal class PlaybackAudioFadeController(
         val inDurationMs = fadeInMs.coerceAtLeast(600L)
         val outStartTime = nowMs()
         var inStartTime: Long? = if (incoming.isPlaying) outStartTime else null
-        Log.i(CROSSFADE_LOG_TAG, "event=manual_crossfade_start outMs=$outDurationMs inMs=$inDurationMs")
+        logOverlapStart("event=manual_crossfade_start outMs=$outDurationMs inMs=$inDurationMs")
 
         crossfadeJob = scope.launch {
             try {
@@ -497,7 +537,7 @@ internal class PlaybackAudioFadeController(
                             crossfadeOnFinished = null
                             crossfadeProgress = 0f
                             if (incoming.playWhenReady) {
-                                pendingFadeInMs = inDurationMs
+                                pendingFadeIn = PendingFadeIn(incoming, inDurationMs, 0f, false)
                             } else {
                                 runCatching { incoming.volume = 1f }
                             }
@@ -544,7 +584,9 @@ internal class PlaybackAudioFadeController(
         val initialProgress = crossfadeProgress.coerceIn(0f, 1f)
         val startTime = nowMs()
         var incomingStarted = incoming.isPlaying || initialProgress > 0f
-        var incomingStartProgress = initialProgress
+        // Resume has already restored both gains at initialProgress. Only a delayed first start
+        // needs its fade rescaled to the remainder of the overlap.
+        var incomingStartProgress = 0f
         while (token == generation) {
             val elapsed = (nowMs() - startTime).coerceAtLeast(0L)
             val progress = (initialProgress + elapsed.toFloat() / durationMs.toFloat()).coerceIn(0f, 1f)
@@ -650,10 +692,14 @@ internal class PlaybackAudioFadeController(
         val outDeck = outgoingPlayer
         val midCrossfadePausing = isFadingOutToPause && outDeck != null
         if (!crossfadePaused && !midCrossfadePausing) return false
-        if (outDeck == null || !enabled || crossfadeProgress >= 0.98f) {
-            crossfadePaused = false
-            isFadingOutToPause = false
-            releaseOutgoingDeckOnly()
+        if (outDeck == null || !enabled || crossfadeProgress >= 0.98f || crossfadePrimary !== primaryPlayer) {
+            // A late resume can race the last pause frames. Retire their writer before the
+            // single-deck resume, including when Media3 is still playing and won't emit a start.
+            cancelAll(primaryPlayer, restoreVolume = false)
+            if (primaryPlayer.isPlaying) {
+                onPlaybackStarted(primaryPlayer)
+                return true
+            }
             return false
         }
         val token = ++generation
@@ -663,8 +709,10 @@ internal class PlaybackAudioFadeController(
         crossfadePrimary = primaryPlayer
         val targetOut = equalPowerFadeOutGain(crossfadeProgress)
         val targetIn = equalPowerFadeInGain(crossfadeProgress)
-        val startOut = if (midCrossfadePausing) outDeck.volume.coerceIn(0f, targetOut) else 0f
-        val startIn = if (midCrossfadePausing) primaryPlayer.volume.coerceIn(0f, targetIn) else 0f
+        val floorOut = targetOut * AUDIO_FADE_RESUME_START_GAIN
+        val floorIn = targetIn * AUDIO_FADE_RESUME_START_GAIN
+        val startOut = if (midCrossfadePausing) outDeck.volume.coerceIn(floorOut, targetOut) else floorOut
+        val startIn = if (midCrossfadePausing) primaryPlayer.volume.coerceIn(floorIn, targetIn) else floorIn
         runCatching {
             outDeck.volume = startOut
             primaryPlayer.volume = startIn
@@ -677,7 +725,7 @@ internal class PlaybackAudioFadeController(
                 while (token == generation) {
                     val elapsed = (nowMs() - startTime).coerceAtLeast(0L)
                     val t = (elapsed.toFloat() / AUDIO_FADE_CROSSFADE_RESUME_MS.toFloat()).coerceIn(0f, 1f)
-                    val env = perceptualFadeInGain(t)
+                    val env = resumeSwellFactor(t)
                     runCatching {
                         outDeck.volume = (startOut + (targetOut - startOut) * env).coerceIn(0f, 1f)
                         primaryPlayer.volume = (startIn + (targetIn - startIn) * env).coerceIn(0f, 1f)
@@ -740,8 +788,25 @@ internal class PlaybackAudioFadeController(
         }
     }
 
-    /** Arms a zero-volume start so play/resume glides smoothly in instead of snapping abruptly. */
+    /** Arms a zero-volume start so track introductions glide smoothly in instead of snapping abruptly. */
     fun armFadeIn(player: Player?, durationMs: Long) {
+        armFadeInInternal(player, durationMs, startGain = 0f, useResumeCurve = false)
+    }
+
+    /**
+     * Arms a short, non-zero play/resume swell ([AUDIO_FADE_RESUME_START_GAIN] -> `1.0` over
+     * [durationMs]) so pressing Play sounds immediate while still softening the initial attack.
+     */
+    fun armResumeFadeIn(player: Player?, durationMs: Long = AUDIO_FADE_RESUME_MS) {
+        armFadeInInternal(player, durationMs, startGain = AUDIO_FADE_RESUME_START_GAIN, useResumeCurve = true)
+    }
+
+    private fun armFadeInInternal(
+        player: Player?,
+        durationMs: Long,
+        startGain: Float,
+        useResumeCurve: Boolean,
+    ) {
         if (isOverlapCrossfadeActive) return
         generation++
         rampJob?.cancel()
@@ -749,31 +814,56 @@ internal class PlaybackAudioFadeController(
         isFadingOutToPause = false
         outroAttenuated = false
         if (!enabled || durationMs <= 0L) {
-            pendingFadeInMs = null
+            pendingFadeIn = null
             player?.volume = 1f
             return
         }
-        pendingFadeInMs = durationMs
-        player?.volume = 0f
+        val clampedStart = startGain.coerceIn(0f, 1f)
+        pendingFadeIn = player?.let { PendingFadeIn(it, durationMs, clampedStart, useResumeCurve) }
+        player?.volume = clampedStart
+    }
+
+    /** A seek or repeated play() can leave isPlaying true without another listener callback. */
+    fun startPendingFadeIfPlaying(player: Player) {
+        if (pendingFadeIn?.player !== player || isFadingOutToPause || isOverlapCrossfadeActive || !player.isPlaying) return
+        onPlaybackStarted(player)
     }
 
     /** Starts the armed fade-in (or smoothly recovers attenuated volume) as soon as audio actually plays. */
     fun onPlaybackStarted(player: Player) {
         if (isFadingOutToPause || isOverlapCrossfadeActive) return
-        val armed = pendingFadeInMs
-        pendingFadeInMs = null
+        val armed = pendingFadeIn
+        if (armed != null && armed.player !== player) return
+        pendingFadeIn = null
         if (!enabled) {
             outroAttenuated = false
             if (player.volume != 1f) player.volume = 1f
             return
         }
-        if (armed != null && armed > 0L) {
-            startRamp(player, from = player.volume.coerceIn(0f, 1f), to = 1f, durationMs = armed, fadeIn = true)
+        if (armed != null) {
+            val from = if (armed.useResumeCurve) {
+                maxOf(player.volume.coerceIn(0f, 1f), armed.startGain)
+            } else {
+                player.volume.coerceIn(0f, 1f)
+            }
+            if (armed.useResumeCurve) player.volume = from
+            startRamp(
+                player,
+                from = from,
+                to = 1f,
+                durationMs = armed.durationMs,
+                fadeIn = true,
+                useResumeCurve = armed.useResumeCurve,
+            )
         } else if (!isRampActive && outroAttenuated) {
             outroAttenuated = false
-            startRamp(player, from = player.volume.coerceIn(0f, 1f), to = 1f, durationMs = AUDIO_FADE_RESUME_MS, fadeIn = true)
+            val from = maxOf(player.volume.coerceIn(0f, 1f), AUDIO_FADE_RESUME_START_GAIN)
+            player.volume = from
+            startRamp(player, from = from, to = 1f, durationMs = AUDIO_FADE_RESUME_MS, fadeIn = true, useResumeCurve = true)
         } else if (!isRampActive && player.volume < 0.99f) {
-            startRamp(player, from = player.volume.coerceIn(0f, 1f), to = 1f, durationMs = AUDIO_FADE_RESUME_MS, fadeIn = true)
+            val from = maxOf(player.volume.coerceIn(0f, 1f), AUDIO_FADE_RESUME_START_GAIN)
+            player.volume = from
+            startRamp(player, from = from, to = 1f, durationMs = AUDIO_FADE_RESUME_MS, fadeIn = true, useResumeCurve = true)
         }
     }
 
@@ -815,7 +905,7 @@ internal class PlaybackAudioFadeController(
         }
         val token = ++generation
         rampJob?.cancel()
-        pendingFadeInMs = null
+        pendingFadeIn = null
         outroAttenuated = false
         isFadingOutToPause = forPause
         val startTime = nowMs()
@@ -865,7 +955,7 @@ internal class PlaybackAudioFadeController(
         durationMs: Long,
         eligibleForCrossfade: Boolean,
     ): Boolean {
-        if (!enabled || isOverlapCrossfadeActive || isRampActive || isFadingOutToPause || pendingFadeInMs != null) {
+        if (!enabled || isOverlapCrossfadeActive || isRampActive || isFadingOutToPause || pendingFadeIn != null) {
             return false
         }
         if (!eligibleForCrossfade || durationMs < AUDIO_FADE_MIN_TRACK_MS) {
@@ -909,7 +999,7 @@ internal class PlaybackAudioFadeController(
         generation++
         rampJob?.cancel()
         rampJob = null
-        pendingFadeInMs = null
+        pendingFadeIn = null
         isFadingOutToPause = false
         outroAttenuated = false
         preArmFailedKey = null
@@ -922,6 +1012,7 @@ internal class PlaybackAudioFadeController(
         to: Float,
         durationMs: Long,
         fadeIn: Boolean,
+        useResumeCurve: Boolean = false,
     ) {
         val token = ++generation
         rampJob?.cancel()
@@ -932,7 +1023,11 @@ internal class PlaybackAudioFadeController(
                 while (token == generation) {
                     val elapsed = (nowMs() - startTime).coerceAtLeast(0L)
                     val progress = (elapsed.toFloat() / durationMs.toFloat()).coerceIn(0f, 1f)
-                    val factor = if (fadeIn) perceptualFadeInGain(progress) else 1f - perceptualFadeOutGain(progress)
+                    val factor = when {
+                        fadeIn && useResumeCurve -> resumeSwellFactor(progress)
+                        fadeIn -> perceptualFadeInGain(progress)
+                        else -> 1f - perceptualFadeOutGain(progress)
+                    }
                     player.volume = (from + (to - from) * factor).coerceIn(0f, 1f)
                     if (progress >= 1f) break
                     delay(AUDIO_FADE_STEP_MS)

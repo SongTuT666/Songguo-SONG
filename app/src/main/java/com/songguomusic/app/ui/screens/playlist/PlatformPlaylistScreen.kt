@@ -47,6 +47,7 @@ import com.songguomusic.app.data.remote.parseBodianPlaylistId
 import com.songguomusic.app.data.remote.QISHUI_LIBRARY_ITEM_MISSING
 import com.songguomusic.app.data.remote.QishuiLibraryItemMissing
 import com.songguomusic.app.data.remote.credentialGenerationOrNull
+import com.songguomusic.app.data.remote.qishuiNativePlaylistId
 import com.songguomusic.app.data.remote.qishuiTrackListNote
 import com.songguomusic.app.data.remote.validQishuiId
 import com.songguomusic.app.player.PlayerController
@@ -77,6 +78,7 @@ import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.collect
 import kotlinx.coroutines.flow.collectLatest
+import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.filterNotNull
 import kotlinx.coroutines.flow.first
@@ -219,15 +221,29 @@ class PlatformPlaylistViewModel @Inject constructor(
     val editingPlaylist = MutableStateFlow(false)
     val collectingPlaylist = MutableStateFlow(false)
     val batchBusy = MutableStateFlow(false)
-    internal val bodianPlaylistCollected: Flow<Boolean> = if (source == MusicSource.BODIAN) {
-        val targetRawId = parseBodianPlaylistId(playlistId)?.rawId
-        accountRepository.playlistCatalog.map { catalog ->
-            catalog[MusicSource.BODIAN].orEmpty().any { row ->
-                !row.owned && !row.favorite && (row.id == playlistId ||
-                    (targetRawId != null && parseBodianPlaylistId(row.id)?.rawId == targetRawId))
-            }
-        }.distinctUntilChanged()
-    } else kotlinx.coroutines.flow.flowOf(false)
+    internal val playlistCollected: Flow<Boolean> = when (source) {
+        MusicSource.BODIAN -> {
+            val targetRawId = parseBodianPlaylistId(playlistId)?.rawId
+            accountRepository.playlistCatalog.map { catalog ->
+                catalog[MusicSource.BODIAN].orEmpty().any { row ->
+                    !row.owned && !row.favorite && (row.id == playlistId ||
+                        (targetRawId != null && parseBodianPlaylistId(row.id)?.rawId == targetRawId))
+                }
+            }.distinctUntilChanged()
+        }
+        MusicSource.QISHUI -> {
+            val targetNativeId = playlistId.removePrefix("song-library:playlist:").trim()
+                .takeIf { it.isNotEmpty() && !it.startsWith("song-library:") }
+            combine(accountRepository.playlistCatalog, accountRepository.qishuiLibraryCollection) { catalog, collection ->
+                val all = catalog[MusicSource.QISHUI].orEmpty() + collection.rows
+                all.any { row ->
+                    !row.owned && !row.favorite && (row.id == playlistId ||
+                        (targetNativeId != null && row.qishuiNativePlaylistId == targetNativeId))
+                }
+            }.distinctUntilChanged()
+        }
+        else -> kotlinx.coroutines.flow.flowOf(false)
+    }
     val accountAvatarUrl = playlistSession
         .map { it?.takeIf { account -> account.loggedIn }?.avatarUrl.orEmpty() }
         .distinctUntilChanged()
@@ -577,7 +593,7 @@ class PlatformPlaylistViewModel @Inject constructor(
         }
     }
 
-    internal fun toggleFavorite(song: Song, account: PlaylistPageAccount?) {
+    internal fun toggleFavorite(song: Song, account: PlaylistPageAccount?, displayedLiked: Boolean?) {
         if (account == null || pageAccount.value !== account || batchBusy.value ||
             resolvingIndex.value != null || deletingPlaylist.value || playlist.value?.matchesSource(song) != true) return
         val index = displayedIndex(song) ?: return
@@ -589,7 +605,7 @@ class PlatformPlaylistViewModel @Inject constructor(
                 if (!isCurrent(account) || displayedIndex(song) == null) return@launch
                 if (source == MusicSource.QISHUI) check(!account.credentialGeneration.isNullOrBlank()) { "请重新确认汽水音乐登录状态" }
                 val liked = accountRepository.toggleFavoriteFromUi(song, expectedOwner = accountForWrite(account),
-                    expectedCredentialGeneration = account.credentialGeneration)
+                    expectedCredentialGeneration = account.credentialGeneration, displayedLiked = displayedLiked)
                 if (!isCurrent(account)) return@launch
                 val message = if (liked) "已添加到$favoriteName" else "已从${favoriteName}移除"
                 notice.value = message
@@ -905,7 +921,7 @@ class PlatformPlaylistViewModel @Inject constructor(
     internal fun togglePlaylistCollected(collect: Boolean, account: PlaylistPageAccount?) {
         if (account == null || pageAccount.value !== account || collectingPlaylist.value || deletingPlaylist.value || batchBusy.value) return
         val target = playlist.value ?: return
-        if (target.source != MusicSource.BODIAN || target.owned || target.favorite) return
+        if ((target.source != MusicSource.BODIAN && target.source != MusicSource.QISHUI) || target.owned || target.favorite) return
         collectingPlaylist.value = true
         viewModelScope.launch {
             try {
@@ -969,7 +985,7 @@ fun PlatformPlaylistScreen(
     val deletingPlaylist by viewModel.deletingPlaylist.collectAsStateWithLifecycle()
     val editingPlaylist by viewModel.editingPlaylist.collectAsStateWithLifecycle()
     val collectingPlaylist by viewModel.collectingPlaylist.collectAsStateWithLifecycle()
-    val bodianPlaylistCollected by viewModel.bodianPlaylistCollected.collectAsStateWithLifecycle(initialValue = false)
+    val playlistCollected by viewModel.playlistCollected.collectAsStateWithLifecycle(initialValue = false)
     val batchBusyState = viewModel.batchBusy.collectAsStateWithLifecycle()
     val batchBusy by batchBusyState
     val accountAvatarUrl by viewModel.accountAvatarUrl.collectAsStateWithLifecycle(initialValue = "")
@@ -1002,7 +1018,8 @@ fun PlatformPlaylistScreen(
         )
     } == true
     val canCollectPlaylist = playlist?.let { current ->
-        current.source == MusicSource.BODIAN && !current.owned && !current.favorite && account?.owner != null
+        (current.source == MusicSource.BODIAN || current.source == MusicSource.QISHUI) &&
+            !current.owned && !current.favorite && account?.owner != null
     } == true
     val canDeletePlaylist = playlist?.let { current ->
         canDeletePlatformPlaylist(
@@ -1108,9 +1125,9 @@ fun PlatformPlaylistScreen(
             if (canCollectPlaylist) {
                 add(
                     PlaylistOverflowAction(
-                        label = if (bodianPlaylistCollected) "取消收藏歌单" else "收藏歌单",
+                        label = if (playlistCollected) "取消收藏歌单" else "收藏歌单",
                         enabled = !loading && !operationBusy,
-                        onClick = { viewModel.togglePlaylistCollected(!bodianPlaylistCollected, account) },
+                        onClick = { viewModel.togglePlaylistCollected(!playlistCollected, account) },
                     ),
                 )
             }
@@ -1153,7 +1170,7 @@ fun PlatformPlaylistScreen(
             }
         },
         onPlayNextSong = { song -> if (viewModel.pageAccount.value === account) viewModel.playNext(song) },
-        onToggleFavoriteSong = { song -> viewModel.toggleFavorite(song, account) },
+        onToggleFavoriteSong = { song -> viewModel.toggleFavorite(song, account, isSongFavorite(song)) },
         onAddSongToPlaylist = { song -> openPicker(listOf(song), batch = false) },
         onRemoveSongFromCurrent = { song -> viewModel.remove(song, account) },
         onReadMissingQqPrice = if (hero?.source == MusicSource.QQ && account?.owner != null) {
@@ -1212,7 +1229,8 @@ fun PlatformPlaylistScreen(
         playlist?.let { target ->
             PlatformPlaylistEditDialog(
                 initialName = target.name,
-                initialDescription = target.platformData[BODIAN_PLAYLIST_DESC_KEY].orEmpty(),
+                initialDescription = target.platformData["description"]
+                    ?: target.platformData[BODIAN_PLAYLIST_DESC_KEY].orEmpty(),
                 saving = editingPlaylist,
                 glassColor = palette.accent,
                 onDismiss = { showEditPlaylistDialog = false },

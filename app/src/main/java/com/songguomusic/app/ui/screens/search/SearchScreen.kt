@@ -944,7 +944,7 @@ class SearchViewModel @Inject constructor(
         }
     }
 
-    internal fun toggleFavorite(song: Song, displayedAccount: SearchFavoriteAccount?) {
+    internal fun toggleFavorite(song: Song, displayedAccount: SearchFavoriteAccount?, displayedLiked: Boolean?) {
         if (mutablePlayingOnlineId.value != null || !isCurrentResult(song)) return
         val pluginAction = if (song.source == MusicSource.PLUGIN) capturePluginSearchAction(song) ?: return else null
         val generation = searchGeneration
@@ -973,6 +973,10 @@ class SearchViewModel @Inject constructor(
                             toggleNeteaseSearchFavorite(song, requireNotNull(account.owner), accountRepository::cachedLiked,
                                 refresh = { accountRepository.refreshLikedSongs() }, stillCurrent = ::currentAccountResult,
                                 setLiked = { id, liked, owner -> accountRepository.setSongLikedConfirmed(id, liked, song, expectedOwner = owner) })
+                        } else if (song.source == MusicSource.QISHUI) {
+                            // Let the account-scoped write lane do the single required membership check.
+                            platformAccountRepository.toggleFavoriteFromUi(song, expectedOwner = account.owner,
+                                expectedCredentialGeneration = account.generation, displayedLiked = displayedLiked)
                         } else toggleConfirmedSearchFavorite(
                             cached = { cachedSearchFavorite(song, account) },
                             refresh = { platformAccountRepository.refreshLiked(song) },
@@ -2052,7 +2056,7 @@ private fun SearchResultsContent(
     onUseHistory: (String) -> Unit,
     onPlayLocal: (Int) -> Unit,
     onPlayOnline: (List<Song>, Int) -> Unit,
-    onToggleFavorite: (Song, SearchFavoriteAccount?) -> Unit,
+    onToggleFavorite: (Song, SearchFavoriteAccount?, Boolean?) -> Unit,
     prepareQishuiFavorites: suspend (Song, SearchFavoriteAccount) -> Unit,
     onPlayNext: (Song) -> Unit,
     onAddToPlaylist: (Song, SearchFavoriteAccount?) -> Unit,
@@ -2188,7 +2192,7 @@ private fun SearchResultsContent(
                                 canStartPlayback = inputAllowed,
                                 inputAllowed = inputAllowed,
                                 onPlay = { if (inputAllowed()) onPlayLocal(index) },
-                                onToggleFavorite = { onToggleFavorite(song, null) },
+                                onToggleFavorite = { onToggleFavorite(song, null, null) },
                                 onPlayNext = { if (inputAllowed()) onPlayNext(song) },
                             )
                         }
@@ -2236,7 +2240,7 @@ private fun SearchResultsContent(
                                     canStartPlayback = { inputAllowed() && canStartOnlinePlayback() },
                                     showDivider = index < sourceResults.lastIndex,
                                     onPlay = { onPlayOnline(sourceResults, index) },
-                                    onToggleFavorite = { onToggleFavorite(song, favorites?.account) },
+                                    onToggleFavorite = { onToggleFavorite(song, favorites?.account, favorites?.known?.get(song.platformRowKey())) },
                                     inputAllowed = inputAllowed,
                                     preparePageReturn = songReturnOwner?.let { owner ->
                                         {

@@ -3,6 +3,7 @@ package com.songguomusic.app.player
 import com.songguomusic.app.data.local.resolveSavedPlaybackQueue
 import com.songguomusic.app.data.model.MusicSource
 import com.songguomusic.app.data.model.Song
+import com.songguomusic.app.data.remote.PlatformSession
 import com.songguomusic.app.data.remote.QishuiSongProvider
 import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertEquals
@@ -13,6 +14,18 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class QishuiQueueAdmissionTest {
+    @Test fun onlyChangesToPlaybackIdentityRetireTheCurrentQishuiStream() {
+        val account = PlatformSession(MusicSource.QISHUI, loggedIn = true, writeReady = true,
+            userId = "fixture", credentialGeneration = "first")
+        assertTrue(sameQishuiPlaybackAccount(null, null))
+        assertTrue(sameQishuiPlaybackAccount(account, account.copy(nickname = "profile refreshed")))
+        assertFalse(sameQishuiPlaybackAccount(null, account))
+        assertFalse(sameQishuiPlaybackAccount(account, null))
+        assertFalse(sameQishuiPlaybackAccount(account, account.copy(loggedIn = false)))
+        assertFalse(sameQishuiPlaybackAccount(account, account.copy(userId = "other")))
+        assertFalse(sameQishuiPlaybackAccount(account, account.copy(credentialGeneration = "second")))
+    }
+
     private val local = Song(id = 7L, title = "Local", artist = "Artist", album = "Album", albumId = 5L,
         durationMs = 120_000L, path = null, dateAddedSec = 4L, track = 1)
     private val catalog = local.copy(id = 80L, source = MusicSource.QISHUI, remoteId = "180",
@@ -49,6 +62,18 @@ class QishuiQueueAdmissionTest {
             assertTrue(row.remoteHeaders.isEmpty())
             assertFalse(row.isTrial)
         }
+    }
+
+    @Test fun restoredPreviewUsesOriginalCatalogDurationForNewLogin() {
+        val preview = catalog.copy(durationMs = 60_001L, platformData = mapOf(
+            QishuiSongProvider.QISHUI_FULL_DURATION_MS_KEY to "294600",
+            QishuiSongProvider.QISHUI_STREAM_TYPE_KEY to "m4a",
+        ))
+        val restored = preview.restoredQueueMetadata()
+        assertEquals(294_600L, restored.durationMs)
+        assertFalse(restored.isTrial)
+        assertTrue(restored.platformData.isEmpty())
+        assertNull(restored.remoteStreamUrl)
     }
 
     @Test fun validQishuiCatalogRowsAreAdmittedWhileMissingIdsAreRejected() {

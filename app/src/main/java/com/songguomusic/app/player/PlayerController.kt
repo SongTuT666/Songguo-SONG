@@ -245,7 +245,7 @@ class PlayerController @Inject constructor(
             ?: audioDecoderPreference.value?.also { cachedAudioDecoderPreference = it }
             ?: runBlocking { settingsRepository.audioDecoderPreference.first() }.also { cachedAudioDecoderPreference = it }
 
-    private fun applyAudioDecoderPolicy(forceReapply: Boolean) {
+    private fun applyAudioDecoderPolicy(forceReapply: Boolean, itemBoundary: Boolean = false) {
         val activePlayer = playerInstance ?: return
         val pref = decoderPreferenceForPlayback()
         val wantOffload = shouldUseAudioOffload(pref, Build.VERSION.SDK_INT, spectrumProcessor.hasActiveObserver)
@@ -256,6 +256,14 @@ class PlayerController @Inject constructor(
         }
         val currentOffloadMode = activePlayer.trackSelectionParameters.audioOffloadPreferences.audioOffloadMode
         val offloadChanged = currentOffloadMode != wantOffloadMode
+        // A passive change is allowed to require PCM immediately, but not to move a live
+        // stream back onto another AudioTrack. Recheck on pause / next item of this deck.
+        val defer = !itemBoundary && deferAudioOffloadEnable(
+            enabling = offloadChanged && wantOffload, explicitChoice = forceReapply,
+            playWhenReady = activePlayer.playWhenReady, state = activePlayer.playbackState,
+        )
+        activeAudioRenderer?.offloadDeferred = defer
+        if (defer) return
         if (offloadChanged) {
             activePlayer.trackSelectionParameters = activePlayer.trackSelectionParameters
                 .buildUpon()
@@ -360,6 +368,7 @@ class PlayerController @Inject constructor(
     private var lazyOnlineQueueRequest = 0L
     private var qqVipAdvance: QqVipQueueAdvance? = null
     private var qqPlaybackAccount: PlatformSession? = null
+    private var qishuiLoginActive = false
     private var qqPlaybackAccountObserved = false
     private val qqPlaybackReads = QqPlaybackAccountReads()
     private val qqPlaybackAccountRevision get() = qqPlaybackReads.revision
@@ -583,7 +592,16 @@ class PlayerController @Inject constructor(
         }
         MusicSource.entries.filter { it != MusicSource.LOCAL && it != MusicSource.NETEASE && it != MusicSource.PLUGIN }.forEach { source ->
             scope.launch {
+                var previousQishui: PlatformSession? = null
+                var observedQishui = false
                 platformAccounts.session(source).flowOn(Dispatchers.IO).collect { session ->
+                    if (source == MusicSource.QISHUI) {
+                        val changed = observedQishui && !sameQishuiPlaybackAccount(previousQishui, session)
+                        qishuiLoginActive = session?.loggedIn == true
+                        previousQishui = session
+                        observedQishui = true
+                        if (changed) refreshQishuiPlaybackAccount()
+                    }
                     if (source == MusicSource.QQ) {
                         val changed = qqPlaybackAccountObserved && !sameQqPlaybackAccount(qqPlaybackAccount, session)
                         qqPlaybackAccount = session
@@ -600,6 +618,29 @@ class PlayerController @Inject constructor(
                 }
             }
         }
+    }
+
+    /** Login, logout or replacement must retire old trials and account-bound MediaDrm sessions. */
+    private fun refreshQishuiPlaybackAccount() {
+        neighborAudioRevision.value++
+        val index = currentQueueIndex()
+        val selected = queueSongs.getOrNull(index)
+        queueSongs.indices.forEach { i ->
+            if (queueSongs[i].source == MusicSource.QISHUI) {
+                queueSongs[i] = queueSongs[i].withoutAccountPlaybackResolution()
+            }
+        }
+        _queue.value = queueSongs.toList()
+        if (selected?.source != MusicSource.QISHUI) return
+        val active = playerInstance?.takeIf { it.currentMediaItem?.mediaId == selected.stableKey }
+        val position = (active?.currentPosition ?: _positionMs.value).coerceAtLeast(0L)
+        val resume = !suppressPendingAutoplay && (_onlineTransitionPending.value ||
+            (active?.playWhenReady == true && active.playbackState != Player.STATE_ENDED))
+        audioFadeController.cancelAll(playerInstance, restoreVolume = true)
+        detachCurrentMedia()
+        lazyOnlineQueueIndex = index
+        onlineRefreshAttemptKey = null
+        playLazyOnlineQueueAt(index, position, autoplay = resume)
     }
 
     private fun refreshQqPlaybackAccount() {
@@ -1182,11 +1223,11 @@ class PlayerController @Inject constructor(
         // A replacement pause is not a user pause: retain the existing foreground service
         // while resolving the next URL, including the brief BUFFERING/play() hand-off.
         val activeForFade = playerInstance
-        val manualOverlapAlreadyActive = audioFadeController.isManualOverlapFor(activeForFade) &&
+        val manualOverlapAlreadyActive = audioFadeController.canContinueManualOverlap(activeForFade) &&
             activeForFade?.mediaItemCount == 0
-        if (unavailable == null && autoplay && !suppressPendingAutoplay &&
+        val manualOverlap = unavailable == null && autoplay && !suppressPendingAutoplay &&
             (manualOverlapAlreadyActive || handoffCurrentPlayerForManualCrossfade())
-        ) {
+        if (manualOverlap) {
             // Outgoing deck continues fading out untouched while the newly promoted primary deck
             // prepares the incoming track silently at 0f and swells in as soon as playback starts.
         } else if (unavailable == null && activeForFade != null && activeForFade.isPlaying && audioFadeController.enabled) {
@@ -1261,11 +1302,10 @@ class PlayerController @Inject constructor(
             _currentSong.value = playable
             val installPosition = if (isQq) _positionMs.value else positionMs
             if (autoplay && !suppressPendingAutoplay) {
-                if (audioFadeController.isManualOverlapFor(player)) {
-                    player.volume = 0f
-                } else {
-                    audioFadeController.armFadeIn(player, fadeInDurationMs)
-                }
+                audioFadeController.armTimelineFadeIn(
+                    player, fadeInDurationMs, continueManualOverlap = manualOverlap,
+                    resume = fadeInDurationMs == AUDIO_FADE_RESUME_MS,
+                )
             } else {
                 audioFadeController.cancelAll(player, restoreVolume = true)
             }
@@ -1386,7 +1426,7 @@ class PlayerController @Inject constructor(
         firstOnlineQueuePrefetchUid = queueItemUids.getOrNull(index)
         val activePlayer = player
         val firstItem = current.toMediaItem()
-        audioFadeController.armFadeIn(activePlayer, AUDIO_FADE_MANUAL_SWITCH_IN_MS)
+        audioFadeController.armTimelineFadeIn(activePlayer, AUDIO_FADE_MANUAL_SWITCH_IN_MS)
         activePlayer.setMediaItem(firstItem, startPositionMs)
         activePlayer.prepare()
         activePlayer.play()
@@ -1481,6 +1521,8 @@ class PlayerController @Inject constructor(
                         val itemUid = queueItemUids.getOrNull(originalIndex) ?: return@launch
                         if (itemUid in conflictingQishuiItemUids || !supportsCancelableQueueResolution(target.source) ||
                             target.source == MusicSource.PLUGIN || target.remoteStreamUrl != null) return@launch
+                        // Account-bound Qishui licenses are acquired only for a selected item.
+                        if (target.source == MusicSource.QISHUI && qishuiLoginActive) return@launch
 
                         val myJob = coroutineContext[Job] ?: prefetchJob
                         pendingQueuePrefetch[myJob] = target.stableKey to true
@@ -1669,6 +1711,7 @@ class PlayerController @Inject constructor(
             .build()
             .also { p ->
                 deckPlayerRef = p
+                deckRendererRef?.let { p.addAnalyticsListener(it.outputDiagnostics) }
                 val initialOffload = attachAsPrimary && shouldUseAudioOffload(
                     decoderPreferenceForPlayback(),
                     Build.VERSION.SDK_INT,
@@ -1791,6 +1834,9 @@ class PlayerController @Inject constructor(
                         if (qualityMediaItemMutationDepth > 0 &&
                             reason == Player.PLAY_WHEN_READY_CHANGE_REASON_END_OF_MEDIA_ITEM) return
                         if (reason == Player.PLAY_WHEN_READY_CHANGE_REASON_USER_REQUEST) {
+                            if (!playWhenReady && activeAudioRenderer?.offloadDeferred == true &&
+                                !audioFadeController.isOverlapCrossfadeActive
+                            ) applyAudioDecoderPolicy(forceReapply = false)
                             historyPlaybackIntentEpoch++
                         }
                         if (!playWhenReady && reason in setOf(Player.PLAY_WHEN_READY_CHANGE_REASON_AUDIO_FOCUS_LOSS,
@@ -1828,6 +1874,9 @@ class PlayerController @Inject constructor(
 
                     override fun onMediaItemTransition(mediaItem: MediaItem?, reason: Int) {
                         if (playerInstance !== p) return
+                        if (mediaItem != null && activeAudioRenderer?.offloadDeferred == true &&
+                            !audioFadeController.isOverlapCrossfadeActive && qualityMediaItemMutationDepth == 0
+                        ) applyAudioDecoderPolicy(forceReapply = false, itemBoundary = true)
                         if (!listeningSemanticPending && !crossfadeAdvancingTrack &&
                             reason in setOf(Player.MEDIA_ITEM_TRANSITION_REASON_AUTO, Player.MEDIA_ITEM_TRANSITION_REASON_REPEAT)
                         ) {
@@ -1933,12 +1982,17 @@ class PlayerController @Inject constructor(
                     override fun onPlayerError(error: PlaybackException) {
                         if (playerInstance !== p || p.currentMediaItem?.mediaId != _currentSong.value?.stableKey) return
                         emptyTimelineRecoveryProgress = null
-                        val msg = buildString {
-                            append(error.errorCodeName)
-                            error.message?.let { append(": ").append(it) }
-                            error.cause?.message?.let { append(" | cause: ").append(it) }
+                        if (_currentSong.value?.source == MusicSource.QISHUI) {
+                            // A failed transport can contain a signed URL. Never print it or its throwable.
+                            Log.e(TAG, "Qishui playback failed (${error.errorCodeName})")
+                        } else {
+                            val msg = buildString {
+                                append(error.errorCodeName)
+                                error.message?.let { append(": ").append(it) }
+                                error.cause?.message?.let { append(" | cause: ").append(it) }
+                            }
+                            Log.e(TAG, "PlaybackException: $msg", error)
                         }
-                        Log.e(TAG, "PlaybackException: $msg", error)
                         val failure = when (error.errorCode) {
                             PlaybackException.ERROR_CODE_IO_FILE_NOT_FOUND ->
                                 if (_currentSong.value?.isLocal == true) "找不到本地音频文件，请确认文件仍在设备上"
@@ -2012,11 +2066,9 @@ class PlayerController @Inject constructor(
         }
         val items = rows.map { it.toMediaItem() }
         Log.d(TAG, "playQueue: ${items.size} items, start=$index, pos=$startPositionMs, uri=${items.getOrNull(index)?.localConfiguration?.uri}")
-        if (audioFadeController.isManualOverlapFor(player)) {
-            player.volume = 0f
-        } else {
-            audioFadeController.armFadeIn(player, AUDIO_FADE_MANUAL_SWITCH_IN_MS)
-        }
+        audioFadeController.armTimelineFadeIn(
+            player, AUDIO_FADE_MANUAL_SWITCH_IN_MS, continueManualOverlap = manualCrossfadeReady,
+        )
         player.setMediaItems(items, index, startPositionMs)
         player.prepare()
         player.play()
@@ -2353,6 +2405,7 @@ class PlayerController @Inject constructor(
             audioFadeController.armFadeIn(activePlayer, AUDIO_FADE_MANUAL_SWITCH_IN_MS)
             activePlayer.seekTo(index, 0L)
             activePlayer.play()
+            startPendingFadeIfCurrent(activePlayer)
         }
         updateCurrentSong()
         _positionMs.value = 0L
@@ -2713,7 +2766,10 @@ class PlayerController @Inject constructor(
         // If the previous playback ended in error (e.g. online stream URL expired while paused in
         // background), re-resolve a fresh URL at the saved position instead of retrying a dead URL.
         val currentSongSnapshot = _currentSong.value
-        if (activePlayer.playerError != null && currentSongSnapshot != null && !currentSongSnapshot.isLocal) {
+        val expiredGrant = currentSongSnapshot?.let { song ->
+            song.qishuiPlayback?.matches(song.stableKey, song.remoteStreamUrl) == false
+        } == true
+        if ((activePlayer.playerError != null || expiredGrant) && currentSongSnapshot != null && !currentSongSnapshot.isLocal) {
             val savedPosition = activePlayer.currentPosition.coerceAtLeast(_positionMs.value).coerceAtLeast(0L)
             val notice = playbackFailureNotices.beginRecovery("正在重新获取播放地址...")
             remoteMusicRepository.invalidatePlaybackCache(currentSongSnapshot)
@@ -2747,8 +2803,9 @@ class PlayerController @Inject constructor(
             startPlaybackService()
             return
         }
-        audioFadeController.armFadeIn(activePlayer, AUDIO_FADE_RESUME_MS)
+        audioFadeController.armResumeFadeIn(activePlayer, AUDIO_FADE_RESUME_MS)
         activePlayer.play()
+        startPendingFadeIfCurrent(activePlayer)
         startPlaybackService()
     }
 
@@ -2775,8 +2832,9 @@ class PlayerController @Inject constructor(
         ) {
             p.pause()
         }
-        audioFadeController.armFadeIn(p, AUDIO_FADE_RESUME_MS)
+        audioFadeController.armResumeFadeIn(p, AUDIO_FADE_RESUME_MS)
         p.play()
+        startPendingFadeIfCurrent(p)
         startPlaybackService()
     }
 
@@ -2865,7 +2923,7 @@ class PlayerController @Inject constructor(
                 activePlayer.prepare()
                 resourceListeningBoundary(listeningBefore, listeningTime)
                 if (!suppressPendingAutoplay) {
-                    audioFadeController.armFadeIn(activePlayer, AUDIO_FADE_RESUME_MS)
+                    audioFadeController.armTimelineFadeIn(activePlayer, AUDIO_FADE_RESUME_MS, resume = true)
                     activePlayer.play()
                     startPlaybackService()
                     if (vipAdvance != null) persistCurrentQueue(progressOwner.positionMs)
@@ -2982,6 +3040,7 @@ class PlayerController @Inject constructor(
             activePlayer.seekTo(0, 0L)
         }
         activePlayer.play()
+        startPendingFadeIfCurrent(activePlayer)
     }
 
     fun previous() {
@@ -3019,6 +3078,7 @@ class PlayerController @Inject constructor(
             activePlayer.seekTo(0, 0L)
         }
         activePlayer.play()
+        startPendingFadeIfCurrent(activePlayer)
     }
 
     private fun navigateLazyQueue(forward: Boolean): Boolean {
@@ -3111,7 +3171,9 @@ class PlayerController @Inject constructor(
         } ?: -1
 
     internal suspend fun prefetchNeighborAudio(song: Song): Boolean = withContext(Dispatchers.Main.immediate) {
-        if (!song.canPrefetchNeighborAudio()) return@withContext false
+        if (!song.canPrefetchNeighborAudio() || (song.source == MusicSource.QISHUI && qishuiLoginActive)) {
+            return@withContext false
+        }
         val neighbors = readPlaybackPrefetchNeighbors()
         if (!neighbors.ready || song !in neighbors.previous && song !in neighbors.next) return@withContext false
         val originPlayer = playerInstance ?: return@withContext false
@@ -3429,6 +3491,7 @@ class PlayerController @Inject constructor(
                     positionTickerIdleSamplesSkipped++
                 }
                 if (actuallyPlaying && p != null) {
+                    startPendingFadeIfCurrent(p)
                     publishPlayingProgress(p)
                     val crossfadeTickMs = evaluateCrossfadeWindow(p)
                     if (crossfadeTickMs != null) {
@@ -3442,6 +3505,14 @@ class PlayerController @Inject constructor(
                 }
             }
         }
+    }
+
+    private fun startPendingFadeIfCurrent(p: ExoPlayer) {
+        if (p !== playerInstance || suppressPendingAutoplay || _onlineTransitionPending.value ||
+            _qualitySwitching.value || pendingQueueResolution?.isActive == true ||
+            emptyTimelineResumeJob?.isActive == true || startupRestoreJob?.isActive == true
+        ) return
+        audioFadeController.startPendingFadeIfPlaying(p)
     }
 
     private fun peekNextTrackForCrossfade(p: ExoPlayer): Pair<Int, Song>? {
@@ -3693,7 +3764,11 @@ class PlayerController @Inject constructor(
                 "isPlaying=${p.isPlaying} suppression=${p.playbackSuppressionReason} " +
                 "positionMs=${p.currentPosition} durationMs=${p.duration} bufferedPositionMs=${p.bufferedPosition} " +
                 "mediaItems=${p.mediaItemCount} currentIdentityMatches=${p.currentMediaItem?.mediaId == _currentSong.value?.stableKey} " +
-                "errorCode=${p.playerError?.errorCode ?: 0}"
+                "gain=${p.volume} overlap=${audioFadeController.isOverlapCrossfadeActive} ramp=${audioFadeController.isRampActive} " +
+                "pausing=${audioFadeController.isFadingOutToPause} audioSession=${p.audioSessionId} " +
+                "rendered=${p.audioDecoderCounters?.renderedOutputBufferCount} decoder=${_activeAudioDecoder.value?.kind} " +
+                "visualObserver=${spectrumProcessor.hasActiveObserver} offloadDeferred=${activeAudioRenderer?.offloadDeferred} " +
+                "${activeAudioRenderer?.outputDiagnostics?.describe().orEmpty()} errorCode=${p.playerError?.errorCode ?: 0}"
     }
 
     /** Confirm a fresh checkpoint before backup reads a coherent database snapshot. */
@@ -3806,6 +3881,9 @@ class PlayerController @Inject constructor(
             _queue.value = queueSongs.toList()
             _currentSong.value = refreshed
             val mediaIndex = if (lazyOnlineQueueIndex != null) 0 else liveIndex
+            if (forceResume && !suppressPendingAutoplay && audioFadeController.isOverlapCrossfadeActive) {
+                audioFadeController.armTimelineFadeIn(p, AUDIO_FADE_RESUME_MS, resume = true)
+            }
             p.replaceMediaItem(mediaIndex, refreshed.toMediaItem())
             p.seekTo(mediaIndex, resumeAt)
             p.prepare()
@@ -3859,7 +3937,7 @@ class PlayerController @Inject constructor(
 }
 
 private fun Song.canPrefetchNeighborAudio(): Boolean =
-    !isLocal && source != MusicSource.SPOTIFY && !isTrial && !usesPrivatePlaybackAccount &&
+    !isLocal && source != MusicSource.SPOTIFY && !isTrial && qishuiPlayback == null && !usesPrivatePlaybackAccount &&
         externalPlaybackUri.isNullOrBlank() && durationMs > 0L
 
 private fun Song.neighborAudioIdentity(): String = "$stableKey\u0000${platformData["album_audio_id"].orEmpty()}"
@@ -3909,8 +3987,10 @@ private fun Song.toMediaItem(neighborCacheKey: String? = null): MediaItem =
         .setCustomCacheKey(neighborCacheKey)
         .setTag(
             remoteHeaders
-                .takeIf { source == MusicSource.PLUGIN || ((source == MusicSource.QISHUI || source == MusicSource.BODIAN) && it.isNotEmpty()) }
-                ?.let(::PlaybackHttpRequest),
+                .takeIf { source == MusicSource.PLUGIN || (source == MusicSource.QISHUI && qishuiPlayback != null) ||
+                    ((source == MusicSource.QISHUI || source == MusicSource.BODIAN) && it.isNotEmpty()) }
+                // Even an expired grant must stay on the DRM path. The callback rechecks scope and expiry.
+                ?.let { headers -> PlaybackHttpRequest(headers, qishuiPlayback?.takeIf { source == MusicSource.QISHUI }) },
         )
         .setMimeType(
             pluginStreamMimeType(

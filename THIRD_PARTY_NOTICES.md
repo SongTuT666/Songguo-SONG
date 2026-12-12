@@ -45,7 +45,9 @@ SONG's plugin management subsystem (`app/src/main/java/com/songguomusic/app/data
 The Android Qishui login bridge interoperates with official Qishui/ByteDance Passport Web QR endpoints for the user's own official account login session.
 The request shape and interoperability behavior were independently adapted for Android from the public `Wx2yZx/Mineradio-Qishui-QR-Login` reference (GPL-3.0-only), via the pinned reference used by `XxHuberrr/Mineradio`. No Electron or desktop UI source from that project is bundled here.
 
-To respect third-party proprietary rights, ByteDance/Qishui proprietary web security scripts (`sdk-glue.js` and `bdms.js`) are **not** bundled in this public source repository or public release APK; only the open HTML bridge host (`security_host.html`, `security_seed.html`) is retained, with graceful WebView fallback.
+The login WebView loads the two versioned Passport dependencies from the provider's HTTPS CDN on demand. SONG checks their size and SHA-256 before use. The scripts remain the property of their respective rights holders.
+
+Qishui playback response handling incorporates work from [xTreeRoot/mygo-music-soda 0.4.11](https://github.com/xTreeRoot/mygo-music-soda/tree/9261e54a9f775d19c26768ffbc352f7c55d6295f) under the MIT License. See [the full copyright and license notice](app/src/main/assets/licenses/Shanhai-soda-MIT.txt).
 
 ---
 

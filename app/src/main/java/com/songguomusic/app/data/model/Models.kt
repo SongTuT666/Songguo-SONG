@@ -75,6 +75,8 @@ data class Song(
     val pluginId: String? = null,
     /** Short-lived transport credentials are resolved again after session restoration. */
     @Transient val remoteHeaders: Map<String, String> = emptyMap(),
+    /** Single-response media authorization. Never part of saved queues, backups or network headers. */
+    @Transient internal val qishuiPlayback: QishuiPlaybackSession? = null,
 ) {
     @Transient
     private var cachedAlbumArtUri: Uri? = null

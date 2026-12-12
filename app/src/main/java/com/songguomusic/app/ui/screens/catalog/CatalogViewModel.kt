@@ -15,6 +15,7 @@ import com.songguomusic.app.data.model.platformRowKey
 import com.songguomusic.app.data.remote.AccountFavoriteSnapshot
 import com.songguomusic.app.data.remote.NeteaseAccountRepository
 import com.songguomusic.app.data.remote.PlatformAccountRepository
+import com.songguomusic.app.data.remote.PlatformSession
 import com.songguomusic.app.data.remote.credentialGenerationOrNull
 import com.songguomusic.app.data.remote.PlatformPlaylist
 import com.songguomusic.app.data.remote.QISHUI_DIRECTORY_GENERATION
@@ -219,6 +220,51 @@ internal data class CatalogSongFavorites(
     }
 }
 
+private fun PlatformSession?.catalogFavoriteAccount(source: MusicSource): PlayerFavoriteAccount? {
+    val active = this?.takeIf { it.source == source && it.loggedIn } ?: return null
+    val generation = when (source) {
+        MusicSource.QISHUI, MusicSource.QQ -> active.credentialGenerationOrNull
+        MusicSource.KUGOU, MusicSource.BODIAN -> null
+        else -> return null
+    }
+    // Catalog pages can finish identifying a Qishui login on tap. Daily rows already have an owner.
+    return if (source == MusicSource.QISHUI) generation?.let { PlayerFavoriteAccount(active.userId, it) }
+    else active.userId.takeIf(String::isNotBlank)?.let { PlayerFavoriteAccount(it, generation) }
+}
+
+/** The visible rows and the click must refer to the same login, even after the same user signs in again. */
+@OptIn(ExperimentalCoroutinesApi::class)
+internal fun platformSongFavorites(
+    source: MusicSource,
+    sessions: Flow<PlatformSession?>,
+    snapshots: Flow<Map<MusicSource, AccountFavoriteSnapshot>>,
+    displayedOwner: String? = null,
+    restoreLiked: suspend () -> Unit,
+): Flow<CatalogSongFavorites> {
+    val accounts = sessions.map { session ->
+        session.catalogFavoriteAccount(source)?.takeIf { displayedOwner == null || it.id == displayedOwner }
+    }.distinctUntilChanged()
+    return accounts.flatMapLatest { session ->
+        flow {
+            val account = CatalogSongFavorites(source, session?.id?.takeIf(String::isNotBlank),
+                credentialGeneration = session?.credentialGeneration)
+            emit(account)
+            val owner = account.owner ?: return@flow
+            try {
+                restoreLiked()
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (_: Exception) {
+                // A cache read failure must not detach the rows from later confirmed writes.
+            }
+            if (accounts.first() != session) return@flow
+            emitAll(snapshots.map { all ->
+                account.copy(platform = all[source]?.takeIf { it.accountId == owner })
+            })
+        }
+    }.buffer(0).distinctUntilChanged()
+}
+
 internal fun PlayerFavoriteAccount.matchesCatalogAction(source: MusicSource, owner: String?, generation: String?): Boolean =
     id.isNotBlank() && id == owner && (source != MusicSource.QISHUI || !generation.isNullOrBlank()) &&
         (generation == null || generation == credentialGeneration)
@@ -257,12 +303,8 @@ abstract class CatalogViewModel(
         MusicSource.NETEASE -> neteaseAccount.session.map { session ->
             session?.profile?.userId?.let { PlayerFavoriteAccount(it.toString()) }
         }
-        MusicSource.QQ, MusicSource.KUGOU, MusicSource.QISHUI, MusicSource.BODIAN -> platformAccount.session(source).map { session ->
-            val active = session?.takeIf { it.loggedIn } ?: return@map null
-            val generation = active.credentialGenerationOrNull.takeIf { source != MusicSource.KUGOU && source != MusicSource.BODIAN }
-            if (source == MusicSource.QISHUI) generation?.let { PlayerFavoriteAccount(active.userId, it) }
-            else active.userId.takeIf(String::isNotBlank)?.let { PlayerFavoriteAccount(it, generation) }
-        }
+        MusicSource.QQ, MusicSource.KUGOU, MusicSource.QISHUI, MusicSource.BODIAN ->
+            platformAccount.session(source).map { it.catalogFavoriteAccount(source) }
         else -> flowOf(null)
     }.distinctUntilChanged()
 
@@ -270,37 +312,37 @@ abstract class CatalogViewModel(
 
     @OptIn(ExperimentalCoroutinesApi::class)
     internal fun songFavorites(source: MusicSource): Flow<CatalogSongFavorites> {
+        if (source != MusicSource.NETEASE) {
+            return platformSongFavorites(source, platformAccount.session(source), platformAccount.favoriteSnapshots) {
+                platformAccount.restoreLiked(source)
+            }
+        }
         val sessions = accounts(source)
         return sessions.flatMapLatest { session ->
             flow {
-                val account = CatalogSongFavorites(source, session?.id?.takeIf(String::isNotBlank),
-                    credentialGeneration = session?.credentialGeneration)
+                val account = CatalogSongFavorites(source, session?.id?.takeIf(String::isNotBlank))
                 emit(account)
                 if (account.owner == null) return@flow
                 try {
-                    if (source == MusicSource.NETEASE) neteaseAccount.restoreLikedSongs() else platformAccount.restoreLiked(source)
+                    neteaseAccount.restoreLikedSongs()
                 } catch (cancelled: CancellationException) {
                     throw cancelled
                 } catch (_: Exception) {
-                    return@flow
+                    // Still observe later writes if the disk cache could not be restored.
                 }
                 if (sessions.first() != session) return@flow
-                if (source == MusicSource.NETEASE) {
-                    val confirmed = account.copy(neteaseLookup = neteaseAccount::cachedLiked)
-                    coroutineScope {
-                        launch {
-                            try {
-                                neteaseAccount.refreshLikedSongs()
-                            } catch (cancelled: CancellationException) {
-                                throw cancelled
-                            } catch (_: Exception) {
-                                // The confirmed rows restored for this account remain visible.
-                            }
+                val confirmed = account.copy(neteaseLookup = neteaseAccount::cachedLiked)
+                coroutineScope {
+                    launch {
+                        try {
+                            neteaseAccount.refreshLikedSongs()
+                        } catch (cancelled: CancellationException) {
+                            throw cancelled
+                        } catch (_: Exception) {
+                            // The confirmed rows restored for this account remain visible.
                         }
-                        emitAll(neteaseAccount.favoriteRevision.map { confirmed.copy(neteaseRevision = it) })
                     }
-                } else {
-                    emitAll(platformAccount.favoriteSnapshots.map { account.copy(platform = it[source]) })
+                    emitAll(neteaseAccount.favoriteRevision.map { confirmed.copy(neteaseRevision = it) })
                 }
             }
         }.buffer(0).distinctUntilChanged()
@@ -444,6 +486,7 @@ abstract class CatalogViewModel(
                 }
                 MusicSource.QQ, MusicSource.KUGOU, MusicSource.QISHUI, MusicSource.BODIAN -> platformAccount.toggleFavoriteFromUi(
                     song, expectedOwner = owner, expectedCredentialGeneration = displayed.credentialGeneration,
+                    displayedLiked = displayed.lookup(song),
                 )
                 else -> throw CatalogLoadException("这项操作不支持当前音源")
             }
