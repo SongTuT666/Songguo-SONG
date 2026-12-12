@@ -16,6 +16,9 @@ import javax.inject.Inject
 import javax.inject.Singleton
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.Dispatchers
@@ -240,6 +243,7 @@ class PlatformQrLoginRepository @Inject internal constructor(
             val token: String,
             val isFrontier: Boolean,
             val cookies: MutableMap<String, String>,
+            val verification: QishuiVerificationStep,
             var confirmedSession: Boolean = false,
             @Volatile var everScanned: Boolean = false,
             @Volatile var cooldownUntilMs: Long = 0L,
@@ -251,6 +255,8 @@ class PlatformQrLoginRepository @Inject internal constructor(
     }
 
     private val passportMutex = Mutex()
+    private val verificationPrompt = MutableStateFlow<QishuiVerificationPrompt?>(null)
+    internal val qishuiVerification = verificationPrompt.asStateFlow()
     private val pending = ConcurrentHashMap<String, Pending>()
 
     suspend fun create(type: PlatformQrLoginType): PlatformQrLoginTicket = withContext(Dispatchers.IO) {
@@ -605,10 +611,43 @@ class PlatformQrLoginRepository @Inject internal constructor(
         }
     }
 
+    // passportMutex keeps the original Passport session and this UI request together.
+    private suspend fun qishuiRequest(
+        method: String,
+        pathname: String,
+        params: Map<String, String> = emptyMap(),
+        form: Map<String, String>? = null,
+        ticket: PlatformQrLoginTicket? = null,
+        state: Pending.Qishui? = null,
+        step: QishuiVerificationStep,
+    ): QishuiPassportWebResponse {
+        return step.run(
+            query = params,
+            form = form,
+            current = { ticket == null || (pending[ticket.id] === state && System.currentTimeMillis() < ticket.expiresAt) },
+            send = { query, fields -> qishuiPassport.request(method, pathname, query, fields) },
+            parse = { responseJson(it, "汽水登录") },
+            verify = { challenge ->
+                val prompt = qishuiPassport.verificationPrompt(challenge)
+                val remaining = ticket?.let { it.expiresAt - System.currentTimeMillis() } ?: QISHUI_VERIFY_TIMEOUT_MS
+                verificationPrompt.value = prompt
+                try {
+                    withTimeoutOrNull(remaining) { prompt.await() }
+                        ?: throw QishuiVerificationException("汽水安全验证已超时，请重新获取二维码")
+                } finally {
+                    verificationPrompt.compareAndSet(prompt, null)
+                    prompt.cancel()
+                }
+            },
+        )
+    }
+
     // Use one official Passport browser session from creation through confirmation.
     private suspend fun createQishui(): PlatformQrLoginTicket {
-        qishuiPassport.clearSessionCookies()
-        val response = qishuiPassport.request(
+        val step = QishuiVerificationStep()
+        qishuiPassport.beginQrLogin(step.trace)
+        val response = qishuiRequest(
+            step = step,
             method = "GET",
             pathname = "/passport/web/get_qrcode/",
             params = linkedMapOf(
@@ -629,7 +668,7 @@ class PlatformQrLoginRepository @Inject internal constructor(
         currentCoroutineContext().ensureActive()
         return ticket(
             PlatformQrLoginType.QISHUI,
-            Pending.Qishui(token = pollToken, isFrontier = frontier, cookies = linkedMapOf()),
+            Pending.Qishui(token = pollToken, isFrontier = frontier, cookies = linkedMapOf(), verification = step),
             image = null,
             content = scanUrl,
             life = 4 * 60_000L,
@@ -655,10 +694,13 @@ class PlatformQrLoginRepository @Inject internal constructor(
             "is_new_login" to "1",
             "next" to QISHUI_API_BASE,
         )
-        val response = qishuiPassport.request(
+        val response = qishuiRequest(
+            step = state.verification,
             method = "POST",
             pathname = "/passport/web/check_qrconnect/",
             form = form,
+            ticket = ticket,
+            state = state,
         )
         currentCoroutineContext().ensureActive()
         if (pending[ticket.id] !== state) return PlatformQrLoginResult.Expired
@@ -684,7 +726,6 @@ class PlatformQrLoginRepository @Inject internal constructor(
                 state.cooldownUntilMs = System.currentTimeMillis() + QISHUI_RATE_LIMIT_COOLDOWN_MS
                 if (state.everScanned) PlatformQrLoginResult.Scanned else PlatformQrLoginResult.Waiting
             }
-            errorCode == 2046 -> PlatformQrLoginResult.Failed("账号需要额外安全验证，请先在汽水音乐 App 中完成验证后重新扫码", retryable = false)
             errorCode != 0 && !(errorCode == 7 && confirmed && hasSession) ->
                 PlatformQrLoginResult.Failed("汽水扫码确认失败（$errorCode），请刷新二维码", retryable = false)
             confirmed -> {

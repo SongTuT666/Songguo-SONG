@@ -95,6 +95,21 @@ class QishuiPassportWebRuntime @Inject constructor(
         }
     }
 
+    internal fun verificationPrompt(challenge: QishuiVerificationDecision): QishuiVerificationPrompt {
+        val args = JSONObject().apply {
+            put("modern", challenge.modern)
+            put("decision", JSONObject(challenge.decision.toString()))
+            put("scriptUrl", challenge.scriptUrl)
+            put("aid", AID.toInt())
+            put("did", identity.deviceId)
+            put("iid", identity.installId)
+            put("portrait", identity.verifyPortraitId)
+            put("version", APP_VERSION)
+            put("verifyVersion", VERIFY_SDK_VERSION)
+        }
+        return QishuiVerificationPrompt(args, USER_AGENT)
+    }
+
     internal suspend fun request(
         method: String,
         pathname: String,
@@ -115,7 +130,7 @@ class QishuiPassportWebRuntime @Inject constructor(
             "p_ver" to VERIFY_SDK_VERSION,
             "request_host" to "app%3A%2F%2Fresources",
             "p_bd" to BDMS_VERSION,
-            "biz_trace_id" to randomHex(4),
+            "biz_trace_id" to params.getValue("biz_trace_id"),
             "is_new_login" to "1",
             "is_from_iesaccountsaas" to "1",
             "device_id" to identity.deviceId,
@@ -168,6 +183,15 @@ class QishuiPassportWebRuntime @Inject constructor(
             responseUrl = responseUrl,
             cookieHeader = collectCookies(),
         )
+    }
+
+    internal suspend fun beginQrLogin(trace: String) = withContext(Dispatchers.Main.immediate) {
+        clearSessionCookies()
+        val stored = CompletableDeferred<Boolean>()
+        CookieManager.getInstance().setCookie(
+            API_BASE, "biz_trace_id=$trace; Path=/; Domain=qishui.com; Secure; SameSite=Lax",
+        ) { stored.complete(it) }
+        check(stored.await()) { "汽水登录窗口无法保存本次扫码状态" }
     }
 
     /** Removes only Qishui account-session cookies; device identity and BDMS state stay stable. */

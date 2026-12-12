@@ -5,6 +5,8 @@ import com.songguomusic.app.data.model.PlaybackQuality
 import com.songguomusic.app.data.model.QishuiPlaybackSession
 import com.songguomusic.app.data.model.Song
 import com.songguomusic.app.data.model.withoutResolvedPlaybackQuality
+import com.songguomusic.app.player.PlaybackHttpRequest
+import com.songguomusic.app.visual.emily.emilyAllowsFileAnalysis
 import kotlinx.coroutines.runBlocking
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonPrimitive
@@ -29,6 +31,27 @@ class QishuiPlaybackSessionTest {
         durationMs = 198_000L, path = null, dateAddedSec = 0, track = 0,
         source = MusicSource.QISHUI, remoteId = "82001",
     )
+
+    @Test fun protectedTracksNeverEnterTheOptionalWebAudioDecoder() {
+        val session = requireNotNull(
+            QishuiPlaybackSession.forResponse(song, url, kid, field, System.currentTimeMillis() + 60_000L),
+        )
+        val tagged = PlaybackHttpRequest(emptyMap(), session)
+        val protectedSong = song.copy(qishuiPlayback = session)
+        assertFalse(emilyAllowsFileAnalysis(song.stableKey, false, tagged, null))
+        assertFalse(emilyAllowsFileAnalysis(song.stableKey, false, tagged, song))
+        assertFalse(emilyAllowsFileAnalysis(song.stableKey, false, null, protectedSong))
+        assertFalse(emilyAllowsFileAnalysis(song.stableKey, true, null, song))
+    }
+
+    @Test fun ordinaryTracksRemainEligibleAcrossSongAndTagChanges() {
+        val session = requireNotNull(
+            QishuiPlaybackSession.forResponse(song, url, kid, field, System.currentTimeMillis() + 60_000L),
+        )
+        assertTrue(emilyAllowsFileAnalysis(song.stableKey, false, PlaybackHttpRequest(emptyMap()), song))
+        assertTrue(emilyAllowsFileAnalysis("LOCAL:9", false, null, song.copy(qishuiPlayback = session)))
+        assertFalse(emilyAllowsFileAnalysis("", false, null, null))
+    }
 
     @Test fun temporaryResponseRequiresTheSameSongUrlAndKeyId() {
         val session = requireNotNull(

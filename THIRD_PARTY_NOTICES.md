@@ -47,6 +47,10 @@ The request shape and interoperability behavior were independently adapted for A
 
 The login WebView loads the two versioned Passport dependencies from the provider's HTTPS CDN on demand. SONG checks their size and SHA-256 before use. The scripts remain the property of their respective rights holders.
 
+The in-app verification dialog loads the provider's interactive security component over HTTPS when the account requires it. The component remains hosted by the provider. The Android integration uses the [lane128/mygo-music-qishui verification flow](https://github.com/lane128/mygo-music-qishui/tree/dfdc0083f90d668947bb9f83fb1f2f6cb356863e/native/login/page) as an interoperability reference (AGPL-3.0-only, see its [upstream notices](https://github.com/lane128/mygo-music-qishui/blob/dfdc0083f90d668947bb9f83fb1f2f6cb356863e/NOTICE.md)).
+
+The verification page includes [React 18.3.1](app/src/main/assets/licenses/react-18.3.1-MIT.txt) and [React DOM 18.3.1](app/src/main/assets/licenses/react-dom-18.3.1-MIT.txt), Copyright (c) Facebook, Inc. and its affiliates, under the MIT License. The React DOM bundle retains its Modernizr notice.
+
 Qishui playback response handling incorporates work from [xTreeRoot/mygo-music-soda 0.4.11](https://github.com/xTreeRoot/mygo-music-soda/tree/9261e54a9f775d19c26768ffbc352f7c55d6295f) under the MIT License. See [the full copyright and license notice](app/src/main/assets/licenses/Shanhai-soda-MIT.txt).
 
 ---

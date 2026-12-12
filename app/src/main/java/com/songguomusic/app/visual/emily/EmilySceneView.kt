@@ -1143,10 +1143,19 @@ class EmilySceneView(
         // cue. Publish this exact clock's row geometry before JS preview/transport.
         if (!preparation) applyPositionSettings(positionMs, key)
         selectCoverMedia(key)
-        val uri = item?.localConfiguration?.uri
+        val configuration = item?.localConfiguration
+        val uri = configuration?.uri
         val identity = "$key\n${uri.orEmptyString()}"
         val represented = analysisSongSnapshot?.takeIf { it.song === song && it.song.stableKey == key }?.representation.orEmpty()
-        if (!preparation && (identity != mediaIdentity || represented != analysisRepresentation)) {
+        // A new grant can change eligibility even if the track key and URI stay identical.
+        val canAnalyze = uri != null && emilyAllowsFileAnalysis(
+            key, configuration.drmConfiguration != null, configuration.tag, song,
+        ) && when (uri.scheme) {
+            "content", "file", "http", "https" -> true
+            else -> false
+        }
+        if (!preparation && (identity != mediaIdentity || represented != analysisRepresentation ||
+                canAnalyze != (mediaSource != null))) {
             val sourceChanged = identity != mediaIdentity
             mediaIdentity = identity
             analysisRepresentation = represented
@@ -1155,10 +1164,7 @@ class EmilySceneView(
             cancelMediaReads()
             // Only the currently loaded native media item can become a read-only source.
             // DRM and external-player sources continue to use genuine live PCM only.
-            mediaSource = uri?.takeIf {
-                key.isNotBlank() && item?.localConfiguration?.drmConfiguration == null &&
-                    it.scheme in setOf("content", "file", "http", "https")
-            }?.let { MediaResource(generation, key, it, analysis) }
+            mediaSource = if (canAnalyze) MediaResource(generation, key, uri, analysis) else null
             mediaReadSnapshot = MediaReadSnapshot(generation, if (mediaSource == null) "unavailable" else "idle")
         }
         val currentSong = song?.takeIf { it.stableKey == key }

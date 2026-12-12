@@ -800,8 +800,20 @@ private fun AppRootContent(measureHomeStartup: Boolean, motionSettingsReady: Boo
     }
     val linkedHomeImmersiveBar = immersiveRouteVisible && immersiveReturnKey == "immersive:home" &&
         homeBarSourceAvailable
+    // The NavHost can drop its destination composition on lock while the root chrome
+    // remains attached. Keep the settled entry across STOP, never across a different id.
+    val topImmersiveId = backStackEntry?.id?.takeIf { immersivePlayerVisible }
+    var presentedImmersiveId by rememberSaveable { mutableStateOf<String?>(null) }
+    val topResumed = topEntryLifecycleState == androidx.lifecycle.Lifecycle.State.RESUMED
+    if (topImmersiveId != null && topResumed) SideEffect { presentedImmersiveId = topImmersiveId }
+    val immersiveOwnsBottom = immersiveOwnsBottomBar(
+        topImmersiveId, presentedImmersiveId, topResumed,
+        returning = pageBackGesture.dragging || pageBackGesture.localPreviewActive,
+        catalogHandoff = immersiveCatalogBar != null,
+    )
+    val settledBarOwner by rememberUpdatedState(topImmersiveId.takeIf { immersiveOwnsBottom })
     val immersiveScenePresence = remember { mutableStateOf(0f) }
-    val immersiveSceneOwner = (allEntries.lastOrNull { it.destination.route == Routes.IMMERSIVE }
+    val immersiveSceneOwner = topImmersiveId ?: (allEntries.lastOrNull { it.destination.route == Routes.IMMERSIVE }
         ?: visibleEntries.lastOrNull { it.destination.route == Routes.IMMERSIVE })?.id
     val currentImmersiveSceneOwner by rememberUpdatedState(immersiveSceneOwner)
     LaunchedEffect(immersiveSceneOwner) { if (immersiveSceneOwner == null) immersiveScenePresence.value = 0f }
@@ -2768,6 +2780,8 @@ private fun AppRootContent(measureHomeStartup: Boolean, motionSettingsReady: Boo
                     popEnterTransition = { EnterTransition.None },
                 ) { entry ->
                     val linkedBar = linkedHomeImmersiveBar
+                    val sceneId = entry.id
+                    val progressLease = remember(sceneId, transition) { Any() }
                     val committedExit = allEntries.none { it.id == entry.id }
                     val stageBackdrop = if (!linkedBar) {
                         val stageLayer = rememberGraphicsLayer()
@@ -2793,7 +2807,9 @@ private fun AppRootContent(measureHomeStartup: Boolean, motionSettingsReady: Boo
                             pagerShiftForOrigin(SongChromeDestination.Home.ordinal)
                         }) else null,
                         onPresenceChanged = { presence ->
-                            if (currentImmersiveSceneOwner == entry.id) immersiveScenePresence.value = presence
+                            if (currentImmersiveSceneOwner == entry.id) {
+                                immersiveScenePresence.value = if (settledBarOwner == sceneId) 1f else presence
+                            }
                             val opener = immersivePlayerOpener
                             if (opener != null && opener.first == entry.id && presence <= .06f &&
                                 navController.currentBackStack.value.none { it.id == entry.id }) {
@@ -2803,8 +2819,16 @@ private fun AppRootContent(measureHomeStartup: Boolean, motionSettingsReady: Boo
                             }
                         },
                         onProgressProviderChanged = { provider ->
-                            if (linkedBar) immersivePlaybackBarLink.bindProgressProvider(entry.id,
-                                provider.takeIf { currentImmersiveSceneOwner == entry.id }) { immersiveScenePresence.value }
+                            // Bind before Home's source pixels become available. They may be recreated
+                            // later without changing the transition or triggering another callback.
+                            if (provider == null || currentImmersiveSceneOwner == entry.id) {
+                                val liveClock = provider?.let { clock ->
+                                    { if (settledBarOwner == sceneId) 1f else clock() }
+                                }
+                                immersivePlaybackBarLink.bindProgressProvider(progressLease, liveClock) {
+                                    if (settledBarOwner == sceneId) 1f else immersiveScenePresence.value
+                                }
+                            }
                         }) {
                         surfaceSource.returnAnchor(immersiveReturnKey)
                     }) {
@@ -3311,7 +3335,7 @@ private fun AppRootContent(measureHomeStartup: Boolean, motionSettingsReady: Boo
                             val covered = if (linkedHomeImmersiveBar || immersiveCatalogBar != null) 0f else t * t * (3f - 2f * t)
                             // The shared shell owns source pixels through its return handoff.
                             val trayChrome = homeTrayChrome.value.coerceIn(0f, 1f)
-                            alpha = trayChrome * (1f - covered) * (if (awaitingMiniCover) 1f else
+                            alpha = if (immersiveOwnsBottom) 0f else trayChrome * (1f - covered) * (if (awaitingMiniCover) 1f else
                                 1f - playerControlsReveal(playerSession?.progress ?: 0f))
                             translationY = (covered + 1f - trayChrome) * 12.dp.toPx()
                         }
@@ -3324,7 +3348,7 @@ private fun AppRootContent(measureHomeStartup: Boolean, motionSettingsReady: Boo
                                 immersivePlaybackBarLink.progress() >= 0.999f &&
                                 immersiveScenePresence.value >= 0.999f && !playerTransitionVisible
                             val trayChrome = homeTrayChrome.value.coerceIn(0f, 1f)
-                            val visibleAlpha = if (linkedSettled) 0f else trayChrome * (1f - covered) * (if (awaitingMiniCover) 1f else
+                            val visibleAlpha = if (immersiveOwnsBottom || linkedSettled) 0f else trayChrome * (1f - covered) * (if (awaitingMiniCover) 1f else
                                 1f - playerControlsReveal(playerSession?.progress ?: 0f))
                             if (visibleAlpha > 0.001f) drawContent()
                         }
@@ -3407,7 +3431,7 @@ private fun AppRootContent(measureHomeStartup: Boolean, motionSettingsReady: Boo
                                     (1f - chromeScrollMotion.verticalProgress.coerceIn(0f, 1f))
                                 val dedicatedImmersive = immersiveRouteVisible && immersiveReturnKey == "immersive:player"
                                 val trayChrome = homeTrayChrome.value.coerceIn(0f, 1f)
-                                alpha = if (dedicatedImmersive) 0f else
+                                alpha = if (immersiveOwnsBottom || dedicatedImmersive) 0f else
                                     trayChrome * frame.alpha * chromeSmoothPhase(rootPresence, .04f, .82f)
                                 translationY = frame.offsetFraction * 88.dp.toPx() - dockLift * rootPresence * merge +
                                     (1f - trayChrome) * 12.dp.toPx()
@@ -3427,7 +3451,7 @@ private fun AppRootContent(measureHomeStartup: Boolean, motionSettingsReady: Boo
                                 val rootPresence = routeChromeMotion.value().coerceIn(0f, 1f)
                                 val dedicatedImmersive = immersiveRouteVisible && immersiveReturnKey == "immersive:player"
                                 val trayChrome = homeTrayChrome.value.coerceIn(0f, 1f)
-                                val visibleAlpha = if (dedicatedImmersive) 0f else
+                                val visibleAlpha = if (immersiveOwnsBottom || dedicatedImmersive) 0f else
                                     trayChrome * frame.alpha * chromeSmoothPhase(rootPresence, .04f, .82f)
                                 if (visibleAlpha > 0.001f) drawContent()
                             }.then(if (playerOwnsInput || !isTopLevelRoute) Modifier.clearAndSetSemantics { } else Modifier),

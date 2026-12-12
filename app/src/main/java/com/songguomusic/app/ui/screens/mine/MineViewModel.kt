@@ -25,6 +25,7 @@ import com.songguomusic.app.data.remote.PlatformQrLoginType
 import com.songguomusic.app.data.remote.PlatformPlaylist
 import com.songguomusic.app.data.remote.PlatformSession
 import com.songguomusic.app.data.remote.QishuiLibraryCollectionState
+import com.songguomusic.app.data.remote.QishuiVerificationException
 import com.songguomusic.app.data.model.MusicSource
 import com.songguomusic.app.data.model.LibraryCategory
 import com.songguomusic.app.data.plugins.PluginAppRepository
@@ -150,6 +151,8 @@ class MineViewModel @Inject constructor(
     val loginStatus = MutableStateFlow("")
     val platformQrTicket = MutableStateFlow<PlatformQrLoginTicket?>(null)
     val platformQrStatus = MutableStateFlow("")
+    internal val qishuiVerification = platformQrLoginRepository.qishuiVerification
+    internal val qishuiQrRetryRequired = MutableStateFlow(false)
     val platformPlaylists = MutableStateFlow<Map<MusicSource, List<PlatformPlaylist>>>(emptyMap())
     val platformPlaylistLoading = MutableStateFlow<Set<MusicSource>>(emptySet())
     val notice = MutableStateFlow<String?>(null)
@@ -592,15 +595,27 @@ class MineViewModel @Inject constructor(
         platformQrPollingJob?.cancel()
         platformQrLoginRepository.discard(platformQrTicket.value)
         platformQrTicket.value = null
+        qishuiQrRetryRequired.value = false
+        platformQrStatus.value = "正在生成二维码…"
         platformQrPollingJob = viewModelScope.launch {
-            platformQrStatus.value = "正在生成二维码…"
+            fun stopAttempt(message: String, ticket: PlatformQrLoginTicket? = null) {
+                platformQrLoginRepository.discard(ticket)
+                if (type == PlatformQrLoginType.QISHUI) {
+                    platformQrTicket.value = null
+                    qishuiQrRetryRequired.value = true
+                }
+                platformQrStatus.value = message
+            }
             val ticket = runCatching { platformQrLoginRepository.create(type) }.getOrElse {
                 currentCoroutineContext().ensureActive()
-                platformQrStatus.value = if (type == PlatformQrLoginType.QISHUI) {
-                    "汽水二维码生成失败，请检查网络或系统 WebView 后刷新"
-                } else it.message ?: "二维码生成失败，请检查网络"
+                stopAttempt(when {
+                    it is QishuiVerificationException -> it.userMessage
+                    type == PlatformQrLoginType.QISHUI -> "汽水二维码生成失败，请检查网络或系统 WebView 后刷新"
+                    else -> it.message ?: "二维码生成失败，请检查网络"
+                })
                 return@launch
             }
+            currentCoroutineContext().ensureActive()
             platformQrTicket.value = ticket
             platformQrStatus.value = when (type) {
                 PlatformQrLoginType.QQ -> "请使用手机 QQ 扫码"
@@ -614,12 +629,18 @@ class MineViewModel @Inject constructor(
             var nextPollDelay = if (type == PlatformQrLoginType.QISHUI) 2_500L else 2_000L
             while (System.currentTimeMillis() < ticket.expiresAt) {
                 delay(nextPollDelay)
-                when (val result = runCatching { platformQrLoginRepository.check(ticket) }
+                val result = runCatching { platformQrLoginRepository.check(ticket) }
                     .getOrElse {
                         currentCoroutineContext().ensureActive()
-                        PlatformQrLoginResult.Failed(if (type == PlatformQrLoginType.QISHUI)
-                            "汽水登录暂未确认，正在重试…" else it.message ?: "网络异常，正在重试…")
-                    }) {
+                        if (it is QishuiVerificationException) {
+                            PlatformQrLoginResult.Failed(it.userMessage, retryable = false)
+                        } else {
+                            PlatformQrLoginResult.Failed(if (type == PlatformQrLoginType.QISHUI)
+                                "汽水登录暂未确认，正在重试…" else it.message ?: "网络异常，正在重试…")
+                        }
+                    }
+                currentCoroutineContext().ensureActive()
+                when (result) {
                     PlatformQrLoginResult.Waiting -> {
                         platformQrStatus.value = "等待扫码…"
                         nextPollDelay = if (type == PlatformQrLoginType.QISHUI) 3_000L else 2_000L
@@ -636,7 +657,7 @@ class MineViewModel @Inject constructor(
                         nextPollDelay = if (type == PlatformQrLoginType.QISHUI) 2_400L else 2_000L
                     }
                     PlatformQrLoginResult.Expired -> {
-                        platformQrStatus.value = "二维码已过期，请刷新"
+                        stopAttempt("二维码已过期，请刷新", ticket)
                         return@launch
                     }
                     is PlatformQrLoginResult.Success -> {
@@ -646,17 +667,16 @@ class MineViewModel @Inject constructor(
                         return@launch
                     }
                     is PlatformQrLoginResult.Failed -> {
-                        platformQrStatus.value = result.message
                         if (!result.retryable) {
-                            platformQrLoginRepository.discard(ticket)
+                            stopAttempt(result.message, ticket)
                             return@launch
                         }
+                        platformQrStatus.value = result.message
                         nextPollDelay = if (type == PlatformQrLoginType.QISHUI) 5_000L else 2_000L
                     }
                 }
             }
-            platformQrLoginRepository.discard(ticket)
-            platformQrStatus.value = "二维码已过期，请刷新"
+            stopAttempt("二维码已过期，请刷新", ticket)
         }
     }
 
@@ -666,6 +686,12 @@ class MineViewModel @Inject constructor(
         platformQrLoginRepository.discard(platformQrTicket.value)
         platformQrTicket.value = null
         platformQrStatus.value = ""
+        qishuiQrRetryRequired.value = false
+    }
+
+    override fun onCleared() {
+        cancelPlatformQrLogin()
+        super.onCleared()
     }
 
     fun refreshCloudPlaylists() {

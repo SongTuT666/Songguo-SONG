@@ -199,6 +199,9 @@ private fun HomeAccountsWindow(
     val loginStatus = if (showNeteaseLogin) viewModel.loginStatus.collectAsStateWithLifecycle().value else ""
     val platformTicket = if (platformQrType != null) viewModel.platformQrTicket.collectAsStateWithLifecycle().value else null
     val platformStatus = if (platformQrType != null) viewModel.platformQrStatus.collectAsStateWithLifecycle().value else ""
+    val ownsQishui = ownsPlatformLogin && platformQrType == PlatformQrLoginType.QISHUI
+    val verification = if (ownsQishui) viewModel.qishuiVerification.collectAsStateWithLifecycle().value else null
+    val retryQishui = if (ownsQishui) viewModel.qishuiQrRetryRequired.collectAsStateWithLifecycle().value else false
     val panel = shared?.panel ?: rememberGlassPanelMotion(kind = SourceSurfaceKind.PANEL, sourceKey = HomeAccountsSourceKey,
         entryHandoff = entryHandoff)
     val latestPanelObserver by rememberUpdatedState(onLegacyPanelChanged)
@@ -422,8 +425,9 @@ private fun HomeAccountsWindow(
                                         )
                                         is HomeAccountLoginPage.PlatformQr -> PlatformQrLoginContent(
                                             type = page.type,
-                                            ticket = platformTicket?.takeIf { it.type == page.type },
-                                            status = platformStatus,
+                                            ticket = platformTicket?.takeIf { it.type == page.type && verification == null },
+                                            status = if (verification != null) "请完成汽水音乐安全验证" else platformStatus,
+                                            retryRequired = page.type == PlatformQrLoginType.QISHUI && retryQishui,
                                             onRefresh = { if (current) startPlatform(page.type) },
                                             onDismiss = back,
                                         )
@@ -495,6 +499,8 @@ private fun HomeAccountsWindow(
         }
         }
     }
+    // Host one verification view, independent of outgoing and incoming AnimatedContent pages.
+    if (verification != null && !panel.closing) QishuiVerificationDialog(verification)
 }
 
 @Composable
