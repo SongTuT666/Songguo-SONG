@@ -58,19 +58,40 @@ internal class AuthorizedAacExtractor : Extractor {
     }
 
     private fun readIndex(input: ExtractorInput): QishuiCencIndex {
-        if (input.position != 0L || input.length !in 12..QishuiCencIndex.MAX_LENGTH) invalid()
+        val knownLength = input.length != C.LENGTH_UNSET.toLong()
+        val effectiveFileSize = if (knownLength) input.length else QishuiCencIndex.MAX_LENGTH
+        if (input.position != 0L || effectiveFileSize !in 12..QishuiCencIndex.MAX_LENGTH) invalid()
+        val headerLimit = minOf(effectiveFileSize, QishuiCencIndex.MAX_HEADER.toLong())
         val prefix = ByteArray(8)
-        repeat(16) {
+        val extSizeBytes = ByteArray(8)
+        repeat(32) {
             val start = input.peekPosition
             input.peekFully(prefix, 0, 8)
-            val size = ByteBuffer.wrap(prefix).int
-            if (size < 8 || start + size > minOf(input.length, QishuiCencIndex.MAX_HEADER.toLong())) invalid()
-            when (String(prefix, 4, 4, Charsets.US_ASCII)) {
-                "ftyp", "free", "skip" -> input.advancePeekPosition(size - 8)
+            val rawSize = ByteBuffer.wrap(prefix).int.toLong() and 0xFFFFFFFFL
+            val type = String(prefix, 4, 4, Charsets.US_ASCII)
+            val headerLen: Long
+            val boxSize: Long
+            if (rawSize == 1L) {
+                input.peekFully(extSizeBytes, 0, 8)
+                boxSize = ByteBuffer.wrap(extSizeBytes).long
+                headerLen = 16L
+            } else {
+                boxSize = rawSize
+                headerLen = 8L
+            }
+            if (boxSize < headerLen || start + boxSize > headerLimit) invalid()
+            when (type) {
+                "ftyp", "free", "skip", "wide", "meta", "udta", "uuid" -> {
+                    val advance = boxSize - headerLen
+                    if (advance > Int.MAX_VALUE) invalid()
+                    input.advancePeekPosition(advance.toInt())
+                }
                 "moov" -> {
-                    val movie = prefix.copyOf(size)
-                    input.peekFully(movie, 8, size - 8)
-                    return QishuiCencIndex.parse(movie, start, input.length)
+                    if (headerLen != 8L || boxSize > QishuiCencIndex.MAX_HEADER) invalid()
+                    val sizeInt = boxSize.toInt()
+                    val movie = prefix.copyOf(sizeInt)
+                    input.peekFully(movie, 8, sizeInt - 8)
+                    return QishuiCencIndex.parse(movie, start, effectiveFileSize)
                 }
                 else -> invalid()
             }

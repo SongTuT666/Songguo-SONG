@@ -41,7 +41,7 @@ internal enum class SettingsCategory(
         title = "播放与搜索",
         description = "过渡、解码、焦点与搜索",
         sectionKeys = setOf(
-            "audio-fade", "audio-crossfade-duration", "audio-decoder", "auto-adapt-quality",
+            "audio-fade", "audio-crossfade-duration", "audio-automix-style", "audio-decoder", "auto-adapt-quality",
             "resume-after-interruption", "concurrent-playback", "background-playback",
             "neighbor-prefetch", "auto-skip-vip-songs", "logged-in-sources", "private-playback",
         ),

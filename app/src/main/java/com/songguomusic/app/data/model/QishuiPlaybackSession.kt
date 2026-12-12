@@ -40,7 +40,7 @@ class QishuiPlaybackSession private constructor(
             val keyId = Base64.getUrlEncoder().withoutPadding().encodeToString(id)
             val checked = readGrant(authorization) ?: return null
             checked.fill(0)
-            return QishuiPlaybackSession(song.stableKey, url, keyId, authorization, minOf(expiresAtMs, now + 10 * 60_000L))
+            return QishuiPlaybackSession(song.stableKey, url, keyId, authorization, minOf(expiresAtMs, now + 60 * 60_000L))
         }
 
         private fun readGrant(field: String): ByteArray? {

@@ -71,6 +71,21 @@ internal enum class AudioTransitionMode(val storedValue: String, val label: Stri
     }
 }
 
+internal enum class AutoMixStyle(
+    val storedValue: String,
+    val label: String,
+    val description: String,
+) {
+    NATURAL("natural", "自然", "保留前尾奏意境，柔和衔接"),
+    BALANCED("balanced", "均衡", "兼顾对拍、低频互换与防人声重叠"),
+    DYNAMIC("dynamic", "动感", "收紧前尾奏，强化节奏与扫频");
+
+    companion object {
+        fun fromStored(value: String?): AutoMixStyle =
+            entries.firstOrNull { it.storedValue == value } ?: BALANCED
+    }
+}
+
 internal enum class DisplayRefreshRatePreference(val storedValue: String, val label: String) {
     FOLLOW_DISPLAY("follow_display", "动态帧率"),
     LOCKED_HIGH("locked_high", "全程高帧"),
@@ -113,6 +128,7 @@ class SettingsRepository internal constructor(
         val AUDIO_FADE_ENABLED = booleanPreferencesKey("audio_fade_enabled_v1")
         val AUDIO_TRANSITION_MODE = stringPreferencesKey("audio_transition_mode_v1")
         val AUDIO_CROSSFADE_DURATION_SEC = intPreferencesKey("audio_crossfade_duration_sec_v1")
+        val AUDIO_AUTO_MIX_STYLE = stringPreferencesKey("audio_auto_mix_style_v1")
         val NEIGHBOR_PREFETCH_COUNT = intPreferencesKey("neighbor_prefetch_count_v1")
         val IMMERSIVE_SHELF_OPEN = booleanPreferencesKey("immersive_shelf_open")
         val SHOW_LYRICS_TRANSLATION = booleanPreferencesKey("show_lyrics_translation")
@@ -214,7 +230,7 @@ class SettingsRepository internal constructor(
     internal suspend fun setAudioTransitionMode(mode: AudioTransitionMode) {
         store.edit {
             it[Keys.AUDIO_TRANSITION_MODE] = mode.storedValue
-            it[Keys.AUDIO_FADE_ENABLED] = mode == AudioTransitionMode.CROSSFADE
+            it[Keys.AUDIO_FADE_ENABLED] = mode != AudioTransitionMode.OFF
         }
     }
 
@@ -232,8 +248,18 @@ class SettingsRepository internal constructor(
         }
     }
 
+    internal val autoMixStyle: Flow<AutoMixStyle> = store.data.map { preferences ->
+        AutoMixStyle.fromStored(preferences.asMap()[Keys.AUDIO_AUTO_MIX_STYLE] as? String)
+    }.catch { error ->
+        if (error is java.io.IOException) emit(AutoMixStyle.BALANCED) else throw error
+    }.distinctUntilChanged()
+
+    internal suspend fun setAutoMixStyle(style: AutoMixStyle) {
+        store.edit { it[Keys.AUDIO_AUTO_MIX_STYLE] = style.storedValue }
+    }
+
     val audioFadeEnabled: Flow<Boolean> = audioTransitionMode
-        .map { it == AudioTransitionMode.CROSSFADE }
+        .map { it != AudioTransitionMode.OFF }
         .distinctUntilChanged()
 
     suspend fun setAudioFadeEnabled(enabled: Boolean) {

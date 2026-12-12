@@ -714,7 +714,12 @@ internal class BodianApiClient @Inject constructor(
             }
             throw BodianApiException(code = code, message = uiMsg)
         }
-        (root["data"] as? JsonObject) ?: JsonObject(emptyMap())
+        val dataObj = root["data"] as? JsonObject
+        if (code == null && dataObj == null) {
+            val serverMsg = root.bodianText("msg", "message", "error")
+            throw CatalogLoadException(serverMsg.ifBlank { "波点音乐返回数据不完整，请稍后重试" })
+        }
+        dataObj ?: JsonObject(emptyMap())
     }
 
     private fun buildUrl(path: String, params: Map<String, String>, auth: BodianAuth?): HttpUrl {

@@ -52,12 +52,18 @@ internal fun isExternalPlaybackDeviceType(deviceType: Int): Boolean = when (devi
 
 /**
  * Media3 owns AudioFocus; this handler hardens recovery across real-world Android/OEM edge cases:
- * - Leaked transient focus after VoIP/phone calls or voice messages (`AudioManager.OnModeChangedListener` on API 31+).
- * - Permanent `AUDIOFOCUS_LOSS` issued by short-video/social apps with wider silence windows so
- *   inter-video swipes don't falsely cut in.
- * - Filters out stray `USAGE_UNKNOWN` tracks that previously deadlocked recovery.
+ * - Uses real-time AudioFlinger [AudioManager.isMusicActive] as ground truth for `USAGE_MEDIA`/
+ *   `USAGE_GAME` streams so stale PAUSED/IDLE AudioTracks retained by short-video/social apps in
+ *   [AudioManager.getActivePlaybackConfigurations] (until the user manually leaves that app)
+ *   never deadlock auto-resume.
+ * - Still inspects [AudioManager.getActivePlaybackConfigurations] for non-`STREAM_MUSIC` usages
+ *   (calls, alarms, ringtones, voice assistants) and `AudioManager.OnModeChangedListener` on API 31+.
+ * - Responsive active-audio polling (500 ms) so playback resumes crisply once the interrupting clip ends,
+ *   while preserving quiet settle windows so inter-video swipes don't falsely cut in.
+ * - Cancels/pauses any outgoing dual-deck overlap immediately on focus loss so our own fade-out
+ *   tail neither leaks into a call nor tricks `isMusicActive`.
  * - Guards against "zombie speaker blast" when wired/BT headphones disconnect while paused in a call.
- * - Bounded backoff retry (up to 2 attempts) if focus/BT A2DP is still settling on the first resume.
+ * - Resilient 5-step backoff retry (up to ~8.6 s) for slow BT SCO->A2DP / VoIP focus handoffs.
  */
 @UnstableApi
 internal class PlaybackInterruptionHandler(
@@ -66,6 +72,9 @@ internal class PlaybackInterruptionHandler(
     private val scope: CoroutineScope,
     initialSettings: PlaybackInterruptionSettings,
     private val onPendingChanged: (Boolean) -> Unit,
+    private val onFocusInterrupted: () -> Unit = {},
+    private val shouldIgnoreFocusLoss: () -> Boolean = { false },
+    private val isRecoveryInFlight: () -> Boolean = { false },
     private val resume: () -> Unit,
 ) : Player.Listener {
     private val audioManager = context.getSystemService(AudioManager::class.java)
@@ -73,13 +82,25 @@ internal class PlaybackInterruptionHandler(
     private val gate = InterruptionResumeGate()
     private var settings = initialSettings
     private var watch: Job? = null
+    private var watchWakeups: Channel<Unit>? = null
     private var receiverRegistered = false
     private var playbackCallback: AudioManager.AudioPlaybackCallback? = null
     private var deviceCallback: AudioDeviceCallback? = null
     private var modeListener: Any? = null
     private var startedWithExternalOutput = false
     private var recoveringInternally = false
+    private var recoveryAttemptActive = false
     private var generation = 0L
+
+    val isWatching: Boolean
+        get() = gate.pending || watch?.isActive == true
+
+    /** Nudge an already-armed watcher when the user returns to foreground (never starts unrequested play). */
+    fun nudgeOnAppForeground() {
+        if (isWatching) {
+            watchWakeups?.trySend(Unit)
+        }
+    }
     private val noisyReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context?, intent: Intent?) {
             if (intent?.action == AudioManager.ACTION_AUDIO_BECOMING_NOISY) cancelResume()
@@ -89,31 +110,54 @@ internal class PlaybackInterruptionHandler(
     init { player.addListener(this) }
 
     fun updateSettings(value: PlaybackInterruptionSettings) {
-        val old = settings
         settings = value
         if (!value.resumeAfterInterruption || value.allowConcurrentPlayback) cancelResume()
-        if (old.allowConcurrentPlayback != value.allowConcurrentPlayback) {
-            player.setAudioAttributes(player.audioAttributes, !value.allowConcurrentPlayback)
-        }
         if (!value.resumeAfterInterruption &&
             player.playbackSuppressionReason == Player.PLAYBACK_SUPPRESSION_REASON_TRANSIENT_AUDIO_FOCUS_LOSS) {
             player.pause()
         }
     }
 
+    /**
+     * Entry point called by [SharedAudioFocusManager] whenever OS AudioFocus is lost while
+     * [player] is the active deck. Keeps the exact same recovery state machine without needing
+     * per-deck ExoPlayer focus re-acquisition.
+     */
+    fun onExternalFocusLoss(transient: Boolean) {
+        Log.i("SongInterruption", "externalFocusLoss transient=$transient ignoring=${shouldIgnoreFocusLoss()}")
+        if (recoveringInternally || shouldIgnoreFocusLoss()) return
+        onFocusInterrupted()
+        if (recoveryAttemptActive) return
+        if (settings.resumeAfterInterruption && !settings.allowConcurrentPlayback && player.playerError == null) {
+            watchInterruption(transient = transient)
+        }
+    }
+
     override fun onPlayWhenReadyChanged(playWhenReady: Boolean, reason: Int) {
         Log.i("SongInterruption", "ready=$playWhenReady reason=$reason suppression=${player.playbackSuppressionReason}")
         if (recoveringInternally) return
-        if (!playWhenReady && reason == Player.PLAY_WHEN_READY_CHANGE_REASON_AUDIO_FOCUS_LOSS &&
-            settings.resumeAfterInterruption && !settings.allowConcurrentPlayback && player.playerError == null) {
-            watchInterruption(transient = false)
+        if (!playWhenReady && reason == Player.PLAY_WHEN_READY_CHANGE_REASON_AUDIO_FOCUS_LOSS) {
+            if (shouldIgnoreFocusLoss()) return
+            onFocusInterrupted()
+            // Ignore a synchronous/queued focus-loss bounce while our own retry loop is already
+            // verifying recovery; otherwise it would kill the retry coroutine and restart from 0.
+            if (recoveryAttemptActive) return
+            if (settings.resumeAfterInterruption && !settings.allowConcurrentPlayback && player.playerError == null) {
+                watchInterruption(transient = false)
+            }
         } else if (playWhenReady && isTransientlySuppressed()) {
+            if (shouldIgnoreFocusLoss()) return
+            onFocusInterrupted()
+            if (recoveryAttemptActive) return
             if (settings.resumeAfterInterruption && !settings.allowConcurrentPlayback) {
                 watchInterruption(transient = true)
             }
         } else if (!playWhenReady && reason == Player.PLAY_WHEN_READY_CHANGE_REASON_AUDIO_BECOMING_NOISY) {
             cancelResume()
-        } else {
+        } else if (playWhenReady && !isTransientlySuppressed() && recoveryAttemptActive) {
+            // Recovery succeeded; let the verification loop see `player.isPlaying` and finish cleanly.
+            watchWakeups?.trySend(Unit)
+        } else if (playWhenReady) {
             cancelResume()
         }
     }
@@ -128,14 +172,17 @@ internal class PlaybackInterruptionHandler(
 
     private fun isAudioBusy(elapsedSinceInterruptMs: Long): Pair<Boolean, Boolean> {
         val communicationActive = audioManager.mode != AudioManager.MODE_NORMAL
-        val configActive = runCatching {
-            audioManager.activePlaybackConfigurations.any(::isInterruptingAudioConfig)
+        // Non-music interrupting streams (calls, alarms, ringtones, assistants) may not route on
+        // STREAM_MUSIC, so inspect activePlaybackConfigurations specifically for them.
+        val nonMusicConfigActive = runCatching {
+            audioManager.activePlaybackConfigurations.any(::isNonMusicInterruptingAudioConfig)
         }.getOrDefault(false)
-        // Cross-check isMusicActive after our own AudioTrack has drained so offload/native streams
-        // that lag in activePlaybackConfigurations still prevent premature cut-ins.
-        val musicFallbackActive = elapsedSinceInterruptMs >= InterruptionResumeGate.OWN_AUDIO_DRAIN_MS &&
+        // For USAGE_MEDIA / USAGE_GAME (which always route on STREAM_MUSIC), use real-time
+        // AudioFlinger `isMusicActive` so stale PAUSED/IDLE AudioTracks kept open by video/social
+        // apps (or our own suppressed ExoPlayer) never block recovery until the user switches apps.
+        val musicActive = elapsedSinceInterruptMs >= InterruptionResumeGate.OWN_AUDIO_DRAIN_MS &&
             !player.isPlaying && runCatching { audioManager.isMusicActive }.getOrDefault(false)
-        return (configActive || musicFallbackActive) to communicationActive
+        return (nonMusicConfigActive || musicActive) to communicationActive
     }
 
     private fun watchInterruption(transient: Boolean) {
@@ -155,6 +202,7 @@ internal class PlaybackInterruptionHandler(
         receiverRegistered = true
 
         val changes = Channel<Unit>(Channel.CONFLATED)
+        watchWakeups = changes
         val callback = object : AudioManager.AudioPlaybackCallback() {
             override fun onPlaybackConfigChanged(configs: MutableList<AudioPlaybackConfiguration>) {
                 if (request == generation) changes.trySend(Unit)
@@ -200,10 +248,10 @@ internal class PlaybackInterruptionHandler(
                         Log.i("SongInterruption", "interruption watch expired after ${MAX_INTERRUPTION_WATCH_MS}ms")
                         break
                     }
-                    val pollMs = if (lastActivity?.first == true || lastActivity?.second == true) {
-                        2_500L
-                    } else {
-                        POLL_INTERVAL_MS
+                    val pollMs = when {
+                        lastActivity?.second == true && Build.VERSION.SDK_INT >= 31 -> CALL_POLL_INTERVAL_MS
+                        lastActivity?.first == true -> ACTIVE_AUDIO_POLL_INTERVAL_MS
+                        else -> POLL_INTERVAL_MS
                     }
                     withTimeoutOrNull(pollMs) { changes.receive() }
                     if (request != generation) break
@@ -225,26 +273,30 @@ internal class PlaybackInterruptionHandler(
                             break
                         }
                         Log.i("SongInterruption", "quiet recovery attempt=${retryCount + 1} transient=${isTransientlySuppressed()}")
+                        recoveryAttemptActive = true
                         recoveringInternally = true
                         try {
                             resume()
                         } finally {
                             recoveringInternally = false
                         }
-                        // Verify focus was actually granted; Telecom / BT SCO->A2DP handoff can briefly
-                        // delay focus release, so allow up to MAX_RECOVERY_RETRIES bounded backoff retries.
+                        // Verify focus was actually granted; Telecom / BT SCO->A2DP / OEM focus handoff
+                        // can briefly delay focus release, so allow bounded backoff retries.
                         delay(RESUME_VERIFY_DELAY_MS)
+                        recoveryAttemptActive = false
                         if (request != generation) break
-                        val recovered = player.isPlaying ||
+                        // If resume() kicked off an async expired-URL refresh (`onlineTransitionPending`),
+                        // yield ownership to that recovery instead of retrying every 450ms and clobbering it.
+                        val recovered = isRecoveryInFlight() || player.isPlaying ||
                             (player.playWhenReady && !isTransientlySuppressed() &&
                                 player.playbackState == Player.STATE_BUFFERING)
                         if (recovered) break
-                        if (retryCount >= MAX_RECOVERY_RETRIES || player.playerError != null) {
+                        if (retryCount >= RECOVERY_RETRY_DELAYS_MS.size || player.playerError != null) {
                             Log.i("SongInterruption", "recovery did not stick after ${retryCount + 1} attempts")
                             break
                         }
+                        val retryWaitMs = RECOVERY_RETRY_DELAYS_MS[retryCount]
                         retryCount++
-                        val retryWaitMs = if (retryCount == 1) 850L else 1_500L
                         val retryId = player.currentMediaItem?.mediaId ?: break
                         gate.arm(retryId, SystemClock.elapsedRealtime() - InterruptionResumeGate.OWN_AUDIO_DRAIN_MS, transient = true)
                         gate.rearmAfterRetry(SystemClock.elapsedRealtime())
@@ -252,6 +304,8 @@ internal class PlaybackInterruptionHandler(
                     }
                 }
             } finally {
+                recoveryAttemptActive = false
+                if (watchWakeups === changes) watchWakeups = null
                 changes.close()
                 if (request == generation) stopWatching()
             }
@@ -261,10 +315,16 @@ internal class PlaybackInterruptionHandler(
     override fun onPlaybackSuppressionReasonChanged(playbackSuppressionReason: Int) {
         if (recoveringInternally) return
         if (isTransientlySuppressed()) {
+            onFocusInterrupted()
+            if (recoveryAttemptActive) return
             if (!settings.resumeAfterInterruption) player.pause()
             else if (player.playWhenReady && !settings.allowConcurrentPlayback) watchInterruption(transient = true)
         } else if (player.playWhenReady) {
-            cancelResume()
+            if (recoveryAttemptActive) {
+                watchWakeups?.trySend(Unit)
+            } else {
+                cancelResume()
+            }
         }
     }
 
@@ -273,6 +333,8 @@ internal class PlaybackInterruptionHandler(
 
     fun cancelResume() {
         generation++
+        recoveryAttemptActive = false
+        watchWakeups = null
         watch?.cancel()
         watch = null
         stopWatching()
@@ -300,10 +362,12 @@ internal class PlaybackInterruptionHandler(
     fun release() { cancelResume(); player.removeListener(this) }
 
     companion object {
-        private const val MAX_INTERRUPTION_WATCH_MS = 10 * 60_000L
-        private const val POLL_INTERVAL_MS = 400L
-        private const val RESUME_VERIFY_DELAY_MS = 550L
-        private const val MAX_RECOVERY_RETRIES = 2
+        private const val MAX_INTERRUPTION_WATCH_MS = 30 * 60_000L
+        private const val POLL_INTERVAL_MS = 350L
+        private const val ACTIVE_AUDIO_POLL_INTERVAL_MS = 500L
+        private const val CALL_POLL_INTERVAL_MS = 1_200L
+        private const val RESUME_VERIFY_DELAY_MS = 450L
+        private val RECOVERY_RETRY_DELAYS_MS = longArrayOf(700L, 1_100L, 1_600L, 2_200L, 3_000L)
 
         internal fun isInterruptingAudioUsage(usage: Int): Boolean =
             when (usage) {
@@ -318,7 +382,24 @@ internal class PlaybackInterruptionHandler(
                 else -> false
             }
 
-        private fun isInterruptingAudioConfig(config: AudioPlaybackConfiguration): Boolean =
-            isInterruptingAudioUsage(config.audioAttributes.usage)
+        /**
+         * Non-`STREAM_MUSIC` interrupting usages whose activity must be observed via
+         * [AudioManager.getActivePlaybackConfigurations] (since they may not set `isMusicActive`).
+         * `USAGE_MEDIA` and `USAGE_GAME` are intentionally excluded here and checked via real-time
+         * `AudioManager.isMusicActive` so stale paused video players never block auto-resume.
+         */
+        internal fun isNonMusicInterruptingAudioUsage(usage: Int): Boolean =
+            when (usage) {
+                SystemAudioAttributes.USAGE_VOICE_COMMUNICATION,
+                SystemAudioAttributes.USAGE_VOICE_COMMUNICATION_SIGNALLING,
+                SystemAudioAttributes.USAGE_ALARM,
+                SystemAudioAttributes.USAGE_NOTIFICATION_RINGTONE,
+                SystemAudioAttributes.USAGE_ASSISTANT,
+                -> true
+                else -> false
+            }
+
+        private fun isNonMusicInterruptingAudioConfig(config: AudioPlaybackConfiguration): Boolean =
+            isNonMusicInterruptingAudioUsage(config.audioAttributes.usage)
     }
 }

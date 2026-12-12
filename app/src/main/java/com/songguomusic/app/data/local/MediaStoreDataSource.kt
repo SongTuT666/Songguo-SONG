@@ -38,6 +38,13 @@ internal fun mediaStoreSongProjection(sdk: Int): Array<String> = buildList {
     if (sdk >= Build.VERSION_CODES.R) add(MediaStore.Audio.Media.ALBUM_ARTIST)
 }.toTypedArray()
 
+internal fun mediaStoreSongSelection(sdk: Int): String = buildList {
+    add("${MediaStore.Audio.Media.IS_MUSIC} != 0")
+    add("${MediaStore.Audio.Media.SIZE} > 0")
+    if (sdk >= Build.VERSION_CODES.Q) add("${MediaStore.Audio.Media.IS_PENDING} = 0")
+    if (sdk >= Build.VERSION_CODES.R) add("${MediaStore.Audio.Media.IS_TRASHED} = 0")
+}.joinToString(" AND ")
+
 /** 通过 MediaStore 扫描本地音乐 */
 @Singleton
 class MediaStoreDataSource @Inject constructor(
@@ -51,7 +58,7 @@ class MediaStoreDataSource @Inject constructor(
             context.contentResolver.query(
                 MediaStore.Audio.Media.EXTERNAL_CONTENT_URI,
                 mediaStoreSongProjection(Build.VERSION.SDK_INT),
-                "${MediaStore.Audio.Media.IS_MUSIC} != 0",
+                mediaStoreSongSelection(Build.VERSION.SDK_INT),
                 null,
                 MediaStore.Audio.Media.DEFAULT_SORT_ORDER,
             )?.use { cursor ->

@@ -120,6 +120,7 @@ import com.songguomusic.app.data.prefs.SettingsRepository
 import com.songguomusic.app.data.prefs.AnimationSpeed
 import com.songguomusic.app.data.prefs.AudioDecoderPreference
 import com.songguomusic.app.data.prefs.AudioTransitionMode
+import com.songguomusic.app.data.prefs.AutoMixStyle
 import com.songguomusic.app.data.prefs.DEFAULT_CROSSFADE_DURATION_SECONDS
 import com.songguomusic.app.data.prefs.DisplayRefreshRatePreference
 import com.songguomusic.app.data.prefs.MAX_CROSSFADE_DURATION_SECONDS
@@ -231,11 +232,19 @@ class SettingsViewModel @Inject constructor(
         viewModelScope.launch { settingsRepository.setAudioTransitionMode(mode) }
     }
 
-    val crossfadeDurationSeconds: StateFlow<Int> = settingsRepository.crossfadeDurationSeconds
+    internal val crossfadeDurationSeconds: StateFlow<Int> = settingsRepository.crossfadeDurationSeconds
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000L), DEFAULT_CROSSFADE_DURATION_SECONDS)
 
     fun setCrossfadeDurationSeconds(seconds: Int) {
         viewModelScope.launch { settingsRepository.setCrossfadeDurationSeconds(seconds) }
+    }
+
+    internal val autoMixStyle: StateFlow<AutoMixStyle?> = settingsRepository.autoMixStyle
+        .map<AutoMixStyle, AutoMixStyle?> { it }
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000L), null)
+
+    internal fun setAutoMixStyle(style: AutoMixStyle) {
+        viewModelScope.launch { settingsRepository.setAutoMixStyle(style) }
     }
 
     val audioFadeEnabled: StateFlow<Boolean> = settingsRepository.audioFadeEnabled
@@ -539,7 +548,7 @@ internal fun SettingsScreen(
                     val transitionDescription = when (selectedTransition) {
                         AudioTransitionMode.OFF -> null
                         AudioTransitionMode.CROSSFADE -> "切歌重叠，暂停与播放渐强渐弱"
-                        AudioTransitionMode.AUTO_MIX -> "暂未开放"
+                        AudioTransitionMode.AUTO_MIX -> "智能衔接与对拍，暂停与播放渐强渐弱"
                     }
                     PlaybackChoiceSetting(
                         title = "音乐过渡",
@@ -554,20 +563,40 @@ internal fun SettingsScreen(
                     )
                 }
                 val currentTransition by viewModel.audioTransitionMode.collectAsStateWithLifecycle()
-                if ((currentTransition ?: AudioTransitionMode.CROSSFADE) == AudioTransitionMode.CROSSFADE) {
-                    settingsSection(selectedCategory, "audio-crossfade-duration", 12.dp) {
-                        val crossfadeSec by viewModel.crossfadeDurationSeconds.collectAsStateWithLifecycle()
-                        PlaybackChoiceSetting(
-                            title = "交叉时长",
-                            tag = "settings_audio_crossfade_duration",
-                            value = crossfadeSec,
-                            options = (MIN_CROSSFADE_DURATION_SECONDS..MAX_CROSSFADE_DURATION_SECONDS).toList(),
-                            label = { "${it} 秒" },
-                            optionId = Int::toString,
-                            enabled = detailEnabled,
-                            onSelect = viewModel::setCrossfadeDurationSeconds,
-                        )
+                when (currentTransition ?: AudioTransitionMode.CROSSFADE) {
+                    AudioTransitionMode.CROSSFADE -> {
+                        settingsSection(selectedCategory, "audio-crossfade-duration", 12.dp) {
+                            val crossfadeSec by viewModel.crossfadeDurationSeconds.collectAsStateWithLifecycle()
+                            PlaybackChoiceSetting(
+                                title = "交叉时长",
+                                tag = "settings_audio_crossfade_duration",
+                                value = crossfadeSec,
+                                options = (MIN_CROSSFADE_DURATION_SECONDS..MAX_CROSSFADE_DURATION_SECONDS).toList(),
+                                label = { "${it} 秒" },
+                                optionId = Int::toString,
+                                enabled = detailEnabled,
+                                onSelect = viewModel::setCrossfadeDurationSeconds,
+                            )
+                        }
                     }
+                    AudioTransitionMode.AUTO_MIX -> {
+                        settingsSection(selectedCategory, "audio-automix-style", 12.dp) {
+                            val autoMixStyle by viewModel.autoMixStyle.collectAsStateWithLifecycle()
+                            val selectedStyle = autoMixStyle ?: AutoMixStyle.BALANCED
+                            PlaybackChoiceSetting(
+                                title = "过渡风格",
+                                tag = "settings_audio_automix_style",
+                                value = selectedStyle,
+                                options = AutoMixStyle.entries,
+                                label = { it.label },
+                                optionId = { it.storedValue },
+                                description = selectedStyle.description,
+                                enabled = autoMixStyle != null && detailEnabled,
+                                onSelect = viewModel::setAutoMixStyle,
+                            )
+                        }
+                    }
+                    AudioTransitionMode.OFF -> Unit
                 }
                 settingsSection(selectedCategory, "audio-decoder", 12.dp) {
                     val mode by viewModel.audioDecoderPreference.collectAsStateWithLifecycle()

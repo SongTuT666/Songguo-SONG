@@ -22,9 +22,9 @@ import okhttp3.Request
 internal fun bodianBitratePlan(requested: PlaybackQuality): List<Int> =
     when (normalizePlaybackQuality(MusicSource.BODIAN, requested)) {
         PlaybackQuality.LOSSLESS -> listOf(2000, 20000, 320, 128)
-        PlaybackQuality.HIGH -> listOf(20000, 320, 128)
+        PlaybackQuality.HIGH -> listOf(320, 128)
         PlaybackQuality.STANDARD -> listOf(128)
-        else -> listOf(20000, 320, 128)
+        else -> listOf(320, 128)
     }
 
 internal fun bodianStreamQualityLevel(format: String, bitrate: Long): PlaybackQuality = when {
@@ -89,6 +89,10 @@ internal class BodianSongProvider @Inject constructor(
         var bestQuality: PlaybackQuality? = null
         var bestBitrate = 0L
         var bestDurationSec = 0L
+        var trialUrl: String? = null
+        var trialQuality: PlaybackQuality? = null
+        var trialBitrate = 0L
+        var trialDurationSec = 0L
         var lastError: String? = null
         var signedOut = false
 
@@ -121,6 +125,9 @@ internal class BodianSongProvider @Inject constructor(
                 continue
             } catch (error: Exception) {
                 lastError = error.message
+                if (error is java.io.IOException || error.cause is java.io.IOException) {
+                    break
+                }
                 continue
             }
 
@@ -130,9 +137,30 @@ internal class BodianSongProvider @Inject constructor(
                 .ifBlank { bodianSafeHttpUrl(data.bodianText("audioUrl")) }
             if (url.isBlank()) continue
 
-            val bitrate = data.bodianLong("bitrate") ?: br.toLong()
+            val rawBitrate = data.bodianLong("bitrate")
+            val bitrate = when {
+                rawBitrate != null && rawBitrate > 0L -> if (rawBitrate == 20_000L && format == "flac") 2_000L else rawBitrate
+                br == 20000 -> 2_000L
+                else -> br.toLong()
+            }
             val level = bodianStreamQualityLevel(format, bitrate)
+            if (exactQualityOnly && level != normalized) continue
             val durationSec = data.bodianLong("duration") ?: 0L
+            val isTrialClip = data.bodianBool("isTrial", "is_trial", "isPreview", "is_preview", "isFreePart") == true ||
+                (song.durationMs >= 90_000L && durationSec in 1L..75L && durationSec * 1_000L < song.durationMs - 15_000L)
+
+            if (isTrialClip) {
+                val betterTrial = trialQuality == null ||
+                    level.rank > trialQuality.rank ||
+                    (level.rank == trialQuality.rank && bitrate > trialBitrate)
+                if (betterTrial) {
+                    trialUrl = url
+                    trialQuality = level
+                    trialBitrate = bitrate
+                    trialDurationSec = durationSec
+                }
+                continue
+            }
 
             val better = bestQuality == null ||
                 level.rank > bestQuality.rank ||
@@ -149,8 +177,11 @@ internal class BodianSongProvider @Inject constructor(
         if (signedOut) {
             return RemoteMusicRepository.PlaybackResolution(null, lastError ?: "波点音乐登录状态已失效，请重新扫码登录")
         }
-        val finalUrl = bestUrl
-        val finalQuality = bestQuality
+        val usingTrial = bestUrl == null && trialUrl != null
+        val finalUrl = bestUrl ?: trialUrl
+        val finalQuality = bestQuality ?: trialQuality
+        val finalBitrate = if (usingTrial) trialBitrate else bestBitrate
+        val finalDurationSec = if (usingTrial) trialDurationSec else bestDurationSec
         if (finalUrl == null || finalQuality == null) {
             return RemoteMusicRepository.PlaybackResolution(
                 null,
@@ -163,15 +194,16 @@ internal class BodianSongProvider @Inject constructor(
                 "波点音乐当前暂未提供该音质档位",
             )
         }
-        val resolvedDuration = if (song.durationMs <= 0L && bestDurationSec > 0L) bestDurationSec * 1000L else song.durationMs
-        val bitrateBps = if (bestBitrate in 1L..9_999L) bestBitrate * 1000L else bestBitrate
+        val resolvedDuration = if (song.durationMs <= 0L && finalDurationSec > 0L) finalDurationSec * 1000L else song.durationMs
+        val bitrateBps = if (finalBitrate in 1L..9_999L) finalBitrate * 1000L else finalBitrate
         val playable = song.copy(
             durationMs = resolvedDuration,
             remoteStreamUrl = finalUrl,
             remoteHeaders = mapOf("User-Agent" to BODIAN_USER_AGENT),
-            isTrial = false,
+            isTrial = usingTrial,
         ).withPlaybackQuality(normalized, finalQuality, bitrate = bitrateBps)
-        return RemoteMusicRepository.PlaybackResolution(playable)
+        val notice = if (usingTrial) "当前账号仅支持试听片段" else null
+        return RemoteMusicRepository.PlaybackResolution(playable, message = notice, observedSong = playable)
     }
 }
 

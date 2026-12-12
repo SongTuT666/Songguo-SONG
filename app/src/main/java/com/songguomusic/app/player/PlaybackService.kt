@@ -218,11 +218,13 @@ class PlaybackService : MediaSessionService() {
         // Focus loss is an interruption of ongoing playback, not an explicit user pause.
         // Demoting here lets the OS stop this idle service while the other app remains open,
         // destroying both the player and its resume request before the interruption finishes.
+        val interruptionHold = playerController.interruptionResumePending.value ||
+            playerController.isExpectingInterruptionResume(session.player)
         return super.onUpdateNotificationAsync(session, requiresPlaybackForeground(
             requested = startInForegroundRequired,
             playWhenReady = session.player.playWhenReady,
             playbackState = session.player.playbackState,
-            interruptionPending = playerController.interruptionResumePending.value,
+            interruptionPending = interruptionHold,
             crossfadeActive = crossfadeActive,
         ))
     }
@@ -248,12 +250,13 @@ class PlaybackService : MediaSessionService() {
     }
 
     override fun onTaskRemoved(rootIntent: Intent?) {
-        val player = playerController.player
+        val player = playerController.activePlayerOrNull()
         if (playerController.interruptionResumePending.value ||
             playerController.onlineTransitionPending.value ||
             playerController.crossfadeForegroundHold.value
         ) return
-        if (!player.playWhenReady ||
+        if (player == null ||
+            !player.playWhenReady ||
             player.mediaItemCount == 0 ||
             player.playbackState == Player.STATE_ENDED
         ) {
@@ -429,8 +432,8 @@ internal fun retainForegroundForOnlineTransition(
     replacementPending: Boolean = false,
     crossfadeActive: Boolean = false,
 ): Boolean = alreadyForeground && (
-    crossfadeActive ||
-        (online && (replacementPending || (playWhenReady && (state == Player.STATE_ENDED || state == Player.STATE_IDLE))))
+    crossfadeActive || replacementPending ||
+        (online && playWhenReady && (state == Player.STATE_ENDED || state == Player.STATE_IDLE))
 )
 
 /** Prefer the live playback intent when the internal notification controller is one event behind. */

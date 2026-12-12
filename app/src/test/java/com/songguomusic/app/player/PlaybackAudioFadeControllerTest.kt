@@ -262,10 +262,24 @@ class PlaybackAudioFadeControllerTest {
             ),
         )
 
-        // OFF and placeholder AUTO_MIX must NOT intervene in playback.
+        // OFF must NOT intervene; AUTO_MIX is active on non-same-album eligible tracks and still
+        // respects same-album consecutive gapless continuity.
         assertFalse(
             shouldCrossfadeTracks(
                 mode = AudioTransitionMode.OFF,
+                current = albumTrack1,
+                next = otherAlbumTrack,
+                playMode = PlayMode.LIST_LOOP,
+                currentIndex = 0,
+                nextIndex = 1,
+                durationMs = 210_000L,
+                requestedSeconds = 4,
+                sleepWaitingForTrackEnd = false,
+            ),
+        )
+        assertTrue(
+            shouldCrossfadeTracks(
+                mode = AudioTransitionMode.AUTO_MIX,
                 current = albumTrack1,
                 next = otherAlbumTrack,
                 playMode = PlayMode.LIST_LOOP,
@@ -280,7 +294,7 @@ class PlaybackAudioFadeControllerTest {
             shouldCrossfadeTracks(
                 mode = AudioTransitionMode.AUTO_MIX,
                 current = albumTrack1,
-                next = otherAlbumTrack,
+                next = albumTrack2,
                 playMode = PlayMode.LIST_LOOP,
                 currentIndex = 0,
                 nextIndex = 1,
@@ -359,10 +373,15 @@ class PlaybackAudioFadeControllerTest {
         assertTrue(controller.enabled)
         controller.setTransitionMode(AudioTransitionMode.OFF, activePlayer = null)
         assertFalse(controller.enabled)
+        assertFalse(controller.isSmartAutoMix)
         controller.setTransitionMode(AudioTransitionMode.AUTO_MIX, activePlayer = null)
-        assertFalse(controller.enabled)
+        assertTrue(controller.enabled)
+        assertTrue(controller.isSmartAutoMix)
+        controller.setAutoMixStyle(com.songguomusic.app.data.prefs.AutoMixStyle.DYNAMIC)
+        assertEquals(com.songguomusic.app.data.prefs.AutoMixStyle.DYNAMIC, controller.autoMixStyle)
         controller.setTransitionMode(AudioTransitionMode.CROSSFADE, activePlayer = null)
         assertTrue(controller.enabled)
+        assertFalse(controller.isSmartAutoMix)
     }
 
     @Test fun manualOverlapForegroundHoldClearsOnPauseAndHandoffStartsFadeInImmediately() = runBlocking {

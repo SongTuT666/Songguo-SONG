@@ -30,11 +30,15 @@ internal class QishuiCencIndex private constructor(
             require(at in 0..length - 4)
             return bytes.getInt(body + at)
         }
+        fun long(at: Int): Long {
+            require(at in 0..length - 8)
+            return bytes.getLong(body + at)
+        }
         fun byte(at: Int): Int {
             require(at in 0 until length)
             return bytes.get(body + at).toInt() and 255
         }
-        fun child(name: String, skip: Int = 0): Box {
+        fun childOrNull(name: String, skip: Int = 0): Box? {
             val kind = tag(name)
             var found: Box? = null
             var pos = body + skip
@@ -50,16 +54,19 @@ internal class QishuiCencIndex private constructor(
                 }
                 pos += size
             }
-            return requireNotNull(found)
+            return found
         }
+        fun child(name: String, skip: Int = 0): Box = requireNotNull(childOrNull(name, skip))
     }
 
     companion object {
-        const val MAX_HEADER = 2 * 1024 * 1024
-        const val MAX_LENGTH = 24L * 1024 * 1024
+        const val MAX_HEADER = 8 * 1024 * 1024
+        const val MAX_LENGTH = 128L * 1024 * 1024
+        private const val MAX_SAMPLES = 500_000
         private fun tag(name: String) = name.fold(0) { bits, c -> (bits shl 8) or c.code }
         private val PSSH = tag("pssh")
         private val MVEX = tag("mvex")
+        private val CENC = tag("cenc")
 
         fun parse(moov: ByteArray, moovOffset: Long, fileSize: Long): QishuiCencIndex {
             require(moov.size in 8..MAX_HEADER && fileSize in 12..MAX_LENGTH)
@@ -73,9 +80,17 @@ internal class QishuiCencIndex private constructor(
             require(audio.length + 16 == desc.length && audio.byte(8) == 0 && audio.byte(9) == 0)
             val protection = audio.child("sinf", 28)
             require(protection.child("frma").int(0) == tag("mp4a"))
-            require(protection.child("schm").int(4) == tag("cenc"))
+            require(protection.child("schm").int(4) == CENC)
             val tenc = protection.child("schi").child("tenc")
-            require(tenc.length == 24 && tenc.int(0) == 0 && tenc.byte(4) == 0 && tenc.byte(5) == 0)
+            val tencVersionFlags = tenc.int(0)
+            val tencVersion = tencVersionFlags ushr 24
+            require(
+                tenc.length == 24 &&
+                    (tencVersion == 0 || tencVersion == 1) &&
+                    (tencVersionFlags and 0x00FFFFFF) == 0 &&
+                    tenc.byte(4) == 0 &&
+                    tenc.byte(5) == 0,
+            )
             val width = tenc.byte(7)
             require(tenc.byte(6) == 1 && (width == 8 || width == 16))
             val kid = moov.copyOfRange(tenc.body + 8, tenc.end)
@@ -83,21 +98,59 @@ internal class QishuiCencIndex private constructor(
 
             val stsz = table.child("stsz")
             val count = stsz.int(8)
-            require(stsz.int(0) == 0 && stsz.int(4) == 0 && count in 1..100_000 && stsz.length == 12 + count * 4)
+            require(stsz.int(0) == 0 && stsz.int(4) == 0 && count in 1..MAX_SAMPLES && stsz.length == 12 + count * 4)
             val senc = table.child("senc")
             require(senc.int(0) == 0 && senc.int(4) == count && senc.length == 8 + width * count)
+
             val auxiliary = table.child("saiz")
-            require(auxiliary.length == 9 && auxiliary.int(0) == 0 && auxiliary.byte(4) == width && auxiliary.int(5) == count)
+            val saizVersionFlags = auxiliary.int(0)
+            val saizFlags = saizVersionFlags and 0x00FFFFFF
+            require((saizVersionFlags ushr 24) == 0 && (saizFlags == 0 || saizFlags == 1))
+            val saizDataOffset = if (saizFlags == 1) {
+                require(auxiliary.length == 17 && auxiliary.int(4) == CENC && auxiliary.int(8) == 0)
+                12
+            } else {
+                require(auxiliary.length == 9)
+                4
+            }
+            require(auxiliary.byte(saizDataOffset) == width && auxiliary.int(saizDataOffset + 1) == count)
+
             val location = table.child("saio")
-            require(location.length == 12 && location.int(0) == 0 && location.int(4) == 1)
-            require(location.int(8).toLong() == moovOffset + senc.body + 8)
+            val saioVersionFlags = location.int(0)
+            val saioVersion = saioVersionFlags ushr 24
+            val saioFlags = saioVersionFlags and 0x00FFFFFF
+            require((saioVersion == 0 || saioVersion == 1) && (saioFlags == 0 || saioFlags == 1))
+            val saioEntryOffset = if (saioFlags == 1) {
+                require(location.int(4) == CENC && location.int(8) == 0)
+                12
+            } else {
+                4
+            }
+            val expectedSaioLength = saioEntryOffset + 4 + if (saioVersion == 1) 8 else 4
+            require(location.length == expectedSaioLength && location.int(saioEntryOffset) == 1)
+            val auxOffset = if (saioVersion == 1) {
+                location.long(saioEntryOffset + 4)
+            } else {
+                location.int(saioEntryOffset + 4).toLong() and 0xFFFFFFFFL
+            }
+            require(auxOffset == moovOffset + senc.body + 8)
             val vectors = moov.copyOfRange(senc.body + 8, senc.end)
 
-            val stco = table.child("stco")
+            val stco = table.childOrNull("stco")
+            val co64 = if (stco == null) table.child("co64") else null
             val stsc = table.child("stsc")
-            val chunks = stco.int(4)
+            val chunks = if (stco != null) {
+                require(stco.int(0) == 0)
+                val c = stco.int(4)
+                require(c in 1..count && stco.length == 8 + c * 4)
+                c
+            } else {
+                require(co64!!.int(0) == 0)
+                val c = co64.int(4)
+                require(c in 1..count && co64.length == 8 + c * 8)
+                c
+            }
             val runs = stsc.int(4)
-            require(stco.int(0) == 0 && chunks in 1..count && stco.length == 8 + chunks * 4)
             require(stsc.int(0) == 0 && runs in 1..chunks && stsc.length == 8 + runs * 12 && stsc.int(8) == 1)
             val offsets = LongArray(count)
             val sizes = IntArray(count)
@@ -110,7 +163,11 @@ internal class QishuiCencIndex private constructor(
                 val perChunk = stsc.int(entry + 4)
                 require(first in 1..chunks && limit in first + 1..chunks + 1 && perChunk in 1..count && stsc.int(entry + 8) == 1)
                 for (chunk in first until limit) {
-                    var offset = stco.int(8 + (chunk - 1) * 4).toLong()
+                    var offset = if (stco != null) {
+                        stco.int(8 + (chunk - 1) * 4).toLong() and 0xFFFFFFFFL
+                    } else {
+                        co64!!.long(8 + (chunk - 1) * 8)
+                    }
                     require(offset >= lastEnd && perChunk <= count - index)
                     repeat(perChunk) {
                         val size = stsz.int(12 + index * 4)

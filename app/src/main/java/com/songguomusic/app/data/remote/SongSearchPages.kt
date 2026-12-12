@@ -146,7 +146,7 @@ private fun kugouSearchSong(item: JsonObject): Song? {
             put("album_id", albumId)
             put("hash", hash)
             put("file_hash", hash)
-            item.text("MixSongID", "mixsongid", "EMixSongID", "AlbumAudioID", "album_audio_id", "Audioid")
+            item.text("MixSongID", "mixsongid", "AlbumAudioID", "album_audio_id", "Audioid", "EMixSongID")
                 ?.let { put("album_audio_id", it) }
             resource("SQFileHash", "sqfilehash", "sq_hash", "hash_flac", "sqhash", "SQHash", "Hash_flac")?.let { put("sq_hash", it) }
             resource("HQFileHash", "hqfilehash", "hq_hash", "hash_320", "320hash", "HQHash", "Hash_320")?.let { put("hq_hash", it) }
@@ -154,6 +154,7 @@ private fun kugouSearchSong(item: JsonObject): Song? {
             item.obj("trans_param")?.text("ogg_320_hash")?.let { put("ogg_320_hash", it) }
             item.obj("trans_param")?.text("ogg_128_hash")?.let { put("ogg_128_hash", it) }
             item.text("Privilege", "privilege")?.let { put("privilege", it) }
+            item.text("Fee", "fee")?.let { put("fee", it) }
         },
     )
 }

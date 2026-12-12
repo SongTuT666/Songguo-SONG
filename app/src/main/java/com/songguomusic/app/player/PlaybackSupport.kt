@@ -352,6 +352,21 @@ class MediaSessionPlayer(
     override fun seekToPreviousMediaItem() = controller.previous()
 
     override fun seekToPrevious() = controller.previous()
+
+    override fun seekTo(positionMs: Long) = controller.seekTo(positionMs)
+
+    override fun seekTo(mediaItemIndex: Int, positionMs: Long) {
+        if (mediaItemIndex == currentMediaItemIndex) {
+            controller.seekTo(positionMs)
+        } else {
+            controller.playAt(mediaItemIndex)
+            if (positionMs > 0L) controller.seekTo(positionMs)
+        }
+    }
+
+    override fun seekBack() = controller.seekBy(-10_000L)
+
+    override fun seekForward() = controller.seekBy(10_000L)
 }
 
 /** Observe the sink's media clock; all audio operations and buffers delegate unchanged. */
@@ -363,18 +378,32 @@ internal class VisualClockAudioSink(
 ) : ForwardingAudioSink(sink) {
     private var input: ByteBuffer? = null
     private var inputTimeUs = Long.MIN_VALUE
+    private var lastOffsetUs = 0L
+    private var offsetSyncedForActive = false
     init { spectrum.usePresentationClock() }
 
     override fun setOutputStreamOffsetUs(outputStreamOffsetUs: Long) {
-        if (isActiveDeck()) spectrum.setOutputStreamOffsetUs(outputStreamOffsetUs)
+        lastOffsetUs = outputStreamOffsetUs
+        if (isActiveDeck()) {
+            spectrum.setOutputStreamOffsetUs(outputStreamOffsetUs)
+            offsetSyncedForActive = true
+        } else {
+            offsetSyncedForActive = false
+        }
         super.setOutputStreamOffsetUs(outputStreamOffsetUs)
     }
 
     override fun handleBuffer(buffer: ByteBuffer, presentationTimeUs: Long, encodedAccessUnitCount: Int): Boolean {
-        if (isActiveDeck() && (input !== buffer || inputTimeUs != presentationTimeUs)) {
-            spectrum.beginSinkBuffer(presentationTimeUs)
-            input = buffer
-            inputTimeUs = presentationTimeUs
+        if (isActiveDeck()) {
+            if (!offsetSyncedForActive) {
+                spectrum.setOutputStreamOffsetUs(lastOffsetUs)
+                offsetSyncedForActive = true
+            }
+            if (input !== buffer || inputTimeUs != presentationTimeUs) {
+                spectrum.beginSinkBuffer(presentationTimeUs)
+                input = buffer
+                inputTimeUs = presentationTimeUs
+            }
         }
         val consumed = super.handleBuffer(buffer, presentationTimeUs, encodedAccessUnitCount)
         if (consumed) input = null
@@ -524,10 +553,18 @@ internal fun sameQqPlaybackAccount(first: PlatformSession?, second: PlatformSess
         first?.credentialGeneration == second?.credentialGeneration && first?.vipKnown == second?.vipKnown &&
         first?.vipType == second?.vipType && first?.writeReady == second?.writeReady
 
-/** Prefetched online stream URLs (Netease ~20m, QQ vkey, Kugou, Bodian, Qishui) expire in background playlists. */
+/** Prefetched online stream URLs expire in background playlists; TTL varies by platform CDN. */
 internal const val ONLINE_PREFETCH_URL_MAX_AGE_MS = 10 * 60_000L
 
-internal val ONLINE_RESOLUTION_RETRY_DELAYS_MS = longArrayOf(1_200L, 2_500L)
+internal fun sourceOnlineUrlMaxAgeMs(source: MusicSource): Long = when (source) {
+    MusicSource.NETEASE -> 10 * 60_000L
+    MusicSource.QQ -> 6 * 60_000L
+    MusicSource.KUGOU, MusicSource.BODIAN, MusicSource.QISHUI -> 4 * 60_000L
+    MusicSource.PLUGIN -> 3 * 60_000L
+    MusicSource.LOCAL, MusicSource.SPOTIFY -> ONLINE_PREFETCH_URL_MAX_AGE_MS
+}
+
+internal val ONLINE_RESOLUTION_RETRY_DELAYS_MS = longArrayOf(1_200L, 2_500L, 4_500L)
 
 internal fun isPrefetchedOnlineUrlFresh(
     resolvedAtMs: Long?,
@@ -554,7 +591,8 @@ internal fun shouldRetryOnlinePlaybackResolution(
     if (message.isBlank()) return true
     val terminalMarkers = listOf(
         "会员", "绿钻", "VIP", "vip", "登录", "版权", "下架", "试听", "无权",
-        "频率受限", "429", "401", "403", "暂未提供", "缺少有效", "缺少歌曲标识", "未提供这首歌的音频",
+        "频率受限", "429", "401", "403", "暂未提供", "暂未向", "未提供", "已停用",
+        "需要另行适配", "插件未返回", "缺少有效", "缺少歌曲标识", "未提供这首歌的音频",
         "不符", "不可播放", "账号或播放设置正在变化",
     )
     return terminalMarkers.none { it in message }
@@ -644,7 +682,7 @@ internal class QqVipQueueAdvance(allowAdvance: Boolean = true) {
         val first = denied.isEmpty()
         if (!denied.add(itemUid)) return null
         if (first) postNotice()
-        if (cancelled || denied.size >= itemUids.size || !enabled()) return null
+        if (cancelled || denied.size >= itemUids.size || denied.size >= MAX_CONSECUTIVE_AUTO_SKIPS || !enabled()) return null
         if (first) wait(3_000L) else yield()
         if (!enabled() || cancelled) return null
         var index = selectedIndex() ?: return null
@@ -661,6 +699,10 @@ internal class QqVipQueueAdvance(allowAdvance: Boolean = true) {
         repeat(retained) { if (advance()) return index }
         repeat(itemUids.size) { if (advance()) return index }
         return null
+    }
+
+    companion object {
+        internal const val MAX_CONSECUTIVE_AUTO_SKIPS = 10
     }
 }
 
@@ -736,10 +778,10 @@ internal data class PlaybackRecoveryProgressSnapshot(
     val complete: Boolean = false,
 )
 
-/** Shared HTTP transport; DefaultDataSource retains content/file/data and other local sources. */
+/** Shared HTTP transport; allows safe http->https CDN upgrades while blocking https->http downgrades. */
 @UnstableApi
 internal fun playbackDataSourceFactory(context: Context, clients: SongHttpClients): DataSource.Factory =
-    DefaultDataSource.Factory(context, OkHttpDataSource.Factory(clients.playback))
+    DefaultDataSource.Factory(context, OkHttpDataSource.Factory(scopedPlaybackRequestClient(clients, emptySet())))
 
 /** Kept only in the live MediaItem; account headers never enter saved queues. */
 internal class PlaybackHttpRequest(
@@ -747,6 +789,22 @@ internal class PlaybackHttpRequest(
     val qishuiPlayback: QishuiPlaybackSession? = null,
 ) {
     override fun toString(): String = "PlaybackHttpRequest(redacted)"
+}
+
+/**
+ * Forces Media3 to recreate the [MediaSource] (and any ClearKey DRM session manager / custom HTTP
+ * headers) whenever [PlaybackHttpRequest] changes even if the underlying stream URI matches.
+ */
+@UnstableApi
+private class TransportScopedMediaSource(
+    delegate: MediaSource,
+    private val transport: PlaybackHttpRequest,
+) : androidx.media3.exoplayer.source.WrappingMediaSource(delegate) {
+    override fun canUpdateMediaItem(mediaItem: MediaItem): Boolean {
+        val next = mediaItem.localConfiguration?.tag as? PlaybackHttpRequest ?: return false
+        if (transport.qishuiPlayback != null || next.qishuiPlayback != null) return false
+        return transport.headers == next.headers && super.canUpdateMediaItem(mediaItem)
+    }
 }
 
 @UnstableApi
@@ -766,16 +824,22 @@ internal fun playbackMediaSourceFactory(context: Context, clients: SongHttpClien
                     .setDefaultRequestProperties(transport.headers))
             }
             transport?.qishuiPlayback?.let {
-                return authorizedQishuiMediaSource(mediaItem, upstream, it)
+                return TransportScopedMediaSource(authorizedQishuiMediaSource(mediaItem, upstream, it), transport)
             }
             val source = if (cacheKey == null) upstream else neighborCachedPlaybackSource(context, cacheKey, upstream)
-            return DefaultMediaSourceFactory(context).setDataSourceFactory(source)
+            val created = DefaultMediaSourceFactory(context).setDataSourceFactory(source)
                 .createMediaSource(mediaItem)
+            return if (transport != null) TransportScopedMediaSource(created, transport) else created
         }
     }
 }
 
-/** Reuse the plugin stream's origin boundaries for reads from an authorized neighbor URL. */
+/**
+ * Follows up to 5 HTTP 30x redirects (allowing http->https upgrades while blocking https->http
+ * downgrades). Across different origins, strips sensitive credential headers while preserving
+ * non-credential headers such as `User-Agent` (and allowlisted `Referer` for verified CDN mirrors)
+ * so YouTube Music, Bilibili, Qishui, and Bodian edge redirects never fail with HTTP 403.
+ */
 internal fun scopedPlaybackRequestClient(clients: SongHttpClients, requestHeaderNames: Set<String>): OkHttpClient =
     clients.playback.newBuilder()
         .followRedirects(false)
@@ -793,7 +857,11 @@ internal fun scopedPlaybackRequestClient(clients: SongHttpClients, requestHeader
                 }
                 val nextRequest = request.newBuilder().url(next).apply {
                     if (!sameOrigin(request.url, next)) {
-                        requestHeaderNames.forEach { removeHeader(it) }
+                        requestHeaderNames.forEach { name ->
+                            if (shouldStripHeaderOnCrossOriginRedirect(name, request.url, next)) {
+                                removeHeader(name)
+                            }
+                        }
                         removeHeader("Authorization")
                         removeHeader("Cookie")
                         removeHeader("Proxy-Authorization")
@@ -807,6 +875,36 @@ internal fun scopedPlaybackRequestClient(clients: SongHttpClients, requestHeader
         }
         .build()
 
+internal fun shouldStripHeaderOnCrossOriginRedirect(
+    headerName: String,
+    from: HttpUrl,
+    to: HttpUrl,
+): Boolean {
+    if (headerName.equals("User-Agent", ignoreCase = true) ||
+        headerName.equals("Accept", ignoreCase = true) ||
+        headerName.equals("Accept-Language", ignoreCase = true) ||
+        headerName.equals("Range", ignoreCase = true)
+    ) {
+        return false
+    }
+    if (headerName.equals("Referer", ignoreCase = true)) {
+        val targetHost = to.host.lowercase()
+        val bilibiliCdn = targetHost.endsWith(".bilivideo.com") ||
+            targetHost.endsWith(".bilivideo.cn") ||
+            targetHost.endsWith(".hdslb.com") ||
+            targetHost.endsWith(".akamaized.net")
+        return !(bilibiliCdn || sameRegistrableDomain(from.host, to.host))
+    }
+    return true
+}
+
+private fun sameRegistrableDomain(firstHost: String, secondHost: String): Boolean {
+    val a = firstHost.lowercase().split('.')
+    val b = secondHost.lowercase().split('.')
+    if (a.size < 2 || b.size < 2) return firstHost.equals(secondHost, ignoreCase = true)
+    return a[a.lastIndex] == b[b.lastIndex] && a[a.lastIndex - 1] == b[b.lastIndex - 1]
+}
+
 private val playbackRedirectCodes = setOf(300, 301, 302, 303, 307, 308)
 
 private fun sameOrigin(first: HttpUrl, second: HttpUrl): Boolean =
@@ -819,6 +917,7 @@ internal fun pluginStreamMimeType(type: String?): String? = when (type?.lowercas
     "wav" -> MimeTypes.AUDIO_WAV
     "m4a" -> MimeTypes.AUDIO_MP4
     "aac" -> MimeTypes.AUDIO_AAC
+    "webm" -> MimeTypes.AUDIO_WEBM
     else -> null
 }
 

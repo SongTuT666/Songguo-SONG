@@ -215,6 +215,9 @@ internal class PlaybackAuthorizationScope(
     privateCookie: String?,
     platformCredentialGeneration: String? = null,
     platformVipType: Int? = null,
+    primaryVipType: Int? = null,
+    platformEdition: String? = null,
+    platformDailyCheckIn: Boolean? = null,
 ) {
     private val proof: ByteArray = MessageDigest.getInstance("SHA-256").run {
         update(playbackScopeNonce)
@@ -226,10 +229,11 @@ internal class PlaybackAuthorizationScope(
                 update(bytes)
             }
         }
-        field("playback-auth-scope-v1")
+        field("playback-auth-scope-v2")
         field(primaryAccount); field(primaryCookie); field(primarySvip?.toString())
         field(privateEnabled.toString()); field(privateAccount); field(privateCookie)
         field(platformCredentialGeneration); field(platformVipType?.toString())
+        field(primaryVipType?.toString()); field(platformEdition); field(platformDailyCheckIn?.toString())
         digest()
     }
 
@@ -495,22 +499,50 @@ internal fun collectionArtwork(value: String): String? = value.trim().takeIf(Str
     }.replace("{size}", "480")
 }
 
-/** Cloud-list source 2 is an album; musiclib_id is its album id, not the cloud-list id. */
-internal fun isKugouAlbumCollection(item: JsonObject): Boolean = item.text("source") == "2"
+/** Soft-deleted cloud-list entries returned by incremental sync must be skipped. */
+internal fun isKugouDeletedCatalogItem(item: JsonObject): Boolean =
+    item.text("is_del") == "1" || item.text("is_drop") == "1"
 
-internal fun parseKugouCollectedAlbums(root: JsonObject, offset: Int): AccountCollectionPage {
-    val rows = extractKugouPlaylistRows(root)
-    val albums = rows.filter { isKugouAlbumCollection(it.item) }.mapNotNull { row ->
+/** Cloud-list source 2 is an album; album id may appear in musiclib_id, album_id, albumid, or list_create_listid. */
+internal fun isKugouAlbumCollection(item: JsonObject): Boolean =
+    !isKugouDeletedCatalogItem(item) && item.text("source") == "2"
+
+internal fun kugouCollectedAlbumId(item: JsonObject): String? {
+    for (key in listOf("musiclib_id", "album_id", "albumid", "list_create_listid")) {
+        val candidate = item.text(key).trim()
+        if ((candidate.toLongOrNull() ?: 0L) > 0L) return candidate
+    }
+    return null
+}
+
+internal fun parseKugouCollectedAlbumsFromRows(rows: List<KugouPlaylistRow>): List<CatalogAlbum> =
+    rows.filter { isKugouAlbumCollection(it.item) }.mapNotNull { row ->
         val item = row.item
-        val id = item.text("musiclib_id").takeIf { (it.toLongOrNull() ?: 0) > 0 } ?: return@mapNotNull null
+        val id = kugouCollectedAlbumId(item) ?: return@mapNotNull null
+        val name = item.text("name", "album_name", "listname").trim().takeIf(String::isNotBlank)
+            ?: return@mapNotNull null
         val artists = item.rows("authors").mapNotNull { author ->
             author.text("author_id").takeIf { (it.toLongOrNull() ?: 0) > 0 }?.let {
                 CatalogArtist(MusicSource.KUGOU, it, author.text("author_name"))
             }
         }
-        CatalogAlbum(MusicSource.KUGOU, id, item.text("name"), artists.joinToString(" / ") { it.name },
-            collectionArtwork(item.text("pic", "imgurl")), songCount = item.text("count").toIntOrNull(), artists = artists)
+        val artistText = artists.joinToString(" / ") { it.name }.ifBlank {
+            item.text("list_create_username", "author_name", "singername").trim()
+        }
+        CatalogAlbum(
+            MusicSource.KUGOU,
+            id,
+            name,
+            artistText,
+            collectionArtwork(item.text("pic", "imgurl")),
+            songCount = item.text("count", "songcount", "song_count").toIntOrNull(),
+            artists = artists,
+        )
     }.distinctBy { it.stableKey }
+
+internal fun parseKugouCollectedAlbums(root: JsonObject, offset: Int): AccountCollectionPage {
+    val rows = extractKugouPlaylistRows(root)
+    val albums = parseKugouCollectedAlbumsFromRows(rows)
     // Pagination counts cloud catalogue rows, including ordinary playlists, not just albums.
     return AccountCollectionPage(albums = albums, nextOffset = if (rows.size >= 50) offset + 50 else null)
 }

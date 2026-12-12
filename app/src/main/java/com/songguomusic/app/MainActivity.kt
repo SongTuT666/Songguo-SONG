@@ -18,8 +18,10 @@ import com.songguomusic.app.data.prefs.AnimationSpeed
 import com.songguomusic.app.data.prefs.DisplayRefreshRatePreference
 import com.songguomusic.app.data.prefs.FontColorPreference
 import com.songguomusic.app.data.prefs.SettingsRepository
+import com.songguomusic.app.player.PlayerController
 import com.songguomusic.app.ui.AppRoot
 import com.songguomusic.app.ui.theme.MineradioTheme
+import dagger.Lazy
 import dagger.hilt.android.AndroidEntryPoint
 import javax.inject.Inject
 
@@ -27,6 +29,7 @@ import javax.inject.Inject
 class MainActivity : ComponentActivity() {
     @Inject lateinit var settingsRepository: SettingsRepository
     @Inject lateinit var mainActivityStartState: MainActivityStartState
+    @Inject lateinit var playerController: Lazy<PlayerController>
     private val refreshRateController by lazy { WindowRefreshRateController(window) }
 
     override fun dump(prefix: String, fd: java.io.FileDescriptor?, writer: java.io.PrintWriter, args: Array<out String>?) {
@@ -86,6 +89,7 @@ class MainActivity : ComponentActivity() {
     override fun onStart() {
         super.onStart()
         mainActivityStartState.setStarted(true)
+        playerController.get().onAppReturnedToForeground()
     }
 
     override fun onResume() {

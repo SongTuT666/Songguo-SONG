@@ -55,8 +55,8 @@ class MusicRepository internal constructor(
     }
 
     /** 旧会话只保存了 MediaStore ID，可读原曲即使被浏览筛选隐藏也能恢复。 */
-    internal suspend fun loadSongsForPlayback(): List<Song> = withContext(Dispatchers.Default) {
-        catalogCache.load(forceRefresh = false, checkMediaChanges = true)?.playbackSongs.orEmpty()
+    internal suspend fun loadSongsForPlayback(forceRefresh: Boolean = false): List<Song> = withContext(Dispatchers.Default) {
+        catalogCache.load(forceRefresh = forceRefresh, checkMediaChanges = true)?.playbackSongs.orEmpty()
     }
 
     suspend fun loadSongs(forceRefresh: Boolean = false, reportUnavailable: Boolean = false,

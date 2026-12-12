@@ -1626,9 +1626,8 @@ class NeteaseAccountRepository @Inject constructor(
     internal suspend fun warmPlaybackTransport() = xeapiClient.warmPlaybackTransport()
 
     /**
-     * Uses the current Android XEAPI transport for authenticated quality negotiation.
-     * Older Android versions retain the repository's EAPI/plain fallback instead of loading XDH
-     * classes that are unavailable before API 33.
+     * Uses Android XEAPI on API 33+ and falls back cleanly to encrypted Android EAPI (AES/ECB)
+     * on Android 8–12 (API 26–32) or whenever XEAPI hits a transient error.
      */
     suspend fun playbackUrlV1(
         ids: String,
@@ -1636,9 +1635,19 @@ class NeteaseAccountRepository @Inject constructor(
         immerseType: String? = null,
         cookie: String? = null,
     ): NeteasePlaybackResponse? {
-        if (android.os.Build.VERSION.SDK_INT < android.os.Build.VERSION_CODES.TIRAMISU) return null
         val resolvedCookie = cookie ?: cookieOrNull()
-        return xeapiClient.playbackUrl(ids, level, immerseType, resolvedCookie)
+        if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.TIRAMISU) {
+            try {
+                return xeapiClient.playbackUrl(ids, level, immerseType, resolvedCookie)
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (_: Throwable) {
+                // Fall through to encrypted Android EAPI below before dropping to bare HTTP.
+            }
+        }
+        return runCatching {
+            cryptoClient.playbackUrlV1Eapi(ids, level, immerseType, resolvedCookie)
+        }.onFailure { if (it is CancellationException) throw it }.getOrNull()
     }
 
     suspend fun clearSession(): Unit = metadataSessionWriteLock.withLock {
@@ -1754,8 +1763,9 @@ class NeteaseAccountRepository @Inject constructor(
         dateAddedSec = 0,
         track = 0,
         source = MusicSource.NETEASE,
+        remoteId = id.toString(),
         remoteArtworkUrl = al.picUrl.takeIf(String::isNotBlank)?.let(::httpsUrl),
-        platformData = mapOf("fee" to fee.toString()),
+        platformData = mapOf("fee" to (privilege?.fee ?: fee).toString()),
         catalogArtists = ar.mapNotNull { it.toCatalogArtist() }.distinctBy { it.stableKey },
         catalogAlbum = al.toCatalogAlbum(ar.mapNotNull { it.toCatalogArtist() }.distinctBy { it.stableKey }),
     ).withNeteasePlaybackAvailability(this, privilege)
@@ -2035,6 +2045,27 @@ private class NeteaseCryptoClient(
         json.decodeFromString(body)
     }
 
+    suspend fun playbackUrlV1Eapi(
+        ids: String,
+        level: String,
+        immerseType: String? = null,
+        cookie: String? = null,
+    ): NeteasePlaybackResponse = withContext(Dispatchers.IO) {
+        val payload = buildJsonObject {
+            put("ids", JsonPrimitive(ids))
+            put("level", JsonPrimitive(level))
+            put("encodeType", JsonPrimitive(if (level == "sky") "mp3" else "flac"))
+            immerseType?.takeIf(String::isNotBlank)?.let { put("immerseType", JsonPrimitive(it)) }
+        }
+        val (body, _) = eapiPost(
+            path = "/api/song/enhance/player/url/v1",
+            payload = payload,
+            sessionCookie = cookie?.takeIf(String::isNotBlank),
+            androidClient = true,
+        )
+        json.decodeFromString(body)
+    }
+
     private fun eapiPost(
         path: String,
         payload: JsonObject,
@@ -2154,8 +2185,13 @@ private class NeteaseCryptoClient(
         cookie.split(';').forEach { segment ->
             val name = segment.substringBefore('=', "").trim()
             if (name.isNotBlank() && '=' in segment) {
-                put(name, runCatching { URLDecoder.decode(segment.substringAfter('=').trim(), "UTF-8") }
-                    .getOrDefault(segment.substringAfter('=').trim()))
+                val raw = segment.substringAfter('=').trim()
+                val decoded = if ('%' in raw) {
+                    runCatching { URLDecoder.decode(raw.replace("+", "%2B"), "UTF-8") }.getOrDefault(raw)
+                } else {
+                    raw
+                }
+                put(name, decoded)
             }
         }
     }

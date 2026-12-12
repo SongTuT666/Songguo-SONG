@@ -54,6 +54,20 @@ class PlaybackInterruptionRecoveryTest {
         assertFalse(PlaybackInterruptionHandler.isInterruptingAudioUsage(SystemAudioAttributes.USAGE_ASSISTANCE_SONIFICATION))
     }
 
+    @Test fun stalePausedMediaConfigDoesNotBlockRecoveryWhileNonMusicCallsAndAlarmsDo() {
+        // USAGE_MEDIA / USAGE_GAME are checked via real-time AudioFlinger `isMusicActive`, never
+        // via stale paused entries in `activePlaybackConfigurations` (which previously blocked
+        // auto-resume until the user manually switched away from video/social apps).
+        assertFalse(PlaybackInterruptionHandler.isNonMusicInterruptingAudioUsage(SystemAudioAttributes.USAGE_MEDIA))
+        assertFalse(PlaybackInterruptionHandler.isNonMusicInterruptingAudioUsage(SystemAudioAttributes.USAGE_GAME))
+        assertFalse(PlaybackInterruptionHandler.isNonMusicInterruptingAudioUsage(SystemAudioAttributes.USAGE_UNKNOWN))
+        assertTrue(PlaybackInterruptionHandler.isNonMusicInterruptingAudioUsage(SystemAudioAttributes.USAGE_VOICE_COMMUNICATION))
+        assertTrue(PlaybackInterruptionHandler.isNonMusicInterruptingAudioUsage(SystemAudioAttributes.USAGE_VOICE_COMMUNICATION_SIGNALLING))
+        assertTrue(PlaybackInterruptionHandler.isNonMusicInterruptingAudioUsage(SystemAudioAttributes.USAGE_ALARM))
+        assertTrue(PlaybackInterruptionHandler.isNonMusicInterruptingAudioUsage(SystemAudioAttributes.USAGE_NOTIFICATION_RINGTONE))
+        assertTrue(PlaybackInterruptionHandler.isNonMusicInterruptingAudioUsage(SystemAudioAttributes.USAGE_ASSISTANT))
+    }
+
     @Test fun externalOutputClassifierDistinguishesHeadphonesFromBuiltInSpeaker() {
         assertTrue(isExternalPlaybackDeviceType(AudioDeviceInfo.TYPE_WIRED_HEADPHONES))
         assertTrue(isExternalPlaybackDeviceType(AudioDeviceInfo.TYPE_WIRED_HEADSET))

@@ -45,10 +45,13 @@ internal object QishuiSongProvider {
         "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/136.0.0.0 Safari/537.36"
 
     private const val TRACK_V2_EMPTY_COOLDOWN_MS = 5 * 60_000L
+    private const val TRACK_V2_FAILURE_THRESHOLD = 3
     @Volatile private var trackV2CooldownUntilMs = 0L
+    @Volatile private var trackV2ConsecutiveFailures = 0
 
     internal fun resetTrackV2CooldownForTest() {
         trackV2CooldownUntilMs = 0L
+        trackV2ConsecutiveFailures = 0
     }
 
     private val searchEndpoint = "https://api-vehicle.volcengine.com/v2/search/type".toHttpUrl()
@@ -193,7 +196,10 @@ internal object QishuiSongProvider {
                     val root = runCatching { json.parseToJsonElement(body) as? JsonObject }.getOrNull()
                     if (root == null) {
                         if (endpoint == trackV2PlaybackEndpoint) {
-                            trackV2CooldownUntilMs = System.currentTimeMillis() + TRACK_V2_EMPTY_COOLDOWN_MS
+                            val failures = ++trackV2ConsecutiveFailures
+                            if (body.isBlank() || failures >= TRACK_V2_FAILURE_THRESHOLD) {
+                                trackV2CooldownUntilMs = System.currentTimeMillis() + TRACK_V2_EMPTY_COOLDOWN_MS
+                            }
                         }
                         logResolution(
                             trackId = trackId, host = endpoint.host, path = endpoint.encodedPath,
@@ -205,6 +211,7 @@ internal object QishuiSongProvider {
                     }
                     if (endpoint == trackV2PlaybackEndpoint) {
                         trackV2CooldownUntilMs = 0L
+                        trackV2ConsecutiveFailures = 0
                     }
                     trackRejection(song, root, requireReceipt = endpoint == authorizedPlaybackEndpoint)?.let { rejection ->
                         terminal = rejection.observedSong != null
@@ -261,7 +268,14 @@ internal object QishuiSongProvider {
                 RemoteMusicRepository.PlaybackResolution(null, "汽水音乐连接失败，请稍后重试")
             }
             if (terminal) return parsed
-            if (parsed.song?.isTrial == false) return parsed
+            val parsedSong = parsed.song
+            val parsedRank = parsedSong?.platformData?.get("playback_resolved_quality")
+                ?.let { runCatching { PlaybackQuality.valueOf(it) }.getOrNull()?.rank }
+            if (parsedSong != null && !parsedSong.isTrial &&
+                (parsedRank == null || parsedRank >= normalizedQuality.rank || playerInfoFallbackUrl == null || observedRoot == null)
+            ) {
+                return parsed
+            }
             val extra = if (playerInfoFallbackUrl != null && observedRoot != null) {
                 resolveFromPlayerInfoUrl(
                     calls = client,
@@ -272,6 +286,14 @@ internal object QishuiSongProvider {
                     playerInfoUrl = playerInfoFallbackUrl!!,
                 )
             } else null
+            if (parsedSong != null && !parsedSong.isTrial) {
+                val extraSong = extra?.song
+                val extraRank = extraSong?.platformData?.get("playback_resolved_quality")
+                    ?.let { runCatching { PlaybackQuality.valueOf(it) }.getOrNull()?.rank }
+                return if (extra != null && extraSong != null && !extraSong.isTrial &&
+                    (extraRank ?: -1) > (parsedRank ?: -1)
+                ) extra else parsed
+            }
             if (extra?.song?.isTrial == false) return extra
             preview = preview ?: parsed.takeIf { it.song?.isTrial == true } ?: extra?.takeIf { it.song?.isTrial == true }
             val result = extra ?: parsed
@@ -552,10 +574,15 @@ internal object QishuiSongProvider {
         if (model.hasWrongTrackId(song.remoteId)) {
             return RemoteMusicRepository.PlaybackResolution(null, AUDIO_UNAVAILABLE, observedSong = song)
         }
-        if (model.hasMediaProtection() || trackPlayer.hasMediaProtection()) {
+        if (!accountGrant && (model.hasMediaProtection() || trackPlayer.hasMediaProtection())) {
             return RemoteMusicRepository.PlaybackResolution(null, ENCRYPTED_ONLY_UNAVAILABLE, observedSong = song)
         }
 
+        val durationToleranceMs = if (trackDurationMs > 0L) {
+            maxOf(5_000L, minOf(10_000L, trackDurationMs / 25L))
+        } else {
+            5_000L
+        }
         var sawEncrypted = false
         val candidates = mutableListOf<Candidate>()
         for (item in videoList) {
@@ -576,18 +603,23 @@ internal object QishuiSongProvider {
             val session = if (protected) {
                 val auth = row["encrypt_info"] as? JsonObject ?: continue
                 if (!accountGrant || modelType != 1L || track?.primitiveText("id") != song.remoteId ||
-                    trackDurationMs <= 0 || kotlin.math.abs(videoDurationMs - trackDurationMs) > 2_000L ||
+                    trackDurationMs <= 0 || kotlin.math.abs(videoDurationMs - trackDurationMs) > durationToleranceMs ||
                     isPreview || row.isPreviewOnly() || meta.isPreviewOnly() ||
-                    auth.primitiveFlag("encrypt") != true || auth.primitiveText("encryption_method") != "cenc-aes-ctr" ||
-                    codec != "aac" || meta.primitiveText("vtype") != "m4a" ||
-                    size == null || size !in 12L..24L * 1024 * 1024 ||
-                    !url.toHttpUrl().host.endsWith(".douyinvod.com") ||
+                    auth.primitiveFlag("encrypt") != true ||
+                    !auth.primitiveText("encryption_method").equals("cenc-aes-ctr", ignoreCase = true) ||
+                    codec != "aac" || !meta.primitiveText("vtype").equals("m4a", ignoreCase = true) ||
+                    size == null || size !in 12L..MAX_AUDIO_BYTES ||
                     meta.hasMediaProtection() || JsonObject(row - "encrypt_info").hasMediaProtection() ||
                     ("status" in model && model.primitiveLong("status") !in setOf(0L, 10L))) continue
-                val expires = trackPlayer.primitiveLong("expire_at")?.takeIf { it in 1..9_999_999_999L } ?: continue
+                val rawExpires = trackPlayer.primitiveLong("expire_at") ?: continue
+                val expiresMs = when {
+                    rawExpires in 1L..9_999_999_999L -> rawExpires * 1_000L
+                    rawExpires in 10_000_000_000L..9_999_999_999_999L -> rawExpires
+                    else -> continue
+                }
                 QishuiPlaybackSession.forResponse(
                     song, url, auth.primitiveText("kid") ?: continue,
-                    auth.primitiveText("spade_a") ?: continue, expires * 1000L,
+                    auth.primitiveText("spade_a") ?: continue, expiresMs,
                 ) ?: continue
             } else null
             val rawQuality = meta.primitiveText("quality")?.lowercase().orEmpty()
@@ -634,12 +666,21 @@ internal object QishuiSongProvider {
         trackDurationMs: Long,
     ): RemoteMusicRepository.PlaybackResolution {
         val normalizedRequested = normalizePlaybackQuality(MusicSource.QISHUI, requestedQuality)
+        val durationToleranceMs = if (trackDurationMs > 0L) {
+            maxOf(5_000L, minOf(10_000L, trackDurationMs / 25L))
+        } else {
+            5_000L
+        }
         // Quality is secondary to completeness. Never use the duration of a different rendition.
         val matching = candidates.filter {
-            if (trackDurationMs > 0L) it.durationMs - trackDurationMs <= 2_000L else it.preview
+            if (trackDurationMs > 0L) it.durationMs - trackDurationMs <= durationToleranceMs
+            else it.durationMs > 0L
         }
         val complete = matching.filter {
-            !it.preview && trackDurationMs > 0L && it.durationMs + 2_000L >= trackDurationMs
+            !it.preview && (
+                (trackDurationMs > 0L && it.durationMs + durationToleranceMs >= trackDurationMs) ||
+                    (trackDurationMs <= 0L && it.durationMs > 75_000L)
+                )
         }
         val isPreview = complete.isEmpty()
         val eligible = complete.ifEmpty { matching }
@@ -656,7 +697,7 @@ internal object QishuiSongProvider {
             .ifEmpty { linkedSetOf(selected.quality) }
         val unavailableQualities = allOptions.filterNot(availableQualities::contains)
 
-        val effectiveDurationMs = if (isPreview) selected.durationMs else trackDurationMs
+        val effectiveDurationMs = if (isPreview || trackDurationMs <= 0L) selected.durationMs else trackDurationMs
         val artwork = song.remoteArtworkUrl ?: (track?.get("album") as? JsonObject)?.let { album ->
             qishuiArtwork(album["url_cover"] ?: album["cover_url"])
         }
@@ -702,7 +743,7 @@ internal object QishuiSongProvider {
             return if (codec == "flac") PlaybackQuality.LOSSLESS to false else null
         }
         return when (rawQuality) {
-            "highest", "exhigh", "high", "hi_res", "hires", "spatial" -> PlaybackQuality.HIGH to false
+            "highest", "exhigh", "high", "hi_res", "hires", "spatial", "super", "ultra" -> PlaybackQuality.HIGH to false
             "higher", "standard" -> PlaybackQuality.STANDARD to false
             "medium", "low" -> PlaybackQuality.STANDARD to true
             "" -> when {
@@ -710,7 +751,13 @@ internal object QishuiSongProvider {
                 bitrate > 96_000L -> PlaybackQuality.STANDARD to false
                 else -> PlaybackQuality.STANDARD to true
             }
-            else -> null
+            else -> if (bitrate > 0L) {
+                when {
+                    bitrate > 192_000L -> PlaybackQuality.HIGH to false
+                    bitrate > 96_000L -> PlaybackQuality.STANDARD to false
+                    else -> PlaybackQuality.STANDARD to true
+                }
+            } else null
         }
     }
 
