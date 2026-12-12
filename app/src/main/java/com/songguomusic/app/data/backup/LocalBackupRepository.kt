@@ -80,8 +80,9 @@ class LocalBackupRepository @Inject constructor(
             buildMap {
                 for ((prefKey, value) in current.asMap()) {
                     val key = prefKey.name
-                    // Recommendations are disposable caches; incomplete OAuth handshakes are not sessions.
-                    if (key.endsWith("daily_songs_json") || key in EXCLUDED_KEYS) continue
+                    // Recommendations and cached profiles are disposable; incomplete OAuth handshakes are not sessions.
+                    if (key.endsWith("daily_songs_json") || key == "bodian_daily_songs_v2_json" ||
+                        key == "qishui_profile_encrypted_v1" || key in EXCLUDED_KEYS) continue
                     val raw: Any = when {
                         name == "netease_auth" && key == "cookie_ciphertext" -> {
                             val plain = (value as? String)?.takeIf(String::isNotBlank)?.let {

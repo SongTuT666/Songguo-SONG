@@ -226,8 +226,6 @@ class HistoryReplayEngine(
             // without remoteId. Other sources may use a UI hash as Song.id and cannot recover it.
             if (source == null || (identity.isFallback && source != MusicSource.NETEASE) || !validReplayId(source, identity.id)) {
                 HistoryResourceResolution(message = "记录缺少可核验的原平台歌曲标识，无法安全回听", failure = HistoryResourceFailure.INVALID_ID)
-            } else if (source == MusicSource.QISHUI) {
-                HistoryResourceResolution(message = QishuiSongProvider.AUDIO_UNAVAILABLE, failure = HistoryResourceFailure.UNSUPPORTED)
             } else if (source == MusicSource.SPOTIFY) {
                 HistoryResourceResolution(message = "${source.displayName}目前不能在松果 SONG 内回听，请在原平台查找", failure = HistoryResourceFailure.UNSUPPORTED)
             } else HistoryResourceResolution(Song(

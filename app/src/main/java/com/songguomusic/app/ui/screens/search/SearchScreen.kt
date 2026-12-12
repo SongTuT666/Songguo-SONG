@@ -50,8 +50,12 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.add
 import androidx.compose.foundation.layout.ime
 import androidx.compose.foundation.layout.imePadding
+import androidx.compose.foundation.layout.navigationBars
+import androidx.compose.foundation.layout.union
+import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.runtime.saveable.rememberSaveable
@@ -1116,15 +1120,25 @@ class SearchViewModel @Inject constructor(
     }
 
     internal fun addSearchSongToPlaylist(playlist: PlatformPlaylist, action: SearchPlaylistAction) {
-        if (playlistTarget.value !== action || playlistAdding.value || !playlistActionCurrent(action)) return
+        if (playlistTarget.value !== action || playlistAdding.value || !playlistActionCurrent(action)) {
+            if (playlistTarget.value === action) dismissPlaylistPicker()
+            return
+        }
         if ((action is QqSearchPlaylistAction || action is QishuiSearchPlaylistAction || action is BodianSearchPlaylistAction) &&
-            (playlistsLoading.value || playlist !in writablePlaylists.value)) return
+            (playlistsLoading.value || playlist !in writablePlaylists.value)) {
+            dismissPlaylistPicker()
+            return
+        }
         if (action is PluginSearchAction && (!playlist.writableForPlayerSong(action.song) ||
-            playlist.platformData["pluginScope"] != action.scope)) return
+            playlist.platformData["pluginScope"] != action.scope)) {
+            dismissPlaylistPicker()
+            return
+        }
+        dismissPlaylistPicker()
         playlistAdding.value = true
         viewModelScope.launch {
             try {
-                if (playlistTarget.value !== action || !playlistActionCurrent(action)) return@launch
+                if (!playlistActionCurrent(action)) return@launch
                 platformAccountRepository.addToPlaylist(
                     playlist = playlist,
                     song = action.song,
@@ -1138,7 +1152,6 @@ class SearchViewModel @Inject constructor(
                 )
                 mutableNotice.value = "已收藏到《${playlist.name}》"
                 AppNoticeCenter.post("已加入《${playlist.name}》")
-                if (playlistTarget.value === action) dismissPlaylistPicker()
             } catch (cancelled: CancellationException) {
                 throw cancelled
             } catch (error: Exception) {
@@ -1566,7 +1579,7 @@ internal fun SearchGlassOverlay(
     val keyboard = LocalSoftwareKeyboardController.current
     val focusManager = LocalFocusManager.current
     val catalogNavigation = com.songguomusic.app.ui.screens.catalog.rememberSourceCatalogNavigation()
-    val imeVisible = WindowInsets.ime.getBottom(LocalDensity.current) > 0
+    val hostView = androidx.compose.ui.platform.LocalView.current
     val motion = LocalSongMotion.current
     val panelMotion = rememberGlassPanelMotion(sourceKey = sourceKey,
         openingSpec = if (sourceKey != null) ::searchCardOpeningSpring else null)
@@ -1661,6 +1674,8 @@ internal fun SearchGlassOverlay(
 
     fun handleBack() {
         if (closing) return
+        val imeVisible = androidx.core.view.ViewCompat.getRootWindowInsets(hostView)
+            ?.isVisible(androidx.core.view.WindowInsetsCompat.Type.ime()) == true
         when (
             searchBackAction(
                 searchVisible = true,
@@ -1721,7 +1736,11 @@ internal fun SearchGlassOverlay(
             Column(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .imePadding()
+                    .windowInsetsPadding(
+                        WindowInsets.ime.union(
+                            WindowInsets.navigationBars.add(WindowInsets(bottom = 144.dp)),
+                        ),
+                    )
                     .statusBarsPadding()
                     // 与主页锚点完全同坐标，打开和收起不重新定位搜索框。
                     .padding(horizontal = PageCardMetrics.HorizontalPadding)
@@ -1980,6 +1999,7 @@ internal fun SearchGlassOverlay(
 private class SearchBodyRecording(val layer: GraphicsLayer) {
     var recordedSize by mutableStateOf(IntSize.Zero)
     var measuredSize = IntSize.Zero
+    var capturedForRetire by mutableStateOf(false)
 }
 
 @Composable
@@ -1999,31 +2019,44 @@ private fun SearchRetiringBody(
     val currentRetiring by rememberUpdatedState(retiring)
     val currentPlacementChanged by rememberUpdatedState(onPlacementChanged)
     Layout(modifier = modifier.drawWithContent {
-        // A placed producer records first. During ordinary retirement it is
-        // measured but never placed, so no old field, row or scroll node can hit.
-        drawContent()
-        val recorded = recording.recordedSize
-        if (!layer.isReleased && recorded.width > 0 && recorded.height > 0) {
-            // Keep this reference even when the outer content plane is transparent.
-            drawLayer(layer)
+        val isRetiring = currentRetiring()
+        if (!isRetiring) {
+            if (recording.capturedForRetire) recording.capturedForRetire = false
+            drawContent()
+        } else if (!recording.capturedForRetire) {
+            drawContent()
+            val recorded = recording.recordedSize
+            if (!layer.isReleased && recorded.width > 0 && recorded.height > 0) {
+                drawLayer(layer)
+            }
+        } else {
+            val recorded = recording.recordedSize
+            if (!layer.isReleased && recorded.width > 0 && recorded.height > 0) {
+                drawLayer(layer)
+            }
         }
     }, content = {
         Box(Modifier.drawWithContent {
-            layer.record { this@drawWithContent.drawContent() }
-            if (recording.recordedSize != layer.size) recording.recordedSize = layer.size
-            // The pointer-free parent is the sole painter of this sharp record.
+            if (currentRetiring()) {
+                layer.record { this@drawWithContent.drawContent() }
+                if (recording.recordedSize != layer.size) recording.recordedSize = layer.size
+                if (!recording.capturedForRetire) recording.capturedForRetire = true
+            } else {
+                drawContent()
+            }
         }) { content() }
     }) { measurables, constraints ->
         val body = measurables.single().measure(constraints)
-        val live = !currentRetiring()
+        val isRetiring = currentRetiring()
+        val live = !isRetiring
         val held = recording.recordedSize.takeIf { it.width > 0 && it.height > 0 }
             ?: recording.measuredSize
         val extent = if (live || held.width <= 0 || held.height <= 0) IntSize(body.width, body.height) else held
         if (live) recording.measuredSize = extent
         layout(constraints.constrainWidth(extent.width), constraints.constrainHeight(extent.height)) {
-            val placeInput = !currentRetiring()
+            val placeInput = live || !recording.capturedForRetire
             if (placeInput) body.place(0, 0)
-            currentPlacementChanged(placeInput)
+            currentPlacementChanged(live)
         }
     }
 }

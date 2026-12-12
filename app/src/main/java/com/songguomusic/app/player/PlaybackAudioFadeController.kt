@@ -199,6 +199,7 @@ internal class PlaybackAudioFadeController(
     private val scope: CoroutineScope,
     private val nowMs: () -> Long = { SystemClock.elapsedRealtime() },
     private val logOverlapStart: (String) -> Unit = { Log.i(CROSSFADE_LOG_TAG, it) },
+    private val onOverlapStateChanged: () -> Unit = {},
 ) {
     private class PreArmedIncomingDeck(
         val key: String,
@@ -249,8 +250,15 @@ internal class PlaybackAudioFadeController(
     val isRampActive: Boolean
         get() = rampJob?.isActive == true
 
+    val isCrossfadePaused: Boolean
+        get() = crossfadePaused
+
     val isOverlapCrossfadeActive: Boolean
         get() = crossfadeJob?.isActive == true || crossfadePaused || outgoingPlayer != null
+
+    /** True while a dual-deck crossfade is actively blending (not paused or fading out to pause). */
+    val isActiveOverlapForForeground: Boolean
+        get() = isOverlapCrossfadeActive && !crossfadePaused && !isFadingOutToPause
 
     /** A paused overlap still owns its decks, but no longer has a loop to lift a new item from zero. */
     fun canContinueManualOverlap(player: Player?): Boolean =
@@ -424,6 +432,7 @@ internal class PlaybackAudioFadeController(
         val token = ++generation
         logOverlapStart("event=ab_crossfade_start overlapMs=$overlapMs key=$key")
         launchOverlapLoop(token, incoming, startOutVol)
+        onOverlapStateChanged()
         return true
     }
 
@@ -533,14 +542,19 @@ internal class PlaybackAudioFadeController(
                         // hand off its eventual fade-in to `armFadeIn` so this loop never stalls.
                         if (startedAt == null) {
                             val cb = crossfadeOnFinished
+                            crossfadeJob = null
                             crossfadePrimary = null
                             crossfadeOnFinished = null
                             crossfadeProgress = 0f
                             if (incoming.playWhenReady) {
                                 pendingFadeIn = PendingFadeIn(incoming, inDurationMs, 0f, false)
+                                if (incoming.isPlaying) {
+                                    onPlaybackStarted(incoming)
+                                }
                             } else {
                                 runCatching { incoming.volume = 1f }
                             }
+                            onOverlapStateChanged()
                             cb?.invoke()
                             return@launch
                         }
@@ -553,9 +567,11 @@ internal class PlaybackAudioFadeController(
             } finally {
                 if (token == generation && !crossfadePaused && !isFadingOutToPause) {
                     crossfadeJob = null
+                    onOverlapStateChanged()
                 }
             }
         }
+        onOverlapStateChanged()
     }
 
     private fun launchOverlapLoop(
@@ -648,10 +664,12 @@ internal class PlaybackAudioFadeController(
                 outDeck.volume = equalPowerFadeOutGain(crossfadeProgress)
                 primaryPlayer.volume = equalPowerFadeInGain(crossfadeProgress)
             }
+            onOverlapStateChanged()
             onPaused()
             return true
         }
         isFadingOutToPause = true
+        onOverlapStateChanged()
         val startTime = nowMs()
         crossfadeJob = scope.launch {
             try {
@@ -675,12 +693,14 @@ internal class PlaybackAudioFadeController(
                         outDeck.volume = 0f
                         primaryPlayer.volume = 0f
                     }
+                    onOverlapStateChanged()
                     onPaused()
                 }
             } finally {
                 if (token == generation) {
                     isFadingOutToPause = false
                     crossfadeJob = null
+                    onOverlapStateChanged()
                 }
             }
         }
@@ -690,7 +710,7 @@ internal class PlaybackAudioFadeController(
     /** Smoothly ramps BOTH mid-crossfade decks back up to their frozen proportions and continues the blend. */
     fun resumeActiveCrossfade(primaryPlayer: Player): Boolean {
         val outDeck = outgoingPlayer
-        val midCrossfadePausing = isFadingOutToPause && outDeck != null
+        val midCrossfadePausing = isFadingOutToPause && (outDeck != null || crossfadePrimary === primaryPlayer)
         if (!crossfadePaused && !midCrossfadePausing) return false
         if (outDeck == null || !enabled || crossfadeProgress >= 0.98f || crossfadePrimary !== primaryPlayer) {
             // A late resume can race the last pause frames. Retire their writer before the
@@ -739,9 +759,11 @@ internal class PlaybackAudioFadeController(
             } finally {
                 if (token == generation && !crossfadePaused && !isFadingOutToPause) {
                     crossfadeJob = null
+                    onOverlapStateChanged()
                 }
             }
         }
+        onOverlapStateChanged()
         return true
     }
 
@@ -757,6 +779,7 @@ internal class PlaybackAudioFadeController(
         crossfadeOnFinished = null
         runCatching { primary?.volume = 1f }
         releaseOutgoingDeckOnly()
+        onOverlapStateChanged()
         finishedCallback?.invoke()
     }
 
@@ -991,6 +1014,7 @@ internal class PlaybackAudioFadeController(
         if (restoreVolume) {
             runCatching { player?.volume = 1f }
         }
+        onOverlapStateChanged()
         finishedCallback?.invoke()
     }
 

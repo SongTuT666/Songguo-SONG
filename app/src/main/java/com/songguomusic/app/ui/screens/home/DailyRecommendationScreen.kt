@@ -40,6 +40,7 @@ import com.songguomusic.app.ui.theme.SongText as Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
@@ -978,9 +979,15 @@ fun DailyRecommendationScreen(
             }
         }
     }
+    val focusedShelfIndex by remember(songs) {
+        derivedStateOf {
+            if (songs.isEmpty()) 0
+            else clampDailyCoverShelfPosition(shelfPosition.floatValue, songs.size).roundToInt().coerceIn(songs.indices)
+        }
+    }
     val pageScene: @Composable (Boolean, Boolean, () -> Float) -> Unit = { displayShelf, ownsInput, swipeProgress ->
         if (displayShelf && shelfAvailable) DailyCoverShelfScene(
-            song = songs[clampDailyCoverShelfPosition(shelfPosition.floatValue, songs.size).roundToInt().coerceIn(songs.indices)],
+            song = songs[focusedShelfIndex.coerceIn(songs.indices)],
             fallbackColor = playbackGlassColor,
         ) {
             SongCollectionPagePullRefresh(

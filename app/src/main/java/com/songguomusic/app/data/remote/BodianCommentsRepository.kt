@@ -40,7 +40,13 @@ internal class BodianCommentsRepository @Inject constructor(
             return@withContext BodianCommentFeed(key, emptyList(), total = 0L, nextPage = 2, hasMore = false)
         }
         val page = previous?.nextPage ?: 1
-        val auth = runCatching { accounts.cookieOrNull(MusicSource.BODIAN)?.let(::parseBodianAuth) }.getOrNull()
+        val auth = try {
+            accounts.cookieOrNull(MusicSource.BODIAN)?.let(::parseBodianAuth)
+        } catch (cancelled: kotlinx.coroutines.CancellationException) {
+            throw cancelled
+        } catch (_: Exception) {
+            null
+        }
         val data = api.get(
             path = "comments/v3/hot",
             params = mapOf(

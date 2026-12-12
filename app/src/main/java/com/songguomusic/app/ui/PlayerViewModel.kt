@@ -245,7 +245,7 @@ class PlayerViewModel @Inject constructor(
         // Missing metadata / a failed request must not flash the fallback hue between tracks.
         .filter { it.isNotEmpty() }
         .onEach { colors -> withContext(Dispatchers.IO) { lastArtworkTint.save(colors.first().toArgb()) } }
-        .stateIn(viewModelScope, SharingStarted.Eagerly,
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000L),
             lastArtworkTint.read()?.let { listOf(Color(it)) } ?: emptyList())
 
     fun togglePlay() = controller.togglePlay()

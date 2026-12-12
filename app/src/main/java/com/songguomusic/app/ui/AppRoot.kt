@@ -319,10 +319,15 @@ private fun UpdateCommentsBodyRasterPolicy(
     output: androidx.compose.runtime.MutableState<Boolean>,
     commentsRequest: androidx.compose.runtime.State<Boolean>,
     commentsEnvironmentEligible: Boolean,
+    idleRootBodyEligible: Boolean = false,
+    rootBodyActivity: com.songguomusic.app.ui.components.RootBodyActivityTracker? = null,
 ) {
-    val enabled = commentsEnvironmentEligible && commentsRequest.value
+    val enabled = (commentsEnvironmentEligible && commentsRequest.value) || idleRootBodyEligible
     // Publish after a successful apply; the caller never reads this State during composition.
-    SideEffect { output.value = enabled }
+    SideEffect {
+        output.value = enabled
+        rootBodyActivity?.rootBodyRasterized = enabled
+    }
     // Release immediately on close/focus/lifecycle/route changes, without waiting for source draw.
     DisposableEffect(backdrop, enabled) {
         if (!enabled) backdrop?.layer?.let {
@@ -1260,8 +1265,8 @@ private fun AppRootContent(measureHomeStartup: Boolean, motionSettingsReady: Boo
                         }
                     }
 
-    val miniPlayerContent: @Composable (String, Modifier, Boolean, () -> Boolean) -> Unit = {
-        miniOwner, modifier, sourceIndependent, hostVisible ->
+    val miniPlayerContent: @Composable (String, Modifier, Boolean, () -> Boolean, Boolean) -> Unit = {
+        miniOwner, modifier, sourceIndependent, hostVisible, inheritChromeMaterial ->
         val miniSession = playerSessions[miniOwner]?.takeIf { it.present }
         val currentHostVisible by rememberUpdatedState(hostVisible)
         // Alpha keeps following every scene frame in its layer; text only observes visibility.
@@ -1281,9 +1286,7 @@ private fun AppRootContent(measureHomeStartup: Boolean, motionSettingsReady: Boo
             playerHostSize, playerHostOrigins[miniOwner] ?: Offset.Zero)
         val canUseMiniQueueBar = homeMiniInputAvailable && !immersivePlayerVisible &&
             miniOwner == playerOwner && !sourceIndependent
-        ProvideSongChromePlaybackMaterial(source = LocalGlassBackgroundBackdrop.current,
-            dark = !LocalGlassDarkInk.current, reducedMotion = !motion.animationsEnabled,
-            reuseReadyMapping = reuseRootChromeMapping() && !sourceIndependent) {
+        val renderMiniBody: @Composable () -> Unit = {
         CompositionLocalProvider(LocalQueueTrackMorph provides queueTrackMorph.takeIf {
             canUseMiniQueueBar && (!queueSurfacePresent || queueInputOwner == miniOwner)
         }) {
@@ -1379,6 +1382,15 @@ private fun AppRootContent(measureHomeStartup: Boolean, motionSettingsReady: Boo
         )
         }
         }
+        if (inheritChromeMaterial) {
+            renderMiniBody()
+        } else {
+            ProvideSongChromePlaybackMaterial(source = LocalGlassBackgroundBackdrop.current,
+                dark = !LocalGlassDarkInk.current, reducedMotion = !motion.animationsEnabled,
+                reuseReadyMapping = reuseRootChromeMapping() && !sourceIndependent) {
+                renderMiniBody()
+            }
+        }
     }
 
     // Keep the ambient stable for outgoing destinations and retained pager pages.
@@ -1440,7 +1452,7 @@ private fun AppRootContent(measureHomeStartup: Boolean, motionSettingsReady: Boo
         if (pendingSongPlayerOpen !== launch || playerOwner != launch.owner) return@LaunchedEffect
         val actual = playerViewModel.song.value
         if (!songPlayerOrigins.isCurrent(launch) || !matchesSong(actual)) {
-            if (launch.collectionEntry) pendingSongPlayerOpen = null
+            if (pendingSongPlayerOpen === launch) pendingSongPlayerOpen = null
             return@LaunchedEffect
         }
         val uri = actual?.albumArtUri?.toString()
@@ -1460,25 +1472,31 @@ private fun AppRootContent(measureHomeStartup: Boolean, motionSettingsReady: Boo
     }
     var touchRefreshBoost by remember { mutableStateOf(false) }
     val touchRefreshBoostJob = remember { arrayOfNulls<kotlinx.coroutines.Job>(1) }
-    DisposableEffect(Unit) {
-        onDispose { touchRefreshBoostJob[0]?.cancel(); touchRefreshBoostJob[0] = null }
+    val rootBodyActivity = remember { com.songguomusic.app.ui.components.RootBodyActivityTracker() }
+    DisposableEffect(rootBodyActivity) {
+        onDispose {
+            touchRefreshBoostJob[0]?.cancel(); touchRefreshBoostJob[0] = null
+            rootBodyActivity.clear()
+        }
     }
     ProvideCoverAmbient(miniBarColor, enabled = true, artworkUri = song?.albumArtUri) {
     ProvideLiquidGlassMaterial {
     Scaffold(
         modifier = Modifier
             .followDisplayRefreshRate()
-            .pointerInput(appScope) {
+            .pointerInput(appScope, rootBodyActivity) {
                 awaitEachGesture {
                     awaitFirstDown(requireUnconsumed = false, pass = PointerEventPass.Initial)
                     touchRefreshBoostJob[0]?.cancel()
                     touchRefreshBoostJob[0] = null
                     touchRefreshBoost = true
+                    rootBodyActivity.beginTouch()
                     try {
                         do {
                             val event = awaitPointerEvent(PointerEventPass.Initial)
                         } while (event.changes.any { it.pressed })
                     } finally {
+                        rootBodyActivity.endTouch()
                         touchRefreshBoostJob[0]?.cancel()
                         touchRefreshBoostJob[0] = appScope.launch {
                             kotlinx.coroutines.delay(600L)
@@ -1492,11 +1510,12 @@ private fun AppRootContent(measureHomeStartup: Boolean, motionSettingsReady: Boo
                     rootCardState.motionActive ||
                     topLevelPagerState.isScrollInProgress ||
                     topLevelPagerDragged.value ||
-                    (playerSession != null && (playerSession.progress in 0.001f..0.999f || playerSession.gestureOrigin != null)) ||
-                    immersiveRouteVisible ||
+                    (playerSession != null && (playerSession.progress in 0.001f..0.999f || playerSession.gestureOrigin != null || playerSession.backPreviewFraction > 0.0001f)) ||
+                    (immersiveRouteVisible && (isPlaying || immersiveScenePresence.value in 0.001f..0.999f ||
+                        (linkedHomeImmersiveBar && immersivePlaybackBarLink.progress() in 0.001f..0.999f))) ||
                     (chromeScrollMotion.horizontalProgress in 0.001f..0.999f) ||
                     (chromeScrollMotion.verticalProgress in 0.001f..0.999f) ||
-                    queueSurfacePresent
+                    (queueSurfacePresent && (showQueue != queueSurfacePresent || queueSourceReturnPending))
             },
         containerColor = coverAmbientBase(coverAmbientHue(miniBarColor)),
         contentWindowInsets = WindowInsets(0.dp),
@@ -1604,8 +1623,6 @@ private fun AppRootContent(measureHomeStartup: Boolean, motionSettingsReady: Boo
                 currentEntryLifecycle == androidx.lifecycle.Lifecycle.State.RESUMED &&
                 commentsBodyEntry != null && visibleEntries.isNotEmpty() &&
                 visibleEntries.all { it.id == commentsBodyEntry.id } && !playerTransitionVisible
-            UpdateCommentsBodyRasterPolicy(rootBodyBackdrop, rasterizeCommentsBodyState,
-                selectedCommentsRequest, commentsBodyEnvironmentEligible)
             CompositionLocalProvider(
                 LocalGlassBackgroundBackdrop provides rootBodyBackdrop,
                 LocalCoverBackdrop provides rootBodyBackdrop,
@@ -1788,7 +1805,7 @@ private fun AppRootContent(measureHomeStartup: Boolean, motionSettingsReady: Boo
                         .padding(start = PlaybackDockHorizontalPadding, end = PlaybackDockHorizontalPadding,
                             top = 8.dp, bottom = bottomPadding)
                         .sourceInputEnabled(false).clearAndSetSemantics { },
-                        true, { true }) // The picker's source is independent of a later Full.
+                        true, { true }, false) // The picker's source is independent of a later Full.
                 },
             ) {
             ReducedBackPreview(gesture = pageBackGesture) {
@@ -1818,6 +1835,7 @@ private fun AppRootContent(measureHomeStartup: Boolean, motionSettingsReady: Boo
                         if (navController.currentBackStackEntry?.destination?.route == Routes.PLAYER) navigateBack(owner)
                     }
                 }
+                SideEffect { session.backPreviewFraction = backPreview.fraction }
                 Box(Modifier.paintOnlyRetiringScene(
                     paintOnly = { session.inputRetiring },
                     retainedInputBounds = {
@@ -2423,9 +2441,9 @@ private fun AppRootContent(measureHomeStartup: Boolean, motionSettingsReady: Boo
             if (rootHomeRim != null) {
                 val canMoveHomeRim by rememberUpdatedState<() -> Boolean> {
                     val homePage = SongChromeDestination.Home.ordinal
-                    rootDirectDraw && rootInputActive && rootWindowInfo.isWindowFocused && !isPlaying &&
+                    rootDirectDraw && rootInputActive && rootWindowInfo.isWindowFocused &&
                         motion.spatialMotionEnabled && dockAccountHaloOpacity() > .001f &&
-                        miniPlayPauseShowsPause.value == false && song != null && !playerTransitionVisible &&
+                        !playerTransitionVisible &&
                         buttonCardBackdrop == null && !foregroundMenuVisible && !accountOwnsInput && !settingsPopupVisible &&
                         !homeModuleTrayVisible && !actionNoticePresent && !homeSearchActive && !librarySearchActive &&
                         routeChromeMotion.value() == 1f && !topLevelPagerState.isScrollInProgress && !topLevelPagerDragged.value &&
@@ -2441,9 +2459,9 @@ private fun AppRootContent(measureHomeStartup: Boolean, motionSettingsReady: Boo
             if (rootArchiveRim != null) {
                 val canMoveRim by rememberUpdatedState<() -> Boolean> {
                     val archivePage = SongChromeDestination.Archive.ordinal
-                    rootDirectDraw && rootInputActive && rootWindowInfo.isWindowFocused && !isPlaying &&
+                    rootDirectDraw && rootInputActive && rootWindowInfo.isWindowFocused &&
                         motion.spatialMotionEnabled && dockAccountHaloOpacity() > .001f &&
-                        miniPlayPauseShowsPause.value == false && song != null && !playerTransitionVisible &&
+                        !playerTransitionVisible &&
                         buttonCardBackdrop == null && !foregroundMenuVisible && !accountOwnsInput && !settingsPopupVisible &&
                         !homeModuleTrayVisible && !actionNoticePresent && !homeSearchActive && !librarySearchActive &&
                         routeChromeMotion.value() == 1f && !topLevelPagerState.isScrollInProgress && !topLevelPagerDragged.value &&
@@ -2507,7 +2525,7 @@ private fun AppRootContent(measureHomeStartup: Boolean, motionSettingsReady: Boo
                                     1f - playerControlsReveal(session?.progress ?: 0f) }
                                 .sourceInputEnabled(interactive)
                                 .then(if (interactive) Modifier else Modifier.clearAndSetSemantics { }),
-                            false, { true })
+                            false, { true }, false)
                     }
                 },
                 LocalPlayerSurface provides { owner ->
@@ -2535,10 +2553,39 @@ private fun AppRootContent(measureHomeStartup: Boolean, motionSettingsReady: Boo
                 session != null && session.present && !session.inputRetiring &&
                     session.progress >= 0.999f && session.targetProgress >= 0.999f &&
                     session.gestureOrigin == null &&
+                    session.backPreviewFraction <= 0.0001f &&
+                    !nativeBackGesture.dragging &&
                     session.cover?.surfaceDecisionMade != false &&
                     playerOwner?.let { playerSurfaceHost(it) == PlayerSurfaceHost.FLOATING } == true &&
                     buttonCardBackdrop == null
             }
+            val windowFocusedForRaster = androidx.compose.ui.platform.LocalWindowInfo.current.isWindowFocused
+            val idleRootBodyEligible by remember(
+                currentRoute, currentEntryLifecycle, commentsBodyEntry, visibleEntries,
+                topLevelPagerState, playerTransitionVisible, immersiveRouteVisible,
+                homeSearchActive, librarySearchActive, accountOwnsInput, showQueue,
+                homeModuleTrayVisible, buttonCardBackdrop, windowFocusedForRaster, rootBodyActivity,
+            ) {
+                derivedStateOf {
+                    android.os.Build.VERSION.SDK_INT >= 33 &&
+                        currentRoute == Routes.ROOT &&
+                        windowFocusedForRaster &&
+                        currentEntryLifecycle == androidx.lifecycle.Lifecycle.State.RESUMED &&
+                        commentsBodyEntry != null && visibleEntries.isNotEmpty() &&
+                        visibleEntries.all { it.id == commentsBodyEntry.id } &&
+                        !playerTransitionVisible &&
+                        !immersiveRouteVisible &&
+                        !homeSearchActive && !librarySearchActive &&
+                        !accountOwnsInput && !showQueue && !homeModuleTrayVisible &&
+                        buttonCardBackdrop == null &&
+                        !nativeBackGesture.dragging &&
+                        !topLevelPagerState.isScrollInProgress &&
+                        topLevelPagerState.currentPageOffsetFraction == 0f &&
+                        !rootBodyActivity.isBusy
+                }
+            }
+            UpdateCommentsBodyRasterPolicy(rootBodyBackdrop, rasterizeCommentsBodyState,
+                selectedCommentsRequest, commentsBodyEnvironmentEligible, idleRootBodyEligible, rootBodyActivity)
             Box(Modifier.fillMaxSize().testTag("root_body_backdrop_source")
                 .drawWithContent {
                     // When floating Full Player is 100% opaque and settled, skip recording/drawing
@@ -2578,6 +2625,9 @@ private fun AppRootContent(measureHomeStartup: Boolean, motionSettingsReady: Boo
                     drawContent()
                 }.then(capture)) {
             if (rootEntry != null) {
+                CompositionLocalProvider(
+                    com.songguomusic.app.ui.components.LocalRootBodyActivityTracker provides rootBodyActivity,
+                ) {
                 val rootInteractive = rootInputActive
                 // This real layout and its remembered body never move into a NavHost slot.
                 // Stable Root draws here; moving Root is recorded for NavRoot to project. The
@@ -2625,6 +2675,7 @@ private fun AppRootContent(measureHomeStartup: Boolean, motionSettingsReady: Boo
                             }
                         }
                     }
+                }
                 }
             }
             val existingPopEnter: androidx.compose.animation.AnimatedContentTransitionScope<androidx.navigation.NavBackStackEntry>.() -> EnterTransition = {
@@ -2687,7 +2738,9 @@ private fun AppRootContent(measureHomeStartup: Boolean, motionSettingsReady: Boo
                     // Keep gaps between opaque moving destinations in the shared cover palette.
                     .then(if (rootDirectDraw) Modifier else Modifier.coverAmbientBackground())
                     .drawBehind {
-                        if (nativeBackGesture.localPreviewActive && rootEntry != null && !rootDirectDraw) {
+                        val previousIsRoot = rootEntry != null &&
+                            allEntries.getOrNull(allEntries.lastIndex - 1)?.id == rootEntry.id
+                        if (nativeBackGesture.localPreviewActive && previousIsRoot && !rootDirectDraw) {
                             rootSceneFrames.contentSignal
                             drawLayer(rootSceneLayer)
                         }
@@ -3352,9 +3405,9 @@ private fun AppRootContent(measureHomeStartup: Boolean, motionSettingsReady: Boo
                                 1f - playerControlsReveal(playerSession?.progress ?: 0f))
                             if (visibleAlpha > 0.001f) drawContent()
                         }
-                        .sourceInputEnabled(!homeModuleTrayVisible && (!playerOwnsInput || holdingMiniGesture) && homeMiniInputAvailable)
-                        .then(if (homeModuleTrayVisible || playerOwnsInput || !homeMiniInputAvailable) Modifier.clearAndSetSemantics { } else Modifier),
-                    false, { !playerOwnsInput && immersiveScenePresence.value < MiniPlayerImmersiveFadeEnd },
+                        .sourceInputEnabled(!homeModuleTrayVisible && !homeSearchActive && !librarySearchActive && (!playerOwnsInput || holdingMiniGesture) && homeMiniInputAvailable)
+                        .then(if (homeModuleTrayVisible || homeSearchActive || librarySearchActive || playerOwnsInput || !homeMiniInputAvailable) Modifier.clearAndSetSemantics { } else Modifier),
+                    false, { !playerOwnsInput && immersiveScenePresence.value < MiniPlayerImmersiveFadeEnd }, true,
                 )
                 }
                 if (rootEntry != null && paintHomeTrayChrome) {
@@ -3409,10 +3462,10 @@ private fun AppRootContent(measureHomeStartup: Boolean, motionSettingsReady: Boo
                                 chromeScrollMotion.verticalProgress == dockEndpoint
                         },
                         // Keep search-retiring targets attached; callbacks recheck the live lease.
-                        enabled = !homeModuleTrayVisible && isTopLevelRoute && !playerOwnsInput && !(if (rootCardHost != null) accountOwnsInput else rootAccountsVisible),
+                        enabled = !homeModuleTrayVisible && !homeSearchActive && !librarySearchActive && isTopLevelRoute && !playerOwnsInput && !(if (rootCardHost != null) accountOwnsInput else rootAccountsVisible),
                         modifier = Modifier.then(if (homeModuleTrayVisible || queueOwnsInput || homeSearchActive || librarySearchActive) Modifier.clearAndSetSemantics { } else Modifier)
                             .align(Alignment.BottomCenter).navigationBarsPadding()
-                            .paintOnlyRetiringScene { homeModuleTrayVisible || !rootInputReady || playerOwnsInput || routeChromeInputHidden }
+                            .paintOnlyRetiringScene { homeModuleTrayVisible || homeSearchActive || librarySearchActive || !rootInputReady || playerOwnsInput || routeChromeInputHidden }
                             .padding(horizontal = PlaybackDockHorizontalPadding, vertical = 10.dp)
                             .graphicsLayer {
                                 // Follow the actual interruptible Full→Mini pose, so the

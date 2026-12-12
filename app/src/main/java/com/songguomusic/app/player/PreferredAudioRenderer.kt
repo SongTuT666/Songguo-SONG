@@ -230,8 +230,20 @@ internal class PreferredAudioRenderer(
         reportActive(decoder)
     }
 
+    private var lastSyncedBypass: Boolean = false
+    private var lastSyncedCodecInfo: MediaCodecInfo? = null
+    private var lastSyncedFormat: Format? = null
+    private var hasSyncedState: Boolean = false
+
     private fun syncActiveFromCodecOrBypass(formatHint: Format? = lastInputFormat) {
-        if (isBypassEnabled) {
+        val bypass = isBypassEnabled
+        val currentInfo = if (bypass) null else codecInfo
+        if (hasSyncedState && currentActiveDecoder != null &&
+            lastSyncedBypass == bypass && lastSyncedCodecInfo === currentInfo && lastSyncedFormat === formatHint
+        ) {
+            return
+        }
+        if (bypass) {
             val fmt = formatHint ?: lastInputFormat
             val sampleMime = fmt?.sampleMimeType ?: return
             if (sampleMime == MimeTypes.AUDIO_RAW) {
@@ -270,12 +282,16 @@ internal class PreferredAudioRenderer(
                     )
                 }
             }
+            hasSyncedState = true
+            lastSyncedBypass = true
+            lastSyncedCodecInfo = null
+            lastSyncedFormat = formatHint
             return
         }
         if (reportedBypassKey != null) {
             reportedBypassKey = null
         }
-        val info = codecInfo ?: return
+        val info = currentInfo ?: return
         val mime = formatHint?.sampleMimeType ?: info.mimeType
         val desired = if (mime == MimeTypes.AUDIO_RAW) {
             ActiveAudioDecoder(
@@ -293,6 +309,10 @@ internal class PreferredAudioRenderer(
             )
         }
         publishActive(desired)
+        hasSyncedState = true
+        lastSyncedBypass = false
+        lastSyncedCodecInfo = info
+        lastSyncedFormat = formatHint
     }
 
     private fun candidates(selector: MediaCodecSelector, format: Format, secure: Boolean, mode: AudioDecoderPreference): List<MediaCodecInfo> {
@@ -408,6 +428,7 @@ internal class PreferredAudioRenderer(
 
     override fun onCodecInitialized(name: String, configuration: MediaCodecAdapter.Configuration, timestampMs: Long, initializationDurationMs: Long) {
         super.onCodecInitialized(name, configuration, timestampMs, initializationDurationMs)
+        hasSyncedState = false
         reportedBypassKey = null
         val info = configuration.codecInfo
         val kind = info.kind()

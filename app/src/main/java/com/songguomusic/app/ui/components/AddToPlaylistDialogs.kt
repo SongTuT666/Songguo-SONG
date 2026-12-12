@@ -119,7 +119,8 @@ fun NeteaseAddToPlaylistDialog(
         onItemClick = { item ->
             if (actionsActive.value) {
                 val id = item.key.substringAfter("netease:").toLongOrNull()
-                currentCandidates.firstOrNull { it.id == id }?.let { onAddTo(it.id) }
+                val match = currentCandidates.firstOrNull { it.id == id }
+                if (match != null) onAddTo(match.id) else onDismiss()
             }
         },
         onDismiss = onDismiss,
@@ -223,7 +224,8 @@ fun PlatformAddToPlaylistDialog(
         onRefresh = onRefresh,
         onItemClick = { selected ->
             if (actionsActive.value) {
-                currentCandidates.firstOrNull { "${it.source.name}:${it.id}" == selected.key }?.let(onAddTo)
+                val match = currentCandidates.firstOrNull { "${it.source.name}:${it.id}" == selected.key }
+                if (match != null) onAddTo(match) else onDismiss()
             }
         },
         onDismiss = onDismiss,

@@ -57,6 +57,7 @@ import com.songguomusic.app.player.resolvedQueueSong
 import com.songguomusic.app.player.deniesQqVip
 import com.songguomusic.app.ui.components.AppNoticeCenter
 import com.songguomusic.app.player.collectionPlaybackStartIndex
+import com.songguomusic.app.ui.components.GlassPanelMotion
 import com.songguomusic.app.ui.components.LiquidGlassConfirmDialog
 import com.songguomusic.app.ui.components.LiquidGlassDialogFrame
 import com.songguomusic.app.ui.components.PlatformAddToPlaylistDialog
@@ -1233,10 +1234,10 @@ fun PlatformPlaylistScreen(
                     ?: target.platformData[BODIAN_PLAYLIST_DESC_KEY].orEmpty(),
                 saving = editingPlaylist,
                 glassColor = palette.accent,
-                onDismiss = { showEditPlaylistDialog = false },
-                onConfirm = { newName, newDesc ->
+                onDismiss = { if (!editingPlaylist) showEditPlaylistDialog = false },
+                onConfirm = { newName, newDesc, dismissDialog ->
                     viewModel.updatePlaylist(newName, newDesc, account) {
-                        showEditPlaylistDialog = false
+                        dismissDialog()
                     }
                 },
             )
@@ -1276,10 +1277,11 @@ private fun PlatformPlaylistEditDialog(
     saving: Boolean,
     glassColor: Color,
     onDismiss: () -> Unit,
-    onConfirm: (String, String) -> Unit,
+    onConfirm: (String, String, () -> Unit) -> Unit,
 ) {
     var name by remember(initialName) { mutableStateOf(initialName) }
     var description by remember(initialDescription) { mutableStateOf(initialDescription) }
+    var dialogPanel by remember { mutableStateOf<GlassPanelMotion?>(null) }
     val fieldColors = OutlinedTextFieldDefaults.colors(
         focusedTextColor = MaterialTheme.colorScheme.onSurface,
         unfocusedTextColor = MaterialTheme.colorScheme.onSurface,
@@ -1295,6 +1297,11 @@ private fun PlatformPlaylistEditDialog(
         title = "编辑歌单",
         song = null,
         glassColor = glassColor,
+        dismissEnabled = !saving,
+        onPanelReady = { panel ->
+            dialogPanel = panel
+            { if (dialogPanel === panel) dialogPanel = null }
+        },
         onDismiss = onDismiss,
     ) {
         Column(
@@ -1355,7 +1362,16 @@ private fun PlatformPlaylistEditDialog(
                 )
                 UpdateActionButton(
                     label = if (saving) "保存中…" else "保存",
-                    onClick = glassCommittedAction { onConfirm(name.trim(), description.trim()) },
+                    onClick = {
+                        onConfirm(name.trim(), description.trim()) {
+                            val panel = dialogPanel
+                            if (panel != null && !panel.closing) {
+                                panel.dismiss(allowReopen = false) { onDismiss() }
+                            } else {
+                                onDismiss()
+                            }
+                        }
+                    },
                     enabled = !saving && name.isNotBlank(),
                     modifier = Modifier.weight(1f),
                     containerColor = SoftLiquidActiveTint.copy(alpha = .20f),

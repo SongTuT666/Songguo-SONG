@@ -115,9 +115,9 @@ android {
 
         targetSdk = 34
 
-        versionCode = 38
+        versionCode = 39
 
-        versionName = "1.0.34"
+        versionName = "1.0.35"
 
         buildConfigField("boolean", "SONG_RENDER_OBSERVATION",
             providers.gradleProperty("song.renderTracing")

@@ -106,9 +106,10 @@ internal suspend fun readQqPublicPlaylist(
             val paged = readQqSongPages(QqPlaylistSection.MUSICU_DETAIL, PUBLIC_SONG_PAGE_SIZE, catalogCount = total) { _, size ->
                 context.ensureActive()
                 if (window > Int.MAX_VALUE) throw invalidPlaylist()
-                val root = loadPage(window.toInt(), size)
+                val begin = window.toInt()
+                val root = loadPage(begin, size)
                 val data = qqCatalogResponseData(root)
-                verifyPlaylistId(data.qqObj("dirinfo"), id, required = window == 0L)
+                verifyPlaylistId(data.qqObj("dirinfo"), id, required = begin == 0)
                 window += size
                 root
             }

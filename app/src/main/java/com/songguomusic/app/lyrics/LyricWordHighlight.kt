@@ -102,7 +102,7 @@ internal fun WordTimedLyricText(
                     }
                 }
                 // Dim and bright ink share the same text layout and glyph positions.
-                drawText(textLayout, color = dimInk)
+                if (dimInk.alpha > 0.005f) drawText(textLayout, color = dimInk)
                 completedInk.reset()
                 for (cue in cues) {
                     if (cue !== haloCue) {

@@ -58,7 +58,8 @@ internal class NeteaseXeapiClient(
 
     private val random = SecureRandom()
     private val keyMutex = Mutex()
-    private val deviceId = buildDeviceId(context)
+    private val appContext = context.applicationContext
+    private val deviceId by lazy { buildDeviceId(appContext) }
 
     @Volatile
     private var publicKeyState: PublicKeyState? = null

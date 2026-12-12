@@ -323,7 +323,11 @@ internal class WindowRefreshRateController private constructor(
         }
         val renderer = view as? RendererWebView
         val webViewRate = renderer?.let {
-            if (pref == DisplayRefreshRatePreference.POWER_SAVING_60) 60f else it.highestRefreshRate()
+            when (pref) {
+                DisplayRefreshRatePreference.POWER_SAVING_60 -> 60f
+                DisplayRefreshRatePreference.LOCKED_HIGH -> it.highestRefreshRate()
+                DisplayRefreshRatePreference.FOLLOW_DISPLAY -> if (moving) it.highestRefreshRate() else 0f
+            }
         }
         val rates = originalViewRates.getOrPut(view) {
             ViewRateOverride(previous, renderer?.highRefreshRateOverride, requested, webViewRate)

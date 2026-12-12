@@ -215,8 +215,11 @@ internal fun Modifier.songMetadataMarquee(
     val paceOnDecorativeClock = refreshMode != com.songguomusic.app.data.prefs.DisplayRefreshRatePreference.LOCKED_HIGH
     val revealReady = (LocalGlassReveal.current?.invoke() ?: LocalGlassPanelMotion.current?.visualProgress ?: 1f) >= .995f
     val active = enabled && windowFocused && motion.spatialMotionEnabled && decorativeAllowed && revealReady && iterations > 0
+    val overflowState = remember { mutableStateOf(false) }
+    val activityTracker = LocalRootBodyActivityTracker.current
+    val isolateLayer = if (overflowState.value) Modifier.graphicsLayer() else Modifier
     if (preserveLayoutDuringDecorativePause && enabled && motion.spatialMotionEnabled && revealReady) {
-        return then(
+        return then(isolateLayer).then(
             SongPacedMarqueeElement(
                 running = active,
                 iterations = if (active) iterations else 0,
@@ -226,11 +229,13 @@ internal fun Modifier.songMetadataMarquee(
                 velocityDpPerSec = 26f / motion.manualDurationScale.coerceAtLeast(0.01f),
                 clock = clock,
                 paceOnDecorativeClock = paceOnDecorativeClock,
+                onOverflowChanged = { overflowState.value = it },
+                activityTracker = activityTracker,
             ),
         )
     }
     return if (active) {
-        then(
+        then(isolateLayer).then(
             SongPacedMarqueeElement(
                 running = true,
                 iterations = iterations,
@@ -240,6 +245,8 @@ internal fun Modifier.songMetadataMarquee(
                 velocityDpPerSec = 26f / motion.manualDurationScale.coerceAtLeast(0.01f),
                 clock = clock,
                 paceOnDecorativeClock = paceOnDecorativeClock,
+                onOverflowChanged = { overflowState.value = it },
+                activityTracker = activityTracker,
             ),
         )
     } else {
@@ -262,6 +269,8 @@ private data class SongPacedMarqueeElement(
     val velocityDpPerSec: Float,
     val clock: com.songguomusic.app.ui.motion.SharedDecorativeClock?,
     val paceOnDecorativeClock: Boolean,
+    val onOverflowChanged: (Boolean) -> Unit,
+    val activityTracker: RootBodyActivityTracker?,
 ) : ModifierNodeElement<SongPacedMarqueeNode>() {
     override fun create() = SongPacedMarqueeNode(
         running = running,
@@ -272,10 +281,39 @@ private data class SongPacedMarqueeElement(
         velocityDpPerSec = velocityDpPerSec,
         clock = clock,
         paceOnDecorativeClock = paceOnDecorativeClock,
+        onOverflowChanged = onOverflowChanged,
+        activityTracker = activityTracker,
     )
 
     override fun update(node: SongPacedMarqueeNode) {
-        node.update(running, iterations, initialDelayMillis, repeatDelayMillis, spacingDp, velocityDpPerSec, clock, paceOnDecorativeClock)
+        node.update(running, iterations, initialDelayMillis, repeatDelayMillis, spacingDp, velocityDpPerSec, clock, paceOnDecorativeClock, onOverflowChanged, activityTracker)
+    }
+
+    override fun equals(other: Any?): Boolean {
+        if (this === other) return true
+        if (other !is SongPacedMarqueeElement) return false
+        return running == other.running &&
+            iterations == other.iterations &&
+            initialDelayMillis == other.initialDelayMillis &&
+            repeatDelayMillis == other.repeatDelayMillis &&
+            spacingDp == other.spacingDp &&
+            velocityDpPerSec == other.velocityDpPerSec &&
+            clock === other.clock &&
+            paceOnDecorativeClock == other.paceOnDecorativeClock &&
+            activityTracker === other.activityTracker
+    }
+
+    override fun hashCode(): Int {
+        var result = running.hashCode()
+        result = 31 * result + iterations
+        result = 31 * result + initialDelayMillis.hashCode()
+        result = 31 * result + repeatDelayMillis.hashCode()
+        result = 31 * result + spacingDp.hashCode()
+        result = 31 * result + velocityDpPerSec.hashCode()
+        result = 31 * result + (clock?.hashCode() ?: 0)
+        result = 31 * result + paceOnDecorativeClock.hashCode()
+        result = 31 * result + (activityTracker?.hashCode() ?: 0)
+        return result
     }
 
     override fun InspectorInfo.inspectableProperties() { name = "songPacedMarquee" }
@@ -290,6 +328,8 @@ private class SongPacedMarqueeNode(
     private var velocityDpPerSec: Float,
     private var clock: com.songguomusic.app.ui.motion.SharedDecorativeClock?,
     private var paceOnDecorativeClock: Boolean,
+    private var onOverflowChanged: (Boolean) -> Unit,
+    private var activityTracker: RootBodyActivityTracker?,
 ) : Modifier.Node(), LayoutModifierNode, DrawModifierNode {
     private var contentWidth = 0
     private var containerWidth = 0
@@ -299,8 +339,15 @@ private class SongPacedMarqueeNode(
     private var lastTickNanos = 0L
     private var waitingDelay = false
     private var subscribed = false
+    private var reportedActive = false
     private var delayJob: Job? = null
     private var frameJob: Job? = null
+
+    private fun setActiveMotion(active: Boolean) {
+        if (reportedActive == active) return
+        reportedActive = active
+        if (active) activityTracker?.beginMarquee() else activityTracker?.endMarquee()
+    }
 
     private fun advanceMarquee(nowNanos: Long): Boolean {
         val pacePx = contentWidth + spacingDp * densityPx
@@ -349,13 +396,24 @@ private class SongPacedMarqueeNode(
         velocityDpPerSec: Float,
         clock: com.songguomusic.app.ui.motion.SharedDecorativeClock?,
         paceOnDecorativeClock: Boolean,
+        onOverflowChanged: (Boolean) -> Unit,
+        activityTracker: RootBodyActivityTracker?,
     ) {
+        this.onOverflowChanged = onOverflowChanged
+        if (this.activityTracker !== activityTracker) {
+            if (reportedActive) {
+                this.activityTracker?.endMarquee()
+                activityTracker?.beginMarquee()
+            }
+            this.activityTracker = activityTracker
+        }
         val clockChanged = this.clock !== clock || this.paceOnDecorativeClock != paceOnDecorativeClock
         val restart = this.running != running || this.iterations != iterations
         if (clockChanged) {
             unsubscribeClock()
             frameJob?.cancel()
             frameJob = null
+            setActiveMotion(false)
         }
         this.running = running
         this.iterations = iterations
@@ -381,6 +439,7 @@ private class SongPacedMarqueeNode(
         frameJob = null
         waitingDelay = false
         unsubscribeClock()
+        setActiveMotion(false)
         lastTickNanos = 0L
         offsetPx = 0f
         completedIterations = 0
@@ -392,12 +451,17 @@ private class SongPacedMarqueeNode(
         } else {
             if (frameJob?.isActive == true) return
             lastTickNanos = 0L
+            setActiveMotion(true)
             frameJob = coroutineScope.launch {
-                while (isAttached && running && !waitingDelay && contentWidth > containerWidth &&
-                    (iterations == Int.MAX_VALUE || completedIterations < iterations)
-                ) {
-                    val keepGoing = androidx.compose.runtime.withFrameNanos { now -> advanceMarquee(now) }
-                    if (!keepGoing) break
+                try {
+                    while (isAttached && running && !waitingDelay && contentWidth > containerWidth &&
+                        (iterations == Int.MAX_VALUE || completedIterations < iterations)
+                    ) {
+                        val keepGoing = androidx.compose.runtime.withFrameNanos { now -> advanceMarquee(now) }
+                        if (!keepGoing) break
+                    }
+                } finally {
+                    setActiveMotion(false)
                 }
             }
         }
@@ -408,6 +472,7 @@ private class SongPacedMarqueeNode(
         val target = clock ?: return
         subscribed = true
         lastTickNanos = 0L
+        setActiveMotion(true)
         target.addDirectListener(onClockTick)
     }
 
@@ -415,6 +480,7 @@ private class SongPacedMarqueeNode(
         if (!subscribed) return
         subscribed = false
         lastTickNanos = 0L
+        setActiveMotion(false)
         clock?.removeDirectListener(onClockTick)
     }
 
@@ -460,14 +526,21 @@ private class SongPacedMarqueeNode(
         val placeable = measurable.measure(childConstraints)
         val nextContainer = constraints.constrainWidth(placeable.width)
         val nextContent = placeable.width
+        val nextOverflows = nextContent > nextContainer
         if (nextContent != contentWidth || nextContainer != containerWidth) {
-            val overflowChanged = (contentWidth > containerWidth) != (nextContent > nextContainer)
+            val contentChanged = nextContent != contentWidth
+            val overflowChanged = (contentWidth > containerWidth) != nextOverflows
             contentWidth = nextContent
             containerWidth = nextContainer
-            if (isAttached) reconcileAnimation(reset = overflowChanged)
+            if (overflowChanged) onOverflowChanged(nextOverflows)
+            if (isAttached) reconcileAnimation(reset = overflowChanged || contentChanged)
         }
         return layout(nextContainer, placeable.height) {
-            placeable.placeWithLayer(0, 0)
+            if (nextOverflows || offsetPx != 0f) {
+                placeable.placeWithLayer(0, 0)
+            } else {
+                placeable.place(0, 0)
+            }
         }
     }
 

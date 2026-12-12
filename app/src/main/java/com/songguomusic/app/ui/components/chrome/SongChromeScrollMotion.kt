@@ -77,8 +77,14 @@ internal class SongChromeScrollMotion(
     fun releaseHold(resumeMotion: Boolean = true) {
         if (!held) return
         held = false
-        if (resumeMotion) {
-            moveTo(compactGoal, force = true, horizontalInitial = heldHorizontalSpeed, verticalInitial = heldVerticalSpeed)
+        val destination = if (compactGoal) 1f else 0f
+        if (resumeMotion || horizontal.value != destination || vertical.value != destination) {
+            moveTo(
+                compact = compactGoal,
+                force = true,
+                horizontalInitial = if (resumeMotion) heldHorizontalSpeed else 0f,
+                verticalInitial = if (resumeMotion) heldVerticalSpeed else 0f,
+            )
         }
         heldHorizontalSpeed = 0f
         heldVerticalSpeed = 0f

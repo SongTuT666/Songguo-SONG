@@ -120,6 +120,17 @@ internal suspend fun cacheNeighborAudio(
     }
 }
 
+/** Removes an expired or poisoned partial disk-cache entry so recovery fetches fresh bytes upstream. */
+@UnstableApi
+internal suspend fun evictNeighborAudioCache(context: Context, cacheKey: String) {
+    if (!cacheKey.startsWith(NEIGHBOR_AUDIO_CACHE_KEY_PREFIX)) return
+    NeighborAudioDiskCache.writer.withLock {
+        withContext(Dispatchers.IO) {
+            runCatching { NeighborAudioDiskCache.get(context.applicationContext)?.removeResource(cacheKey) }
+        }
+    }
+}
+
 private class NeighborDownloadCalls(private val delegate: Call.Factory) : Call.Factory {
     private val cancelled = AtomicBoolean()
     private val current = AtomicReference<Call?>()

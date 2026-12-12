@@ -41,6 +41,7 @@ class UpdateViewModel @Inject constructor(private val repository: AppUpdateRepos
     val state = mutableState.asStateFlow()
     private var automaticAttempted = false
     private var revealAutomaticUpdate = false
+    private var manualCheckRequested = false
     private var downloadJob: Job? = null
     private var notesJob: Job? = null
     private var downloaded: File? = null
@@ -48,9 +49,12 @@ class UpdateViewModel @Inject constructor(private val repository: AppUpdateRepos
     fun check(manual: Boolean, showDialog: Boolean = false) {
         val current = mutableState.value
         if (current.checking) {
-            if (manual && showDialog) {
-                revealAutomaticUpdate = false
-                mutableState.update { it.copy(dialogVisible = true) }
+            if (manual) {
+                manualCheckRequested = true
+                if (showDialog) {
+                    revealAutomaticUpdate = false
+                    mutableState.update { it.copy(dialogVisible = true) }
+                }
             }
             return
         }
@@ -87,7 +91,16 @@ class UpdateViewModel @Inject constructor(private val repository: AppUpdateRepos
                 return@launch
             }
             when (result) {
-                UpdateCheckResult.Throttled -> finishCheck("本次未发起 GitHub 检查，请重试", manual = manual, failed = true)
+                UpdateCheckResult.Throttled -> {
+                    if (!manual && manualCheckRequested) {
+                        manualCheckRequested = false
+                        mutableState.update { it.copy(checking = false) }
+                        check(manual = true, showDialog = mutableState.value.dialogVisible)
+                        return@launch
+                    }
+                    manualCheckRequested = false
+                    finishCheck("本次未发起 GitHub 检查，请重试", manual = manual, failed = true)
+                }
                 UpdateCheckResult.NotPublished -> finishCheck(
                     "GitHub 暂无更新清单，可使用蓝奏云下载",
                     manual = manual,
@@ -267,12 +280,15 @@ class UpdateViewModel @Inject constructor(private val repository: AppUpdateRepos
                 throw cancel
             } catch (error: Exception) {
                 val msg = error.userMessage()
-                mutableState.update { it.copy(status = msg, error = msg) }
+                downloaded = null
+                mutableState.update { it.copy(status = msg, error = msg, readyToInstall = false) }
             } finally {
                 mutableState.update { cur ->
                     cur.copy(
                         preparingInstall = false,
-                        status = if (cur.error != null) cur.error else "v${release.versionName} 下载完成，点击安装",
+                        status = if (cur.error != null) cur.error
+                            else if (cur.readyToInstall) "v${release.versionName} 下载完成，点击安装"
+                            else cur.status,
                     )
                 }
             }

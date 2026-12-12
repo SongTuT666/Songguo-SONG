@@ -229,7 +229,7 @@ internal fun AlbumCoverEntryOverlay(entry: AlbumCoverEntry) {
             }
             val visible = frame.visibleBounds.translate(-origin)
             val group = visible.intersect(Rect(Offset.Zero, size))
-            val targetLayer = entry.targetLayer?.takeIf { !it.isReleased && it.size.width > 0 }
+            val targetLayer = entry.targetLayer?.takeIf { !it.isReleased && it.size.width > 0 && it.size.height > 0 }
             val mix = if (targetLayer != null && entry.targetReady) coverEntryMix(p, .60f, .96f) else 0f
             drawContext.canvas.saveLayer(group, groupPaint)
             clipRect(visible.left, visible.top, visible.right, visible.bottom) {
@@ -254,7 +254,7 @@ internal fun AlbumCoverEntryOverlay(entry: AlbumCoverEntry) {
                     clipPath(coverOutline) {
                         translate(image.left, image.top) {
                             scale(image.width / preview.width, image.height / preview.height, Offset.Zero) {
-                                drawImage(preview)
+                                drawImage(preview, alpha = 1f - mix)
                             }
                         }
                     }

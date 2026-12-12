@@ -30,13 +30,16 @@ import androidx.compose.ui.graphics.drawscope.DrawScope
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.geometry.Rect
 import androidx.compose.ui.graphics.drawscope.clipPath
+import androidx.compose.ui.graphics.drawscope.clipRect
 import androidx.compose.ui.graphics.drawscope.rotate
 import androidx.compose.ui.graphics.drawscope.translate
 import androidx.compose.ui.input.pointer.PointerEventPass
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.LayoutCoordinates
 import androidx.compose.ui.layout.boundsInWindow
+import androidx.compose.ui.layout.layout
 import androidx.compose.ui.layout.onGloballyPositioned
+import androidx.compose.ui.unit.Constraints
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.platform.LocalWindowInfo
 import kotlinx.coroutines.delay
@@ -58,6 +61,7 @@ private const val IMMERSIVE_ENTRY_FRAME_INTERVAL_MS = 40L
 internal data class ImmersiveEntryOverlayPose(
     val offset: Offset,
     val size: Size,
+    val clipBounds: Rect,
 )
 
 /**
@@ -66,11 +70,17 @@ internal data class ImmersiveEntryOverlayPose(
  * never invalidates the 5 floating chrome liquid-glass FBO caches while idle on Home.
  */
 internal class RootImmersiveEntryOverlay {
+    private data class OverlayRectSnapshot(val bounds: Rect, val origin: Offset)
+    private data class CardRectSnapshot(val bounds: Rect, val origin: Offset, val far: Offset, val width: Float, val height: Float)
+
     private val main = Handler(Looper.getMainLooper())
     private var touchInProgress by mutableStateOf(false)
+    private var bounceInProgress by mutableStateOf(false)
     private var touchEpoch = 0L
     private var overlayCoordinates by mutableStateOf<LayoutCoordinates?>(null)
+    private var overlaySnapshot by mutableStateOf<OverlayRectSnapshot?>(null)
     private var cardCoordinates by mutableStateOf<LayoutCoordinates?>(null)
+    private var cardSnapshot by mutableStateOf<CardRectSnapshot?>(null)
     private var cardAttached by mutableStateOf(false)
     var pageReady by mutableStateOf<(() -> Boolean)?>(null)
     var cardReady by mutableStateOf<(() -> Boolean)?>(null)
@@ -89,11 +99,18 @@ internal class RootImmersiveEntryOverlay {
 
     fun endTouch() {
         val epoch = ++touchEpoch
-        main.postDelayed({ if (touchEpoch == epoch) touchInProgress = false }, 120L)
+        main.postDelayed({ if (touchEpoch == epoch) touchInProgress = false }, 220L)
+    }
+
+    fun setBounceActive(active: Boolean) {
+        if (bounceInProgress != active) bounceInProgress = active
     }
 
     fun placeOverlay(coordinates: LayoutCoordinates?) {
         overlayCoordinates = coordinates
+        overlaySnapshot = coordinates?.takeIf { it.isAttached }?.let {
+            OverlayRectSnapshot(it.boundsInWindow(), it.localToWindow(Offset.Zero))
+        }
     }
 
     fun attachCard(phase: FloatState, ready: () -> Boolean) {
@@ -106,6 +123,7 @@ internal class RootImmersiveEntryOverlay {
         if (currentPhase === phase) {
             cardAttached = false
             cardCoordinates = null
+            cardSnapshot = null
             cardReady = null
             currentGeometry = null
             currentPhase = null
@@ -114,11 +132,20 @@ internal class RootImmersiveEntryOverlay {
 
     fun placeCard(coordinates: LayoutCoordinates?) {
         cardCoordinates = coordinates
+        cardSnapshot = coordinates?.takeIf { it.isAttached }?.let {
+            val w = it.size.width.toFloat()
+            val h = it.size.height.toFloat()
+            CardRectSnapshot(it.boundsInWindow(), it.localToWindow(Offset.Zero), it.localToWindow(Offset(w, h)), w, h)
+        }
     }
 
     val projection: ImmersiveEntryOverlayPose? by derivedStateOf {
-        if (touchInProgress || !cardAttached) return@derivedStateOf null
+        if (touchInProgress || bounceInProgress || !cardAttached) return@derivedStateOf null
         if (pageReady?.invoke() != true || cardReady?.invoke() != true) return@derivedStateOf null
+        // Observe value-compared layout snapshots so scrolling or settling back from overscroll
+        // always invalidates projection even when Compose reuses the same LayoutCoordinates instance.
+        overlaySnapshot
+        cardSnapshot
         val overlay = overlayCoordinates?.takeIf { it.isAttached } ?: return@derivedStateOf null
         val card = cardCoordinates?.takeIf { it.isAttached } ?: return@derivedStateOf null
         val overlayBounds = overlay.boundsInWindow()
@@ -127,23 +154,37 @@ internal class RootImmersiveEntryOverlay {
         val cardW = card.size.width.toFloat()
         val cardH = card.size.height.toFloat()
         if (cardW <= 0f || cardH <= 0f) return@derivedStateOf null
-        // Only project an unclipped, unscaled, axis-aligned card clear of top/bottom floating chrome.
-        if (kotlin.math.abs(cardBounds.width - cardW) > 1.5f || kotlin.math.abs(cardBounds.height - cardH) > 1.5f) {
+        val cardOrigin = card.localToWindow(Offset.Zero)
+        val cardFar = card.localToWindow(Offset(cardW, cardH))
+        val overlayOrigin = overlay.localToWindow(Offset.Zero)
+        if (!cardOrigin.x.isFinite() || !cardOrigin.y.isFinite() ||
+            !cardFar.x.isFinite() || !cardFar.y.isFinite() ||
+            !overlayOrigin.x.isFinite() || !overlayOrigin.y.isFinite()) return@derivedStateOf null
+        // Require unscaled, axis-aligned geometry, while allowing partially scrolled/peeking cards
+        // (e.g. peeking right above MiniPlayer on default Home) so their 30fps stars never dirty
+        // root_body_backdrop_source or searchBackdrop Offscreen FBOs while idle.
+        if (kotlin.math.abs((cardFar.x - cardOrigin.x) - cardW) > 1.5f ||
+            kotlin.math.abs((cardFar.y - cardOrigin.y) - cardH) > 1.5f) {
             return@derivedStateOf null
         }
         val minTop = overlayBounds.top + overlayBounds.height * 0.05f
         val chromeTop = bottomChromeTopProvider?.invoke()?.takeIf { it.isFinite() && it > 0f }
             ?.let { it + overlayBounds.top }
-            ?: (overlayBounds.bottom - overlayBounds.height * 0.25f)
-        if (cardBounds.top < minTop || cardBounds.bottom > chromeTop - 24f ||
-            cardBounds.left < overlayBounds.left || cardBounds.right > overlayBounds.right) {
-            return@derivedStateOf null
-        }
-        val cardOrigin = card.localToWindow(Offset.Zero)
-        val overlayOrigin = overlay.localToWindow(Offset.Zero)
-        if (!cardOrigin.x.isFinite() || !cardOrigin.y.isFinite() ||
-            !overlayOrigin.x.isFinite() || !overlayOrigin.y.isFinite()) return@derivedStateOf null
-        ImmersiveEntryOverlayPose(cardOrigin - overlayOrigin, Size(cardW, cardH))
+            ?: overlayBounds.bottom
+        val clipTop = maxOf(cardBounds.top, overlayBounds.top, minTop)
+        val clipBottom = minOf(cardBounds.bottom, overlayBounds.bottom, chromeTop)
+        val clipLeft = maxOf(cardBounds.left, overlayBounds.left)
+        val clipRight = minOf(cardBounds.right, overlayBounds.right)
+        if (clipRight <= clipLeft + 1f || clipBottom <= clipTop + 1f) return@derivedStateOf null
+        val offset = cardOrigin - overlayOrigin
+        val localClip = Rect(
+            left = (clipLeft - cardOrigin.x).coerceIn(0f, cardW),
+            top = (clipTop - cardOrigin.y).coerceIn(0f, cardH),
+            right = (clipRight - cardOrigin.x).coerceIn(0f, cardW),
+            bottom = (clipBottom - cardOrigin.y).coerceIn(0f, cardH),
+        )
+        if (localClip.isEmpty) return@derivedStateOf null
+        ImmersiveEntryOverlayPose(offset, Size(cardW, cardH), localClip)
     }
 }
 
@@ -172,21 +213,49 @@ internal fun RootImmersiveEntryDecorationOverlay(
 ) {
     DisposableEffect(overlay) { onDispose { overlay.placeOverlay(null) } }
     val cachedClip = remember { arrayOfNulls<Pair<Pair<Size, Float>, Path>>(1) }
-    Box(modifier.onGloballyPositioned(overlay::placeOverlay).graphicsLayer().drawBehind {
-        val pose = overlay.projection ?: return@drawBehind
-        val geometry = overlay.currentGeometry ?: return@drawBehind
-        val phase = overlay.currentPhase ?: return@drawBehind
-        val radius = overlay.currentCornerRadiusPx
-        val key = pose.size to radius
-        val clip = cachedClip[0]?.takeIf { it.first == key }?.second ?: Path().apply {
-            addRoundRect(RoundRect(Rect(Offset.Zero, pose.size), CornerRadius(radius, radius)))
-        }.also { cachedClip[0] = key to it }
-        translate(pose.offset.x, pose.offset.y) {
-            clipPath(clip) {
-                drawImmersiveEntryDecoration(geometry, overlay.currentColor, phase.floatValue)
-            }
+    Box(modifier.onGloballyPositioned(overlay::placeOverlay)) {
+        val pose = overlay.projection
+        if (pose != null) {
+            val boxLeft = kotlin.math.floor(pose.offset.x + pose.clipBounds.left).toInt()
+            val boxTop = kotlin.math.floor(pose.offset.y + pose.clipBounds.top).toInt()
+            val boxRight = kotlin.math.ceil(pose.offset.x + pose.clipBounds.right).toInt()
+            val boxBottom = kotlin.math.ceil(pose.offset.y + pose.clipBounds.bottom).toInt()
+            val boxW = (boxRight - boxLeft).coerceAtLeast(1)
+            val boxH = (boxBottom - boxTop).coerceAtLeast(1)
+            Box(
+                Modifier
+                    .layout { measurable, _ ->
+                        val placeable = measurable.measure(Constraints.fixed(boxW, boxH))
+                        layout(boxW, boxH) { placeable.place(boxLeft, boxTop) }
+                    }
+                    .graphicsLayer()
+                    .drawBehind {
+                        val live = overlay.projection ?: return@drawBehind
+                        val geometry = overlay.currentGeometry ?: return@drawBehind
+                        val phase = overlay.currentPhase ?: return@drawBehind
+                        val radius = overlay.currentCornerRadiusPx
+                        val key = live.size to radius
+                        val clip = cachedClip[0]?.takeIf { it.first == key }?.second ?: Path().apply {
+                            addRoundRect(RoundRect(Rect(Offset.Zero, live.size), CornerRadius(radius, radius)))
+                        }.also { cachedClip[0] = key to it }
+                        val dx = live.offset.x - boxLeft
+                        val dy = live.offset.y - boxTop
+                        translate(dx, dy) {
+                            clipRect(
+                                left = live.clipBounds.left,
+                                top = live.clipBounds.top,
+                                right = live.clipBounds.right,
+                                bottom = live.clipBounds.bottom,
+                            ) {
+                                clipPath(clip) {
+                                    drawImmersiveEntryDecoration(geometry, overlay.currentColor, phase.floatValue, live.clipBounds)
+                                }
+                            }
+                        }
+                    },
+            )
         }
-    })
+    }
 }
 
 /** Draw-only moonlight and staggered stars. No image decoding, GPU surface or whole-page frame updates. */
@@ -196,6 +265,7 @@ internal fun ImmersiveEntryCard(
     active: Boolean,
     onClick: () -> Unit,
     canProjectOverlay: () -> Boolean = { true },
+    registerReturnTarget: Boolean = true,
 ) {
     val lifecycle = LocalLifecycleOwner.current.lifecycle
     var resumed by remember { mutableStateOf(lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED)) }
@@ -256,6 +326,13 @@ internal fun ImmersiveEntryCard(
     val siblingOverlay = LocalRootImmersiveEntryOverlay.current
     val currentCanProject by rememberUpdatedState(canProjectOverlay)
     val currentAnimate by rememberUpdatedState(animate)
+    val rootBodyActivity = com.songguomusic.app.ui.components.LocalRootBodyActivityTracker.current
+    DisposableEffect(rootBodyActivity, siblingOverlay) {
+        val unregister = rootBodyActivity?.registerBusySource {
+            currentAnimate && (siblingOverlay == null || siblingOverlay.projection == null)
+        }
+        onDispose { unregister?.invoke() }
+    }
     if (siblingOverlay != null) {
         SideEffect { siblingOverlay.currentColor = color }
         DisposableEffect(siblingOverlay, phase) {
@@ -264,7 +341,8 @@ internal fun ImmersiveEntryCard(
         }
     }
     Box(Modifier.fillMaxWidth().padding(horizontal = PageCardMetrics.HorizontalPadding)
-        .height(72.dp).surfaceReturnTarget("immersive:home", cornerRadius = 22.dp).clearLiquidGlass(shape, role = GlassRenderRole.CONTENT)
+        .height(72.dp).then(if (registerReturnTarget) Modifier.surfaceReturnTarget("immersive:home", cornerRadius = 22.dp) else Modifier)
+        .clearLiquidGlass(shape, role = GlassRenderRole.CONTENT)
         .onGloballyPositioned { coords ->
             visible = !coords.boundsInWindow().isEmpty
             siblingOverlay?.placeCard(coords)
@@ -371,37 +449,50 @@ internal data class ImmersiveEntryStar(
     val tint: Color,
     val glint: Path?,
 ) {
-    private val glowBrushes by lazy(LazyThreadSafetyMode.NONE) { mutableMapOf<Color, Brush>() }
-
-    internal fun glow(alpha: Float): Brush {
-        // Each tint is sRGB, so the original Color.copy alpha byte naturally bounds the cache.
-        val inner = tint.copy(alpha = alpha)
-        return glowBrushes.getOrPut(inner) {
-            Brush.radialGradient(listOf(inner, Color.Transparent), center, size * 4f)
-        }
-    }
+    internal val glowBrush: Brush? = if (glint != null) {
+        Brush.radialGradient(listOf(tint, Color.Transparent), center, size * 4f)
+    } else null
 }
 
 /** Dynamic light uses exactly the former phase, colours and alpha arithmetic. */
-internal fun DrawScope.drawImmersiveEntryDecoration(geometry: ImmersiveEntryGeometry, color: Color, time: Float) {
+internal fun DrawScope.drawImmersiveEntryDecoration(
+    geometry: ImmersiveEntryGeometry,
+    color: Color,
+    time: Float,
+    visibleClip: Rect? = null,
+) {
     val moon = geometry.moon
     val radius = geometry.radius
     val breath = .5f + .5f * sin(time)
-    drawCircle(geometry.moonGlow(color, breath),
-        radius = radius * 3.8f, center = moon)
-    rotate(-12f, moon) {
-        drawPath(geometry.crescent, geometry.crescentBrush)
+    val glowR = radius * 3.8f
+    if (visibleClip == null ||
+        (moon.y + glowR >= visibleClip.top && moon.y - glowR <= visibleClip.bottom &&
+            moon.x + glowR >= visibleClip.left && moon.x - glowR <= visibleClip.right)) {
+        drawCircle(geometry.moonGlow(color, breath), radius = glowR, center = moon)
+    }
+    if (visibleClip == null ||
+        (moon.y + radius >= visibleClip.top && moon.y - radius <= visibleClip.bottom &&
+            moon.x + radius >= visibleClip.left && moon.x - radius <= visibleClip.right)) {
+        rotate(-12f, moon) {
+            drawPath(geometry.crescent, geometry.crescentBrush)
+        }
     }
     for (star in geometry.stars) {
-        val index = star.index
         val center = star.center
+        val starSize = star.size
+        val reach = if (star.glint != null) starSize * 4f else starSize
+        if (visibleClip != null &&
+            (center.y + reach < visibleClip.top || center.y - reach > visibleClip.bottom ||
+                center.x + reach < visibleClip.left || center.x - reach > visibleClip.right)) {
+            continue
+        }
+        val index = star.index
         val wave = .5f + .5f * sin(time * (1 + index % 3) + index * 2.39996f)
         val twinkle = wave * wave * wave
         val alpha = (.18f + .62f * twinkle) * if (star.beneathTitle) .34f else 1f
-        val starSize = star.size
         val tint = star.tint
         if (star.glint != null) {
-            drawCircle(star.glow(alpha * .25f), starSize * 4f, center)
+            star.glowBrush?.let { drawCircle(it, starSize * 4f, center, alpha = alpha * .25f) }
             drawPath(star.glint, tint.copy(alpha = alpha))
         } else drawCircle(tint.copy(alpha = alpha), starSize, center)
     }

@@ -343,11 +343,14 @@ class PlatformQrLoginRepository @Inject internal constructor(
                 "66" -> PlatformQrLoginResult.Waiting
                 "67" -> PlatformQrLoginResult.Scanned
                 "0" -> {
-                    runCatching { completeQqConnectLogin(ticket, values[2], state.cookies.toMutableMap()) }
-                        .getOrElse { error ->
-                            pending.remove(ticket.id)
-                            PlatformQrLoginResult.Failed(error.message ?: "QQ 音乐授权票据交换失败，请刷新二维码重试")
-                        }
+                    try {
+                        completeQqConnectLogin(ticket, values[2], state.cookies.toMutableMap())
+                    } catch (cancelled: kotlinx.coroutines.CancellationException) {
+                        throw cancelled
+                    } catch (error: Exception) {
+                        pending.remove(ticket.id)
+                        PlatformQrLoginResult.Failed(error.message ?: "QQ 音乐授权票据交换失败，请刷新二维码重试")
+                    }
                 }
                 else -> PlatformQrLoginResult.Failed(values[4].ifBlank { "QQ 登录失败（${values[0]}）" })
             }
@@ -457,6 +460,8 @@ class PlatformQrLoginRepository @Inject internal constructor(
                     }
                     return saveQq(ticket, cookies)
                 }
+            } catch (cancelled: kotlinx.coroutines.CancellationException) {
+                throw cancelled
             } catch (error: Exception) {
                 lastError = error.message ?: lastError
             }
@@ -527,7 +532,7 @@ class PlatformQrLoginRepository @Inject internal constructor(
                 .header("User-Agent", DESKTOP_UA).header("Referer", QQ_WX_REDIRECT)
                 .header("Origin", "https://y.qq.com").header("Accept", "*/*")
                 .header("Cookie", "login_type=2").build()
-            runCatching {
+            try {
                 client.newCall(request).execute().use { response ->
                     check(response.isSuccessful) { "HTTP ${response.code}" }
                     val cookies = responseCookies(response.request.url, response.headers.values("Set-Cookie")).toMutableMap()
@@ -540,7 +545,11 @@ class PlatformQrLoginRepository @Inject internal constructor(
                     qqLoginDataCookies(data, loginType = "2").forEach { (key, value) -> cookies[key] = value }
                     return saveQq(ticket, cookies)
                 }
-            }.onFailure { lastError = it.message ?: lastError }
+            } catch (cancelled: kotlinx.coroutines.CancellationException) {
+                throw cancelled
+            } catch (error: Exception) {
+                lastError = error.message ?: lastError
+            }
         }
         return PlatformQrLoginResult.Failed(lastError)
     }

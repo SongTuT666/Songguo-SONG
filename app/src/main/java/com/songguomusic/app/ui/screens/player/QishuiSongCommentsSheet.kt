@@ -77,8 +77,8 @@ internal fun QishuiSongCommentsSheet(
                 if (loggedIn) viewModel.toggleLike(song, comment)
                 else AppNoticeCenter.post("请先登录汽水音乐再点赞评论", failure = true)
             },
-            onLoadReplies = {},
-            onLoadMoreReplies = {},
+            onLoadReplies = null,
+            onLoadMoreReplies = null,
             onToggleFavorite = onToggleFavorite,
             lazyVoicePlayer = true,
             providerName = "汽水音乐",

@@ -259,11 +259,24 @@ private class GlassMaterialCache {
     }
 
     fun lightShader(): Any? {
-        if (!shaderAttempted && Build.VERSION.SDK_INT>=33) {
-            shaderAttempted=true
-            compiledShader=runCatching { android.graphics.RuntimeShader(LiquidGlassMaterialOptics.Shader) as Any }.getOrNull()
+        if (!shaderAttempted && Build.VERSION.SDK_INT >= 33) {
+            shaderAttempted = true
+            compiledShader = SharedLiquidGlassMaterialShader.get()
         }
         return compiledShader
+    }
+}
+
+private object SharedLiquidGlassMaterialShader {
+    private var shader: Any? = null
+    private var attempted = false
+
+    fun get(): Any? {
+        if (!attempted && Build.VERSION.SDK_INT >= 33) {
+            attempted = true
+            shader = runCatching { android.graphics.RuntimeShader(LiquidGlassMaterialOptics.Shader) as Any }.getOrNull()
+        }
+        return shader
     }
 }
 

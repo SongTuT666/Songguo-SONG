@@ -24,6 +24,7 @@ import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.catch
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.emitAll
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.flow.map
@@ -254,12 +255,12 @@ class SettingsRepository internal constructor(
     /** An untouched install uses its configured feature; explicit user choices stay intact. */
     val privatePlaybackAccountEnabled: Flow<Boolean> = store.data.map {
         it[Keys.PRIVATE_PLAYBACK_ACCOUNT] ?: defaultPrivatePlaybackEnabled()
-    }
+    }.distinctUntilChanged()
 
     /** Speed reads never rewrite missing, unknown or incorrectly typed values. */
     val animationSpeed: Flow<AnimationSpeed> = store.data.map { preferences ->
         AnimationSpeed.fromStored(preferences.asMap()[Keys.ANIMATION_SPEED] as? String)
-    }
+    }.distinctUntilChanged()
 
     suspend fun setAnimationSpeed(speed: AnimationSpeed) {
         store.edit { it[Keys.ANIMATION_SPEED] = speed.storedValue }
@@ -275,15 +276,22 @@ class SettingsRepository internal constructor(
         store.edit { it[Keys.DISPLAY_REFRESH_RATE] = value.storedValue }
     }
 
+    private val emilyMigrationChecked = java.util.concurrent.atomic.AtomicBoolean(false)
+
     /** Upgrade legacy ruler units atomically before the first renderer snapshot is emitted. */
     val emilyVisualSettings: Flow<EmilyVisualSettings> = flow {
-        store.edit { preferences ->
-            // Collectors and setters share the same DataStore transaction boundary. Never
-            // rebase a schema-v2 choice (including an explicit zero), even on a fresh start.
-            val stored = preferences.asMap()[Keys.EMILY_VISUAL_SETTINGS] as? String
+        if (!emilyMigrationChecked.get()) {
+            val initial = store.data.first()
+            val stored = initial.asMap()[Keys.EMILY_VISUAL_SETTINGS] as? String
             if (EmilyVisualSettings.requiresStorageMigration(stored)) {
-                preferences[Keys.EMILY_VISUAL_SETTINGS] = EmilyVisualSettings.fromStored(stored).toStored()
+                store.edit { preferences ->
+                    val current = preferences.asMap()[Keys.EMILY_VISUAL_SETTINGS] as? String
+                    if (EmilyVisualSettings.requiresStorageMigration(current)) {
+                        preferences[Keys.EMILY_VISUAL_SETTINGS] = EmilyVisualSettings.fromStored(current).toStored()
+                    }
+                }
             }
+            emilyMigrationChecked.set(true)
         }
         emitAll(store.data.map { preferences ->
             EmilyVisualSettings.fromStored(preferences.asMap()[Keys.EMILY_VISUAL_SETTINGS] as? String)
@@ -297,7 +305,7 @@ class SettingsRepository internal constructor(
     /** Reads retain the original default and never migrate missing or invalid color choices. */
     val fontColor: Flow<FontColorPreference> = store.data.map { preferences ->
         FontColorPreference.fromStored(preferences.asMap()[Keys.FONT_COLOR])
-    }
+    }.distinctUntilChanged()
 
     suspend fun setFontColor(preference: FontColorPreference) {
         store.edit { preferences ->

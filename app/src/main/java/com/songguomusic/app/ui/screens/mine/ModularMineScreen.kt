@@ -26,6 +26,7 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.pulltorefresh.pullToRefresh
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.snapshotFlow
@@ -393,6 +394,11 @@ fun MineScreen(
             onPauseOrDispose { }
         }
     }
+    val rootBodyActivity = com.songguomusic.app.ui.components.LocalRootBodyActivityTracker.current
+    DisposableEffect(rootBodyActivity, listState) {
+        val unregister = rootBodyActivity?.registerBusySource { listState.isScrollInProgress }
+        onDispose { unregister?.invoke() }
+    }
     val searchLayer = rememberGraphicsLayer()
     val searchBackdrop = remember(searchLayer) { CoverBackdrop(searchLayer) }
     TintedGlassContent {
@@ -606,7 +612,10 @@ fun MineScreen(
             )
         }
         }
-        if (refreshEnabled && (refreshing || pullRefreshState.distanceFraction > 0f)) {
+        val showPullMark by remember(pullRefreshState) {
+            derivedStateOf { pullRefreshState.distanceFraction > 0f }
+        }
+        if (refreshEnabled && (refreshing || showPullMark)) {
             LibraryPullRefreshMark(
                 state = pullRefreshState,
                 refreshing = refreshing,

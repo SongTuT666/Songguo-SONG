@@ -644,6 +644,7 @@ fun HomeScreen(
                         colorState = animatedPlaybackColorState,
                         enabled = onHome && isPageActive && !retiring && !editingCards,
                         canProjectOverlay = { !homeScrollState.isScrollInProgress && !editingCards && !retiring && onHome && isPageActive && !lifted },
+                        registerReturnTarget = onHome,
                     ) {
                         if (canOpen()) onOpenImmersive()
                     }
@@ -673,11 +674,16 @@ fun HomeScreen(
             onDispose { if (homeSelectedRim.wallPageReady === ready) homeSelectedRim.wallPageReady = null }
         }
     }
+    val rootBodyActivity = com.songguomusic.app.ui.components.LocalRootBodyActivityTracker.current
+    DisposableEffect(rootBodyActivity, homeScrollState) {
+        val unregister = rootBodyActivity?.registerBusySource { homeScrollState.isScrollInProgress }
+        onDispose { unregister?.invoke() }
+    }
     BoundedHomeSearchBackdropRasterization(
         source = searchBackdrop,
         enabled = isBackdropExposed && LocalWindowInfo.current.isWindowFocused &&
             homeLifecycleState == Lifecycle.State.RESUMED && isPageActive &&
-            !homeScrollState.isScrollInProgress,
+            !homeScrollState.isScrollInProgress && rootBodyActivity?.rootBodyRasterized != true,
     )
     HomeFlowBackgroundSurface(
         artworkUri = backgroundArtworkUri,
@@ -764,7 +770,7 @@ fun HomeScreen(
                         canCatchOnDown = editThisSource && !trayOpen,
                         dragWholeCard = true,
                         liftShadow = false,
-                        autoScrollCompensation = homeScrollState.value.toFloat(),
+                        autoScrollCompensation = { homeScrollState.value.toFloat() },
                         onDragPositionInWindow = { dragPointerY = it },
                         onCardDragStarted = { editingCards = true },
                         onCardDragBounds = ::updateTrayTarget,
@@ -805,6 +811,8 @@ fun HomeScreen(
         }
 
         }
+        val hideSearchSemantics by remember { derivedStateOf { editingCards || editProgress > .18f } }
+        val showEditToolbar by remember { derivedStateOf { isPageActive && (editingCards || editProgress > 0f) } }
         HomeSearchChromeHost(
             searchViewModel = searchViewModel,
             navigationCollapsed = topbarNavigationCollapsed,
@@ -823,9 +831,9 @@ fun HomeScreen(
                 scaleX = 1f + rebound * .24f
                 scaleY = 1f + rebound * .5f
                 transformOrigin = TransformOrigin(.5f, .78f)
-            }.then(if (editingCards || editProgress > .18f) Modifier.clearAndSetSemantics { } else Modifier),
+            }.then(if (hideSearchSemantics) Modifier.clearAndSetSemantics { } else Modifier),
         )
-        if (isPageActive && (editingCards || editProgress > 0f)) {
+        if (showEditToolbar) {
             HomeEditToolbar(
                 progress = editProgress,
                 trayTargeted = trayTargeted,
@@ -970,9 +978,16 @@ private fun AnimatedImmersiveEntryCard(
     colorState: State<Color>,
     enabled: Boolean,
     canProjectOverlay: () -> Boolean = { true },
+    registerReturnTarget: Boolean = true,
     onClick: () -> Unit,
 ) {
-    ImmersiveEntryCard(colorState.value, enabled, onClick, canProjectOverlay = canProjectOverlay)
+    ImmersiveEntryCard(
+        colorState.value,
+        enabled,
+        onClick,
+        canProjectOverlay = canProjectOverlay,
+        registerReturnTarget = registerReturnTarget,
+    )
 }
 
 @Composable
@@ -1015,15 +1030,17 @@ private fun BoxScope.HomeModuleTrayHost(
     onDragPreview: (HomeTrayDragPreview?) -> Unit,
     preview: @Composable (HomeModule) -> Unit,
 ) {
-    HomeModuleTray(
-        choices = choices,
-        glassColor = glassColorState.value,
-        returningCard = returningCard,
-        onRestore = onRestore,
-        onDismiss = onDismiss,
-        onDragPreview = onDragPreview,
-        cardContent = preview,
-    )
+    CompositionLocalProvider(LocalRootImmersiveEntryOverlay provides null) {
+        HomeModuleTray(
+            choices = choices,
+            glassColor = glassColorState.value,
+            returningCard = returningCard,
+            onRestore = onRestore,
+            onDismiss = onDismiss,
+            onDragPreview = onDragPreview,
+            cardContent = preview,
+        )
+    }
 }
 
 @Composable

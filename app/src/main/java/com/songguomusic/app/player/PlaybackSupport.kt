@@ -156,7 +156,33 @@ internal class SystemRatingHistory {
 
     fun publish(target: SystemFavoriteTarget) {
         latest = target
-        if (firstByMediaId.getOrPut(target.songKey) { target } != target) ambiguous.add(target.songKey)
+        val existing = firstByMediaId[target.songKey]
+        if (existing == null) {
+            firstByMediaId[target.songKey] = target
+        } else if (existing != target) {
+            if (target.songKey !in ambiguous && isMonotonicQqEnrichment(existing, target)) {
+                firstByMediaId[target.songKey] = target
+            } else {
+                ambiguous.add(target.songKey)
+            }
+        }
+    }
+
+    private fun isMonotonicQqEnrichment(
+        previous: SystemFavoriteTarget,
+        next: SystemFavoriteTarget,
+    ): Boolean {
+        if (previous.songKey != next.songKey || previous.owner != next.owner ||
+            previous.generation != next.generation) return false
+        if (!previous.rowKey.startsWith("QQ:") || !next.rowKey.startsWith("QQ:")) return false
+        val prevParts = previous.rowKey.split(':')
+        val nextParts = next.rowKey.split(':')
+        if (prevParts.size != 3 || nextParts.size != 3) return false
+        val (prevId, prevMid) = prevParts[1] to prevParts[2]
+        val (nextId, nextMid) = nextParts[1] to nextParts[2]
+        val idEnriched = prevId.isEmpty() && nextId.isNotEmpty() && prevMid.isNotEmpty() && prevMid == nextMid
+        val midEnriched = prevMid.isEmpty() && nextMid.isNotEmpty() && prevId.isNotEmpty() && prevId == nextId
+        return idEnriched || midEnriched
     }
 
     fun accepts(mediaId: String?, target: SystemFavoriteTarget): Boolean =
@@ -497,6 +523,42 @@ internal fun sameQqPlaybackAccount(first: PlatformSession?, second: PlatformSess
     first?.userId == second?.userId && first?.loggedIn == second?.loggedIn &&
         first?.credentialGeneration == second?.credentialGeneration && first?.vipKnown == second?.vipKnown &&
         first?.vipType == second?.vipType && first?.writeReady == second?.writeReady
+
+/** Prefetched online stream URLs (Netease ~20m, QQ vkey, Kugou, Bodian, Qishui) expire in background playlists. */
+internal const val ONLINE_PREFETCH_URL_MAX_AGE_MS = 10 * 60_000L
+
+internal val ONLINE_RESOLUTION_RETRY_DELAYS_MS = longArrayOf(1_200L, 2_500L)
+
+internal fun isPrefetchedOnlineUrlFresh(
+    resolvedAtMs: Long?,
+    nowMs: Long,
+    maxAgeMs: Long = ONLINE_PREFETCH_URL_MAX_AGE_MS,
+): Boolean {
+    if (resolvedAtMs == null || maxAgeMs <= 0L) return false
+    val age = nowMs - resolvedAtMs
+    return age in 0L until maxAgeMs
+}
+
+/**
+ * Distinguishes transient network/vkey outages during background playback from authoritative
+ * terminal rejections (VIP/rights denial, expired login, rate limit, unavailable/copyright track).
+ */
+internal fun shouldRetryOnlinePlaybackResolution(
+    resolution: PlaybackResolution,
+    source: MusicSource,
+): Boolean {
+    if (source == MusicSource.LOCAL || source == MusicSource.SPOTIFY) return false
+    if (resolution.song != null || resolution.externalStarted || resolution.vipRequired) return false
+    if (resolution.observedSong != null) return false
+    val message = resolution.message.orEmpty()
+    if (message.isBlank()) return true
+    val terminalMarkers = listOf(
+        "会员", "绿钻", "VIP", "vip", "登录", "版权", "下架", "试听", "无权",
+        "频率受限", "429", "401", "403", "暂未提供", "缺少有效", "缺少歌曲标识", "未提供这首歌的音频",
+        "不符", "不可播放", "账号或播放设置正在变化",
+    )
+    return terminalMarkers.none { it in message }
+}
 
 /** The same visible occurrence must still own this request when its account-scoped resolver returns. */
 internal class PendingQueueSelection(private val request: Long, private val itemUid: String, private val qqAccountRevision: Long?) {

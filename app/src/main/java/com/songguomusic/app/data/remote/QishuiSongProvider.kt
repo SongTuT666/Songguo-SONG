@@ -97,12 +97,26 @@ internal object QishuiSongProvider {
     }
 
     // Never let an automatic redirect carry a manually supplied Cookie to another origin.
-    internal fun playbackClient(client: OkHttpClient): OkHttpClient = client.newBuilder()
-        .cookieJar(CookieJar.NO_COOKIES)
-        .authenticator(Authenticator.NONE)
-        .followRedirects(false)
-        .followSslRedirects(false)
-        .build()
+    private var cachedPlaybackSource: OkHttpClient? = null
+    private var cachedPlaybackBuilt: OkHttpClient? = null
+
+    internal fun playbackClient(client: OkHttpClient): OkHttpClient {
+        synchronized(this) {
+            if (cachedPlaybackSource === client) {
+                cachedPlaybackBuilt?.let { return it }
+            }
+            return client.newBuilder()
+                .cookieJar(CookieJar.NO_COOKIES)
+                .authenticator(Authenticator.NONE)
+                .followRedirects(false)
+                .followSslRedirects(false)
+                .build()
+                .also {
+                    cachedPlaybackSource = client
+                    cachedPlaybackBuilt = it
+                }
+        }
+    }
 
     /** The account endpoint must grant this track. A VIP profile alone grants no media. */
     suspend fun resolve(

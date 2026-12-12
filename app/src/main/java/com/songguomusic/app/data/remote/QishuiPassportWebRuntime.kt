@@ -72,8 +72,14 @@ class QishuiPassportWebRuntime @Inject constructor(
     private val initMutex = Mutex()
     private val requestMutex = Mutex()
     private val callbacks = ConcurrentHashMap<String, CompletableDeferred<String>>()
-    private val preferences = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+    private val preferences by lazy { context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE) }
     private val identity by lazy(::loadOrCreateIdentity)
+    private val idleHandler = android.os.Handler(android.os.Looper.getMainLooper())
+    private val releaseIdleWebView = Runnable {
+        if (!requestMutex.isLocked && !initMutex.isLocked) {
+            destroyWebViewOnMain()
+        }
+    }
 
     @Volatile private var webView: WebView? = null
     @Volatile private var pageWaiter: PageWaiter? = null
@@ -116,6 +122,8 @@ class QishuiPassportWebRuntime @Inject constructor(
         params: Map<String, String> = emptyMap(),
         form: Map<String, String>? = null,
     ): QishuiPassportWebResponse = requestMutex.withLock {
+        idleHandler.removeCallbacks(releaseIdleWebView)
+        try {
         ensureReady()
         val query = linkedMapOf(
             "passport_jssdk_version" to PASSPORT_SDK_VERSION,
@@ -183,6 +191,25 @@ class QishuiPassportWebRuntime @Inject constructor(
             responseUrl = responseUrl,
             cookieHeader = collectCookies(),
         )
+        } finally {
+            idleHandler.removeCallbacks(releaseIdleWebView)
+            idleHandler.postDelayed(releaseIdleWebView, 60_000L)
+        }
+    }
+
+    private fun destroyWebViewOnMain() {
+        val current = webView ?: return
+        webView = null
+        ready = false
+        encryptedBrowserInfo = ""
+        pageWaiter?.deferred?.cancel()
+        pageWaiter = null
+        runCatching {
+            current.stopLoading()
+            current.removeJavascriptInterface(BRIDGE_NAME)
+            current.onPause()
+            current.destroy()
+        }
     }
 
     internal suspend fun beginQrLogin(trace: String) = withContext(Dispatchers.Main.immediate) {

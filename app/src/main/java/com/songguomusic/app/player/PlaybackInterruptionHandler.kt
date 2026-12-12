@@ -200,7 +200,12 @@ internal class PlaybackInterruptionHandler(
                         Log.i("SongInterruption", "interruption watch expired after ${MAX_INTERRUPTION_WATCH_MS}ms")
                         break
                     }
-                    withTimeoutOrNull(POLL_INTERVAL_MS) { changes.receive() }
+                    val pollMs = if (lastActivity?.first == true || lastActivity?.second == true) {
+                        2_500L
+                    } else {
+                        POLL_INTERVAL_MS
+                    }
+                    withTimeoutOrNull(pollMs) { changes.receive() }
                     if (request != generation) break
                     if ((player.playWhenReady && !isTransientlySuppressed()) || player.playerError != null ||
                         player.playbackState == Player.STATE_IDLE || player.playbackState == Player.STATE_ENDED) break

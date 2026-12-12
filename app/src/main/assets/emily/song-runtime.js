@@ -5,7 +5,7 @@
  */
 (function () {
   'use strict';
-  var ready=false,disposed=false,nativeRequested=false,visible=false,motion=true,raf=0,last=0,lastState=0,lastPcm=0,targetFps=0;
+  var ready=false,disposed=false,nativeRequested=false,visible=false,motion=true,raf=0,last=0,lastState=0,lastPcm=0,targetFps=0,lastUserTouchMs=0;
   var current=null,settingsValue=null,lyricValue=null,coverValue=null,sourceUrl='',lastSeek=-1;
   var intent=false,resumePending=false,resumePendingOwner=null,hostSeed=true,fps=0,fpsFrames=0,fpsStart=0;
   var lastLyricOptions='';
@@ -641,9 +641,12 @@
     if(!ready||!visible||document.hidden)return;
     if(preparingPresentation&&now>=preparationDeadline){suspendScene();return;}
     requestFrame();
-    // Pace WebGL frames only when an explicit target FPS cap (e.g. 60Hz power-saving mode) is configured.
-    // Default (targetFps === 0) follows the native display refresh rate (e.g. 120Hz).
-    if(targetFps>0&&last&&!preparingPresentation&&(now-last)<(1000.0/targetFps-1.5))return;
+    // Pace WebGL frames when an explicit target FPS cap is configured, OR smoothly pace down to 24fps
+    // while paused and idle (no playback, transition, loading, or recent touch) to cut GPU/CPU by ~80%.
+    var pausedIdle=!preparingPresentation&&current&&!current.playing&&!entryLoading&&
+      !(EmilyTransitions.state().trackActive)&&(now-lastUserTouchMs)>1500;
+    var effectiveFps=pausedIdle?(targetFps>0?Math.min(targetFps,24):24):targetFps;
+    if(effectiveFps>0&&last&&!preparingPresentation&&(now-last)<(1000.0/effectiveFps-1.5))return;
     // Advance from elapsed time on every available display callback.
     var dt=last?Math.max(.001,Math.min(.05,(now-last)/1000)):1/60;
     last=now;
@@ -737,6 +740,12 @@
     EmilyLyrics.init();lyricHostActive(nativeRequested&&visible&&!document.hidden);
     EmilyScene.onCoverReady=function(){EmilyLyrics.setCoverCanvas(coverTex.image);};
     EmilyGestures.init(renderer.domElement);EmilyTransitions.init();
+    if(renderer.domElement&&typeof renderer.domElement.addEventListener==='function'){
+      var markTouch=function(){lastUserTouchMs=performance.now();};
+      renderer.domElement.addEventListener('pointerdown',markTouch,{passive:true});
+      renderer.domElement.addEventListener('pointermove',markTouch,{passive:true});
+      renderer.domElement.addEventListener('touchstart',markTouch,{passive:true});
+    }
     if(window.EmilySongPose)EmilySongPose.init();
     clockHostActive(nativeRequested&&visible&&!document.hidden);
     EmilyAudio.bindExternal(current?external(current):{generation:0,mediaKey:'',playing:false,positionMs:0,durationMs:0});

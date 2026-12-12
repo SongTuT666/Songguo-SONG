@@ -176,8 +176,8 @@ fun NeteaseCommentsSheet(
     onLoadMore: () -> Unit,
     onSendComment: ((String, Long?, Long?) -> Unit)?,
     onToggleLike: ((NeteaseSongComment) -> Unit)?,
-    onLoadReplies: (Long) -> Unit,
-    onLoadMoreReplies: (Long) -> Unit,
+    onLoadReplies: ((Long) -> Unit)?,
+    onLoadMoreReplies: ((Long) -> Unit)?,
     onToggleFavorite: () -> Unit,
     rasterizeRepliesBackdrop: Boolean = false,
     lazyVoicePlayer: Boolean = false,
@@ -542,9 +542,11 @@ fun NeteaseCommentsSheet(
                                         )
                                         replyFocusRequest += 1L
                                     }.takeIf { onSendComment != null },
-                                    onOpenReplies = {
-                                        repliesTarget = comment
-                                        onLoadReplies(comment.id)
+                                    onOpenReplies = onLoadReplies?.let { loadReplies ->
+                                        {
+                                            repliesTarget = comment
+                                            loadReplies(comment.id)
+                                        }
                                     },
                                 )
                                 if (index < feed.comments.lastIndex) {
@@ -592,7 +594,7 @@ fun NeteaseCommentsSheet(
         }
     }
 
-    repliesTarget?.let { openedOwner ->
+    if (onLoadReplies != null) repliesTarget?.let { openedOwner ->
         // Voice URLs can resolve after the reply card has been opened. Always render the latest
         // root-comment snapshot instead of freezing the pre-resolution object in repliesTarget.
         val owner = latestReplySheetOwner(openedOwner, comments)
@@ -610,7 +612,7 @@ fun NeteaseCommentsSheet(
             isLoggedIn = isLoggedIn,
             providerName = providerName,
             onDismiss = { repliesTarget = null },
-            onLoadMore = { onLoadMoreReplies(owner.id) },
+            onLoadMore = { onLoadMoreReplies?.invoke(owner.id) },
             onRetry = { onLoadReplies(owner.id) },
             onSendReply = { content, targetCommentId ->
                 onSendComment?.invoke(content, targetCommentId, owner.id)
@@ -885,7 +887,7 @@ private fun CommentRow(
     onToggleVoice: (NeteaseVoiceComment) -> Unit,
     onToggleLike: (() -> Unit)?,
     onReply: (() -> Unit)?,
-    onOpenReplies: () -> Unit,
+    onOpenReplies: (() -> Unit)?,
 ) {
     val replyInteractionSource = remember { MutableInteractionSource() }
     val likeFeedback = rememberFavoriteCelebration(comment.id.toString().takeIf { onToggleLike != null }, comment.liked)
@@ -1279,19 +1281,20 @@ private fun CommentReplies(
     replies: List<NeteaseCommentReply>,
     replyCount: Long,
     interactive: Boolean,
-    onClick: () -> Unit,
+    onClick: (() -> Unit)?,
 ) {
-    if (replies.isEmpty() && replyCount <= 0L) return
+    val canOpenThread = onClick != null && replyCount > 0L
+    if (replies.isEmpty() && !canOpenThread) return
     Spacer(Modifier.height(9.dp))
     Column(
         modifier = Modifier
             .fillMaxWidth()
-            .then(if (interactive) Modifier.surfaceReturnTarget(sourceKey, cornerRadius = 13.dp)
+            .then(if (interactive && onClick != null) Modifier.surfaceReturnTarget(sourceKey, cornerRadius = 13.dp)
                 .trackSurfaceSource(captureBounds = true, cornerRadius = 13.dp) else Modifier)
             .clip(RoundedCornerShape(13.dp))
             .then(if (LocalLiquidGlassMaterialMode.current != null) Modifier.nestedGlassFill(RoundedCornerShape(13.dp), strength = .045f)
                 else Modifier.background(Color.White.copy(alpha = 0.055f)))
-            .clickable(enabled = interactive, onClick = onClick)
+            .then(if (onClick != null) Modifier.clickable(enabled = interactive, onClick = onClick) else Modifier)
             .padding(horizontal = 11.dp, vertical = 8.dp),
         verticalArrangement = Arrangement.spacedBy(4.dp),
     ) {
@@ -1313,7 +1316,7 @@ private fun CommentReplies(
                 CommentReplyImagePreview(reply = reply)
             }
         }
-        if (replyCount > 0L) {
+        if (canOpenThread) {
             Text(
                 text = "查看 ${formatCompactCount(replyCount)} 条回复  ›",
                 color = SoftLiquidActiveTint.copy(alpha = 0.86f),

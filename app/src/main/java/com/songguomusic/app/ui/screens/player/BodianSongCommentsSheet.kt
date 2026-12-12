@@ -73,8 +73,8 @@ internal fun BodianSongCommentsSheet(
                 if (loggedIn) viewModel.toggleLike(song, comment)
                 else AppNoticeCenter.post("请先登录波点音乐再点赞评论", failure = true)
             },
-            onLoadReplies = {},
-            onLoadMoreReplies = {},
+            onLoadReplies = null,
+            onLoadMoreReplies = null,
             onToggleFavorite = onToggleFavorite,
             lazyVoicePlayer = true,
             providerName = "波点音乐",
@@ -129,7 +129,13 @@ internal class BodianCommentsViewModel @Inject constructor(
     fun close(songKey: String) {
         if (activeSong?.platformRowKey() == songKey) {
             loadJob?.cancel()
+            loadJob = null
             activeSong = null
+            mutableState.update { current ->
+                if (current.songKey == songKey && current.loading) {
+                    if (current.feed == null) BodianCommentsUiState() else current.copy(loading = false)
+                } else current
+            }
         }
     }
 
@@ -147,13 +153,17 @@ internal class BodianCommentsViewModel @Inject constructor(
             if (it.songKey == key) it.copy(loading = true, error = null)
             else BodianCommentsUiState(songKey = key, loading = true)
         }
-        loadJob = viewModelScope.launch {
+        var job: Job? = null
+        job = viewModelScope.launch {
             try {
                 val feed = repository.load(song, previous)
                 if (mutableState.value.songKey == key) {
                     mutableState.update { it.copy(feed = feed, loading = false, error = null) }
                 }
             } catch (cancelled: CancellationException) {
+                if (loadJob === job && mutableState.value.songKey == key && mutableState.value.loading) {
+                    mutableState.update { it.copy(loading = false) }
+                }
                 throw cancelled
             } catch (error: Exception) {
                 if (mutableState.value.songKey == key) {
@@ -163,6 +173,7 @@ internal class BodianCommentsViewModel @Inject constructor(
                 }
             }
         }
+        loadJob = job
     }
 
     fun toggleLike(song: Song, comment: NeteaseSongComment) {

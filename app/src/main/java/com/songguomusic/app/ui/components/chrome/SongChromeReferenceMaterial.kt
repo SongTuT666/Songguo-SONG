@@ -15,6 +15,9 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.shape.AbsoluteRoundedCornerShape
 import androidx.compose.foundation.shape.CornerBasedShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableLongStateOf
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
@@ -38,6 +41,7 @@ import androidx.compose.ui.layout.MeasureResult
 import androidx.compose.ui.layout.MeasureScope
 import androidx.compose.ui.node.DrawModifierNode
 import androidx.compose.ui.node.GlobalPositionAwareModifierNode
+import androidx.compose.ui.node.LayoutAwareModifierNode
 import androidx.compose.ui.node.LayoutModifierNode
 import androidx.compose.ui.node.ModifierNodeElement
 import androidx.compose.ui.node.invalidateDraw
@@ -1208,7 +1212,7 @@ private class ChromeReferenceGlassElement(
 @androidx.annotation.RequiresApi(Build.VERSION_CODES.TIRAMISU)
 private class ChromeReferenceGlassNode(
     private var spec: ChromeReferenceGlassElement,
-) : Modifier.Node(), LayoutModifierNode, DrawModifierNode, GlobalPositionAwareModifierNode {
+) : Modifier.Node(), LayoutModifierNode, LayoutAwareModifierNode, DrawModifierNode, GlobalPositionAwareModifierNode {
     // Two-layer post-effect cache: HWUI executes backdropLayer's RenderEffect (blur + AGSL)
     // when rendering into outputLayer's persistent Offscreen SkSurface (renderEffect = null).
     // On unchanged frames (marquee/halo/idle), drawLayer(outputLayer) is a plain texture blit
@@ -1217,6 +1221,13 @@ private class ChromeReferenceGlassNode(
     private var outputLayer: GraphicsLayer? = null
     private var lastOutputEffect: androidx.compose.ui.graphics.RenderEffect? = null
     private var layoutCoordinates: LayoutCoordinates? = null
+    private var lastPositionedOrigin: Offset = Offset.Unspecified
+    private var lastPositionedFar: Offset = Offset.Unspecified
+    private var lastPositionedSize: IntSize = IntSize.Zero
+    // Snapshot-observed geometry revision: updated only when window-space bounds actually change,
+    // so both this node's layer and any enclosing CaptureCoverBackdrop (e.g. RootArchivePage)
+    // redraw when a lens/control slides without adding any idle-frame invalidation.
+    private var positionedRevision by mutableLongStateOf(0L)
     private val effectCache = ChromeReferenceEffectCache()
     private val recordingState = ChromeBackdropRecordingState()
     private val effectScope = ChromeBackdropEffectScopeBridge()
@@ -1249,6 +1260,9 @@ private class ChromeReferenceGlassNode(
         outputLayer = null
         lastOutputEffect = null
         layoutCoordinates = null
+        lastPositionedOrigin = Offset.Unspecified
+        lastPositionedFar = Offset.Unspecified
+        lastPositionedSize = IntSize.Zero
         recordingState.reset()
     }
 
@@ -1260,8 +1274,28 @@ private class ChromeReferenceGlassNode(
         invalidateDraw()
     }
 
+    override fun onPlaced(coordinates: LayoutCoordinates) {
+        updateCoordinates(coordinates)
+    }
+
     override fun onGloballyPositioned(coordinates: LayoutCoordinates) {
+        updateCoordinates(coordinates)
+    }
+
+    private fun updateCoordinates(coordinates: LayoutCoordinates) {
         layoutCoordinates = coordinates
+        if (coordinates.isAttached) {
+            val sz = coordinates.size
+            val origin = coordinates.localToWindow(Offset.Zero)
+            val far = coordinates.localToWindow(Offset(sz.width.toFloat(), sz.height.toFloat()))
+            if (origin != lastPositionedOrigin || far != lastPositionedFar || sz != lastPositionedSize) {
+                lastPositionedOrigin = origin
+                lastPositionedFar = far
+                lastPositionedSize = sz
+                positionedRevision++
+                invalidateDraw()
+            }
+        }
     }
 
     override fun MeasureScope.measure(measurable: Measurable, constraints: Constraints): MeasureResult {
@@ -1567,6 +1601,8 @@ private class ChromeReferenceGlassNode(
             layer.renderEffect = builtEffect
         }
 
+        // Observe geometry changes through Compose's snapshot draw scope (zero writes when settled).
+        positionedRevision
         val coords = layoutCoordinates?.takeIf { it.isAttached }
         val cacheable = current.backdrop as? ChromeBackdropRecordingCache
         val sizeMatches = layer.size == bufferSize

@@ -142,7 +142,7 @@ class AppUpdateRepository @Inject constructor(
     /** Best-effort fetch of the complete GitHub Release body text; display-only, never gates updates. */
     suspend fun fetchReleaseNotesBody(versionName: String): String? = withContext(Dispatchers.IO) {
         if (!versionName.matches(Regex("[0-9]+\\.[0-9]+\\.[0-9]+"))) return@withContext null
-        runCatching {
+        try {
             val req = Request.Builder()
                 .url("$GITHUB_RELEASE_TAG_API_PREFIX$versionName")
                 .header("User-Agent", "SongguoSONG/${BuildConfig.VERSION_NAME}")
@@ -156,7 +156,11 @@ class AppUpdateRepository @Inject constructor(
                 val obj = Json.parseToJsonElement(bytes.toString(Charsets.UTF_8)).jsonObject
                 obj["body"]?.jsonPrimitive?.contentOrNull?.trim()?.takeIf { it.isNotEmpty() }
             }
-        }.getOrNull()
+        } catch (cancelled: kotlinx.coroutines.CancellationException) {
+            throw cancelled
+        } catch (_: Exception) {
+            null
+        }
     }
 
     suspend fun installIntent(file: File, release: UpdateManifest): Intent = withContext(Dispatchers.IO) {

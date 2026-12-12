@@ -48,6 +48,7 @@ import com.songguomusic.app.data.plugins.PluginAppSource
 import com.songguomusic.app.data.model.PlaybackQuality
 import com.songguomusic.app.data.model.Song
 import com.songguomusic.app.util.KeyedRequestLanes
+import kotlinx.coroutines.flow.flowOn
 import com.songguomusic.app.util.RecentAccessIndex
 import dagger.hilt.android.qualifiers.ApplicationContext
 import java.security.KeyStore
@@ -1265,7 +1266,7 @@ class PlatformAccountRepository @Inject internal constructor(
         MusicSource.SPOTIFY -> spotify.status.map {
             PlatformSession(source, it.loggedIn, it.loggedIn, message = if (it.configured) "" else "缺少 Spotify Client ID")
         }
-        MusicSource.QISHUI -> context.platformAccountStore.data.map(::qishuiSession).distinctUntilChanged()
+        MusicSource.QISHUI -> context.platformAccountStore.data.map(::qishuiSession).distinctUntilChanged().flowOn(Dispatchers.IO)
         MusicSource.QQ, MusicSource.KUGOU, MusicSource.BODIAN ->
             kotlinx.coroutines.flow.combine(context.platformAccountStore.data, refreshedSessions) { prefs, refreshed ->
                 // Daily-cache edits in this DataStore must not decrypt/reparse each account again.
@@ -1282,7 +1283,7 @@ class PlatformAccountRepository @Inject internal constructor(
                         cached.kugouEdition == base.kugouEdition && cached.credentialGeneration == base.credentialGeneration
                 } ?: base
                 merged?.let { active ->
-                    val today = LocalDate.now(java.time.ZoneId.of("Asia/Shanghai")).toString()
+                    val today = LocalDate.now(SHANGHAI_ZONE).toString()
                     val checkedIn = when {
                         source == MusicSource.KUGOU && active.kugouEdition == KugouClientEdition.CONCEPT && active.userId.isNotBlank() ->
                             "${md5(active.userId)}:$today" in prefs[Keys.KUGOU_BENEFIT_ATTEMPTS].orEmpty()
@@ -1292,7 +1293,7 @@ class PlatformAccountRepository @Inject internal constructor(
                     }
                     if (active.checkedInToday == checkedIn) active else active.copy(checkedInToday = checkedIn)
                 }
-            }
+            }.distinctUntilChanged().flowOn(Dispatchers.IO)
         else -> kotlinx.coroutines.flow.flowOf(null)
     }
 
@@ -1870,6 +1871,7 @@ class PlatformAccountRepository @Inject internal constructor(
         dailyCacheKey(source)?.let { key ->
             context.platformAccountStore.edit { it.remove(key) }
         }
+        decryptedCookieCache.remove(source)
         refreshedSessions.value = refreshedSessions.value - source
         playlistCache.update { it - source }
         playlistCacheLoadedAt.update { it - source }
@@ -3776,7 +3778,10 @@ class PlatformAccountRepository @Inject internal constructor(
                         pluginPlaylistOwners[playlist.id] = owner
                         playlistSongsCache.update { it + (key to CachedPlatformSongs(snapshot.updatedAtMs, result, owner)) }
                         if (playlist.favorite) {
-                            likedKeys.update { keys -> keys + tracks.map(Song::stableKey) }
+                            val prefix = "PLUGIN:$pluginId:"
+                            likedKeys.update { keys ->
+                                keys.filterNot { it.startsWith(prefix) }.toSet() + tracks.map(Song::stableKey)
+                            }
                             _pluginFavoriteRevision.update { it + 1 }
                         }
                     }
@@ -4879,8 +4884,10 @@ class PlatformAccountRepository @Inject internal constructor(
                     }
                 }
             }
+            val rawListIdForRows = playlist.platformData["listid"]?.takeIf(String::isNotBlank)
+                ?: kugouListId(playlist.id)
             kugouDisplayOrder(
-                allRows.mapNotNull { (it as? JsonObject)?.let(::kugouSong) },
+                allRows.mapNotNull { (it as? JsonObject)?.let { row -> kugouSong(row, fileIdListId = rawListIdForRows) } },
             )
         } else {
             val specialId = playlist.platformData["global_collection_id"]
@@ -4950,7 +4957,7 @@ class PlatformAccountRepository @Inject internal constructor(
             platformData = playlist.platformData + ("unavailable_track_count" to unavailable.toString())) to songs
     }
 
-    private fun kugouSong(item: JsonObject): Song? {
+    private fun kugouSong(item: JsonObject, fileIdListId: String? = null): Song? {
         val catalog = parseKugouCatalogReferences(item)
         val albumInfo = item.obj("albuminfo")
         val hashes = kugouResourceData(item)
@@ -4995,7 +5002,10 @@ class PlatformAccountRepository @Inject internal constructor(
             catalogAlbum = catalog.album,
             platformData = buildMap {
                 putAll(hashes); put("album_id", albumId); put("album_audio_id", albumAudioId)
-                item.firstText("fileid", "file_id")?.let { put("fileid", it) }
+                item.firstText("fileid", "file_id")?.let { fid ->
+                    put("fileid", fid)
+                    if (!fileIdListId.isNullOrBlank()) put("fileid_listid", fileIdListId)
+                }
                 mediaPrivilege?.let {
                     put("media_privilege", it.toString())
                     put("privilege", it.toString())
@@ -5288,7 +5298,10 @@ class PlatformAccountRepository @Inject internal constructor(
             val rawListId = favorite.platformData["listid"].orEmpty()
             check(rawListId.isNotBlank()) { "酷狗我喜欢缺少当前账号的可写 listid，未执行删除" }
             check(rawListId.all(Char::isDigit)) { "酷狗“我喜欢”歌单 ID 无效：$rawListId" }
-            val fileId = song.platformData["fileid"]
+            val scopedFileId = song.platformData["fileid"]?.takeIf {
+                song.platformData["fileid_listid"] == rawListId
+            }
+            val fileId = scopedFileId
                 ?: kugouFindFileId(favorite.id, song.remoteId.orEmpty(), cookie)
                 ?: error("酷狗收藏歌单中未找到该歌曲，未执行删除")
             val numericFileId = fileId.toLongOrNull() ?: error("酷狗歌曲文件 ID 无效：$fileId")
@@ -5399,7 +5412,10 @@ class PlatformAccountRepository @Inject internal constructor(
         val rawListId = playlist.platformData["listid"].orEmpty()
         check(rawListId.isNotBlank()) { "酷狗歌单缺少当前账号的可写 listid，未执行删除" }
         check(rawListId.all(Char::isDigit)) { "酷狗歌单 ID 无效：$rawListId" }
-        val fileId = song.platformData["fileid"]
+        val scopedFileId = song.platformData["fileid"]?.takeIf {
+            song.platformData["fileid_listid"] == rawListId
+        }
+        val fileId = scopedFileId
             ?: kugouFindFileId(playlist.id, song.remoteId.orEmpty(), cookie)
             ?: error("酷狗歌单中未找到该歌曲，未执行删除")
         val numericFileId = fileId.toLongOrNull() ?: error("酷狗歌曲文件 ID 无效：$fileId")
@@ -6763,8 +6779,20 @@ class PlatformAccountRepository @Inject internal constructor(
         return cookie
     }
 
-    private fun decryptCookie(prefs: Preferences, source: MusicSource): String =
-        prefs[keyFor(source)]?.let { runCatching { crypto.decrypt(it) }.getOrDefault("") }.orEmpty()
+    private val decryptedCookieCache = java.util.concurrent.ConcurrentHashMap<MusicSource, Pair<String, String>>()
+
+    private fun decryptCookie(prefs: Preferences, source: MusicSource): String {
+        val encrypted = prefs[keyFor(source)] ?: run {
+            decryptedCookieCache.remove(source)
+            return ""
+        }
+        decryptedCookieCache[source]?.takeIf { it.first == encrypted }?.let { return it.second }
+        val decrypted = runCatching { crypto.decrypt(encrypted) }.getOrDefault("")
+        if (decrypted.isNotEmpty()) {
+            decryptedCookieCache[source] = encrypted to decrypted
+        }
+        return decrypted
+    }
 
     private fun keyFor(source: MusicSource) = when (source) {
         MusicSource.QQ -> Keys.QQ
@@ -6937,18 +6965,28 @@ class PlatformAccountRepository @Inject internal constructor(
         const val KUGOU_PC_UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/134.0.0.0 Safari/537.36"
         const val QQ_PC_UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
         const val QISHUI_PC_USER_AGENT = "LunaPC/3.7.0(452316191)"
+        private val SHANGHAI_ZONE = java.time.ZoneId.of("Asia/Shanghai")
     }
 }
 
 internal class PlatformSecretCrypto {
     private val alias = "songguo_platform_accounts_v1"
+    @Volatile
+    private var cachedKey: SecretKey? = null
+
     private fun key(): SecretKey {
-        val store = KeyStore.getInstance("AndroidKeyStore").apply { load(null) }
-        (store.getKey(alias, null) as? SecretKey)?.let { return it }
-        return KeyGenerator.getInstance(KeyProperties.KEY_ALGORITHM_AES, "AndroidKeyStore").run {
-            init(KeyGenParameterSpec.Builder(alias, KeyProperties.PURPOSE_ENCRYPT or KeyProperties.PURPOSE_DECRYPT)
-                .setBlockModes(KeyProperties.BLOCK_MODE_GCM).setEncryptionPaddings(KeyProperties.ENCRYPTION_PADDING_NONE).build())
-            generateKey()
+        cachedKey?.let { return it }
+        return synchronized(this) {
+            cachedKey?.let { return@synchronized it }
+            val store = KeyStore.getInstance("AndroidKeyStore").apply { load(null) }
+            val resolved = (store.getKey(alias, null) as? SecretKey)
+                ?: KeyGenerator.getInstance(KeyProperties.KEY_ALGORITHM_AES, "AndroidKeyStore").run {
+                    init(KeyGenParameterSpec.Builder(alias, KeyProperties.PURPOSE_ENCRYPT or KeyProperties.PURPOSE_DECRYPT)
+                        .setBlockModes(KeyProperties.BLOCK_MODE_GCM).setEncryptionPaddings(KeyProperties.ENCRYPTION_PADDING_NONE).build())
+                    generateKey()
+                }
+            cachedKey = resolved
+            resolved
         }
     }
     fun encrypt(value: String): String {

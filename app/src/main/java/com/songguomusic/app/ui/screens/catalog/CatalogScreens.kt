@@ -667,8 +667,8 @@ internal fun CatalogPlaylistDialog(song: Song, glassColor: Color, viewModel: Cat
                         val target = displayed.currentRow(current(), id) { it.id }
                         if (owner != null && target != null) {
                             viewModel.addToPlaylist(target, song, owner)
-                            onDismiss()
                         }
+                        onDismiss()
                     },
                     onDismiss = onDismiss,
                     song = song,
@@ -689,8 +689,8 @@ internal fun CatalogPlaylistDialog(song: Song, glassColor: Color, viewModel: Cat
                         val target = displayed.currentRow(current(), selected.id) { it.id }
                         if (owner != null && target != null) {
                             viewModel.addToPlaylist(target, song, owner)
-                            onDismiss()
                         }
+                        onDismiss()
                     },
                     onRefresh = refresh,
                     onDismiss = onDismiss,

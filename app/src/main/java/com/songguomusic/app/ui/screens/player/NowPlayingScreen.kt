@@ -1933,6 +1933,7 @@ private fun AppleMusicProgressBar(
                 var lastLogicalX = 0f
                 var previousDragTime = 0L
                 var wasAtEdge = false
+                var dragActive = false
                 fun valueAt(x: Float): Float {
                     val rawX = x - pointerToLogicalX
                     val clamped = rawX.coerceIn(0f, size.width.toFloat())
@@ -1948,43 +1949,54 @@ private fun AppleMusicProgressBar(
                     lastLogicalX = next / safeMax * size.width
                     return next
                 }
-                detectDragGestures(
-                    onDragStart = { offset ->
-                        slideSpeed = 0f
-                        boundaryPush = 0f
-                        wasAtEdge = false
-                        previousDragTime = 0L
-                        grabbedPointer = grab.pointerId
-                        pointerToLogicalX = if (grab.hasContact) grab.pointerToLogicalX else 0f
-                        haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                        startDrag()
-                        changeValue(valueAt(offset.x))
-                    },
-                    onDragEnd = {
+                try {
+                    detectDragGestures(
+                        onDragStart = { offset ->
+                            dragActive = true
+                            slideSpeed = 0f
+                            boundaryPush = 0f
+                            wasAtEdge = false
+                            previousDragTime = 0L
+                            grabbedPointer = grab.pointerId
+                            pointerToLogicalX = if (grab.hasContact) grab.pointerToLogicalX else 0f
+                            haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                            startDrag()
+                            changeValue(valueAt(offset.x))
+                        },
+                        onDragEnd = {
+                            dragActive = false
+                            slideSpeed = 0f; boundaryPush = 0f; wasAtEdge = false
+                            grabbedPointer = Long.MIN_VALUE; pointerToLogicalX = 0f; lastLogicalX = 0f
+                            commit()
+                        },
+                        onDragCancel = {
+                            dragActive = false
+                            slideSpeed = 0f; boundaryPush = 0f; wasAtEdge = false
+                            grabbedPointer = Long.MIN_VALUE; pointerToLogicalX = 0f; lastLogicalX = 0f
+                            cancel()
+                        },
+                    ) { change, _ ->
+                        if (previousDragTime > 0L) {
+                            val elapsed = (change.uptimeMillis - previousDragTime).coerceAtLeast(1L)
+                            val measured = (change.position.x - change.previousPosition.x) / sliderDensity.density * 1000f / elapsed
+                            slideSpeed += (measured - slideSpeed) * .36f
+                        }
+                        previousDragTime = change.uptimeMillis
+                        change.consume()
+                        if (grabbedPointer == Long.MIN_VALUE) {
+                            grabbedPointer = change.id.value
+                        } else if (change.id.value != grabbedPointer) {
+                            pointerToLogicalX = change.previousPosition.x - lastLogicalX
+                            grabbedPointer = change.id.value
+                        }
+                        changeValue(valueAt(change.position.x))
+                    }
+                } finally {
+                    if (dragActive) {
+                        dragActive = false
                         slideSpeed = 0f; boundaryPush = 0f; wasAtEdge = false
-                        grabbedPointer = Long.MIN_VALUE; pointerToLogicalX = 0f; lastLogicalX = 0f
-                        commit()
-                    },
-                    onDragCancel = {
-                        slideSpeed = 0f; boundaryPush = 0f; wasAtEdge = false
-                        grabbedPointer = Long.MIN_VALUE; pointerToLogicalX = 0f; lastLogicalX = 0f
                         cancel()
-                    },
-                ) { change, _ ->
-                    if (previousDragTime > 0L) {
-                        val elapsed = (change.uptimeMillis - previousDragTime).coerceAtLeast(1L)
-                        val measured = (change.position.x - change.previousPosition.x) / sliderDensity.density * 1000f / elapsed
-                        slideSpeed += (measured - slideSpeed) * .36f
                     }
-                    previousDragTime = change.uptimeMillis
-                    change.consume()
-                    if (grabbedPointer == Long.MIN_VALUE) {
-                        grabbedPointer = change.id.value
-                    } else if (change.id.value != grabbedPointer) {
-                        pointerToLogicalX = change.previousPosition.x - lastLogicalX
-                        grabbedPointer = change.id.value
-                    }
-                    changeValue(valueAt(change.position.x))
                 }
             },
         contentAlignment = Alignment.Center,
@@ -2004,9 +2016,9 @@ private fun AppleMusicProgressBar(
                 grab.paintedCenterX = grab.logicalX.coerceIn(grab.halfWidth, (size.width - grab.halfWidth).coerceAtLeast(grab.halfWidth))
             }
         }
-        if (stableLensParameters != null && slotWidth > 0) {
-            val visibleLift = handle.value
-            if (visibleLift > 0.002f) {
+        val showDroplet by remember { derivedStateOf { handle.value > 0.002f } }
+        if (stableLensParameters != null && slotWidth > 0 && showDroplet) {
+            if (true) {
                 CompositionLocalProvider(LocalGlassComponent provides GlassComponent.SLIDER) {
                     val dropletOverlayModifier = remember(progressHue, progressInk) {
                         Modifier.drawWithCache {
@@ -2037,7 +2049,7 @@ private fun AppleMusicProgressBar(
                                 // Magnified refracted track inside the liquid droplet lens.
                                 val lensTrackH = 10.5.dp.toPx() * (0.82f + 0.18f * clampedLift)
                                 val trackTop = (size.height - lensTrackH) * 0.5f
-                                val innerSplitX = ((slotWidth * fraction) - (grab.paintedCenterX - size.width * 0.5f))
+                                val innerSplitX = (grab.logicalX - (grab.paintedCenterX - size.width * 0.5f))
                                     .coerceIn(0f, size.width)
                                 clipRect(0f, 0f, size.width, size.height) {
                                     if (innerSplitX > 0.5f) {

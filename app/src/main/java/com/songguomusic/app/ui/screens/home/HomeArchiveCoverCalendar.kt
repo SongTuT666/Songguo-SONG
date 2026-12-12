@@ -318,6 +318,11 @@ internal fun HomeArchiveCoverCalendar(
     fun rightWeek(value: YearMonth): LocalDate = minOf(homeArchiveWeekStart(value.atEndOfMonth()), lastWeek)
     val initialRight = ChronoUnit.WEEKS.between(firstWeek, rightWeek(requestedMonth)).toInt()
     val wall = rememberLazyListState(initialFirstVisibleItemIndex = (initialRight - HOME_WALL_WEEKS + 1).coerceAtLeast(0))
+    val rootBodyActivity = com.songguomusic.app.ui.components.LocalRootBodyActivityTracker.current
+    DisposableEffect(rootBodyActivity, wall) {
+        val unregister = rootBodyActivity?.registerBusySource { wall.isScrollInProgress || !allAtSource }
+        onDispose { unregister?.invoke() }
+    }
     val currentActive by rememberUpdatedState(active)
     val currentOnBrowse by rememberUpdatedState(onBrowseMonth)
     val currentDate by rememberUpdatedState(date)
@@ -1398,8 +1403,13 @@ private fun HomeWallSelectedDayVisual(
         val currentPose by rememberUpdatedState<() -> ArchiveRimPose?> {
             if (!active || !animationsEnabled || !isVisible || wall.isScrollInProgress) null else {
                 val q = progress()
-                if (q != 0f || (showReplay && homeWallReplayIconAlpha(q) != 0f)) null
-                else ArchiveRimPose(topLeft(0f), heatSide.coerceAtLeast(1f), labelWidth, width, decodeSide)
+                when {
+                    q == 0f && (!showReplay || homeWallReplayIconAlpha(q) == 0f) ->
+                        ArchiveRimPose(topLeft(0f), heatSide.coerceAtLeast(1f), labelWidth, width, decodeSide, 0f)
+                    q >= 0.999f && !swipe.pager.isScrollInProgress && swipe.pager.currentPageOffsetFraction == 0f ->
+                        ArchiveRimPose(topLeft(1f), coverSide.coerceAtLeast(1f), 0f, width, decodeSide, 1f)
+                    else -> null
+                }
             }
         }
         val currentPaint by rememberUpdatedState(paintRim)
@@ -1409,6 +1419,13 @@ private fun HomeWallSelectedDayVisual(
         DisposableEffect(selectedRim, attached) {
             selectedRim.selectedRim = attached
             onDispose { if (selectedRim.selectedRim === attached) selectedRim.selectedRim = null }
+        }
+        val rimBodyActivity = com.songguomusic.app.ui.components.LocalRootBodyActivityTracker.current
+        DisposableEffect(rimBodyActivity, selectedRim, attached) {
+            val unregister = rimBodyActivity?.registerBusySource {
+                active && animationsEnabled && isVisible && selectedRim.projection?.rim !== attached
+            }
+            onDispose { unregister?.invoke() }
         }
         originReporter = Modifier.onGloballyPositioned { grid = archiveRimGeometry(it) }
         attached

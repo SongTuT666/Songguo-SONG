@@ -420,23 +420,29 @@ internal fun parseBodianComment(wire: JsonObject): NeteaseSongComment? {
     )
 }
 
+private val BODIAN_SHANGHAI_ZONE: ZoneId = ZoneId.of("Asia/Shanghai")
+private val BODIAN_COMMENT_TIME_FORMATTERS: List<DateTimeFormatter> = listOf(
+    DateTimeFormatter.ofPattern("yy-MM-dd HH:mm"),
+    DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm"),
+    DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm:ss"),
+)
+
 private fun parseBodianCommentTime(wire: JsonObject): Long {
     val numeric = wire.bodianLong("timestamp", "time")
     if (numeric != null && numeric > 0L) return if (numeric < 1_000_000_000_000L) numeric * 1000L else numeric
-    val zone = ZoneId.of("Asia/Shanghai")
     val publish = wire.bodianText("publishTime")
     if (publish.isNotBlank()) {
-        for (pattern in listOf("yy-MM-dd HH:mm", "yyyy-MM-dd HH:mm", "yyyy-MM-dd HH:mm:ss")) {
+        for (formatter in BODIAN_COMMENT_TIME_FORMATTERS) {
             runCatching {
-                LocalDateTime.parse(publish, DateTimeFormatter.ofPattern(pattern))
-                    .atZone(zone).toInstant().toEpochMilli()
+                LocalDateTime.parse(publish, formatter)
+                    .atZone(BODIAN_SHANGHAI_ZONE).toInstant().toEpochMilli()
             }.getOrNull()?.let { return it }
         }
     }
     val create = wire.bodianText("createTime")
     if (create.isNotBlank()) {
         runCatching {
-            LocalDate.parse(create).atStartOfDay(zone).toInstant().toEpochMilli()
+            LocalDate.parse(create).atStartOfDay(BODIAN_SHANGHAI_ZONE).toInstant().toEpochMilli()
         }.getOrNull()?.let { return it }
     }
     return Instant.now().toEpochMilli()

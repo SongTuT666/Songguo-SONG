@@ -545,14 +545,21 @@ internal fun SongChromeNavigationLens(
                 Modifier.readyNavigationSource(material.source)
                 .chromeReferenceGlass(selectionBackdrop, material.quality, material.dark, NavigationCapsule,
                     ChromeMaterialRole.Lens, appearancePolicy = material.appearancePolicy, protectForeground = false,
-                    thickness = { .63f + .88f * motion.pressProgress.coerceIn(0f, 1f) +
-                        .10f * abs(tanh(motion.velocity / 5f)) })
+                    thickness = {
+                        // Observe the animated lens position so motion.velocity (non-snapshot on
+                        // Animatable) and sliding-lens backdrop re-sampling stay live during glide
+                        // and completely silent once settled.
+                        presentedPosition()
+                        .63f + .88f * motion.pressProgress.coerceIn(0f, 1f) +
+                            .10f * abs(tanh(motion.velocity / 5f))
+                    })
             else Modifier.clip(NavigationCapsule)
                 .background(Color.White.copy(alpha = if (LocalSongChromeDark.current) .14f else .65f))
             Box(Modifier.fillMaxSize().testTag("chrome_navigation_lens")
                 .graphicsLayer {
                     alpha = 1f - chromeSmoothPhase(collapse(), .12f, .84f)
                     if (elastic) {
+                        presentedPosition()
                         val pressure = motion.pressProgress
                         val stretch = abs(tanh(motion.velocity / 5f)) * .15f
                         if (followPageSelection) {

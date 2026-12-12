@@ -85,6 +85,13 @@ internal fun ArchiveRecordsContent(
     val date = runCatching { LocalDate.parse(dateText) }.getOrDefault(state.today)
     var searchOpen by rememberSaveable { mutableStateOf(false) }
     val searchMotion = remember { ArchiveSearchMotion(if (searchOpen) 1f else 0f) }
+    val rootBodyActivity = com.songguomusic.app.ui.components.LocalRootBodyActivityTracker.current
+    DisposableEffect(rootBodyActivity, recordsScroll, searchScroll, searchMotion) {
+        val unregister = rootBodyActivity?.registerBusySource {
+            recordsScroll.isScrollInProgress || searchScroll.isScrollInProgress || searchMotion.progress.isRunning
+        }
+        onDispose { unregister?.invoke() }
+    }
     val searchReveal = remember { { referenceCardContentAlpha(searchMotion.progress.value) } }
     val retainSearchScene by remember { derivedStateOf {
         searchOpen || searchMotion.progress.isRunning || searchMotion.progress.value > 0f

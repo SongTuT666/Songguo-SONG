@@ -122,15 +122,12 @@ class PlaybackService : MediaSessionService() {
         // Register explicitly so Media3 observes the player and owns the media notification.
         addSession(session)
         serviceScope.launch {
-            combine(playerController.onlineTransitionPending, playerController.interruptionResumePending) { _, _ -> Unit }
-                .drop(1).collect {
-                try {
-                    triggerNotificationUpdate()
-                } catch (error: IllegalStateException) {
-                    if (android.os.Build.VERSION.SDK_INT < 31 || error !is android.app.ForegroundServiceStartNotAllowedException) throw error
-                    playerController.onPlaybackServiceStartRejected()
-                }
-            }
+            combine(
+                playerController.onlineTransitionPending,
+                playerController.interruptionResumePending,
+                playerController.crossfadeForegroundHold,
+            ) { _, _, _ -> Unit }
+                .drop(1).collect { safeTriggerNotificationUpdate() }
         }
         serviceScope.launch {
             favorites.observe(playerController.currentSong).collect {
@@ -194,10 +191,12 @@ class PlaybackService : MediaSessionService() {
         // Online queues resolve one URL at a time. Do not tear down an already-running FGS
         // between the old item's ENDED and the next item's BUFFERING/READY notification.
         // Otherwise Android can reject the next background start while the screen is locked.
+        val crossfadeActive = playerController.crossfadeForegroundHold.value
         if (!releaseOnlineTransitionGrace && retainForegroundForOnlineTransition(
                 isPlaybackOngoing, session.player.playWhenReady, session.player.playbackState,
                 playerController.currentSong.value?.isLocal == false,
                 playerController.onlineTransitionPending.value,
+                crossfadeActive = crossfadeActive,
             )) {
             if (onlineTransitionGrace == null) onlineTransitionGrace = serviceScope.launch {
                 delay(30_000)
@@ -207,7 +206,7 @@ class PlaybackService : MediaSessionService() {
                 // normal pipeline, bypassing this hold once so it can demote the old service.
                 releaseOnlineTransitionGrace = true
                 try {
-                    triggerNotificationUpdate()
+                    safeTriggerNotificationUpdate()
                 } finally {
                     releaseOnlineTransitionGrace = false
                 }
@@ -224,7 +223,17 @@ class PlaybackService : MediaSessionService() {
             playWhenReady = session.player.playWhenReady,
             playbackState = session.player.playbackState,
             interruptionPending = playerController.interruptionResumePending.value,
+            crossfadeActive = crossfadeActive,
         ))
+    }
+
+    private fun safeTriggerNotificationUpdate() {
+        try {
+            triggerNotificationUpdate()
+        } catch (error: IllegalStateException) {
+            if (android.os.Build.VERSION.SDK_INT < 31 || error !is android.app.ForegroundServiceStartNotAllowedException) throw error
+            playerController.onPlaybackServiceStartRejected()
+        }
     }
 
     /** Rebuild current artwork through the same live-state foreground policy as player events. */
@@ -234,13 +243,16 @@ class PlaybackService : MediaSessionService() {
         artworkNotificationHandler.post {
             if (pendingArtworkNotificationSession !== session) return@post
             pendingArtworkNotificationSession = null
-            if (mediaSession === session && isSessionAdded(session)) triggerNotificationUpdate()
+            if (mediaSession === session && isSessionAdded(session)) safeTriggerNotificationUpdate()
         }
     }
 
     override fun onTaskRemoved(rootIntent: Intent?) {
         val player = playerController.player
-        if (playerController.interruptionResumePending.value) return
+        if (playerController.interruptionResumePending.value ||
+            playerController.onlineTransitionPending.value ||
+            playerController.crossfadeForegroundHold.value
+        ) return
         if (!player.playWhenReady ||
             player.mediaItemCount == 0 ||
             player.playbackState == Player.STATE_ENDED
@@ -415,13 +427,17 @@ class PlaybackService : MediaSessionService() {
 internal fun retainForegroundForOnlineTransition(
     alreadyForeground: Boolean, playWhenReady: Boolean, state: Int, online: Boolean,
     replacementPending: Boolean = false,
-): Boolean = alreadyForeground && online &&
-    (replacementPending || (playWhenReady && (state == Player.STATE_ENDED || state == Player.STATE_IDLE)))
+    crossfadeActive: Boolean = false,
+): Boolean = alreadyForeground && (
+    crossfadeActive ||
+        (online && (replacementPending || (playWhenReady && (state == Player.STATE_ENDED || state == Player.STATE_IDLE))))
+)
 
 /** Prefer the live playback intent when the internal notification controller is one event behind. */
 internal fun requiresPlaybackForeground(
     requested: Boolean, playWhenReady: Boolean, playbackState: Int, interruptionPending: Boolean,
-): Boolean = requested || interruptionPending ||
+    crossfadeActive: Boolean = false,
+): Boolean = requested || interruptionPending || crossfadeActive ||
     (playWhenReady && (playbackState == Player.STATE_READY || playbackState == Player.STATE_BUFFERING))
 
 /** Keep asynchronous artwork refreshes inside the service's foreground policy. */

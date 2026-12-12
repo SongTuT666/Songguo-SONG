@@ -104,8 +104,8 @@ internal fun PlayerCloudPlaylistDialog(song: Song, glassColor: Color, viewModel:
                         val target = directory.currentRow(current(), id) { it.id }
                         if (owner != null && target != null) {
                             viewModel.addNeteaseToPlaylist(target, song, owner)
-                            onDismiss()
                         }
+                        onDismiss()
                     },
                     onRefresh = refresh,
                     allowCreate = owner != null,
@@ -127,8 +127,8 @@ internal fun PlayerCloudPlaylistDialog(song: Song, glassColor: Color, viewModel:
                         val target = directory.currentRow(current(), playlist.id) { it.id }
                         if (owner != null && target != null) {
                             viewModel.addPlatformToPlaylist(target, song, owner)
-                            onDismiss()
                         }
+                        onDismiss()
                     },
                     onRefresh = refresh,
                     allowCreate = owner != null,

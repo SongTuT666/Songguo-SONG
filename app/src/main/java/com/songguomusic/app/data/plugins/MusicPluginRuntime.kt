@@ -98,32 +98,49 @@ class MusicPluginRuntime @Inject constructor(
     }
 
     suspend fun call(id: String, method: String, args: JsonObject, beforeInvocation: () -> Unit): JsonElement = withContext(Dispatchers.Main.immediate) {
-        val session = session(id)
-        session.mutex.withLock {
-            if (!session.active) throw MusicPluginException("音源请求已结束，请重新选择后重试", "changed")
-            try {
-                withTimeout(if (method == "signIn") 300_000 else 30_000) {
-                    session.ready.await()
-                    beforeInvocation()
-                    val token = (++sequence).toString()
-                    val reply = CompletableDeferred<JsonElement>()
-                    session.calls[token] = reply
-                    try {
-                        session.view.evaluateJavascript("window.__songCall(${JsonPrimitive(token)},${JsonPrimitive(method)},$args)", null)
-                        reply.await()
-                    } finally { session.calls.remove(token) }
+        var session = session(id)
+        var retried = false
+        while (true) {
+            var retryWithFreshSession = false
+            val result = session.mutex.withLock {
+                if (!session.active) {
+                    if (!retried && store.plugins.value.any { it.enabled && it.manifest.id == id }) {
+                        retryWithFreshSession = true
+                        return@withLock null
+                    }
+                    throw MusicPluginException("音源请求已结束，请重新选择后重试", "changed")
                 }
-            } catch (_: TimeoutCancellationException) {
-                closeSession(session)
-                throw MusicPluginException(if (method == "signIn") "插件登录超时，请重新登录" else "插件请求超时，请重试", "timeout")
-            } catch (error: CancellationException) {
-                closeSession(session)
-                throw error
-            } finally {
-                val prompt = _loginRequest.value
-                if (prompt != null && prompt.token in session.loginTokens) _loginRequest.value = null
+                try {
+                    withTimeout(if (method == "signIn") 300_000 else 30_000) {
+                        session.ready.await()
+                        beforeInvocation()
+                        val token = (++sequence).toString()
+                        val reply = CompletableDeferred<JsonElement>()
+                        session.calls[token] = reply
+                        try {
+                            session.view.evaluateJavascript("window.__songCall(${JsonPrimitive(token)},${JsonPrimitive(method)},$args)", null)
+                            reply.await()
+                        } finally { session.calls.remove(token) }
+                    }
+                } catch (_: TimeoutCancellationException) {
+                    closeSession(session)
+                    throw MusicPluginException(if (method == "signIn") "插件登录超时，请重新登录" else "插件请求超时，请重试", "timeout")
+                } catch (error: CancellationException) {
+                    closeSession(session)
+                    throw error
+                } finally {
+                    val prompt = _loginRequest.value
+                    if (prompt != null && prompt.token in session.loginTokens) _loginRequest.value = null
+                }
             }
+            if (retryWithFreshSession) {
+                retried = true
+                session = session(id)
+                continue
+            }
+            return@withContext requireNotNull(result)
         }
+        error("unreachable")
     }
 
     suspend fun close(id: String) = withContext(Dispatchers.Main.immediate) {
@@ -351,7 +368,7 @@ class MusicPluginRuntime @Inject constructor(
         }
     }
 
-    private suspend fun fetch(manifest: PluginManifest, args: JsonObject): JsonElement {
+    private suspend fun fetch(manifest: PluginManifest, args: JsonObject): JsonElement = withContext(Dispatchers.Default) {
         var url = args["url"]!!.jsonPrimitive.content
         var method = args["method"]?.jsonPrimitive?.content?.uppercase() ?: "GET"
         var headers = args["headers"]?.jsonObject?.mapValues { it.value.jsonPrimitive.content }.orEmpty()
@@ -378,7 +395,7 @@ class MusicPluginRuntime @Inject constructor(
                     headers = headers.filterKeys { !it.equals("Content-Type", true) && !it.equals("Content-Length", true) }
                 }
             } else {
-                return buildJsonObject {
+                return@withContext buildJsonObject {
                     put("status", response.code); put("statusText", response.message); put("url", response.url.toString())
                     put("headers", buildJsonObject { response.headers.names().forEach { name -> put(name, response.headers.values(name).joinToString(", ")) } })
                     put("cookies", JsonArray(response.headers.values("Set-Cookie").map(::JsonPrimitive)))

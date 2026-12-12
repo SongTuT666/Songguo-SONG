@@ -149,7 +149,7 @@ class ListeningHistoryReplay @Inject constructor(
 
     private suspend fun accountSignature(): String {
         val keys = mutableListOf("NETEASE:${netease.session.first()?.profile?.userId ?: "GUEST"}")
-        listOf(MusicSource.QQ, MusicSource.KUGOU).forEach { source ->
+        listOf(MusicSource.QQ, MusicSource.KUGOU, MusicSource.QISHUI, MusicSource.BODIAN).forEach { source ->
             val session = platforms.session(source).first()
             keys += "${source.name}:${session?.takeIf { it.loggedIn }?.userId ?: "GUEST"}"
         }

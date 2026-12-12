@@ -364,4 +364,51 @@ class PlaybackAudioFadeControllerTest {
         controller.setTransitionMode(AudioTransitionMode.CROSSFADE, activePlayer = null)
         assertTrue(controller.enabled)
     }
+
+    @Test fun manualOverlapForegroundHoldClearsOnPauseAndHandoffStartsFadeInImmediately() = runBlocking {
+        var now = 0L
+        var holdTransitions = 0
+        val fade = PlaybackAudioFadeController(
+            this,
+            nowMs = { now },
+            logOverlapStart = {},
+            onOverlapStateChanged = { holdTransitions++ },
+        )
+        val outgoing = Deck(playing = true)
+        val incoming = Deck(playing = false)
+        fade.beginManualOverlapCrossfade(outgoing.player, incoming.player, fadeOutMs = 1_200L, fadeInMs = 1_000L)
+        assertTrue(fade.isActiveOverlapForForeground)
+        assertTrue(holdTransitions > 0)
+
+        // Pausing mid-crossfade must immediately release the active foreground hold.
+        assertTrue(fade.pauseActiveCrossfade(incoming.player))
+        assertFalse(fade.isActiveOverlapForForeground)
+        now += AUDIO_FADE_CROSSFADE_PAUSE_MS
+        withTimeout(3_000L) { while (fade.isFadingOutToPause) delay(1L) }
+        assertTrue(fade.isCrossfadePaused)
+        assertFalse(fade.isActiveOverlapForForeground)
+
+        // Resuming restores active foreground hold until completion.
+        assertTrue(fade.resumeActiveCrossfade(incoming.player))
+        assertTrue(fade.isActiveOverlapForForeground)
+        withTimeout(3_000L) {
+            while (fade.isOverlapCrossfadeActive) {
+                now += 200L
+                delay(1L)
+            }
+        }
+        assertFalse(fade.isActiveOverlapForForeground)
+        assertEquals(1f, incoming.player.volume, 0f)
+
+        // Manual-overlap handoff when outgoing finishes before incoming starts must not stick at volume 0.
+        val outgoing2 = Deck(playing = true)
+        val incoming2 = Deck(playing = false)
+        fade.beginManualOverlapCrossfade(outgoing2.player, incoming2.player, fadeOutMs = 1_200L, fadeInMs = 900L)
+        now += 1_500L
+        withTimeout(3_000L) {
+            while (fade.isOverlapCrossfadeActive) delay(1L)
+        }
+        assertFalse(fade.isActiveOverlapForForeground)
+        assertEquals(1f, incoming2.player.volume, 0f)
+    }
 }

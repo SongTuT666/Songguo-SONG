@@ -552,6 +552,24 @@ internal fun ImmersivePlaybackCard(
             onToggleFavorite = { viewModel.togglePlayerFavorite(commentsSong, favorite) },
             viewModel = hiltViewModel(key = "immersive-kugou-comments"),
         )
+    } else if (showCommentsSheet && commentsSong?.source == MusicSource.QISHUI) {
+        QishuiSongCommentsSheet(
+            song = commentsSong,
+            glassColor = playerGlassColor,
+            isFavorite = favorite?.liked,
+            onDismiss = { showCommentsSheet = false },
+            onToggleFavorite = { viewModel.togglePlayerFavorite(commentsSong, favorite) },
+            viewModel = hiltViewModel(key = "immersive-qishui-comments"),
+        )
+    } else if (showCommentsSheet && commentsSong?.source == MusicSource.BODIAN) {
+        BodianSongCommentsSheet(
+            song = commentsSong,
+            glassColor = playerGlassColor,
+            isFavorite = favorite?.liked,
+            onDismiss = { showCommentsSheet = false },
+            onToggleFavorite = { viewModel.togglePlayerFavorite(commentsSong, favorite) },
+            viewModel = hiltViewModel(key = "immersive-bodian-comments"),
+        )
     } else if (showCommentsSheet && commentsSong?.source == MusicSource.NETEASE) {
         val stateMatchesSong = commentsUiState.songKey == commentsSong.stableKey
         NeteaseCommentsSheet(

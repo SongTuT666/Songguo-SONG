@@ -103,7 +103,13 @@ class LyricsRepository @Inject constructor(
         val onlineEnabled = lastOnlineLyricsEnabled ?: return null
         val simplify = lastSimplifyLyrics ?: return null
         if (!onlineEnabled) return null
-        val owner = runCatching { captureOwner(song) }.getOrNull() ?: return null
+        val owner = try {
+            captureOwner(song)
+        } catch (cancelled: kotlinx.coroutines.CancellationException) {
+            throw cancelled
+        } catch (_: Exception) {
+            null
+        } ?: return null
         if (!owner.eligible) return null
         val cacheKey = lyricsCacheKey(song)
         val scopedKey = owner.diskNamespace?.let { "$it\u0000$cacheKey" } ?: return null
