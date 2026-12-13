@@ -59,7 +59,9 @@ internal fun createArtworkImageLoader(
     loader = ImageLoader.Builder(context)
         .memoryCache {
             MemoryCache.Builder()
-                .maxSizePercent(context, 0.25)
+                // Use the ordinary memory class, even with the audio renderer's larger heap.
+                .maxSizeBytes((context.getSystemService(android.app.ActivityManager::class.java)
+                    ?.memoryClass ?: 128) * 1024L * 1024L / 4)
                 .strongReferencesEnabled(true)
                 .weakReferencesEnabled(true)
                 .build()

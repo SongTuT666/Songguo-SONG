@@ -82,6 +82,7 @@ class NeteasePlaylistViewModel @Inject constructor(
     private val playerController: PlayerController,
 ) : ViewModel() {
     private val playlistId: Long = checkNotNull(savedStateHandle["playlistId"])
+    internal val playback = PlaylistPlaybackBinding(playerController, "NETEASE:$playlistId")
     private val initialCached = accountRepository.peekCachedPlaylistSongs(playlistId)
     val playlist = MutableStateFlow<RemotePlaylist?>(initialCached?.first ?: accountRepository.cachedPlaylist(playlistId))
     val songs = MutableStateFlow<List<Song>>(initialCached?.second.orEmpty())
@@ -209,7 +210,7 @@ class NeteasePlaylistViewModel @Inject constructor(
                 val currentPlaylist = playlist.value
                 val started = playerController.playOnlineQueue(
                     songs = snapshot, startIndex = index, playableCurrent = playable,
-                    source = currentPlaylist?.name ?: "网易云歌单", playlistKey = "NETEASE:$playlistId",
+                    source = currentPlaylist?.name ?: "网易云歌单", playlistKey = playback.key,
                     playlistArtworkUrl = currentPlaylist?.coverUrl, shuffle = shuffle,
                 )
                 if (started) {
@@ -614,7 +615,7 @@ fun NeteasePlaylistScreen(
     val selection = rememberPlaylistBatchSelection(songs, resetKey = owner)
     val refreshEnabled = refreshing || (!loading && !selection.active && !batchBusy && !deletingPlaylist && !anyResolving)
     val playAll = com.songguomusic.app.ui.motion.rememberPlayerLaunchWithoutSongOrigin {
-        viewModel.playAll(onStarted = onOpenCollectionPlayer)
+        viewModel.playAll(onStarted = {})
     }
     val shuffle = com.songguomusic.app.ui.motion.rememberPlayerLaunchWithoutSongOrigin {
         viewModel.playAll(shuffle = true, onStarted = onOpenCollectionPlayer)
@@ -646,6 +647,7 @@ fun NeteasePlaylistScreen(
     }
 
     RemotePlaylistDetailScaffold(
+        playback = viewModel.playback,
         hero = hero,
         songs = songs,
         visibleSongs = visibleSongs,

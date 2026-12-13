@@ -8,6 +8,7 @@ import androidx.media3.database.StandaloneDatabaseProvider
 import androidx.media3.datasource.DataSink
 import androidx.media3.datasource.DataSource
 import androidx.media3.datasource.DataSpec
+import androidx.media3.datasource.HttpDataSource
 import androidx.media3.datasource.TransferListener
 import androidx.media3.datasource.cache.CacheDataSink
 import androidx.media3.datasource.cache.CacheDataSource
@@ -317,19 +318,24 @@ private class WriteThroughValidatedUpstream(
         val (parsedTotal, cacheable) = parseAuthoritativeAudioTotalBytes(
             upstream.responseHeaders, dataSpec.position, length,
         )
-        val knownTotal = if (parsedTotal in 1..MAX_TRACK_BYTES) {
-            parsedTotal
-        } else {
-            runCatching { ContentMetadata.getContentLength(cache.getContentMetadata(cacheKey)) }
-                .getOrDefault(C.LENGTH_UNSET.toLong())
+        val recordedTotal = runCatching { ContentMetadata.getContentLength(cache.getContentMetadata(cacheKey)) }
+            .getOrDefault(C.LENGTH_UNSET.toLong())
+        // If two CDN mirrors serve different file lengths for the same track key, never overwrite
+        // `exo_len` or splice spans across mismatched encodings (which corrupts mid-track playback).
+        val lengthMismatch = recordedTotal in 1..MAX_TRACK_BYTES &&
+            parsedTotal in 1..MAX_TRACK_BYTES &&
+            recordedTotal != parsedTotal
+        val knownTotal = when {
+            lengthMismatch -> C.LENGTH_UNSET.toLong()
+            parsedTotal in 1..MAX_TRACK_BYTES -> parsedTotal
+            else -> recordedTotal
         }
-        val canPersist = (cacheable || (dataSpec.position > 0L && knownTotal in 1..MAX_TRACK_BYTES &&
+        val canPersist = !lengthMismatch && (cacheable || (dataSpec.position > 0L && knownTotal in 1..MAX_TRACK_BYTES &&
             length > 0L && dataSpec.position + length <= knownTotal))
         if (canPersist && knownTotal in 1..MAX_TRACK_BYTES) {
             allowDiskWrite.set(true)
             runCatching {
-                val recorded = ContentMetadata.getContentLength(cache.getContentMetadata(cacheKey))
-                if (recorded != knownTotal) {
+                if (recordedTotal != knownTotal) {
                     val mutations = ContentMetadataMutations()
                     ContentMetadataMutations.setContentLength(mutations, knownTotal)
                     cache.applyContentMetadataMutations(cacheKey, mutations)
@@ -438,7 +444,16 @@ private class NeighborPlaybackDataSource(
         fromCache = true
         return try {
             openSource(source, dataSpec)
-        } catch (_: IOException) {
+        } catch (error: IOException) {
+            val httpError = generateSequence<Throwable>(error) { it.cause }
+                .filterIsInstance<HttpDataSource.InvalidResponseCodeException>()
+                .firstOrNull()
+            // Never retry an expired signed CDN URL (401/403/404/410) a second time on the same
+            // stale URL; let SongLoadErrorHandlingPolicy trigger immediate URL refresh instead.
+            if (httpError != null && httpError.responseCode in setOf(401, 403, 404, 410)) {
+                close()
+                throw error
+            }
             fallbackToUpstream(dataSpec)
         }
     }

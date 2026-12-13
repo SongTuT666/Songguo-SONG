@@ -65,6 +65,23 @@ internal fun isExternalPlaybackDeviceType(deviceType: Int): Boolean = when (devi
  * - Guards against "zombie speaker blast" when wired/BT headphones disconnect while paused in a call.
  * - Resilient 5-step backoff retry (up to ~8.6 s) for slow BT SCO->A2DP / VoIP focus handoffs.
  */
+/**
+ * Pure continuation predicate for the interruption watcher loop:
+ * - Stops watching once playback has already resumed unsuppressed or the logical track changed.
+ * - Intentionally stays armed across `STATE_IDLE` / expired-URL errors that occur while paused
+ *   during a phone call or long interruption so [PlayerController.resumePlaybackFromInterruption]
+ *   can refresh the stream and resume cleanly once the interruption finishes.
+ */
+internal fun shouldContinueInterruptionWatch(
+    playWhenReady: Boolean,
+    transientlySuppressed: Boolean,
+    liveTrackId: String?,
+    watchedTrackId: String,
+): Boolean {
+    if (playWhenReady && !transientlySuppressed) return false
+    return liveTrackId != null && liveTrackId == watchedTrackId
+}
+
 @UnstableApi
 internal class PlaybackInterruptionHandler(
     private val context: Context,
@@ -75,6 +92,8 @@ internal class PlaybackInterruptionHandler(
     private val onFocusInterrupted: () -> Unit = {},
     private val shouldIgnoreFocusLoss: () -> Boolean = { false },
     private val isRecoveryInFlight: () -> Boolean = { false },
+    private val isDelayedFocusPending: () -> Boolean = { false },
+    private val currentTrackKey: () -> String? = { null },
     private val resume: () -> Unit,
 ) : Player.Listener {
     private val audioManager = context.getSystemService(AudioManager::class.java)
@@ -90,6 +109,7 @@ internal class PlaybackInterruptionHandler(
     private var startedWithExternalOutput = false
     private var recoveringInternally = false
     private var recoveryAttemptActive = false
+    private var focusReStolenDuringVerify = false
     private var generation = 0L
 
     val isWatching: Boolean
@@ -123,12 +143,19 @@ internal class PlaybackInterruptionHandler(
      * [player] is the active deck. Keeps the exact same recovery state machine without needing
      * per-deck ExoPlayer focus re-acquisition.
      */
+    private var watchedTrackId: String? = null
+
+    private fun activeTrackId(): String? = player.currentMediaItem?.mediaId ?: currentTrackKey()
+
     fun onExternalFocusLoss(transient: Boolean) {
-        Log.i("SongInterruption", "externalFocusLoss transient=$transient ignoring=${shouldIgnoreFocusLoss()}")
+        Log.i("SongInterruption", "externalFocusLoss transient=$transient ignoring=${shouldIgnoreFocusLoss()} recovering=$recoveryAttemptActive")
         if (recoveringInternally || shouldIgnoreFocusLoss()) return
         onFocusInterrupted()
-        if (recoveryAttemptActive) return
-        if (settings.resumeAfterInterruption && !settings.allowConcurrentPlayback && player.playerError == null) {
+        if (recoveryAttemptActive) {
+            focusReStolenDuringVerify = true
+            return
+        }
+        if (settings.resumeAfterInterruption && !settings.allowConcurrentPlayback) {
             watchInterruption(transient = transient)
         }
     }
@@ -187,13 +214,15 @@ internal class PlaybackInterruptionHandler(
 
     private fun watchInterruption(transient: Boolean) {
         if (gate.pending) {
-            gate.markTransient(transient)
+            gate.onAdditionalFocusLoss(SystemClock.elapsedRealtime(), transient)
+            watchWakeups?.trySend(Unit)
             return
         }
-        val id = player.currentMediaItem?.mediaId ?: return
+        val id = activeTrackId() ?: return
         cancelResume()
         val request = generation
         val watchStartMs = SystemClock.elapsedRealtime()
+        watchedTrackId = id
         startedWithExternalOutput = hasExternalAudioOutput()
         gate.arm(id, watchStartMs, transient = transient)
         onPendingChanged(true)
@@ -255,8 +284,14 @@ internal class PlaybackInterruptionHandler(
                     }
                     withTimeoutOrNull(pollMs) { changes.receive() }
                     if (request != generation) break
-                    if ((player.playWhenReady && !isTransientlySuppressed()) || player.playerError != null ||
-                        player.playbackState == Player.STATE_IDLE || player.playbackState == Player.STATE_ENDED) break
+                    val liveTrackId = activeTrackId()
+                    if (!shouldContinueInterruptionWatch(
+                            playWhenReady = player.playWhenReady,
+                            transientlySuppressed = isTransientlySuppressed(),
+                            liveTrackId = liveTrackId,
+                            watchedTrackId = id,
+                        )
+                    ) break
 
                     val sampleNow = SystemClock.elapsedRealtime()
                     val activity = isAudioBusy(sampleNow - watchStartMs)
@@ -264,7 +299,12 @@ internal class PlaybackInterruptionHandler(
                         Log.i("SongInterruption", "activeAudio=${activity.first} communication=${activity.second} transient=$transient")
                         lastActivity = activity
                     }
-                    val shouldResume = gate.sample(player.currentMediaItem?.mediaId, sampleNow,
+                    // Real ongoing interrupting audio resets quiet-failure retries so a long call or
+                    // multi-video session never exhausts retries before the user finishes.
+                    if (activity.first || activity.second) {
+                        retryCount = 0
+                    }
+                    val shouldResume = gate.sample(liveTrackId, sampleNow,
                         activity.first, activity.second)
                     if (shouldResume) {
                         // Last-instant headphone check before requesting audio focus.
@@ -273,6 +313,7 @@ internal class PlaybackInterruptionHandler(
                             break
                         }
                         Log.i("SongInterruption", "quiet recovery attempt=${retryCount + 1} transient=${isTransientlySuppressed()}")
+                        focusReStolenDuringVerify = false
                         recoveryAttemptActive = true
                         recoveringInternally = true
                         try {
@@ -287,20 +328,33 @@ internal class PlaybackInterruptionHandler(
                         if (request != generation) break
                         // If resume() kicked off an async expired-URL refresh (`onlineTransitionPending`),
                         // yield ownership to that recovery instead of retrying every 450ms and clobbering it.
-                        val recovered = isRecoveryInFlight() || player.isPlaying ||
-                            (player.playWhenReady && !isTransientlySuppressed() &&
-                                player.playbackState == Player.STATE_BUFFERING)
+                        val recovered = !focusReStolenDuringVerify && (
+                            isRecoveryInFlight() || player.isPlaying ||
+                                (player.playWhenReady && !isTransientlySuppressed() &&
+                                    player.playbackState == Player.STATE_BUFFERING)
+                            )
                         if (recovered) break
-                        if (retryCount >= RECOVERY_RETRY_DELAYS_MS.size || player.playerError != null) {
-                            Log.i("SongInterruption", "recovery did not stick after ${retryCount + 1} attempts")
+                        val delayedByOs = isDelayedFocusPending()
+                        if (!delayedByOs && !focusReStolenDuringVerify && retryCount >= RECOVERY_RETRY_DELAYS_MS.size) {
+                            Log.i("SongInterruption", "recovery did not stick after ${retryCount + 1} quiet attempts")
                             break
                         }
-                        val retryWaitMs = RECOVERY_RETRY_DELAYS_MS[retryCount]
-                        retryCount++
-                        val retryId = player.currentMediaItem?.mediaId ?: break
-                        gate.arm(retryId, SystemClock.elapsedRealtime() - InterruptionResumeGate.OWN_AUDIO_DRAIN_MS, transient = true)
-                        gate.rearmAfterRetry(SystemClock.elapsedRealtime())
-                        delay(retryWaitMs)
+                        val retryWaitMs = when {
+                            focusReStolenDuringVerify -> RESTOLEN_BACKOFF_DELAYS_MS[minOf(retryCount, RESTOLEN_BACKOFF_DELAYS_MS.lastIndex)]
+                            delayedByOs -> DELAYED_FOCUS_RECHECK_MS
+                            else -> RECOVERY_RETRY_DELAYS_MS[minOf(retryCount, RECOVERY_RETRY_DELAYS_MS.lastIndex)]
+                        }
+                        if (!delayedByOs) retryCount++
+                        val retryId = activeTrackId() ?: break
+                        watchedTrackId = retryId
+                        val rearmTransient = !focusReStolenDuringVerify && delayedByOs
+                        gate.arm(retryId, SystemClock.elapsedRealtime() - InterruptionResumeGate.OWN_AUDIO_DRAIN_MS, transient = rearmTransient)
+                        gate.rearmAfterRetry(
+                            SystemClock.elapsedRealtime(),
+                            transient = rearmTransient,
+                            heardMedia = !delayedByOs,
+                        )
+                        withTimeoutOrNull(retryWaitMs) { changes.receive() }
                     }
                 }
             } finally {
@@ -328,12 +382,21 @@ internal class PlaybackInterruptionHandler(
         }
     }
 
-    override fun onMediaItemTransition(mediaItem: MediaItem?, reason: Int) { cancelResume() }
-    override fun onPlayerError(error: PlaybackException) { cancelResume() }
+    override fun onMediaItemTransition(mediaItem: MediaItem?, reason: Int) {
+        val nextId = mediaItem?.mediaId
+        if (nextId == null || nextId != watchedTrackId) cancelResume()
+    }
+
+    override fun onPlayerError(error: PlaybackException) {
+        // Keep an armed interruption watch alive if an idle CDN URL expires during a call;
+        // resumePlaybackFromInterruption() refreshes expired streams on recovery.
+        if (!isWatching) cancelResume()
+    }
 
     fun cancelResume() {
         generation++
         recoveryAttemptActive = false
+        watchedTrackId = null
         watchWakeups = null
         watch?.cancel()
         watch = null
@@ -367,7 +430,9 @@ internal class PlaybackInterruptionHandler(
         private const val ACTIVE_AUDIO_POLL_INTERVAL_MS = 500L
         private const val CALL_POLL_INTERVAL_MS = 1_200L
         private const val RESUME_VERIFY_DELAY_MS = 450L
+        private const val DELAYED_FOCUS_RECHECK_MS = 3_000L
         private val RECOVERY_RETRY_DELAYS_MS = longArrayOf(700L, 1_100L, 1_600L, 2_200L, 3_000L)
+        private val RESTOLEN_BACKOFF_DELAYS_MS = longArrayOf(3_000L, 5_000L, 8_000L, 12_000L)
 
         internal fun isInterruptingAudioUsage(usage: Int): Boolean =
             when (usage) {

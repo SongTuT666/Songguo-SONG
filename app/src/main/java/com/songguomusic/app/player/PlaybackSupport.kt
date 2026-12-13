@@ -366,7 +366,7 @@ class MediaSessionPlayer(
         if (mediaItemIndex == currentMediaItemIndex) {
             controller.seekTo(positionMs)
         } else {
-            controller.playAt(mediaItemIndex)
+            controller.playAt(controller.sessionQueueIndex(mediaItemIndex))
             if (positionMs > 0L) controller.seekTo(positionMs)
         }
     }
@@ -571,7 +571,7 @@ internal fun sourceOnlineUrlMaxAgeMs(source: MusicSource): Long = when (source) 
     MusicSource.LOCAL, MusicSource.SPOTIFY -> ONLINE_PREFETCH_URL_MAX_AGE_MS
 }
 
-internal val ONLINE_RESOLUTION_RETRY_DELAYS_MS = longArrayOf(1_200L, 2_500L, 4_500L)
+internal val ONLINE_RESOLUTION_RETRY_DELAYS_MS = longArrayOf(1_000L, 2_000L, 3_500L, 5_000L)
 
 internal fun isPrefetchedOnlineUrlFresh(
     resolvedAtMs: Long?,
@@ -676,6 +676,53 @@ internal enum class PlaybackStallAction {
     RECOVER_STALLED_READY,
 }
 
+/**
+ * Distinguishes explicit user/noisy/sleep pauses (which must ignore OS focus loss and never
+ * auto-resume) from focus-loss-induced pauses (where `suppressPendingAutoplay` only holds stale
+ * async URL resolutions while the interruption watcher owns recovery).
+ */
+internal fun shouldIgnoreAudioFocusLoss(
+    isFadingOutToPause: Boolean,
+    suppressPendingAutoplay: Boolean,
+    pausedByAudioFocusLoss: Boolean,
+): Boolean = isFadingOutToPause || (suppressPendingAutoplay && !pausedByAudioFocusLoss)
+
+/**
+ * Allows OS `AUDIOFOCUS_GAIN` to resume when playback was paused by an external focus loss,
+ * even though `suppressPendingAutoplay` temporarily blocked stale in-flight URL resolutions.
+ */
+internal fun canResumeAfterFocusRegain(
+    resumeAfterInterruption: Boolean,
+    allowConcurrentPlayback: Boolean,
+    isFadingOutToPause: Boolean,
+    suppressPendingAutoplay: Boolean,
+    pausedByAudioFocusLoss: Boolean,
+): Boolean = resumeAfterInterruption && !allowConcurrentPlayback && !isFadingOutToPause &&
+    (!suppressPendingAutoplay || pausedByAudioFocusLoss)
+
+/**
+ * Detects a mid-track truncated online HTTP stream that triggered premature `STATE_ENDED`
+ * well before the container's own parsed [mediaDurationMs] (never comparing against catalog
+ * metadata so legitimately shorter audio files or trial clips never loop).
+ */
+internal fun isPrematureOnlineTrackEnd(
+    isLocal: Boolean,
+    isTrial: Boolean,
+    playWhenReady: Boolean,
+    suppressPendingAutoplay: Boolean,
+    fadingOutToPause: Boolean,
+    sleepWaitingForTrackEnd: Boolean,
+    mediaDurationMs: Long,
+    positionMs: Long,
+    recoveryAttempts: Int,
+): Boolean {
+    if (isLocal || isTrial || !playWhenReady || suppressPendingAutoplay || fadingOutToPause || sleepWaitingForTrackEnd) {
+        return false
+    }
+    if (recoveryAttempts >= 2) return false
+    return mediaDurationMs > 15_000L && positionMs in 1_000L until (mediaDurationMs - 5_000L)
+}
+
 /** Evaluates active playback watchdog state (never fires while paused or already recovering). */
 internal fun detectPlaybackStallAction(
     isLocal: Boolean,
@@ -686,12 +733,19 @@ internal fun detectPlaybackStallAction(
     fadingOutToPause: Boolean,
     recoveryInFlight: Boolean,
     stalledElapsedMs: Long,
+    hasPlayerError: Boolean = false,
+    hasMediaItem: Boolean = true,
 ): PlaybackStallAction {
     if (!playWhenReady || suppressed || fadingOutToPause || recoveryInFlight) return PlaybackStallAction.NONE
     if (playbackState == Player.STATE_BUFFERING && !isLocal && stalledElapsedMs >= BUFFERING_STALL_RECOVERY_MS) {
         return PlaybackStallAction.REFRESH_ONLINE_URL
     }
     if (playbackState == Player.STATE_READY && !isPlaying && stalledElapsedMs >= READY_FROZEN_RECOVERY_MS) {
+        return PlaybackStallAction.RECOVER_STALLED_READY
+    }
+    if (playbackState == Player.STATE_IDLE && !hasPlayerError && hasMediaItem &&
+        stalledElapsedMs >= READY_FROZEN_RECOVERY_MS
+    ) {
         return PlaybackStallAction.RECOVER_STALLED_READY
     }
     return PlaybackStallAction.NONE
@@ -701,15 +755,21 @@ internal fun playbackLoadErrorRetryDelayMs(httpResponseCode: Int?, errorCount: I
     if (httpResponseCode != null && httpResponseCode in setOf(401, 403, 404, 410)) {
         return C.TIME_UNSET
     }
-    return if (errorCount <= 1) 800L else C.TIME_UNSET
+    return when (errorCount) {
+        1 -> 600L
+        2 -> 1_500L
+        3 -> 3_000L
+        else -> C.TIME_UNSET
+    }
 }
 
 /**
  * Fails fast on expired signed CDN HTTP errors (401/403/404/410) so [PlayerController] immediately
- * refreshes a fresh URL in ~250ms instead of blocking in STATE_BUFFERING for 30-60s across 3 retries.
+ * refreshes a fresh URL in ~250ms, while permitting 3 quick retries (up to ~5.1s total) across
+ * transient Wi-Fi/5G handoffs, idle CDN socket resets, and 5xx blips without aborting playback.
  */
 @UnstableApi
-internal class SongLoadErrorHandlingPolicy : DefaultLoadErrorHandlingPolicy(1) {
+internal class SongLoadErrorHandlingPolicy : DefaultLoadErrorHandlingPolicy(3) {
     override fun getRetryDelayMsFor(loadErrorInfo: LoadErrorHandlingPolicy.LoadErrorInfo): Long {
         val httpError = generateSequence<Throwable>(loadErrorInfo.exception) { it.cause }
             .filterIsInstance<HttpDataSource.InvalidResponseCodeException>()
@@ -723,7 +783,7 @@ internal class SongLoadErrorHandlingPolicy : DefaultLoadErrorHandlingPolicy(1) {
         return playbackLoadErrorRetryDelayMs(null, loadErrorInfo.errorCount)
     }
 
-    override fun getMinimumLoadableRetryCount(dataType: Int): Int = 1
+    override fun getMinimumLoadableRetryCount(dataType: Int): Int = 3
 }
 
 /**

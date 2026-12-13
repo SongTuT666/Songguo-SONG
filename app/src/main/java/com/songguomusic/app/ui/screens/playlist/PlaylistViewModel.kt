@@ -42,6 +42,7 @@ class PlaylistViewModel @Inject constructor(
 ) : ViewModel() {
 
     val playlistId: Long = savedStateHandle.get<Long>("playlistId") ?: FAVORITES_PLAYLIST_ID
+    internal val playback = PlaylistPlaybackBinding(playerController, "LOCAL:$playlistId")
 
     private val allSongs = MutableStateFlow<List<Song>?>(null)
     private var loadJob: Job? = null
@@ -93,11 +94,11 @@ class PlaylistViewModel @Inject constructor(
     fun playAll(shuffle: Boolean? = null) {
         val list = songs.value.orEmpty()
         val index = collectionPlaybackStartIndex(list.size, playerController.playMode.value, shuffle) ?: return
-        playerController.playQueue(list, index, shuffle = shuffle, source = sourceLabel(), playlistKey = "LOCAL:$playlistId")
+        playerController.playQueue(list, index, shuffle = shuffle, source = sourceLabel(), playlistKey = playback.key)
     }
 
     fun playAt(list: List<Song>, index: Int) {
-        if (index in list.indices) playerController.playQueue(list, index, source = sourceLabel(), playlistKey = "LOCAL:$playlistId")
+        if (index in list.indices) playerController.playQueue(list, index, source = sourceLabel(), playlistKey = playback.key)
     }
 
     private fun sourceLabel(): String =

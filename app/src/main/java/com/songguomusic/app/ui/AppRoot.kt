@@ -303,8 +303,10 @@ fun AppRoot(measureHomeStartup: Boolean = true, motionSettingsReady: Boolean = t
             com.songguomusic.app.ui.motion.ProvideSharedDecorativeClock {
                 Box(Modifier.fillMaxSize().semantics { testTagsAsResourceId = true }) {
                     com.songguomusic.app.ui.screens.home.RetainedDailyCdSceneHost {
-                        AppRootContent(measureHomeStartup, motionSettingsReady, surfaceSource, settingsPopupVisible,
-                            onSettingsVisibilityChanged = { settingsPopupVisible = it })
+                        com.songguomusic.app.visual.emily.RetainedEmilySceneHost {
+                            AppRootContent(measureHomeStartup, motionSettingsReady, surfaceSource, settingsPopupVisible,
+                                onSettingsVisibilityChanged = { settingsPopupVisible = it })
+                        }
                     }
                 }
             }
@@ -3513,7 +3515,7 @@ private fun AppRootContent(measureHomeStartup: Boolean, motionSettingsReady: Boo
                                 !topLevelPagerState.isScrollInProgress && !topLevelPagerDragged.value &&
                                 (current != settings || rootSettingsOverviewIdle.value?.value == true) &&
                                 song != null &&
-                                !settingsPopupVisible && !playerTransitionVisible && !accountOwnsInput &&
+                                !settingsPopupVisible && !playerTransitionVisible && !accountOwnsInput && !rootCardState.present &&
                                 !homeSearchActive && !librarySearchActive && !homeModuleTrayVisible &&
                                 buttonCardBackdrop == null && dockAccountHaloOpacity() == 1f &&
                                 motion.spatialMotionEnabled && motion.animationsEnabled &&

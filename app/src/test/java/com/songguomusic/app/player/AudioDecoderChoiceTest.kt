@@ -1,6 +1,7 @@
 package com.songguomusic.app.player
 
 import androidx.datastore.preferences.core.PreferenceDataStoreFactory
+import androidx.datastore.preferences.core.booleanPreferencesKey
 import androidx.datastore.preferences.core.edit
 import androidx.datastore.preferences.core.intPreferencesKey
 import androidx.datastore.preferences.core.stringPreferencesKey
@@ -195,6 +196,33 @@ class AudioDecoderChoiceTest {
         assertEquals("待播放", idleStatus)
     }
 
+    @Test fun fusionCacheBudgetIsIndependentOfTransitionAndRejectsUnknownLimits() = runBlocking {
+        val path = File(folder.root, "fusion_cache.preferences_pb")
+        val job = SupervisorJob()
+        val store = PreferenceDataStoreFactory.create(scope = CoroutineScope(Dispatchers.IO + job)) { path }
+        try {
+            val settings = SettingsRepository(store)
+            assertEquals(SettingsCategory.PLAYBACK, SettingsCategory.forSection("fusion-cache-limit"))
+            assertEquals(128, settings.fusionCacheLimitMb.first())
+            settings.setAudioTransitionMode(AudioTransitionMode.SMART)
+            for (mb in listOf(32, 64, 128, 256, 512, 0)) {
+                settings.setFusionCacheLimitMb(mb)
+                assertEquals(mb, SettingsRepository(store).fusionCacheLimitMb.first())
+            }
+            for (invalid in listOf(-1, 12, 1024)) settings.setFusionCacheLimitMb(invalid)
+            assertEquals(0, settings.fusionCacheLimitMb.first())
+            assertEquals(AudioTransitionMode.SMART, settings.audioTransitionMode.first())
+            settings.setAudioTransitionMode(AudioTransitionMode.CROSSFADE)
+            assertEquals(0, settings.fusionCacheLimitMb.first())
+            store.edit { it[intPreferencesKey("fusion_cache_limit_mb_v1")] = Int.MAX_VALUE }
+            assertEquals(128, settings.fusionCacheLimitMb.first())
+            store.edit { it[stringPreferencesKey("fusion_cache_limit_mb_v1")] = "unknown" }
+            assertEquals(128, settings.fusionCacheLimitMb.first())
+        } finally {
+            job.cancelAndJoin()
+        }
+    }
+
     @Test fun audioTransitionModeDefaultsCrossfadePersistsAllModesAndMigratesLegacyOff() = runBlocking {
         val path = File(folder.root, "fade_settings.preferences_pb")
         val job = SupervisorJob()
@@ -215,10 +243,21 @@ class AudioDecoderChoiceTest {
 
             settings.setCrossfadeDurationSeconds(8)
             assertEquals(8, settings.crossfadeDurationSeconds.first())
+            settings.setAudioTransitionMode(AudioTransitionMode.SMART)
+            val saved = store.data.first()
+            assertEquals("smart", saved[stringPreferencesKey("audio_transition_mode_v1")])
+            assertEquals(true, saved[booleanPreferencesKey("audio_fade_enabled_v1")])
+            assertEquals(AudioTransitionMode.SMART, SettingsRepository(store).audioTransitionMode.first())
+            assertTrue(settings.audioFadeEnabled.first())
+            settings.setAudioTransitionMode(AudioTransitionMode.CROSSFADE)
+            assertEquals(8, settings.crossfadeDurationSeconds.first())
             settings.setCrossfadeDurationSeconds(99)
             assertEquals(12, settings.crossfadeDurationSeconds.first())
 
-            assertEquals(listOf(AudioTransitionMode.OFF, AudioTransitionMode.CROSSFADE), AudioTransitionMode.entries)
+            assertEquals(
+                listOf(AudioTransitionMode.OFF, AudioTransitionMode.CROSSFADE, AudioTransitionMode.SMART),
+                AudioTransitionMode.entries,
+            )
             assertEquals(AudioTransitionMode.CROSSFADE, AudioTransitionMode.fromStored("auto_mix"))
             assertEquals(SettingsCategory.PLAYBACK, SettingsCategory.forSection("audio-crossfade-duration"))
             assertTrue(shouldUseAudioOffload(AudioDecoderPreference.SYSTEM, sdk = 34))

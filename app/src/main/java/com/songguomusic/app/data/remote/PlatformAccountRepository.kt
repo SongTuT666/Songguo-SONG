@@ -1324,6 +1324,9 @@ class PlatformAccountRepository @Inject internal constructor(
     private val qishuiCollectionReads = MetadataReadCoordinator<MetadataOwner, List<PlatformPlaylist>>(verificationScope)
     private val qishuiCollectionFiles = MetadataSnapshotFiles(java.io.File(context.filesDir, "qishui_library_collection_v1"), json,
         maximumFiles = 6, maximumTotalBytes = 16L * 1024 * 1024)
+    // The startup collector can receive persisted Qishui data on IO before this
+    // constructor returns. Both session caches must exist before init launches it.
+    private val decryptedCookieCache = ConcurrentHashMap<MusicSource, Pair<String, String>>()
     private val parsedAccounts = ConcurrentHashMap<MusicSource, ParsedAccount>()
     private val _playlistMutations = MutableSharedFlow<PlatformPlaylistMutation>(extraBufferCapacity = 16)
     val playlistMutations = _playlistMutations.asSharedFlow()
@@ -7209,8 +7212,6 @@ class PlatformAccountRepository @Inject internal constructor(
         }
         return cookie
     }
-
-    private val decryptedCookieCache = java.util.concurrent.ConcurrentHashMap<MusicSource, Pair<String, String>>()
 
     private fun decryptCookie(prefs: Preferences, source: MusicSource): String {
         val encrypted = prefs[keyFor(source)] ?: run {

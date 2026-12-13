@@ -10,6 +10,9 @@ import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Checklist
+import androidx.compose.material.icons.filled.MyLocation
+import com.songguomusic.app.ui.components.rememberQueuePlaybackPhase
+import com.songguomusic.app.ui.components.queueEqualizerLevel
 import androidx.compose.material.icons.filled.DeleteOutline
 import androidx.compose.material.icons.filled.PlaylistAdd
 import androidx.compose.material.icons.filled.QueueMusic
@@ -18,6 +21,9 @@ import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.drawWithContent
+import androidx.compose.ui.draw.clipToBounds
+import androidx.compose.ui.layout.layout
+import kotlin.math.roundToInt
 import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
@@ -104,8 +110,25 @@ internal fun rememberPlaylistBatchSelection(songs: List<Song>, resetKey: Any?): 
 @Composable
 internal fun PlaylistActionBar(content: @Composable BoxWithConstraintsScope.() -> Unit) {
     val inset = PageCardMetrics.HorizontalPadding - PageHeaderMetrics.ButtonSurfaceInset
+    val header = LocalPlaylistHeaderCollapse.current
+    val lifting = LocalPlaylistSearchLift.current
+    val liftLayout = if (header?.searchLift == null) Modifier else Modifier
+        .then(if (lifting) Modifier.clearAndSetSemantics { } else Modifier)
+        .clipToBounds()
+        .layout { measurable, constraints ->
+            val bar = measurable.measure(constraints)
+            val p = header.lift.coerceIn(0f, 1f)
+            val height = (bar.height * (1f - p)).roundToInt()
+            layout(bar.width, height) {
+                if (height > 0) bar.placeWithLayer(0, height - bar.height) {
+                    alpha = 1f - referenceCardSmoothPhase(p, 0f, .62f)
+                    scaleX = 1f - .06f * p
+                    scaleY = scaleX
+                }
+            }
+        }
     BoxWithConstraints(
-        Modifier.fillMaxWidth().padding(horizontal = inset, vertical = 10.dp)
+        Modifier.fillMaxWidth().then(liftLayout).padding(horizontal = inset, vertical = 10.dp)
             .height(52.dp).testTag("playlist_action_bar"),
         content = content,
     )
@@ -119,6 +142,7 @@ internal fun PlaylistBatchBar(
     onPlayNext: () -> Unit, onCollect: () -> Unit, onRemove: () -> Unit = {},
     removeFromFavorites: Boolean = false,
     canCollect: Boolean = true,
+    playback: PlaylistPlaybackControls? = null,
 ) {
     val entry = LocalViewModelStoreOwner.current as? NavBackStackEntry
     val shareActionRoleProgram = when (entry?.destination?.route) {
@@ -133,6 +157,12 @@ internal fun PlaylistBatchBar(
     val motion = LocalSongMotion.current
     val active = selection.active
     val progress = animateFloatAsState(if (active) 1f else 0f, motion.capsuleSurface(active), label = "batchToolbar")
+    val locate = playback?.locate
+    val hasLocator = locate != null
+    val lifting = LocalPlaylistSearchLift.current
+    val locator = animateFloatAsState(if (hasLocator) 1f else 0f, motion.capsuleSurface(hasLocator), label = "playlistLocator")
+    val showLocator by remember { derivedStateOf { locator.value > .02f } }
+    val locatorReady by remember { derivedStateOf { locator.value >= .88f } }
     val nearOpen by remember { derivedStateOf { progress.value >= .93f } }
     val nearClosed by remember { derivedStateOf { progress.value <= .1f } }
     val showBatchControls by remember { derivedStateOf { progress.value > .12f } }
@@ -160,25 +190,42 @@ internal fun PlaylistBatchBar(
             val capsulePx = with(density) { capsuleWidth.toPx() }
             val frame = remember(widthPx, heightPx, touchPx, insetPx, capsulePx, density) {
                 derivedStateOf {
-                    playlistBatchGlassShape(progress.value, widthPx, heightPx, touchPx, insetPx, capsulePx, density.density)
+                    playlistBatchGlassShape(progress.value, widthPx, heightPx, touchPx, insetPx, capsulePx, density.density, locator.value)
                 }
             }
-            Row(Modifier.matchParentSize().padding(end = touchSize)
+            Row(Modifier.matchParentSize().padding(end = if (hasLocator) touchSize * 2 else touchSize)
                 .graphicsLayer { alpha = 1f - referenceCardSmoothPhase(progress.value, 0f, .35f) }
                 .then(if (active || !nearClosed) Modifier.clearAndSetSemantics { } else Modifier),
                 verticalAlignment = Alignment.CenterVertically) {
-                PlaylistPlayAllControl(countLabel, canPlay && !active && nearClosed, onPlayAll)
+                PlaylistPlayAllControl(countLabel, canPlay && !active && nearClosed && !lifting,
+                    playback?.onPlay ?: onPlayAll, playing = playback?.playing == true,
+                    resumable = playback?.ownsQueue == true)
             }
             ProvideSongChromePlaybackMaterial(source = source, dark = dark, reducedMotion = !motion.spatialMotionEnabled) {
                 PlaylistBatchGlass(frame, Modifier.matchParentSize())
             }
 
+            if (showLocator && !active) {
+                val ready = locatorReady && nearClosed && hasLocator && !busy
+                Box(Modifier.align(Alignment.CenterEnd).padding(end = touchSize)
+                    .graphicsLayer {
+                        val phase = locator.value
+                        translationX = (1f - phase) * touchPx * .8f
+                        alpha = referenceCardSmoothPhase(phase, .32f, .94f) *
+                            (1f - referenceCardSmoothPhase(progress.value, .03f, .34f))
+                        scaleX = .65f + .35f * phase
+                        scaleY = scaleX
+                    }.then(if (ready) Modifier else Modifier.clearAndSetSemantics { })) {
+                    PlaylistBatchIcon(Icons.Filled.MyLocation, "定位到当前歌曲", "playlist_locate_current",
+                        enabled = ready, onClick = { locate?.invoke() })
+                }
+            }
             Box(Modifier.align(Alignment.CenterEnd).size(touchSize)
-                .onboardingAnchor("playlist_batch_btn", enabled = !active && visibleSongs.isNotEmpty())
+                .onboardingAnchor("playlist_batch_btn", enabled = !lifting && !active && visibleSongs.isNotEmpty())
                 .graphicsLayer { alpha = 1f - referenceCardSmoothPhase(progress.value, .03f, .34f) },
                 contentAlignment = Alignment.Center) {
                 if (!active) PlaylistBatchIcon(Icons.Filled.Checklist, "批量操作", "playlist_batch_enter",
-                    enabled = nearClosed && visibleSongs.isNotEmpty() && !busy, onClick = selection::start)
+                    enabled = !lifting && nearClosed && visibleSongs.isNotEmpty() && !busy, onClick = selection::start)
                 else Icon(Icons.Filled.Checklist, null, Modifier.size(PageHeaderMetrics.IconSize))
             }
             if (active || showBatchControls) {
@@ -282,7 +329,10 @@ internal fun RowScope.PlaylistPlayAllControl(
     canPlay: Boolean,
     onPlayAll: () -> Unit,
     buttonTag: String = "playlist_play_all",
+    playing: Boolean = false,
+    resumable: Boolean = false,
 ) {
+    val label = if (playing) "正在播放" else if (resumable) "继续播放" else "播放全部"
     val playInteraction = remember { androidx.compose.foundation.interaction.MutableInteractionSource() }
     Box(
         Modifier.size(PageHeaderMetrics.TouchSize)
@@ -298,9 +348,28 @@ internal fun RowScope.PlaylistPlayAllControl(
     ) {
         Box(Modifier.matchParentSize().padding(PageHeaderMetrics.ButtonSurfaceInset)
             .clearLiquidGlass(CircleShape, role = com.songguomusic.app.ui.glass.UiLayerSpec.FloatingControlRole))
-        SoftLiquidIcon(SoftLiquidGlyph.PLAY, contentDescription = "播放全部",
-            modifier = Modifier.size(PageHeaderMetrics.IconSize),
-            tint = MaterialTheme.colorScheme.onSurface.copy(alpha = if (canPlay) 1f else .4f))
+        val ink = MaterialTheme.colorScheme.onSurface.copy(alpha = if (canPlay) 1f else .4f)
+        val motion = LocalSongMotion.current
+        val activity = animateFloatAsState(if (playing) 1f else 0f, motion.capsuleSurface(playing), label = "playlistPlaying")
+        val phase = rememberQueuePlaybackPhase(playing && canPlay, null)
+        SoftLiquidIcon(SoftLiquidGlyph.PLAY, contentDescription = if (playing) null else label,
+            modifier = Modifier.size(PageHeaderMetrics.IconSize).graphicsLayer {
+                alpha = (1f - activity.value * 1.6f).coerceIn(0f, 1f)
+                scaleX = 1f - .32f * activity.value
+                scaleY = scaleX
+            }, tint = ink)
+        Canvas(Modifier.size(PageHeaderMetrics.IconSize).graphicsLayer {
+            alpha = referenceCardSmoothPhase(activity.value, .25f, .9f)
+            scaleY = activity.value.coerceAtLeast(0f)
+        }.then(if (playing) Modifier.semantics { contentDescription = "正在播放，点击暂停" } else Modifier)) {
+            val unit = size.minDimension / 24f
+            repeat(4) { i ->
+                val half = (1.5f + 7.5f * queueEqualizerLevel(i, phase.value)) * unit
+                val x = (4.5f + i * 5f) * unit
+                drawLine(ink, Offset(x, center.y - half), Offset(x, center.y + half),
+                    strokeWidth = 3f * unit, cap = StrokeCap.Round)
+            }
+        }
     }
     Column(
         Modifier.weight(1f).heightIn(min = PageHeaderMetrics.TouchSize)
@@ -313,7 +382,7 @@ internal fun RowScope.PlaylistPlayAllControl(
             ),
         verticalArrangement = Arrangement.Center,
     ) {
-        Text("播放全部", style = MaterialTheme.typography.titleMedium.copy(
+        Text(label, maxLines = 1, overflow = TextOverflow.Ellipsis, style = MaterialTheme.typography.titleMedium.copy(
             fontSize = PageHeaderMetrics.ButtonLabelSize,
             lineHeight = PageHeaderMetrics.ButtonLabelLineHeight,
             fontWeight = PageHeaderMetrics.TitleWeight,

@@ -217,6 +217,14 @@ class PlaybackAudioFadeControllerTest {
         val albumTrack2 = testSong(2L, album = "Dark Side", artist = "Pink Floyd")
         val otherAlbumTrack = testSong(3L, album = "Wish You Were Here", artist = "Pink Floyd")
 
+        // An explicit smart playlist is a user-selected order, not an album queue.
+        fun automatic(key: String?, mode: AudioTransitionMode) = shouldCrossfadeTracks(
+            mode, albumTrack1, albumTrack2, PlayMode.LIST_LOOP, 0, 1, 210_000L, 4, false, key)
+        assertTrue(automatic("NETEASE:5678", AudioTransitionMode.SMART))
+        assertTrue(automatic("LOCAL:13", AudioTransitionMode.SMART))
+        assertFalse(automatic(null, AudioTransitionMode.SMART))
+        assertFalse(automatic("NETEASE:5678", AudioTransitionMode.CROSSFADE))
+
         // Different albums in sequential order -> crossfade enabled.
         assertTrue(
             shouldCrossfadeTracks(

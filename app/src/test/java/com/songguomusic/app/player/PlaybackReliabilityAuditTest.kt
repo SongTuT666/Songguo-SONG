@@ -539,14 +539,186 @@ class PlaybackReliabilityAuditTest {
             ),
         )
 
-        // 4. SongLoadErrorHandlingPolicy fails immediately on expired HTTP 403/410 and caps IO retries.
+        // 4. SongLoadErrorHandlingPolicy fails immediately on expired HTTP 403/410 and gives
+        // transient 5xx / network handoffs 3 bounded retries (~5.1s total) before erroring out.
         assertEquals(C.TIME_UNSET, playbackLoadErrorRetryDelayMs(401, 1))
         assertEquals(C.TIME_UNSET, playbackLoadErrorRetryDelayMs(403, 1))
         assertEquals(C.TIME_UNSET, playbackLoadErrorRetryDelayMs(404, 1))
         assertEquals(C.TIME_UNSET, playbackLoadErrorRetryDelayMs(410, 1))
-        assertEquals(800L, playbackLoadErrorRetryDelayMs(502, 1))
-        assertEquals(C.TIME_UNSET, playbackLoadErrorRetryDelayMs(502, 2))
-        assertEquals(800L, playbackLoadErrorRetryDelayMs(null, 1))
-        assertEquals(C.TIME_UNSET, playbackLoadErrorRetryDelayMs(null, 2))
+        assertEquals(600L, playbackLoadErrorRetryDelayMs(502, 1))
+        assertEquals(1_500L, playbackLoadErrorRetryDelayMs(502, 2))
+        assertEquals(3_000L, playbackLoadErrorRetryDelayMs(502, 3))
+        assertEquals(C.TIME_UNSET, playbackLoadErrorRetryDelayMs(502, 4))
+        assertEquals(600L, playbackLoadErrorRetryDelayMs(null, 1))
+        assertEquals(1_500L, playbackLoadErrorRetryDelayMs(null, 2))
+        assertEquals(3_000L, playbackLoadErrorRetryDelayMs(null, 3))
+        assertEquals(C.TIME_UNSET, playbackLoadErrorRetryDelayMs(null, 4))
+    }
+
+    @Test
+    fun spontaneousPauseGuardsHandleFocusLossDelayedFocusPrematureEndAndIdleStall() {
+        // 1. Permanent focus loss sets pausedByAudioFocusLoss + suppressPendingAutoplay to hold stale
+        // async URL fetches, WITHOUT causing shouldIgnoreAudioFocusLoss() to block auto-resume!
+        assertFalse(
+            shouldIgnoreAudioFocusLoss(
+                isFadingOutToPause = false,
+                suppressPendingAutoplay = true,
+                pausedByAudioFocusLoss = true,
+            ),
+        )
+        // Explicit user/noisy/sleep pause (pausedByAudioFocusLoss = false) STILL ignores focus loss.
+        assertTrue(
+            shouldIgnoreAudioFocusLoss(
+                isFadingOutToPause = false,
+                suppressPendingAutoplay = true,
+                pausedByAudioFocusLoss = false,
+            ),
+        )
+        assertTrue(
+            shouldIgnoreAudioFocusLoss(
+                isFadingOutToPause = true,
+                suppressPendingAutoplay = false,
+                pausedByAudioFocusLoss = true,
+            ),
+        )
+
+        // 2. AUDIOFOCUS_GAIN resumes after focus loss even while suppressPendingAutoplay blocked stale URLs,
+        // but NEVER resumes after an explicit user pause.
+        assertTrue(
+            canResumeAfterFocusRegain(
+                resumeAfterInterruption = true,
+                allowConcurrentPlayback = false,
+                isFadingOutToPause = false,
+                suppressPendingAutoplay = true,
+                pausedByAudioFocusLoss = true,
+            ),
+        )
+        assertFalse(
+            canResumeAfterFocusRegain(
+                resumeAfterInterruption = true,
+                allowConcurrentPlayback = false,
+                isFadingOutToPause = false,
+                suppressPendingAutoplay = true,
+                pausedByAudioFocusLoss = false,
+            ),
+        )
+        assertFalse(
+            canResumeAfterFocusRegain(
+                resumeAfterInterruption = false,
+                allowConcurrentPlayback = false,
+                isFadingOutToPause = false,
+                suppressPendingAutoplay = true,
+                pausedByAudioFocusLoss = true,
+            ),
+        )
+
+        // 3. Delayed AudioFocus grant transitions cleanly to REGAINED_FROM_TRANSIENT upon AUDIOFOCUS_GAIN,
+        // and unexpected AUDIOFOCUS_GAIN after permanent loss yields REGAINED_FROM_LOSS.
+        val focus = SharedAudioFocusState()
+        focus.onOsFocusDelayed()
+        assertFalse(focus.hasFocus)
+        assertTrue(focus.transientlyPaused)
+        assertEquals(
+            SharedAudioFocusState.EventResult.REGAINED_FROM_TRANSIENT,
+            focus.onFocusChange(AudioManager.AUDIOFOCUS_GAIN, allowConcurrentPlayback = false),
+        )
+        assertTrue(focus.hasFocus)
+        assertFalse(focus.transientlyPaused)
+        assertEquals(
+            SharedAudioFocusState.EventResult.LOST_PERMANENT,
+            focus.onFocusChange(AudioManager.AUDIOFOCUS_LOSS, allowConcurrentPlayback = false),
+        )
+        assertEquals(
+            SharedAudioFocusState.EventResult.REGAINED_FROM_LOSS,
+            focus.onFocusChange(AudioManager.AUDIOFOCUS_GAIN, allowConcurrentPlayback = false),
+        )
+        assertTrue(focus.hasFocus)
+
+        // 4. Premature online STATE_ENDED mid-track triggers stream refresh, while genuine endings,
+        // local files, trials, sleep-timer stops, and exhausted retries do not loop.
+        assertTrue(
+            isPrematureOnlineTrackEnd(
+                isLocal = false,
+                isTrial = false,
+                playWhenReady = true,
+                suppressPendingAutoplay = false,
+                fadingOutToPause = false,
+                sleepWaitingForTrackEnd = false,
+                mediaDurationMs = 240_000L,
+                positionMs = 75_000L,
+                recoveryAttempts = 0,
+            ),
+        )
+        assertFalse(
+            isPrematureOnlineTrackEnd(
+                isLocal = false,
+                isTrial = false,
+                playWhenReady = true,
+                suppressPendingAutoplay = false,
+                fadingOutToPause = false,
+                sleepWaitingForTrackEnd = false,
+                mediaDurationMs = 240_000L,
+                positionMs = 236_500L,
+                recoveryAttempts = 0,
+            ),
+        )
+        assertFalse(
+            isPrematureOnlineTrackEnd(
+                isLocal = false,
+                isTrial = true,
+                playWhenReady = true,
+                suppressPendingAutoplay = false,
+                fadingOutToPause = false,
+                sleepWaitingForTrackEnd = false,
+                mediaDurationMs = 240_000L,
+                positionMs = 30_000L,
+                recoveryAttempts = 0,
+            ),
+        )
+        assertFalse(
+            isPrematureOnlineTrackEnd(
+                isLocal = false,
+                isTrial = false,
+                playWhenReady = true,
+                suppressPendingAutoplay = false,
+                fadingOutToPause = false,
+                sleepWaitingForTrackEnd = false,
+                mediaDurationMs = 240_000L,
+                positionMs = 75_000L,
+                recoveryAttempts = 2,
+            ),
+        )
+
+        // 5. Stall watchdog recovers an un-errored STATE_IDLE deck that still has playWhenReady = true.
+        assertEquals(
+            PlaybackStallAction.RECOVER_STALLED_READY,
+            detectPlaybackStallAction(
+                isLocal = false,
+                playWhenReady = true,
+                isPlaying = false,
+                playbackState = Player.STATE_IDLE,
+                suppressed = false,
+                fadingOutToPause = false,
+                recoveryInFlight = false,
+                stalledElapsedMs = 4_000L,
+                hasPlayerError = false,
+                hasMediaItem = true,
+            ),
+        )
+        assertEquals(
+            PlaybackStallAction.NONE,
+            detectPlaybackStallAction(
+                isLocal = false,
+                playWhenReady = true,
+                isPlaying = false,
+                playbackState = Player.STATE_IDLE,
+                suppressed = false,
+                fadingOutToPause = false,
+                recoveryInFlight = false,
+                stalledElapsedMs = 4_000L,
+                hasPlayerError = true,
+                hasMediaItem = true,
+            ),
+        )
     }
 }

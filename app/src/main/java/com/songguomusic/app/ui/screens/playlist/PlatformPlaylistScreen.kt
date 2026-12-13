@@ -146,6 +146,7 @@ class PlatformPlaylistViewModel @Inject constructor(
 ) : ViewModel() {
     private val source = MusicSource.valueOf(checkNotNull(savedStateHandle["source"]))
     private val playlistId: String = checkNotNull(savedStateHandle["playlistId"])
+    internal val playback = PlaylistPlaybackBinding(playerController, "${source.name}:$playlistId")
     internal val publicPlaylist = savedStateHandle.get<Boolean>("fromPlaylistSearch") == true &&
         source in setOf(MusicSource.QQ, MusicSource.QISHUI, MusicSource.BODIAN)
     private val privateQishuiPlaylist = source == MusicSource.QISHUI && !publicPlaylist
@@ -449,7 +450,7 @@ class PlatformPlaylistViewModel @Inject constructor(
                     val rows = songs.value
                     if (rows.getOrNull(index)?.platformRowKey() != rowKey) return@launch
                     if (playerController.playQqQueueSelection(rows, index, playlist.value?.name ?: source.displayName,
-                            playlistKey = "${source.name}:$playlistId", playlistArtworkUrl = playlist.value?.artworkUrl, shuffle = shuffle)) {
+                            playlistKey = playback.key, playlistArtworkUrl = playlist.value?.artworkUrl, shuffle = shuffle)) {
                         notice.value = null
                         onStarted()
                     }
@@ -473,7 +474,7 @@ class PlatformPlaylistViewModel @Inject constructor(
                     startIndex = index,
                     playableCurrent = playable,
                     source = sourceLabel,
-                    playlistKey = "${source.name}:$playlistId",
+                    playlistKey = playback.key,
                     playlistArtworkUrl = playlist.value?.artworkUrl,
                     shuffle = shuffle,
                 )
@@ -1039,7 +1040,7 @@ fun PlatformPlaylistScreen(
     val accountCanRefresh = viewModel.canRefreshAccount(account)
     val refreshEnabled = accountCanRefresh && (refreshing || !loading && !selection.active && !operationBusy)
     val playAll = com.songguomusic.app.ui.motion.rememberPlayerLaunchWithoutSongOrigin {
-        if (viewModel.pageAccount.value === account) viewModel.playAll(onStarted = onOpenCollectionPlayer)
+        if (viewModel.pageAccount.value === account) viewModel.playAll(onStarted = {})
     }
     val shuffle = com.songguomusic.app.ui.motion.rememberPlayerLaunchWithoutSongOrigin {
         if (viewModel.pageAccount.value === account) viewModel.playAll(shuffle = true, onStarted = onOpenCollectionPlayer)
@@ -1077,6 +1078,7 @@ fun PlatformPlaylistScreen(
     }
 
     RemotePlaylistDetailScaffold(
+        playback = viewModel.playback,
         hero = hero,
         songs = songs,
         visibleSongs = visibleSongs,

@@ -4,9 +4,11 @@ import android.content.Context
 import android.media.AudioAttributes as PlatformAudioAttributes
 import android.media.AudioFocusRequest
 import android.media.AudioManager
+import android.os.Build
 import android.os.Handler
 import android.os.Looper
 import android.util.Log
+import androidx.core.content.ContextCompat
 
 /**
  * Pure focus transition reducer so AudioFocus continuity rules are directly unit-testable.
@@ -30,6 +32,7 @@ internal class SharedAudioFocusState {
         LOST_TRANSIENT,
         DUCK_CHANGED,
         REGAINED_FROM_TRANSIENT,
+        REGAINED_FROM_LOSS,
     }
 
     fun shouldRequestOsFocus(allowConcurrentPlayback: Boolean): Boolean =
@@ -38,6 +41,12 @@ internal class SharedAudioFocusState {
     fun onOsFocusGranted() {
         hasFocus = true
         transientlyPaused = false
+        duckScale = 1f
+    }
+
+    fun onOsFocusDelayed() {
+        hasFocus = false
+        transientlyPaused = true
         duckScale = 1f
     }
 
@@ -76,6 +85,7 @@ internal class SharedAudioFocusState {
                 }
             }
             AudioManager.AUDIOFOCUS_GAIN -> {
+                val hadFocusBefore = hasFocus
                 val wasTransient = transientlyPaused
                 val wasDucked = duckScale != 1f
                 hasFocus = true
@@ -84,6 +94,7 @@ internal class SharedAudioFocusState {
                 when {
                     wasTransient -> EventResult.REGAINED_FROM_TRANSIENT
                     wasDucked -> EventResult.DUCK_CHANGED
+                    !hadFocusBefore -> EventResult.REGAINED_FROM_LOSS
                     else -> EventResult.NONE
                 }
             }
@@ -111,10 +122,31 @@ internal class SharedAudioFocusManager(
     private val mainHandler = Handler(Looper.getMainLooper())
     private val state = SharedAudioFocusState()
     private var allowConcurrentPlayback: Boolean = initialAllowConcurrent
+    private var modeWatcher: Any? = null
 
     val hasFocus: Boolean get() = state.hasFocus
     val isTransientlyPaused: Boolean get() = state.transientlyPaused
     val duckScale: Float get() = state.duckScale
+
+    init {
+        // Proactively interrupt music if a phone/VoIP call enters MODE_IN_CALL / MODE_IN_COMMUNICATION /
+        // MODE_RINGTONE even when the calling app forgets to call requestAudioFocus().
+        if (Build.VERSION.SDK_INT >= 31) {
+            val listener = AudioManager.OnModeChangedListener { mode ->
+                if (allowConcurrentPlayback) return@OnModeChangedListener
+                if (mode != AudioManager.MODE_NORMAL && state.hasFocus) {
+                    Log.i("SongAudioFocus", "audioModeChanged=$mode while holding focus; treating as transient interruption")
+                    state.onFocusChange(AudioManager.AUDIOFOCUS_LOSS_TRANSIENT, allowConcurrentPlayback = false)
+                    onDuckScaleChanged(1f)
+                    onFocusLost(true)
+                }
+            }
+            modeWatcher = listener
+            runCatching {
+                audioManager.addOnModeChangedListener(ContextCompat.getMainExecutor(context), listener)
+            }
+        }
+    }
 
     private val focusListener = AudioManager.OnAudioFocusChangeListener { focusChange ->
         Log.i("SongAudioFocus", "change=$focusChange allowConcurrent=$allowConcurrentPlayback")
@@ -130,7 +162,8 @@ internal class SharedAudioFocusManager(
             SharedAudioFocusState.EventResult.DUCK_CHANGED -> {
                 onDuckScaleChanged(state.duckScale)
             }
-            SharedAudioFocusState.EventResult.REGAINED_FROM_TRANSIENT -> {
+            SharedAudioFocusState.EventResult.REGAINED_FROM_TRANSIENT,
+            SharedAudioFocusState.EventResult.REGAINED_FROM_LOSS -> {
                 onDuckScaleChanged(1f)
                 onTransientFocusRegained()
             }
@@ -146,32 +179,51 @@ internal class SharedAudioFocusManager(
                 .build(),
         )
         .setWillPauseWhenDucked(false)
-        .setAcceptsDelayedFocusGain(false)
+        .setAcceptsDelayedFocusGain(true)
         .setOnAudioFocusChangeListener(focusListener, mainHandler)
         .build()
 
     /**
      * Ensures OS AudioFocus is held before starting playback.
-     * Reuses the existing grant with zero OS IPC during continuous track transitions / crossfades.
+     * - When [forceRequest] is `false` (background auto-advance / A-B crossfade), reuses an active
+     *   grant with zero OS IPC so background track swaps never drop or cut outgoing tails.
+     * - When [forceRequest] is `true` (explicit user Play/Resume/Switch), re-asserts top-of-stack
+     *   OS AudioFocus without abandoning first, guaranteeing the next interrupting app triggers
+     *   `AUDIOFOCUS_LOSS` even if OEM AudioService previously reordered/evicted focus.
      */
-    fun acquireFocus(): Boolean {
+    fun acquireFocus(forceRequest: Boolean = false): Boolean {
         if (allowConcurrentPlayback) return true
-        if (!state.shouldRequestOsFocus(allowConcurrentPlayback)) {
+        if (!forceRequest && !state.shouldRequestOsFocus(allowConcurrentPlayback)) {
             if (state.duckScale != 1f) {
                 state.onOsFocusGranted()
                 onDuckScaleChanged(1f)
             }
             return true
         }
-        val granted = runCatching {
-            audioManager.requestAudioFocus(focusRequest) == AudioManager.AUDIOFOCUS_REQUEST_GRANTED
-        }.getOrDefault(true)
-        if (granted) {
-            state.onOsFocusGranted()
-            onDuckScaleChanged(1f)
+        val result = runCatching {
+            audioManager.requestAudioFocus(focusRequest)
+        }.getOrDefault(AudioManager.AUDIOFOCUS_REQUEST_GRANTED)
+        return when (result) {
+            AudioManager.AUDIOFOCUS_REQUEST_GRANTED -> {
+                state.onOsFocusGranted()
+                onDuckScaleChanged(1f)
+                true
+            }
+            AudioManager.AUDIOFOCUS_REQUEST_DELAYED -> {
+                Log.i("SongAudioFocus", "requestAudioFocus delayed; awaiting AUDIOFOCUS_GAIN")
+                state.onOsFocusDelayed()
+                onDuckScaleChanged(1f)
+                false
+            }
+            else -> {
+                Log.w("SongAudioFocus", "requestAudioFocus failed result=$result")
+                false
+            }
         }
-        return granted
     }
+
+    fun describeState(): String =
+        "hasFocus=${state.hasFocus} transient=${state.transientlyPaused} duck=${state.duckScale} concurrent=$allowConcurrentPlayback"
 
     fun abandonFocus() {
         val hadFocusOrTransient = state.hasFocus || state.transientlyPaused || state.duckScale != 1f

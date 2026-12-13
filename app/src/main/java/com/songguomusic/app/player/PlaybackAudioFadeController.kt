@@ -154,12 +154,17 @@ internal fun shouldCrossfadeTracks(
     durationMs: Long,
     requestedSeconds: Int,
     sleepWaitingForTrackEnd: Boolean,
+    playlistKey: String? = null,
 ): Boolean {
     if (mode == AudioTransitionMode.OFF) return false
     if (sleepWaitingForTrackEnd || playMode == PlayMode.REPEAT_ONE) return false
     if (current == null || next == null || currentIndex == nextIndex) return false
     if (effectiveCrossfadeWindowMs(durationMs, requestedSeconds) <= 0L) return false
-    if (isSameAlbumConsecutiveTracks(current, next, playMode, currentIndex, nextIndex)) return false
+    // Being neighbours in a user playlist does not mean these are consecutive
+    // album tracks. Keep album playback and ordinary crossfade gapless as before.
+    val smartPlaylist = mode == AudioTransitionMode.SMART &&
+        (playlistKey?.startsWith("NETEASE:") == true || playlistKey?.startsWith("LOCAL:") == true)
+    if (!smartPlaylist && isSameAlbumConsecutiveTracks(current, next, playMode, currentIndex, nextIndex)) return false
     return true
 }
 
@@ -479,7 +484,9 @@ internal class PlaybackAudioFadeController(
         outgoing.addListener(endWatcher)
 
         val token = ++generation
-        logOverlapStart("event=ab_crossfade_start overlapMs=$overlapMs key=$key")
+        // Never print raw signed URLs embedded in crossfade keys.
+        val safeKeyKind = key.substringBefore(':')
+        logOverlapStart("event=ab_crossfade_start overlapMs=$overlapMs kind=$safeKeyKind")
         launchOverlapLoop(token, incoming, startOutVol)
         onOverlapStateChanged()
         return true
@@ -973,7 +980,7 @@ internal class PlaybackAudioFadeController(
         ) {
             cancelAll(player, restoreVolume = !forPause)
             onComplete()
-            if (forPause) player?.volume = 1f
+            if (forPause) writePrimaryVolume(player, 1f)
             return
         }
         val token = ++generation
@@ -981,20 +988,22 @@ internal class PlaybackAudioFadeController(
         pendingFadeIn = null
         outroAttenuated = false
         isFadingOutToPause = forPause
+        val scale = externalVolumeScale.coerceAtLeast(0.05f)
+        val startLogical = (currentVol / scale).coerceIn(0f, 1f)
         val startTime = nowMs()
         rampJob = scope.launch {
             try {
                 while (token == generation) {
                     val elapsed = (nowMs() - startTime).coerceAtLeast(0L)
                     val progress = (elapsed.toFloat() / durationMs.toFloat()).coerceIn(0f, 1f)
-                    player.volume = currentVol * perceptualFadeOutGain(progress)
+                    writePrimaryVolume(player, startLogical * perceptualFadeOutGain(progress))
                     if (progress >= 1f) break
                     delay(AUDIO_FADE_STEP_MS)
                 }
                 if (token == generation) {
                     isFadingOutToPause = false
                     onComplete()
-                    if (forPause) player.volume = 1f
+                    if (forPause) writePrimaryVolume(player, 1f)
                 }
             } finally {
                 if (token == generation) {

@@ -1601,7 +1601,7 @@ private fun BottomPlayerToolbar(
                         color = toolbarInk.copy(alpha = 0.76f),
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis,
-                        modifier = Modifier.weight(1f, fill = false).testTag("player_toolbar_queue_title"),
+                        modifier = Modifier.weight(1f, fill = false).songMetadataMarquee().testTag("player_toolbar_queue_title"),
                     )
                 }
             }

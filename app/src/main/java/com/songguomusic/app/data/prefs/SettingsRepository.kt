@@ -36,11 +36,13 @@ internal val Context.dataStore: DataStore<Preferences> by preferencesDataStore(n
 internal const val LYRICS_OFFSET_LIMIT_MS = 5_000L
 internal const val MIN_LYRICS_FONT_SIZE_SP = 18f
 internal const val MAX_LYRICS_FONT_SIZE_SP = 30f
-internal const val DEFAULT_NEIGHBOR_PREFETCH_COUNT = 3
+internal const val DEFAULT_NEIGHBOR_PREFETCH_COUNT = 1
 internal const val MAX_NEIGHBOR_PREFETCH_COUNT = 5
 internal const val DEFAULT_CROSSFADE_DURATION_SECONDS = 4
 internal const val MIN_CROSSFADE_DURATION_SECONDS = 1
 internal const val MAX_CROSSFADE_DURATION_SECONDS = 12
+internal const val DEFAULT_FUSION_CACHE_LIMIT_MB = 128
+internal val FUSION_CACHE_LIMITS_MB = listOf(0, 32, 64, 128, 256, 512)
 internal const val ONBOARDING_SKIP_ALL_TOKEN = "*"
 
 internal fun decodeSeenOnboardingScenes(stored: String?): Set<String> =
@@ -61,7 +63,8 @@ internal enum class AudioDecoderPreference(val storedValue: String, val label: S
 
 internal enum class AudioTransitionMode(val storedValue: String, val label: String) {
     OFF("off", "关闭"),
-    CROSSFADE("crossfade", "交叉");
+    CROSSFADE("crossfade", "交叉"),
+    SMART("smart", "智能");
 
     companion object {
         fun fromStored(value: String?, legacyFadeEnabled: Boolean? = null): AudioTransitionMode =
@@ -71,8 +74,8 @@ internal enum class AudioTransitionMode(val storedValue: String, val label: Stri
 }
 
 internal enum class DisplayRefreshRatePreference(val storedValue: String, val label: String) {
-    FOLLOW_DISPLAY("follow_display", "动态帧率"),
-    LOCKED_HIGH("locked_high", "全程高帧"),
+    FOLLOW_DISPLAY("follow_display", "动态"),
+    LOCKED_HIGH("locked_high", "全高"),
     POWER_SAVING_60("power_saving_60", "节能");
 
     companion object {
@@ -112,6 +115,7 @@ class SettingsRepository internal constructor(
         val AUDIO_FADE_ENABLED = booleanPreferencesKey("audio_fade_enabled_v1")
         val AUDIO_TRANSITION_MODE = stringPreferencesKey("audio_transition_mode_v1")
         val AUDIO_CROSSFADE_DURATION_SEC = intPreferencesKey("audio_crossfade_duration_sec_v1")
+        val FUSION_CACHE_LIMIT_MB = intPreferencesKey("fusion_cache_limit_mb_v1")
         val NEIGHBOR_PREFETCH_COUNT = intPreferencesKey("neighbor_prefetch_count_v1")
         val IMMERSIVE_SHELF_OPEN = booleanPreferencesKey("immersive_shelf_open")
         val SHOW_LYRICS_TRANSLATION = booleanPreferencesKey("show_lyrics_translation")
@@ -229,6 +233,19 @@ class SettingsRepository internal constructor(
             it[Keys.AUDIO_CROSSFADE_DURATION_SEC] =
                 seconds.coerceIn(MIN_CROSSFADE_DURATION_SECONDS, MAX_CROSSFADE_DURATION_SECONDS)
         }
+    }
+
+    /** 0 仅关闭交接片段缓存，智能过渡仍可实时准备。 */
+    val fusionCacheLimitMb: Flow<Int> = store.data.map { preferences ->
+        (preferences.asMap()[Keys.FUSION_CACHE_LIMIT_MB] as? Int)
+            ?.takeIf { it in FUSION_CACHE_LIMITS_MB } ?: DEFAULT_FUSION_CACHE_LIMIT_MB
+    }.catch { error ->
+        if (error is java.io.IOException) emit(DEFAULT_FUSION_CACHE_LIMIT_MB) else throw error
+    }.distinctUntilChanged()
+
+    suspend fun setFusionCacheLimitMb(limitMb: Int) {
+        if (limitMb !in FUSION_CACHE_LIMITS_MB) return
+        store.edit { it[Keys.FUSION_CACHE_LIMIT_MB] = limitMb }
     }
 
     val audioFadeEnabled: Flow<Boolean> = audioTransitionMode
