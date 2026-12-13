@@ -581,7 +581,7 @@ fun NeteasePlaylistScreen(
     val refreshing by viewModel.refreshing.collectAsStateWithLifecycle()
     val songArrival = Modifier.contentArrival(viewModel, hasContent = songs.isNotEmpty(), loading = loading && !refreshing)
     val resolvingIdState = viewModel.resolvingId.collectAsStateWithLifecycle()
-    val favoriteRevision by viewModel.favoriteRevision.collectAsStateWithLifecycle()
+    val favoriteRevisionState = viewModel.favoriteRevision.collectAsStateWithLifecycle()
     val anyResolving by remember(resolvingIdState) { derivedStateOf { resolvingIdState.value != null } }
     val writablePlaylists by viewModel.writablePlaylists.collectAsStateWithLifecycle()
     val playlistsLoading by viewModel.playlistsLoading.collectAsStateWithLifecycle()
@@ -712,8 +712,11 @@ fun NeteasePlaylistScreen(
                 else viewModel.removeBatch(it, selection::finish)
             }
         },
-        isSongFavorite = remember(viewModel, owner, favoriteRevision) {
-            { song: Song -> viewModel.favorite(song, owner) }
+        isSongFavorite = remember(viewModel, owner, favoriteRevisionState) {
+            { song: Song ->
+                favoriteRevisionState.value
+                viewModel.favorite(song, owner)
+            }
         },
         isSongBusy = remember(resolvingIdState, batchBusyState) {
             { _: Int, song: Song -> resolvingIdState.value == song.id || batchBusyState.value }

@@ -975,9 +975,12 @@ fun PlatformPlaylistScreen(
         ?.joinToString("\n") else loadError
     val resolvingIndexState = viewModel.resolvingIndex.collectAsStateWithLifecycle()
     val favoritePlaylist = playlist?.favorite == true
-    val isSongFavorite by key(viewModel, account, favoritePlaylist) {
+    val isSongFavoriteState = key(viewModel, account, favoritePlaylist) {
         remember { viewModel.favoriteLookup(account?.owner, favoritePlaylist) }
             .collectAsStateWithLifecycle(initialValue = { _: Song -> null })
+    }
+    val stableIsSongFavorite = remember(isSongFavoriteState) {
+        { song: Song -> isSongFavoriteState.value(song) }
     }
     val anyResolving by remember(resolvingIndexState) { derivedStateOf { resolvingIndexState.value != null } }
     val writablePlaylists by viewModel.writablePlaylists.collectAsStateWithLifecycle()
@@ -1160,7 +1163,7 @@ fun PlatformPlaylistScreen(
         },
         loadError = emptyTrackMessage,
         onRetryLoad = viewModel::refresh,
-        isSongFavorite = isSongFavorite,
+        isSongFavorite = stableIsSongFavorite,
         isSongBusy = remember(resolvingIndexState, batchBusyState) {
             { originalIndex: Int, _: Song -> batchBusyState.value || resolvingIndexState.value == originalIndex }
         },
@@ -1171,7 +1174,7 @@ fun PlatformPlaylistScreen(
             }
         },
         onPlayNextSong = { song -> if (viewModel.pageAccount.value === account) viewModel.playNext(song) },
-        onToggleFavoriteSong = { song -> viewModel.toggleFavorite(song, account, isSongFavorite(song)) },
+        onToggleFavoriteSong = { song -> viewModel.toggleFavorite(song, account, isSongFavoriteState.value(song)) },
         onAddSongToPlaylist = { song -> openPicker(listOf(song), batch = false) },
         onRemoveSongFromCurrent = { song -> viewModel.remove(song, account) },
         onReadMissingQqPrice = if (hero?.source == MusicSource.QQ && account?.owner != null) {

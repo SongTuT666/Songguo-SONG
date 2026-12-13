@@ -12,7 +12,7 @@ import android.util.Log
  * Pure focus transition reducer so AudioFocus continuity rules are directly unit-testable.
  *
  * Key invariant: once focus is granted for continuous music playback, switching tracks,
- * overlapping A/B crossfades/AutoMix decks, or resolving the next online URL after `STATE_ENDED`
+ * overlapping A/B crossfade decks, or resolving the next online URL after `STATE_ENDED`
  * NEVER abandons and re-requests OS AudioFocus in the background (eliminating Android/OEM
  * background `AUDIOFOCUS_REQUEST_FAILED` stops and crossfade outgoing cuts).
  */

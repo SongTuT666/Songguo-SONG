@@ -44,6 +44,7 @@ import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.navigationBarsPadding
+import androidx.compose.foundation.layout.statusBars
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
@@ -435,8 +436,8 @@ private fun AppRootContent(measureHomeStartup: Boolean, motionSettingsReady: Boo
     // Only an inline stage bar needs a dedicated stage-only producer. The
     // external Home-linked bar already samples Root's chrome-free scene.
     val immersiveStageBackdrops = remember { mutableStateMapOf<String, CoverBackdrop>() }
-    var homePlaybackBarAnchor by remember { mutableStateOf<SurfaceAnchor?>(null) }
-    var homePlaybackArtwork by remember { mutableStateOf<Rect?>(null) }
+    val homePlaybackBarAnchorRef = remember { arrayOfNulls<SurfaceAnchor>(1) }
+    val homePlaybackArtworkRef = remember { arrayOfNulls<Rect>(1) }
     // A covered entry is recomposed when it returns. Its opener belongs to that
     // actual entry, never to the last catalog click made in a child destination.
     val catalogOriginAnchors = remember { mutableStateMapOf<String, SurfaceAnchor?>() }
@@ -713,15 +714,15 @@ private fun AppRootContent(measureHomeStartup: Boolean, motionSettingsReady: Boo
         (song?.albumArtUri == null || song?.albumArtUri == settledMiniArtwork)
     // Eligibility is fixed for this Activity: restored player/detail pages have a different
     // content contract. Do not register a Home reporter there or fake readiness on navigation.
-    val isPlaying by playerViewModel.isPlaying.collectAsStateWithLifecycle()
+    val isPlayingState = playerViewModel.isPlaying.collectAsStateWithLifecycle()
     val miniPlayPauseShowsPause = playerViewModel.miniPlayPauseShowsPause.collectAsStateWithLifecycle()
     // Keep rapidly changing progress as State until the MiniPlayer's draw phase. Reading it
     // here invalidates the navigation/home host for a change to a 1.5 dp progress indicator.
     val positionMs = playerViewModel.positionMs.collectAsStateWithLifecycle()
     val durationMs = playerViewModel.durationMs.collectAsStateWithLifecycle()
     val paletteColors by playerViewModel.paletteColors.collectAsStateWithLifecycle()
-    val queue by playerViewModel.queue.collectAsStateWithLifecycle()
-    val currentQueuePosition by playerViewModel.currentQueuePosition.collectAsStateWithLifecycle()
+    val queueState = playerViewModel.queue.collectAsStateWithLifecycle()
+    val currentQueuePositionState = playerViewModel.currentQueuePosition.collectAsStateWithLifecycle()
     PrefetchPlaybackNeighbors(
         neighborsFlow = playerViewModel.playbackPrefetchNeighbors,
         countFlow = playerViewModel.neighborPrefetchCount,
@@ -730,7 +731,7 @@ private fun AppRootContent(measureHomeStartup: Boolean, motionSettingsReady: Boo
         prefetchAudio = playerViewModel::prefetchNeighborAudio,
         prefetchLyrics = playerViewModel::prefetchNeighborLyrics,
     )
-    val favoriteFrame = playerViewModel.favoriteFrame.collectAsStateWithLifecycle().value
+    val favoriteFrameState = playerViewModel.favoriteFrame.collectAsStateWithLifecycle()
     val miniBarColor = remember(paletteColors) { deriveBarColor(paletteColors) }
 
     val isTopLevelRoute = currentRoute == Routes.ROOT
@@ -861,7 +862,7 @@ private fun AppRootContent(measureHomeStartup: Boolean, motionSettingsReady: Boo
     // A persistent Mini can move between routes without being laid out again.
     // Keep the actual bar together with its navigation owner so a retiring
     // destination can never supply the next page's queue transition.
-    var miniQueueBarSource by remember { mutableStateOf<Pair<String, SurfaceAnchor>?>(null) }
+    val miniQueueBarSourceRef = remember { arrayOfNulls<Pair<String, SurfaceAnchor>>(1) }
     var queueBarMorphActive by remember { mutableStateOf(false) }
     var queuePreserveSourceCorners by remember { mutableStateOf(false) }
     var queueSourceReturnPending by remember { mutableStateOf(false) }
@@ -894,10 +895,26 @@ private fun AppRootContent(measureHomeStartup: Boolean, motionSettingsReady: Boo
             pagerPageRequests.interrupt()
         }
     }
-    LaunchedEffect(rootPageRequestAllowed.value(), queueOwnsInput, rootEntry?.id) {
-        if (!rootPageRequestAllowed.value() || queueOwnsInput) {
+    val rootPagerCovered = !rootPageRequestAllowed.value() || homeModuleTrayVisible || queueOwnsInput
+    LaunchedEffect(rootPagerCovered, rootEntry?.id) {
+        if (rootPagerCovered) {
+            val pendingDockTarget = pagerPageRequests.dockTarget
             archiveRetention.release()
             pagerPageRequests.interrupt()
+            com.songguomusic.app.ui.motion.settleCoveredRootPager(
+                pager = topLevelPagerState,
+                pendingTargetPage = pendingDockTarget,
+                motion = currentPageRequestMotion,
+            )
+        } else if (!topLevelPagerState.isScrollInProgress &&
+            kotlin.math.abs(topLevelPagerState.currentPageOffsetFraction) > 0.001f
+        ) {
+            // Guard against rapid open+close interrupting settle halfway: finish snapping cleanly.
+            com.songguomusic.app.ui.motion.settleCoveredRootPager(
+                pager = topLevelPagerState,
+                pendingTargetPage = null,
+                motion = currentPageRequestMotion,
+            )
         }
     }
 
@@ -1125,8 +1142,8 @@ private fun AppRootContent(measureHomeStartup: Boolean, motionSettingsReady: Boo
         if (visibleEntries.any { it.destination.route == Routes.IMMERSIVE &&
                 allEntries.none { live -> live.id == it.id } }) return
         immersiveReturnKey = if (fromPlayer) "immersive:player" else "immersive:home"
-        immersivePlaybackBarLink.begin(if (fromPlayer) null else homePlaybackBarAnchor,
-            if (fromPlayer) null else homePlaybackArtwork)
+        immersivePlaybackBarLink.begin(if (fromPlayer) null else homePlaybackBarAnchorRef[0],
+            if (fromPlayer) null else homePlaybackArtworkRef[0])
         immersiveOrigin = surfaceSource.recent() ?: surfaceSource.returnTarget(immersiveReturnKey)
         immersiveOriginAnchor = surfaceSource.returnAnchor(immersiveReturnKey) ?: surfaceSource.recentAnchor()
         val opener = if (fromPlayer) playerSession else null
@@ -1151,7 +1168,7 @@ private fun AppRootContent(measureHomeStartup: Boolean, motionSettingsReady: Boo
     }
     LaunchedEffect(playerOwner, homeMiniInputAvailable, showMiniPlayer, immersivePlayerVisible) {
         if (!homeMiniInputAvailable || !showMiniPlayer || immersivePlayerVisible ||
-            miniQueueBarSource?.first != playerOwner) miniQueueBarSource = null
+            miniQueueBarSourceRef[0]?.first != playerOwner) miniQueueBarSourceRef[0] = null
     }
 
     // Both real bars enter the exact same queue clock, optical renderer and
@@ -1291,7 +1308,7 @@ private fun AppRootContent(measureHomeStartup: Boolean, motionSettingsReady: Boo
             canUseMiniQueueBar && (!queueSurfacePresent || queueInputOwner == miniOwner)
         }) {
         val miniSong = song
-        val miniFavorite = miniSong?.let { favoriteFrame[it] }
+        val miniFavorite = miniSong?.let { favoriteFrameState.value[it] }
         MiniPlayer(
             song = miniSong,
             isPlaying = miniPlayPauseShowsPause.value,
@@ -1307,7 +1324,7 @@ private fun AppRootContent(measureHomeStartup: Boolean, motionSettingsReady: Boo
             },
             onOpenQueue = {
                 openQueueFromBar(miniOwner, if (canUseMiniQueueBar) ({
-                    miniQueueBarSource?.takeIf { (owner, anchor) ->
+                    miniQueueBarSourceRef[0]?.takeIf { (owner, anchor) ->
                         owner == miniOwner && isCurrentOwner(owner) && anchor.visual?.available == true
                     }?.second
                 }) else null)
@@ -1358,7 +1375,7 @@ private fun AppRootContent(measureHomeStartup: Boolean, motionSettingsReady: Boo
             onPlaybackBarAnchor = { anchor ->
                 if (!sourceIndependent && immersiveCatalogBar == null &&
                     (isTopLevelRoute || immersivePlayerVisible && linkedHomeImmersiveBar)) {
-                    homePlaybackBarAnchor = anchor
+                    homePlaybackBarAnchorRef[0] = anchor
                     if (linkedHomeImmersiveBar) immersivePlaybackBarLink.updateHomeSource(anchor)
                 }
                 if (!sourceIndependent) immersiveCatalogBar?.takeIf {
@@ -1368,7 +1385,7 @@ private fun AppRootContent(measureHomeStartup: Boolean, motionSettingsReady: Boo
             onPlaybackArtworkBounds = { bounds ->
                 if (!sourceIndependent && immersiveCatalogBar == null &&
                     (isTopLevelRoute || immersivePlayerVisible && linkedHomeImmersiveBar)) {
-                    homePlaybackArtwork = bounds
+                    homePlaybackArtworkRef[0] = bounds
                     if (linkedHomeImmersiveBar) immersivePlaybackBarLink.updateHomeArtwork(bounds)
                 }
                 if (!sourceIndependent) immersiveCatalogBar?.takeIf {
@@ -1376,7 +1393,7 @@ private fun AppRootContent(measureHomeStartup: Boolean, motionSettingsReady: Boo
                 }?.bindArtwork(bounds)
             },
             onQueueBarAnchor = if (canUseMiniQueueBar) {
-                { anchor -> if (isCurrentOwner(miniOwner)) miniQueueBarSource = miniOwner to anchor }
+                { anchor -> if (isCurrentOwner(miniOwner)) miniQueueBarSourceRef[0] = miniOwner to anchor }
             } else null,
             modifier = modifier,
         )
@@ -1393,6 +1410,22 @@ private fun AppRootContent(measureHomeStartup: Boolean, motionSettingsReady: Boo
         }
     }
 
+    val currentViewportReporter = rememberUpdatedState<(IntSize) -> Unit> { size ->
+        if (customPageViewport != size) customPageViewport = size
+    }
+    val stableViewportReporter = remember { { size: IntSize -> currentViewportReporter.value(size) } }
+    val currentArtworkHidden = rememberUpdatedState<(String, String, String?, Any?) -> Boolean> { owner, key, uri, token ->
+        val session = playerSessions[owner]
+        session != null && session.songLaunch != null && key == playerViewModel.song.value?.stableKey &&
+            uri == session.cover?.source?.uri && session.cover?.source?.originToken === token &&
+            session.progress > 0f && session.progress < 1f &&
+            session.cover?.surfaceSourceInRoot != null
+    }
+    val stableArtworkHidden = remember {
+        { owner: String, key: String, uri: String?, token: Any? ->
+            currentArtworkHidden.value(owner, key, uri, token)
+        }
+    }
     // Keep the ambient stable for outgoing destinations and retained pager pages.
     CompositionLocalProvider(
         LocalSurfaceSource provides surfaceSource,
@@ -1401,17 +1434,9 @@ private fun AppRootContent(measureHomeStartup: Boolean, motionSettingsReady: Boo
         LocalCustomPageBackgroundFrameAspectRatio provides customPageViewport.takeIf {
             it.width > 0 && it.height > 0
         }?.let { it.width.toFloat() / it.height },
-        LocalCustomPageBackgroundViewportReporter provides { size ->
-            if (customPageViewport != size) customPageViewport = size
-        },
+        LocalCustomPageBackgroundViewportReporter provides stableViewportReporter,
         LocalSongPlayerOrigins provides songPlayerOrigins,
-        LocalSongPlayerArtworkHidden provides { owner, key, uri, token ->
-            val session = playerSessions[owner]
-            session != null && session.songLaunch != null && key == playerViewModel.song.value?.stableKey &&
-                uri == session.cover?.source?.uri && session.cover?.source?.originToken === token &&
-                session.progress > 0f && session.progress < 1f &&
-                session.cover?.surfaceSourceInRoot != null
-        },
+        LocalSongPlayerArtworkHidden provides stableArtworkHidden,
     ) {
     ProvidePreparedPlayerArtwork(song?.albumArtUri) {
     val backgroundReady = preparedPlayerBackgroundReady(song?.albumArtUri)
@@ -1511,7 +1536,7 @@ private fun AppRootContent(measureHomeStartup: Boolean, motionSettingsReady: Boo
                     topLevelPagerState.isScrollInProgress ||
                     topLevelPagerDragged.value ||
                     (playerSession != null && (playerSession.progress in 0.001f..0.999f || playerSession.gestureOrigin != null || playerSession.backPreviewFraction > 0.0001f)) ||
-                    (immersiveRouteVisible && (isPlaying || immersiveScenePresence.value in 0.001f..0.999f ||
+                    (immersiveRouteVisible && !playerOwnsInput && (isPlayingState.value || immersiveScenePresence.value in 0.001f..0.999f ||
                         (linkedHomeImmersiveBar && immersivePlaybackBarLink.progress() in 0.001f..0.999f))) ||
                     (chromeScrollMotion.horizontalProgress in 0.001f..0.999f) ||
                     (chromeScrollMotion.verticalProgress in 0.001f..0.999f) ||
@@ -2091,9 +2116,8 @@ private fun AppRootContent(measureHomeStartup: Boolean, motionSettingsReady: Boo
                 rootPagerUserInputEnabled(rootInputActive, homeSearchActive || homeModuleTrayVisible, accountOwnsInput,
                     librarySearchActive, immersiveInteractionActive && immersivePlayerVisible)
             }
-            LaunchedEffect(rootPagerInputAllowed) {
-                releaseCoveredRootScroll(topLevelPagerState, rootPagerInputAllowed)
-            }
+            // Covered pager scroll settlement is owned by the single rootPagerCovered LaunchedEffect above
+            // so opening the Account card mid-transition finishes landing cleanly instead of freezing halfway.
             val libraryPage = SongChromeDestination.Library.ordinal
             val archivePage = SongChromeDestination.Archive.ordinal
             val settledLibrary by remember(topLevelPagerState) {
@@ -2410,6 +2434,11 @@ private fun AppRootContent(measureHomeStartup: Boolean, motionSettingsReady: Boo
                     surfaceSource.inlineMenus.hasStandaloneBackdropConsumers
             }
             if (rootImmersiveEntryOverlay != null) {
+                val overlayDensity = androidx.compose.ui.platform.LocalDensity.current
+                val statusBarTopPx = WindowInsets.statusBars.getTop(overlayDensity).toFloat()
+                val topSafeBottomPx = statusBarTopPx + with(overlayDensity) { 108.dp.toPx() }
+                val bottomApronPx = with(overlayDensity) { 40.dp.toPx() }
+                SideEffect { rootImmersiveEntryOverlay.bottomApronPx = bottomApronPx }
                 val canProjectImmersiveEntry by rememberUpdatedState<() -> Boolean> {
                     val homePage = SongChromeDestination.Home.ordinal
                     rootDirectDraw && rootInputActive && rootWindowInfo.isWindowFocused &&
@@ -2422,18 +2451,35 @@ private fun AppRootContent(measureHomeStartup: Boolean, motionSettingsReady: Boo
                         topLevelPagerState.currentPage == homePage && topLevelPagerState.targetPage == homePage &&
                         topLevelPagerState.settledPage == homePage && topLevelPagerState.currentPageOffsetFraction == 0f
                 }
+                val topSafeBottomReader by rememberUpdatedState<() -> Float> { topSafeBottomPx }
                 val bottomChromeTopReader by rememberUpdatedState<() -> Float> {
                     miniSourceCardBounds?.top ?: Float.NaN
                 }
-                DisposableEffect(rootImmersiveEntryOverlay) {
+                val requireBottomChromeReader by rememberUpdatedState<() -> Boolean> { showMiniPlayer }
+                DisposableEffect(rootImmersiveEntryOverlay, rootHomeRim) {
                     val ready = { canProjectImmersiveEntry() }
+                    val topSafe = { topSafeBottomReader() }
                     val chromeTop = { bottomChromeTopReader() }
+                    val requireChrome = { requireBottomChromeReader() }
+                    val outsideSamples = rootHomeRim?.let { rim -> { target: Rect -> rim.isOutsideGlassSamples(target) } }
                     rootImmersiveEntryOverlay.pageReady = ready
+                    rootImmersiveEntryOverlay.topSafeBottomProvider = topSafe
                     rootImmersiveEntryOverlay.bottomChromeTopProvider = chromeTop
+                    rootImmersiveEntryOverlay.requireBottomChromeTop = requireChrome
+                    rootImmersiveEntryOverlay.outsideGlassSamplesProvider = outsideSamples
                     onDispose {
                         if (rootImmersiveEntryOverlay.pageReady === ready) rootImmersiveEntryOverlay.pageReady = null
+                        if (rootImmersiveEntryOverlay.topSafeBottomProvider === topSafe) {
+                            rootImmersiveEntryOverlay.topSafeBottomProvider = null
+                        }
                         if (rootImmersiveEntryOverlay.bottomChromeTopProvider === chromeTop) {
                             rootImmersiveEntryOverlay.bottomChromeTopProvider = null
+                        }
+                        if (rootImmersiveEntryOverlay.requireBottomChromeTop === requireChrome) {
+                            rootImmersiveEntryOverlay.requireBottomChromeTop = null
+                        }
+                        if (rootImmersiveEntryOverlay.outsideGlassSamplesProvider === outsideSamples) {
+                            rootImmersiveEntryOverlay.outsideGlassSamplesProvider = null
                         }
                     }
                 }
@@ -2495,54 +2541,68 @@ private fun AppRootContent(measureHomeStartup: Boolean, motionSettingsReady: Boo
                     buttonCardBackdrop == null && !showQueue && !queueSurfacePresent
             }
             CaptureCoverBackdrop(popupSource = false, skipCapture = skipRootBodyCapture) { capture ->
+            val currentPlayerVisible = rememberUpdatedState<(String) -> Boolean> { owner -> playerSessions[owner]?.present == true }
+            val stablePlayerVisible = remember { { owner: String -> currentPlayerVisible.value(owner) } }
+            val currentPlayerInputActive = rememberUpdatedState<(String) -> Boolean> { owner ->
+                playerSessions[owner]?.let { it.present && !it.inputRetiring } == true
+            }
+            val stablePlayerInputActive = remember { { owner: String -> currentPlayerInputActive.value(owner) } }
+            val currentPlayerNavHost = rememberUpdatedState<(String) -> Boolean> { owner ->
+                playerSurfaceHost(owner) == PlayerSurfaceHost.NAVIGATION
+            }
+            val stablePlayerNavHost = remember { { owner: String -> currentPlayerNavHost.value(owner) } }
+            val currentCatalogPlaybackBar = rememberUpdatedState<@Composable (String, Modifier) -> Unit> { owner, modifier ->
+                if ((catalogLocalMiniOwners[owner] == true || catalogPickerPageHandoffs[owner] != null) &&
+                    immersiveCatalogBar == null &&
+                    owner != LocalArtistPickerPlaybackOwner.current) {
+                    val session = playerSessions[owner]?.takeIf { it.present }
+                    val holdingMiniGesture = session?.gestureOrigin == PlayerSurfaceGestureOrigin.MINI
+                    val awaitingCover = session?.cover?.surfaceDecisionMade == false
+                    val interactive = owner == playerOwner && (session == null || session.inputRetiring || holdingMiniGesture)
+                    miniPlayerContent(owner,
+                        modifier.testTag("mini_player").navigationBarsPadding()
+                            .padding(start = PlaybackDockHorizontalPadding, end = PlaybackDockHorizontalPadding,
+                                top = 8.dp, bottom = miniPlayerBottomPaddingTargetDp().dp)
+                            .onGloballyPositioned { if (owner == playerOwner) miniSourceCardBounds = it.boundsInRoot() }
+                            .graphicsLayer { alpha = if (awaitingCover) 1f else
+                                1f - playerControlsReveal(session?.progress ?: 0f) }
+                            .sourceInputEnabled(interactive)
+                            .then(if (interactive) Modifier else Modifier.clearAndSetSemantics { }),
+                        false, { true }, false)
+                }
+            }
+            val stableCatalogPlaybackBar = remember<@Composable (String, Modifier) -> Unit> {
+                { owner, modifier -> currentCatalogPlaybackBar.value(owner, modifier) }
+            }
+            val currentPlayerSurface = rememberUpdatedState<@Composable (String) -> Unit> { owner ->
+                if (playerSessions[owner]?.present == true) {
+                    // Observe the real composed host, not only Navigation's separately
+                    // collected visible-entry flow, before parking this same owner.
+                    DisposableEffect(owner) {
+                        navigationPlayerHosts[owner] = (navigationPlayerHosts[owner] ?: 0) + 1
+                        onDispose {
+                            val remaining = (navigationPlayerHosts[owner] ?: 1) - 1
+                            if (remaining <= 0) navigationPlayerHosts.remove(owner)
+                            else navigationPlayerHosts[owner] = remaining
+                        }
+                    }
+                    if (playerSurfaceHost(owner) == PlayerSurfaceHost.NAVIGATION) renderPlayerSurface(owner)
+                }
+            }
+            val stablePlayerSurface = remember<@Composable (String) -> Unit> {
+                { owner -> currentPlayerSurface.value(owner) }
+            }
             CompositionLocalProvider(
-                LocalPlayerSurfaceVisible provides { owner -> playerSessions[owner]?.present == true },
-                LocalPlayerSurfaceInputActive provides { owner ->
-                    playerSessions[owner]?.let { it.present && !it.inputRetiring } == true
-                },
-                LocalPlayerSurfaceNavigationHost provides { owner ->
-                    playerSurfaceHost(owner) == PlayerSurfaceHost.NAVIGATION
-                },
+                LocalPlayerSurfaceVisible provides stablePlayerVisible,
+                LocalPlayerSurfaceInputActive provides stablePlayerInputActive,
+                LocalPlayerSurfaceNavigationHost provides stablePlayerNavHost,
                 LocalOwnerInlineMenuExclusion provides playerOwner.takeIf {
                     playerSession != null && !currentPlayerInsideNavigation
                 },
                 // Ordinary dock routes share the floating Mini. Full/picker sources
                 // keep their original real page-local carrier and return underlay.
-                LocalCatalogPlaybackBar provides { owner, modifier ->
-                    if ((catalogLocalMiniOwners[owner] == true || catalogPickerPageHandoffs[owner] != null) &&
-                        immersiveCatalogBar == null &&
-                        owner != LocalArtistPickerPlaybackOwner.current) {
-                        val session = playerSessions[owner]?.takeIf { it.present }
-                        val holdingMiniGesture = session?.gestureOrigin == PlayerSurfaceGestureOrigin.MINI
-                        val awaitingCover = session?.cover?.surfaceDecisionMade == false
-                        val interactive = owner == playerOwner && (session == null || session.inputRetiring || holdingMiniGesture)
-                        miniPlayerContent(owner,
-                            modifier.testTag("mini_player").navigationBarsPadding()
-                                .padding(start = PlaybackDockHorizontalPadding, end = PlaybackDockHorizontalPadding,
-                                    top = 8.dp, bottom = miniPlayerBottomPaddingTargetDp().dp)
-                                .onGloballyPositioned { if (owner == playerOwner) miniSourceCardBounds = it.boundsInRoot() }
-                                .graphicsLayer { alpha = if (awaitingCover) 1f else
-                                    1f - playerControlsReveal(session?.progress ?: 0f) }
-                                .sourceInputEnabled(interactive)
-                                .then(if (interactive) Modifier else Modifier.clearAndSetSemantics { }),
-                            false, { true }, false)
-                    }
-                },
-                LocalPlayerSurface provides { owner ->
-                    if (playerSessions[owner]?.present == true) {
-                        // Observe the real composed host, not only Navigation's separately
-                        // collected visible-entry flow, before parking this same owner.
-                        DisposableEffect(owner) {
-                            navigationPlayerHosts[owner] = (navigationPlayerHosts[owner] ?: 0) + 1
-                            onDispose {
-                                val remaining = (navigationPlayerHosts[owner] ?: 1) - 1
-                                if (remaining <= 0) navigationPlayerHosts.remove(owner)
-                                else navigationPlayerHosts[owner] = remaining
-                            }
-                        }
-                        if (playerSurfaceHost(owner) == PlayerSurfaceHost.NAVIGATION) renderPlayerSurface(owner)
-                    }
-                },
+                LocalCatalogPlaybackBar provides stableCatalogPlaybackBar,
+                LocalPlayerSurface provides stablePlayerSurface,
             ) {
             // Record the real Root and moving NavHost together. The stable Root is
             // now drawn outside its projection; capturing just NavHost would give
@@ -3556,10 +3616,11 @@ private fun AppRootContent(measureHomeStartup: Boolean, motionSettingsReady: Boo
                 androidx.navigationevent.compose.LocalNavigationEventDispatcherOwner provides queueNavigationEventDispatcherOwner,
             ) {
             // Keep the settled queue layout while its Home shell grows from the whole Mini.
-            LaunchedEffect(queueDrawStart, showQueue, song?.stableKey, queue, currentQueuePosition) {
+            LaunchedEffect(queueDrawStart, showQueue, song?.stableKey) {
                 val draw = queueDrawStart
                 if (showQueue && draw != null && !queueTrackMorph.sharedTransitionDecided()) {
-                    val hasCurrentRow = queueBarMorphActive && song != null && queue.getOrNull(currentQueuePosition)?.platformRowKey() == song?.platformRowKey()
+                    val hasCurrentRow = queueBarMorphActive && song != null &&
+                        queueState.value.getOrNull(currentQueuePositionState.value)?.platformRowKey() == song?.platformRowKey()
                     val ready = kotlinx.coroutines.withTimeoutOrNull(250L) {
                         draw.await()
                         if (hasCurrentRow) snapshotFlow { queueTrackMorph.readyForSharedTransition() }.first { it }
@@ -3665,15 +3726,16 @@ private fun AppRootContent(measureHomeStartup: Boolean, motionSettingsReady: Boo
                     LocalPopupCoverBackdrop provides queueBackdrop,
                     LocalQueueTrackMorph provides queueTrackMorph.takeIf { queueReferenceExpansion != null },
                 ) {
+                val currentFavoriteFrame = favoriteFrameState.value
                 AnchoredQueueCard(
-                    queue = queue,
-                    currentIndex = currentQueuePosition,
-                    isPlaying = isPlaying,
+                    queue = queueState.value,
+                    currentIndex = currentQueuePositionState.value,
+                    isPlaying = isPlayingState.value,
                     playbackControlShowsPause = miniPlayPauseShowsPause.value,
                     barColor = miniBarColor,
-                    favoriteKeys = favoriteFrame.known,
+                    favoriteKeys = currentFavoriteFrame.known,
                     onPauseToggle = playerViewModel::togglePlayAt,
-                    onToggleFavorite = { track -> favoriteFrame[track]?.let { playerViewModel.toggleFavorite(track, it) } },
+                    onToggleFavorite = { track -> currentFavoriteFrame[track]?.let { playerViewModel.toggleFavorite(track, it) } },
                     onRemove = { playerViewModel.removeAt(it) },
                     onMove = playerViewModel::moveAt,
                     onDismiss = { showQueue = false },

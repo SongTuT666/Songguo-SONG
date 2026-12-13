@@ -7,7 +7,6 @@ import androidx.datastore.preferences.core.stringPreferencesKey
 import androidx.media3.common.Player
 import com.songguomusic.app.data.prefs.AudioDecoderPreference
 import com.songguomusic.app.data.prefs.AudioTransitionMode
-import com.songguomusic.app.data.prefs.AutoMixStyle
 import com.songguomusic.app.data.prefs.DEFAULT_CROSSFADE_DURATION_SECONDS
 import com.songguomusic.app.data.prefs.SettingsRepository
 import com.songguomusic.app.ui.screens.settings.SettingsCategory
@@ -210,26 +209,19 @@ class AudioDecoderChoiceTest {
             assertEquals(AudioTransitionMode.OFF, settings.audioTransitionMode.first())
             assertEquals(false, settings.audioFadeEnabled.first())
 
-            settings.setAudioTransitionMode(AudioTransitionMode.AUTO_MIX)
-            assertEquals(AudioTransitionMode.AUTO_MIX, settings.audioTransitionMode.first())
+            settings.setAudioTransitionMode(AudioTransitionMode.CROSSFADE)
+            assertEquals(AudioTransitionMode.CROSSFADE, settings.audioTransitionMode.first())
             assertEquals(true, settings.audioFadeEnabled.first())
-            assertEquals(AutoMixStyle.BALANCED, settings.autoMixStyle.first())
-
-            settings.setAutoMixStyle(AutoMixStyle.NATURAL)
-            assertEquals(AutoMixStyle.NATURAL, settings.autoMixStyle.first())
-            settings.setAutoMixStyle(AutoMixStyle.DYNAMIC)
-            assertEquals(AutoMixStyle.DYNAMIC, settings.autoMixStyle.first())
-            assertEquals(AutoMixStyle.BALANCED, AutoMixStyle.fromStored("unknown"))
 
             settings.setCrossfadeDurationSeconds(8)
             assertEquals(8, settings.crossfadeDurationSeconds.first())
             settings.setCrossfadeDurationSeconds(99)
             assertEquals(12, settings.crossfadeDurationSeconds.first())
 
+            assertEquals(listOf(AudioTransitionMode.OFF, AudioTransitionMode.CROSSFADE), AudioTransitionMode.entries)
+            assertEquals(AudioTransitionMode.CROSSFADE, AudioTransitionMode.fromStored("auto_mix"))
             assertEquals(SettingsCategory.PLAYBACK, SettingsCategory.forSection("audio-crossfade-duration"))
-            assertEquals(SettingsCategory.PLAYBACK, SettingsCategory.forSection("audio-automix-style"))
-            assertFalse(shouldUseAudioOffload(AudioDecoderPreference.SYSTEM, sdk = 34, smartMixActive = true))
-            assertTrue(shouldUseAudioOffload(AudioDecoderPreference.SYSTEM, sdk = 34, smartMixActive = false))
+            assertTrue(shouldUseAudioOffload(AudioDecoderPreference.SYSTEM, sdk = 34))
             assertEquals(AudioTransitionMode.OFF, AudioTransitionMode.fromStored(null, legacyFadeEnabled = false))
             assertEquals(AudioTransitionMode.CROSSFADE, AudioTransitionMode.fromStored(null, legacyFadeEnabled = true))
         } finally {

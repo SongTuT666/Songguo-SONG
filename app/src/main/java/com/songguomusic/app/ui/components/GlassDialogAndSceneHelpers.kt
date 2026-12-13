@@ -1,5 +1,7 @@
 package com.songguomusic.app.ui.components
 
+import androidx.lifecycle.compose.currentStateAsState
+
 import android.graphics.Bitmap
 import android.os.Build
 import android.os.SystemClock
@@ -208,13 +210,19 @@ internal fun Modifier.songMetadataMarquee(
     preserveLayoutDuringDecorativePause: Boolean = false,
 ): Modifier {
     val windowFocused = androidx.compose.ui.platform.LocalWindowInfo.current.isWindowFocused
+    val lifecycleState by androidx.lifecycle.compose.LocalLifecycleOwner.current.lifecycle.currentStateAsState()
     val decorativeAllowed = com.songguomusic.app.ui.motion.LocalDecorativeMotionAllowed.current
     val motion = LocalSongMotion.current
     val clock = com.songguomusic.app.ui.motion.LocalSharedDecorativeClock.current
     val refreshMode = com.songguomusic.app.LocalDisplayRefreshRatePreference.current
     val paceOnDecorativeClock = refreshMode != com.songguomusic.app.data.prefs.DisplayRefreshRatePreference.LOCKED_HIGH
-    val revealReady = (LocalGlassReveal.current?.invoke() ?: LocalGlassPanelMotion.current?.visualProgress ?: 1f) >= .995f
-    val active = enabled && windowFocused && motion.spatialMotionEnabled && decorativeAllowed && revealReady && iterations > 0
+    val glassReveal = LocalGlassReveal.current
+    val glassPanel = LocalGlassPanelMotion.current
+    val revealReady by remember(glassReveal, glassPanel) {
+        derivedStateOf { (glassReveal?.invoke() ?: glassPanel?.visualProgress ?: 1f) >= .995f }
+    }
+    val active = enabled && windowFocused && lifecycleState.isAtLeast(androidx.lifecycle.Lifecycle.State.RESUMED) &&
+        motion.spatialMotionEnabled && decorativeAllowed && revealReady && iterations > 0
     val overflowState = remember { mutableStateOf(false) }
     val activityTracker = LocalRootBodyActivityTracker.current
     val isolateLayer = if (overflowState.value) Modifier.graphicsLayer() else Modifier

@@ -51,17 +51,17 @@ class PlaylistViewModel @Inject constructor(
     val notice = MutableStateFlow<String?>(null)
 
     val playlist: StateFlow<PlaylistEntity?> = playlistRepository.observePlaylist(playlistId)
-        .stateIn(viewModelScope, SharingStarted.Eagerly, null)
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000L), null)
 
     val favoriteIds: StateFlow<Set<Long>> = playlistRepository.favoriteIds
-        .stateIn(viewModelScope, SharingStarted.Eagerly, emptySet())
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000L), emptySet())
 
     val playlists: StateFlow<List<PlaylistEntity>> = playlistRepository.playlists
-        .stateIn(viewModelScope, SharingStarted.Eagerly, emptyList())
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000L), emptyList())
 
     /** 曲库和 Room 成员均返回后才确定封面归属与曲序。成员变动复用已有媒体索引。 */
     val songs: StateFlow<List<Song>?> = observeLocalPlaylistSongs(allSongs, playlistRepository.observeSongIds(playlistId))
-        .flowOn(Dispatchers.Default).stateIn(viewModelScope, SharingStarted.Eagerly, null)
+        .flowOn(Dispatchers.Default).stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000L), null)
 
     init {
         viewModelScope.launch { kotlinx.coroutines.delay(420L); libraryHistory.recordPlaylist(com.songguomusic.app.data.model.MusicSource.LOCAL, playlistId.toString()) }

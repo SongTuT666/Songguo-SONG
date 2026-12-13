@@ -612,7 +612,8 @@ private fun StageScene(
     val lifecycleOwner = LocalLifecycleOwner.current
     val scene = remember(context) { ImmersiveSceneView(context) }
     val renderErrorCallback by rememberUpdatedState(onError)
-    LaunchedEffect(scene, lifecycleOwner, viewModel) {
+    LaunchedEffect(scene, lifecycleOwner, viewModel, active) {
+        if (!active) return@LaunchedEffect
         lifecycleOwner.lifecycle.repeatOnLifecycle(Lifecycle.State.STARTED) {
             viewModel.features.collect { scene.submitAudio(it) }
         }

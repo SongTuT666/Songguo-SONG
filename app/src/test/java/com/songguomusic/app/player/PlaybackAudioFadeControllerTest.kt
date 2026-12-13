@@ -212,7 +212,7 @@ class PlaybackAudioFadeControllerTest {
         assertEquals(6_000L, effectiveCrossfadeWindowMs(18_000L, 12))
     }
 
-    @Test fun crossfadeRespectsAppleMusicAlbumGaplessRuleAndAutoMixPlaceholder() {
+    @Test fun crossfadeRespectsAppleMusicAlbumGaplessRule() {
         val albumTrack1 = testSong(1L, album = "Dark Side", artist = "Pink Floyd")
         val albumTrack2 = testSong(2L, album = "Dark Side", artist = "Pink Floyd")
         val otherAlbumTrack = testSong(3L, album = "Wish You Were Here", artist = "Pink Floyd")
@@ -262,39 +262,12 @@ class PlaybackAudioFadeControllerTest {
             ),
         )
 
-        // OFF must NOT intervene; AUTO_MIX is active on non-same-album eligible tracks and still
-        // respects same-album consecutive gapless continuity.
+        // OFF must NOT intervene.
         assertFalse(
             shouldCrossfadeTracks(
                 mode = AudioTransitionMode.OFF,
                 current = albumTrack1,
                 next = otherAlbumTrack,
-                playMode = PlayMode.LIST_LOOP,
-                currentIndex = 0,
-                nextIndex = 1,
-                durationMs = 210_000L,
-                requestedSeconds = 4,
-                sleepWaitingForTrackEnd = false,
-            ),
-        )
-        assertTrue(
-            shouldCrossfadeTracks(
-                mode = AudioTransitionMode.AUTO_MIX,
-                current = albumTrack1,
-                next = otherAlbumTrack,
-                playMode = PlayMode.LIST_LOOP,
-                currentIndex = 0,
-                nextIndex = 1,
-                durationMs = 210_000L,
-                requestedSeconds = 4,
-                sleepWaitingForTrackEnd = false,
-            ),
-        )
-        assertFalse(
-            shouldCrossfadeTracks(
-                mode = AudioTransitionMode.AUTO_MIX,
-                current = albumTrack1,
-                next = albumTrack2,
                 playMode = PlayMode.LIST_LOOP,
                 currentIndex = 0,
                 nextIndex = 1,
@@ -373,15 +346,8 @@ class PlaybackAudioFadeControllerTest {
         assertTrue(controller.enabled)
         controller.setTransitionMode(AudioTransitionMode.OFF, activePlayer = null)
         assertFalse(controller.enabled)
-        assertFalse(controller.isSmartAutoMix)
-        controller.setTransitionMode(AudioTransitionMode.AUTO_MIX, activePlayer = null)
-        assertTrue(controller.enabled)
-        assertTrue(controller.isSmartAutoMix)
-        controller.setAutoMixStyle(com.songguomusic.app.data.prefs.AutoMixStyle.DYNAMIC)
-        assertEquals(com.songguomusic.app.data.prefs.AutoMixStyle.DYNAMIC, controller.autoMixStyle)
         controller.setTransitionMode(AudioTransitionMode.CROSSFADE, activePlayer = null)
         assertTrue(controller.enabled)
-        assertFalse(controller.isSmartAutoMix)
     }
 
     @Test fun manualOverlapForegroundHoldClearsOnPauseAndHandoffStartsFadeInImmediately() = runBlocking {
