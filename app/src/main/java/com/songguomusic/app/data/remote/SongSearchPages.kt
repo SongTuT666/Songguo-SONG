@@ -86,7 +86,18 @@ internal fun parseNeteaseSongSearchPage(root: JsonObject, offset: Int, limit: In
     val songs = rows.mapNotNull { row ->
         if (row !is JsonObject) return@mapNotNull null
         try {
-            json.decodeFromJsonElement<NeteaseSong>(row).takeIf { it.id > 0 && it.name.isNotBlank() }
+            // /api/cloudsearch/pc returns ar/al/dt whereas legacy /api/search/get/web returns artists/album/duration.
+            val normalized = if ("artists" in row && "album" in row && "duration" in row) {
+                row
+            } else {
+                JsonObject(buildMap {
+                    putAll(row)
+                    if ("artists" !in row) row["ar"]?.let { put("artists", it) }
+                    if ("album" !in row) row["al"]?.let { put("album", it) }
+                    if ("duration" !in row) row["dt"]?.let { put("duration", it) }
+                })
+            }
+            json.decodeFromJsonElement<NeteaseSong>(normalized).takeIf { it.id > 0 && it.name.isNotBlank() }
         } catch (_: SerializationException) {
             null
         }

@@ -3,11 +3,16 @@ package com.songguomusic.app.player.fusion
 import android.media.MediaDataSource
 import com.songguomusic.app.data.model.MusicSource
 import com.songguomusic.app.data.model.Song
+import com.songguomusic.app.data.model.isQishuiCatalogId
+import com.songguomusic.app.data.model.neteaseServiceId
+import com.songguomusic.app.data.model.qqSongIdentifiers
 import com.songguomusic.app.data.model.resolvedPlaybackQuality
+import com.songguomusic.app.data.remote.QishuiSongProvider
 import com.songguomusic.app.data.remote.usesPrivatePlaybackAccount
 import com.songguomusic.app.network.SongHttpClients
 import com.songguomusic.app.player.scopedPlaybackRequestClient
 import java.io.IOException
+import java.io.InputStream
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicReference
@@ -22,10 +27,12 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.runInterruptible
 import kotlinx.coroutines.withContext
 import okhttp3.Call
+import okhttp3.CookieJar
 import okhttp3.HttpUrl
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import okhttp3.OkHttpClient
 import okhttp3.Request
+import okhttp3.Response
 
 // Long, high-rate masters can exceed 256 MiB. File length is not a download budget:
 // the source still reads at most MAX_PAGES bounded ranges for one edge.
@@ -33,23 +40,87 @@ private const val MAX_FILE = 1024L * 1024 * 1024
 private const val MAX_PAGES = 32
 private val contentRange = Regex("""bytes[ \t]+([0-9]+)-([0-9]+)/([0-9]+)""", RegexOption.IGNORE_CASE)
 
-/** Only use the current full-quality resolution. Never request an API cookie or change source. */
-internal fun neteaseFusionUrl(song: Song): HttpUrl? {
-    if (song.source != MusicSource.NETEASE || song.durationMs <= 0L || song.isTrial ||
-        song.usesPrivatePlaybackAccount || song.resolvedPlaybackQuality == null ||
+private val playlists = setOf(
+    "m3u", "m3u8", "mpd", "ism", "isml", "hls", "dash", "smoothstreaming",
+    "application/vnd.apple.mpegurl", "application/x-mpegurl", "audio/mpegurl",
+    "audio/x-mpegurl", "application/dash+xml", "application/vnd.ms-sstr+xml",
+)
+
+// Never copy arbitrary plugin credentials, cookies or Range overrides to the analysis client.
+private fun canReadRanges(headers: Map<String, String>): Boolean {
+    val seen = mutableSetOf<String>()
+    for ((name, value) in headers) {
+        val normalized = name.lowercase()
+        if (!seen.add(normalized) || value.any { it !in ' '..'~' && it != '\t' }) return false
+        when (normalized) {
+            "user-agent", "accept", "accept-language" -> Unit
+            "referer", "origin" -> {
+                val site = value.toHttpUrlOrNull() ?: return false
+                if (!site.isHttps || site.username.isNotEmpty() || site.password.isNotEmpty() ||
+                    site.query != null || site.fragment != null) return false
+            }
+            else -> return false
+        }
+    }
+    return true
+}
+
+/** Filter safe public media headers allowed for read-only audio range/stage analysis (never cookies or auth). */
+internal fun allowedAnalysisHeaders(headers: Map<String, String>): Map<String, String> {
+    if (headers.isEmpty()) return emptyMap()
+    val result = LinkedHashMap<String, String>(headers.size)
+    val seen = mutableSetOf<String>()
+    for ((name, value) in headers) {
+        val normalized = name.lowercase()
+        if (!seen.add(normalized) || value.any { it !in ' '..'~' && it != '\t' }) continue
+        val allowed = when (normalized) {
+            "user-agent", "accept", "accept-language" -> true
+            "referer", "origin" -> {
+                val site = value.toHttpUrlOrNull()
+                site != null && site.isHttps && site.username.isEmpty() && site.password.isEmpty() &&
+                    site.query == null && site.fragment == null
+            }
+            else -> false
+        }
+        if (allowed) result[name] = value
+    }
+    return result
+}
+
+/** Only the current resolved full stream. A signed URL is used verbatim for this exact rendition. */
+internal fun fusionStreamUrl(song: Song, allowPrivatePlayback: Boolean = false): HttpUrl? {
+    if (song.durationMs <= 0L || song.isTrial ||
+        (!allowPrivatePlayback && song.usesPrivatePlaybackAccount) ||
         song.qishuiPlayback != null || !song.externalPlaybackUri.isNullOrBlank()) return null
+    // Plugins have their own quality identifiers and do not populate resolvedPlaybackQuality.
+    if (song.source != MusicSource.PLUGIN && song.resolvedPlaybackQuality == null) return null
+    val validIdentity = when (song.source) {
+        MusicSource.LOCAL, MusicSource.SPOTIFY -> false
+        MusicSource.NETEASE -> song.neteaseServiceId() != null
+        MusicSource.QQ -> song.qqSongIdentifiers().mid != null
+        MusicSource.KUGOU, MusicSource.BODIAN -> !song.remoteId.isNullOrBlank()
+        MusicSource.QISHUI -> isQishuiCatalogId(song.remoteId.orEmpty()) &&
+            QishuiSongProvider.QISHUI_FULL_DURATION_MS_KEY !in song.platformData
+        MusicSource.PLUGIN -> !song.pluginId.isNullOrBlank() && !song.remoteId.isNullOrBlank()
+    }
+    if (!validIdentity || !canReadRanges(song.remoteHeaders)) return null
     val url = song.remoteStreamUrl?.toHttpUrlOrNull() ?: return null
-    if (!url.isHttps || url.username.isNotEmpty() || url.password.isNotEmpty()) return null
-    if (url.encodedPath.substringAfterLast('.', "").lowercase() in
-        setOf("m3u", "m3u8", "mpd", "ism", "isml")) return null
-    // The Netease resolver supplies signed media URLs, never account credentials.
-    if (song.remoteHeaders.keys.any { it.equals("Cookie", true) || it.equals("Authorization", true) ||
-            it.equals("Proxy-Authorization", true) || it.equals("Host", true) }) return null
+    // Kugou legacy and Bodian media CDNs legitimately issue signed http:// URLs that cannot be
+    // upgraded to https:// without TLS hostname mismatch; Media3 already streams them over HTTP.
+    val allowsHttp = song.source == MusicSource.KUGOU || song.source == MusicSource.BODIAN
+    if ((!url.isHttps && !(allowsHttp && url.scheme == "http")) ||
+        url.username.isNotEmpty() || url.password.isNotEmpty()) return null
+    val streamType = song.platformData["pluginStreamType"] ?: song.platformData[QishuiSongProvider.QISHUI_STREAM_TYPE_KEY]
+    if (streamType.orEmpty().substringBefore(';').trim().lowercase() in playlists ||
+        url.pathSegments.any { it.substringAfterLast('.', "").lowercase() in playlists }) return null
     return url
 }
 
+internal fun fusionDurationMatches(durationSec: Double, expectedMs: Long): Boolean =
+    expectedMs > 0L && durationSec > 0.0 && abs(durationSec * 1000 - expectedMs) < 1500.0
+
 /** Fail closed on partial, ignored or inconsistent ranges. */
-internal fun neteaseRangeTotal(header: String?, start: Long, requestedEnd: Long, known: Long): Long? {
+internal fun fusionRangeTotal(header: String?, start: Long, requestedEnd: Long, known: Long): Long? {
     val m = contentRange.matchEntire(header?.trim() ?: return null) ?: return null
     val first = m.groupValues[1].toLongOrNull() ?: return null
     val last = m.groupValues[2].toLongOrNull() ?: return null
@@ -61,7 +132,7 @@ internal fun neteaseRangeTotal(header: String?, start: Long, requestedEnd: Long,
 }
 
 /** One decoder's short-lived range pages. Both the LRU and the request budget are per edge. */
-internal class NeteasePageWindow(compact: Boolean) {
+internal class FusionPageWindow(compact: Boolean) {
     val pageBytes = (if (compact) 512 else 768) * 1024
     private val capacity = if (compact) 2 else 3
     private val pages = LinkedHashMap<Long, ByteArray>(4, .75f, true)
@@ -77,16 +148,45 @@ internal class NeteasePageWindow(compact: Boolean) {
     }
 }
 
+/**
+ * Choose an inclusive Range end byte that collapses sequential page reads into
+ * a single streaming HTTP connection while avoiding over-fetching at the header probe
+ * before seeking to a tail window.
+ */
+internal fun fusionRangeBurstEnd(
+    start: Long,
+    pageBytes: Int,
+    total: Long,
+    tail: Boolean,
+    compact: Boolean,
+): Long {
+    val pages = when {
+        total <= 0L -> 1
+        tail && start == 0L -> 1
+        compact -> 3
+        else -> 6
+    }
+    val burstEnd = start + pages.toLong() * pageBytes - 1L
+    return if (total > 0L) minOf(burstEnd, total - 1L) else burstEnd
+}
+
 /** Never persist or share original audio ranges with the playback cache. */
-private class NeteaseRangeSource(
+private class FusionRangeSource(
     private val client: OkHttpClient,
     private val request: Request,
-    compact: Boolean,
+    private val tail: Boolean,
+    private val compact: Boolean,
 ) : MediaDataSource() {
     private val closed = AtomicBoolean()
     private val inFlight = AtomicReference<Call?>()
-    private val pages = NeteasePageWindow(compact)
+    private val activeResponse = AtomicReference<Response?>()
+    private val pages = FusionPageWindow(compact)
     private val fetchPage = ::fetch
+    private var streamInput: InputStream? = null
+    private var streamPos = -1L
+    private var streamEnd = -1L
+    @Volatile var failure: String? = null
+        private set
     @Volatile var readFailed = false
         private set
     private var version: String? = null
@@ -94,6 +194,23 @@ private class NeteaseRangeSource(
 
     private fun checkOpen() {
         if (closed.get() || Thread.currentThread().isInterrupted) throw IOException("音频分析已取消")
+    }
+
+    private fun closeStream() {
+        streamInput = null
+        streamPos = -1L
+        streamEnd = -1L
+        activeResponse.getAndSet(null)?.let { runCatching { it.close() } }
+    }
+
+    private fun readFully(input: InputStream, dst: ByteArray) {
+        var filled = 0
+        while (filled < dst.size) {
+            checkOpen()
+            val count = input.read(dst, filled, dst.size - filled)
+            if (count <= 0) throw IOException("音频片段不完整")
+            filled += count
+        }
     }
 
     @Synchronized
@@ -123,49 +240,79 @@ private class NeteaseRangeSource(
         } catch (_: Exception) {
             readFailed = true
             close()
-            throw IOException("网易云片段读取失败")
+            throw IOException("在线音频片段读取失败")
         }
     }
 
     private fun fetch(start: Long, recycled: ByteArray?): ByteArray {
         checkOpen()
-        val end = minOf(start + pages.pageBytes - 1L, if (total > 0) total-1 else Long.MAX_VALUE)
+        // Fast path: continue reading sequentially off the already-open Range stream (0 HTTP RTT).
+        val existing = streamInput
+        if (existing != null && total > 0L && streamPos == start) {
+            val required = (minOf(start + pages.pageBytes, total) - start).toInt()
+            if (start + required <= streamEnd) {
+                val bytes = recycled?.takeIf { it.size == required } ?: ByteArray(required)
+                try {
+                    readFully(existing, bytes)
+                    streamPos += required
+                    if (streamPos >= streamEnd) closeStream()
+                    return bytes
+                } catch (_: IOException) {
+                    closeStream()
+                    checkOpen()
+                    // Fall through once to reopen a clean Range request at `start`.
+                }
+            }
+        }
+        closeStream()
+        val end = fusionRangeBurstEnd(start, pages.pageBytes, total, tail, compact)
         val call = client.newCall(request.newBuilder().header("Range", "bytes=$start-$end").build())
         inFlight.set(call)
+        var keepOpen = false
+        var opened: Response? = null
         try {
             checkOpen()
-            call.execute().use { reply ->
-                val length = neteaseRangeTotal(reply.header("Content-Range"), start, end, total)
-                val mime = reply.header("Content-Type")?.substringBefore(';')?.trim()?.lowercase()
-                if (reply.code != 206 || length == null ||
-                    !reply.header("Content-Encoding").orEmpty().ifBlank { "identity" }.equals("identity", true) ||
-                    mime?.startsWith("text/") == true || mime == "application/json" ||
-                    mime == "application/vnd.apple.mpegurl" || mime == "application/dash+xml") {
-                    throw IOException("无可用的音频范围")
-                }
-                val identity = reply.header("ETag") ?: reply.header("Last-Modified")
-                if (total > 0 && version != identity) throw IOException("音频已更新")
-                version = identity
-                total = length
-                val required = (minOf(end+1, total) - start).toInt()
-                // Never expose stale bytes on a short final page.
-                val bytes = recycled?.takeIf { it.size == required } ?: ByteArray(required)
-                val body = checkNotNull(reply.body)
-                if (body.contentLength() >= 0L && body.contentLength() != bytes.size.toLong()) {
-                    throw IOException("音频片段长度不一致")
-                }
-                val input = body.byteStream()
-                var filled = 0
-                while (filled < bytes.size) {
-                    checkOpen()
-                    val count = input.read(bytes, filled, bytes.size-filled)
-                    if (count <= 0) throw IOException("音频片段不完整")
-                    filled += count
-                }
-                return bytes
+            val reply = call.execute()
+            opened = reply
+            val length = fusionRangeTotal(reply.header("Content-Range"), start, end, total)
+            val mime = reply.header("Content-Type")?.substringBefore(';')?.trim()?.lowercase()
+            if (reply.code != 206 || length == null ||
+                !reply.header("Content-Encoding").orEmpty().ifBlank { "identity" }.equals("identity", true) ||
+                mime?.startsWith("text/") == true || mime == "application/json" ||
+                mime in playlists) {
+                failure = "无法分段读取（HTTP ${reply.code}）"
+                throw IOException("无可用的音频范围")
             }
+            val identity = reply.header("ETag") ?: reply.header("Last-Modified")
+            if (total > 0 && version != identity) throw IOException("音频已更新")
+            version = identity
+            total = length
+            val actualEndExclusive = minOf(end + 1L, total)
+            val totalSpan = actualEndExclusive - start
+            val pageRequired = (minOf(start + pages.pageBytes, total) - start).toInt()
+            // Never expose stale bytes on a short final page.
+            val bytes = recycled?.takeIf { it.size == pageRequired } ?: ByteArray(pageRequired)
+            val body = checkNotNull(reply.body)
+            if (body.contentLength() >= 0L && body.contentLength() != totalSpan) {
+                throw IOException("音频片段长度不一致")
+            }
+            val input = body.byteStream()
+            readFully(input, bytes)
+            if (start + pageRequired < actualEndExclusive && !closed.get()) {
+                activeResponse.set(reply)
+                if (closed.get()) {
+                    activeResponse.getAndSet(null)?.let { runCatching { it.close() } }
+                    throw IOException("音频分析已取消")
+                }
+                streamInput = input
+                streamPos = start + pageRequired
+                streamEnd = actualEndExclusive
+                keepOpen = true
+            }
+            return bytes
         } finally {
             inFlight.compareAndSet(call, null)
+            if (!keepOpen && opened != null) runCatching { opened.close() }
         }
     }
 
@@ -173,54 +320,78 @@ private class NeteaseRangeSource(
     override fun close() {
         closed.set(true)
         inFlight.getAndSet(null)?.cancel()
+        activeResponse.getAndSet(null)?.let { runCatching { it.close() } }
     }
 }
 
-private suspend fun decodeNeteaseEdge(
+// Only a controlled local reason leaves the decoder. Never include network messages.
+internal class FusionEdgeFailure(val detail: String) : IOException("在线音频窗口不可用")
+
+private suspend fun decodeFusionEdge(
     clients: SongHttpClients, song: Song, url: HttpUrl, tail: Boolean, compact: Boolean,
 ): TrackClip = coroutineScope {
     val client = scopedPlaybackRequestClient(clients, song.remoteHeaders.keys).newBuilder()
-        .callTimeout(6, TimeUnit.SECONDS)
+        .cookieJar(CookieJar.NO_COOKIES)
+        .cache(null)
+        .readTimeout(6, TimeUnit.SECONDS)
+        .callTimeout(18, TimeUnit.SECONDS)
         .retryOnConnectionFailure(false)
         .build()
     val request = Request.Builder().url(url).apply {
         song.remoteHeaders.forEach { (name, value) -> header(name, value) }
         header("Accept-Encoding", "identity")
     }.build()
-    val source = NeteaseRangeSource(client, request, compact)
+    val source = FusionRangeSource(client, request, tail, compact)
     // Native extractor reads may run on a different thread from the decoder.
     // Interrupting the worker alone would leave an in-flight call alive.
     val cancellation = launch(start = CoroutineStart.UNDISPATCHED) {
         try { awaitCancellation() } finally { source.close() }
     }
+    var primed = false
     try {
         runInterruptible {
             source.prime()
+            primed = true
             LocalAudio.decode(source, tail, compact).also {
                 // Some extractors report an underlying read error as end of stream.
-                check(!source.readFailed && abs(it.durationSec*1000 - song.durationMs) < 1500.0)
+                check(!source.readFailed)
+                if (!fusionDurationMatches(it.durationSec, song.durationMs))
+                    throw FusionEdgeFailure("录音时长与歌曲信息不符")
             }
         }
+    } catch (e: CancellationException) {
+        throw e
+    } catch (e: Exception) {
+        ensureActive()
+        val reason = source.failure ?: when {
+            e is FusionEdgeFailure -> e.detail
+            !primed || source.readFailed -> "音频分段读取失败"
+            e is IllegalArgumentException && e.message == "无法处理该声道数" -> "解码声道超过双声道"
+            else -> "音频窗口解码失败"
+        }
+        throw FusionEdgeFailure((if (tail) "前曲" else "后曲") + reason)
     } finally {
         source.close()
         cancellation.cancel()
     }
 }
 
-internal suspend fun decodeNeteaseClip(
+internal suspend fun decodeFusionClip(
     httpClients: SongHttpClients,
     song: Song,
     tail: Boolean,
     compact: Boolean = false,
 ): TrackClip = withContext(Dispatchers.IO) {
-    val url = requireNotNull(neteaseFusionUrl(song))
+    val url = requireNotNull(fusionStreamUrl(song, allowPrivatePlayback = true))
     try {
-        decodeNeteaseEdge(httpClients, song, url, tail, compact)
+        decodeFusionEdge(httpClients, song, url, tail, compact)
     } catch (cancelled: CancellationException) {
         throw cancelled
+    } catch (e: FusionEdgeFailure) {
+        throw e
     } catch (_: Exception) {
         ensureActive()
         // OkHttp exceptions can contain URLs. Keep failures opaque to observers.
-        throw IOException("网易云音频窗口不可用")
+        throw IOException("在线音频窗口不可用")
     }
 }

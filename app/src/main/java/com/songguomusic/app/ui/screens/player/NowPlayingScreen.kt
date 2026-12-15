@@ -16,6 +16,7 @@ import com.songguomusic.app.ui.components.PlaybackMusicSourceMark
 import com.songguomusic.app.ui.components.CustomPageBackgroundImage
 import com.songguomusic.app.ui.components.LocalCustomPageBackground
 import com.songguomusic.app.ui.components.pageSceneBackground
+import com.songguomusic.app.ui.components.LocalArtworkDiffusion
 import com.songguomusic.app.ui.motion.PlaybackMetadataValue
 import com.songguomusic.app.ui.motion.rememberPlaybackMetadata
 
@@ -28,6 +29,7 @@ import androidx.compose.animation.fadeOut
 import androidx.compose.animation.slideInVertically
 import androidx.compose.animation.slideOutVertically
 import androidx.compose.animation.togetherWith
+import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.animateFloat
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.spring
@@ -141,6 +143,7 @@ import androidx.lifecycle.repeatOnLifecycle
 import com.songguomusic.app.R
 import com.songguomusic.app.data.model.MusicSource
 import com.songguomusic.app.data.model.PlaybackQuality
+import com.songguomusic.app.data.model.LyricDocument
 import com.songguomusic.app.data.model.Song
 import com.songguomusic.app.data.model.platformRowKey
 import com.songguomusic.app.data.model.hasPlaybackQualityAvailability
@@ -198,6 +201,7 @@ import com.songguomusic.app.ui.screens.catalog.CatalogSongMenuItems
 import com.songguomusic.app.ui.theme.DeepBackground
 import com.songguomusic.app.ui.theme.NeonCyan
 import com.songguomusic.app.util.formatTime
+import kotlinx.coroutines.delay
 import kotlin.math.abs
 
 private enum class PlayerUpperStage {
@@ -207,7 +211,93 @@ private enum class PlayerUpperStage {
     QUEUE_FROM_LYRICS,
 }
 
-private const val LyricsArtworkBlendMillis = 180
+private const val LyricsArtworkBlendMillis = 290
+private const val LyricsExitMillis = 135
+private const val ArtworkReturnMillis = 255
+
+/** Draw only the prior diffuse layer over an opaque new background, avoiding a brightness dip. */
+@Composable
+private fun PlayerTrackAmbient() {
+    val next by rememberUpdatedState(LocalArtworkDiffusion.current)
+    val motion = LocalSongMotion.current
+    var current by remember { mutableStateOf(next) }
+    var outgoing by remember { mutableStateOf<android.graphics.Bitmap?>(null) }
+    val fade = remember { Animatable(0f) }
+    // The queue and lyrics share one opaque ambient scene. Finish a visible
+    // pair before taking the latest prepared bitmap during a rapid skip.
+    LaunchedEffect(motion) {
+        if (outgoing != null) {
+            fade.animateTo(0f, motion.optical(390))
+            outgoing = null
+        }
+        androidx.compose.runtime.snapshotFlow { next }.collect { incoming ->
+            if (incoming !== current) {
+                val previous = current.takeIf { motion.animationsEnabled && incoming != null }
+                fade.snapTo(1f)
+                outgoing = previous
+                current = incoming
+                if (previous != null) {
+                    fade.animateTo(0f, motion.optical(390))
+                    outgoing = null
+                }
+            }
+        }
+    }
+    CompositionLocalProvider(LocalArtworkDiffusion provides current) {
+        Box(Modifier.fillMaxSize().pageSceneBackground(null))
+    }
+    outgoing?.let { old ->
+        CompositionLocalProvider(LocalArtworkDiffusion provides old) {
+            Box(Modifier.fillMaxSize().graphicsLayer { alpha = fade.value }.pageSceneBackground(null))
+        }
+    }
+}
+
+/** Both player modes use the same sheet. The outgoing list never reads the next song's clock. */
+private data class PlayerLyricSheet(val songKey: String?, val document: LyricDocument?, val loading: Boolean) {
+    // Presentation-only values, read on exit. Never observe the per-word clock in composition.
+    var lastIndex = -1
+    var lastPositionMs = 0.0
+}
+
+private class PlayerLyricHandoff(initial: PlayerLyricSheet) {
+    var shown by mutableStateOf(initial)
+    val travel = Animatable(0f)
+
+    val readTravel = { travel.value }
+    fun layer(distance: Dp) = Modifier.graphicsLayer {
+        val phase = travel.value.coerceIn(-1f, 1f)
+        alpha = 1f - phase * phase
+        translationY = distance.toPx() * phase
+    }
+}
+
+@Composable
+private fun rememberPlayerLyricHandoff(request: PlayerLyricSheet): PlayerLyricHandoff {
+    val motion = LocalSongMotion.current
+    val handoff = remember { PlayerLyricHandoff(request) }
+    LaunchedEffect(request, motion) {
+        val travel = handoff.travel
+        if (!motion.animationsEnabled || request.songKey == null || handoff.shown.songKey == null) {
+            handoff.shown = request
+            travel.snapTo(0f)
+            return@LaunchedEffect
+        }
+        if (handoff.shown != request) {
+            // A fast skip interrupts at the current opacity, without stacking extra lists.
+            val remaining = 1f - abs(travel.value)
+            if (remaining > 0f) {
+                travel.animateTo(if (travel.value > 0f) 1f else -1f, motion.optical((165 * remaining).toInt()))
+            }
+            // A cache hit can arrive a frame after the song. Suppress transient "loading" labels.
+            if (request.loading) delay(motion.delayMillis(145).toLong())
+            handoff.shown = request
+            travel.snapTo(1f)
+        }
+        if (travel.value != 0f) travel.animateTo(0f, motion.optical(365))
+    }
+    return handoff
+}
 
 private val PlayerUpperStage.isQueue: Boolean
     get() = this == PlayerUpperStage.QUEUE_FROM_ARTWORK ||
@@ -364,7 +454,14 @@ fun NowPlayingScreen(
         label = "nowPlayingUpperStageTransition",
     )
     val homeBackgroundProgress = upperStageTransition.animateFloat(
-        transitionSpec = { motion.optical(LyricsArtworkBlendMillis) },
+        transitionSpec = {
+            when {
+                initialState.isQueue || targetState.isQueue -> motion.optical(180)
+                initialState == PlayerUpperStage.LYRICS && targetState == PlayerUpperStage.ARTWORK ->
+                    motion.optical(ArtworkReturnMillis, delayMillis = LyricsExitMillis - 30)
+                else -> motion.optical(LyricsArtworkBlendMillis)
+            }
+        },
         label = "playerHomeBackgroundProgress",
     ) { stage -> if (stage.usesHomeBackground) 1f else 0f }
     val queueTransitionOffsetPx = with(LocalDensity.current) { 12.dp.roundToPx() }
@@ -537,6 +634,10 @@ fun NowPlayingScreen(
     }
     val lyricsLoadingLabel = stringResource(R.string.lyrics_loading)
     val noLyricsLabel = stringResource(R.string.no_lyrics)
+    val lyricRequest = remember(lyricsSongKey, lyrics, lyricsLoading) {
+        PlayerLyricSheet(lyricsSongKey, lyrics, lyricsLoading)
+    }
+    val lyricHandoff = rememberPlayerLyricHandoff(lyricRequest)
 
     val coverPresentation = LocalPlayerCoverPresentation.current
     val playerPopupBackdrop = LocalPopupCoverBackdrop.current
@@ -631,9 +732,14 @@ fun NowPlayingScreen(
         ) {
             if (upperStageTransition.currentState.usesHomeBackground || upperStage.usesHomeBackground) {
                 val customBackground = LocalCustomPageBackground.current
-                Box(Modifier.matchParentSize().pageSceneBackground(customBackground)
-                    .testTag("player_lyrics_home_background")) {
-                    customBackground?.let { CustomPageBackgroundImage(it) }
+                Box(Modifier.matchParentSize().testTag("player_lyrics_home_background")) {
+                    if (customBackground == null) {
+                        PlayerTrackAmbient()
+                    } else {
+                        Box(Modifier.matchParentSize().pageSceneBackground(customBackground)) {
+                            customBackground?.let { CustomPageBackgroundImage(it) }
+                        }
+                    }
                 }
             }
             // Fade the complete artwork scene over the shared page background, keeping both
@@ -847,6 +953,13 @@ fun NowPlayingScreen(
                             (enter togetherWith exit).using(null)
                         }
 
+                        // Keep only one readable text plane on the way back. The
+                        // diffuse artwork holds until the large lyrics leave.
+                        initialState == PlayerUpperStage.LYRICS && targetState == PlayerUpperStage.ARTWORK -> (
+                            fadeIn(motion.optical(ArtworkReturnMillis, delayMillis = LyricsExitMillis)) togetherWith
+                                fadeOut(motion.optical(LyricsExitMillis))
+                            ).using(null)
+
                         !initialState.isQueue && !targetState.isQueue && initialState != targetState -> (
                             fadeIn(motion.optical(LyricsArtworkBlendMillis)) togetherWith
                                 fadeOut(motion.optical(LyricsArtworkBlendMillis))
@@ -865,6 +978,10 @@ fun NowPlayingScreen(
                         } else Modifier.clipToBounds(),
                     ),
             ) { targetStage ->
+                val sheet = lyricHandoff.shown
+                val live = sheet == lyricRequest
+                val visibleIndex = if (live && !targetStage.isQueue) currentLyricIndexState.value else sheet.lastIndex
+                if (live && !targetStage.isQueue) SideEffect { sheet.lastIndex = visibleIndex }
                 when {
                     targetStage.isQueue -> {
                         val queue by viewModel.queue.collectAsStateWithLifecycle()
@@ -912,18 +1029,32 @@ fun NowPlayingScreen(
                                 .motionFrameRate { readLyricFrames || upperStageTransition.isRunning }
                                 .then(lyricsCrop),
                         ) {
+                            val sheetPosition = remember(sheet, live, lyricPositionExactMs) {
+                                {
+                                    if (live) sheet.lastPositionMs = lyricPositionExactMs()
+                                    sheet.lastPositionMs
+                                }
+                            }
                             LyricsStage(
                                 song = song,
-                                document = lyrics,
-                                currentIndex = currentLyricIndexState.value,
-                                modifier = Modifier.fillMaxSize(),
-                                loading = lyricsLoading,
+                                document = sheet.document,
+                                currentIndex = visibleIndex,
+                                modifier = Modifier.fillMaxSize().graphicsLayer {
+                                    val hidden = 1f - homeBackgroundProgress.value.coerceIn(0f, 1f)
+                                    translationY = 18.dp.toPx() * hidden
+                                    scaleX = 1f - .025f * hidden
+                                    scaleY = scaleX
+                                },
+                                bodyModifier = lyricHandoff.layer(32.dp),
+                                trackTravel = lyricHandoff.readTravel,
+                                bodySongKey = sheet.songKey,
+                                loading = sheet.loading,
                                 settingsEnabled = showLyrics,
                                 offsetMs = lyricOffsetMs,
                                 fontSizeSp = lyricFontSizeSp,
                                 showTranslation = showLyricsTranslation,
                                 glassColor = playerGlassColor,
-                                onSeek = viewModel::seekTo,
+                                onSeek = { if (sheet == lyricRequest && sheet.songKey == viewModel.currentSong.value?.stableKey) viewModel.seekTo(it) },
                                 onOffsetChange = viewModel::setLyricsOffsetMs,
                                 onFontSizeChange = viewModel::setLyricsFontSizeSp,
                                 onShowTranslationChange = viewModel::setShowLyricsTranslation,
@@ -933,9 +1064,9 @@ fun NowPlayingScreen(
                                 onRequestArtwork = {
                                     upperStage = PlayerUpperStage.ARTWORK
                                 },
-                                isPlaying = isPlaying,
-                                lyricPositionMs = lyricPositionMs,
-                                lyricPositionExactMs = lyricPositionExactMs,
+                                isPlaying = live && isPlaying,
+                                lyricPositionMs = { sheetPosition().toLong() },
+                                lyricPositionExactMs = sheetPosition,
                             )
                         }
                     }
@@ -944,14 +1075,15 @@ fun NowPlayingScreen(
                         Column(modifier = Modifier.fillMaxSize()) {
                             Spacer(Modifier.weight(1f))
                             val compactLyricText = when {
-                                song == null -> ""
-                                lyricsLoading -> lyricsLoadingLabel
-                                else -> lyrics?.lines?.getOrNull(currentLyricIndexState.value)?.text?.takeIf(String::isNotBlank)
-                                    ?: if (lyrics == null) noLyricsLabel else "…"
+                                sheet.songKey == null -> ""
+                                sheet.loading -> lyricsLoadingLabel
+                                else -> sheet.document?.lines?.getOrNull(visibleIndex)?.text?.takeIf(String::isNotBlank)
+                                    ?: if (sheet.document == null) noLyricsLabel else "…"
                             }
                             SongInformationRow(
                                 song = song,
                                 currentLyric = compactLyricText,
+                                lyricModifier = lyricHandoff.layer(8.dp),
                                 qualitySource = qualitySource,
                                 selectedQuality = displayedQuality,
                                 displayedQuality = displayedQuality,
@@ -996,6 +1128,7 @@ fun NowPlayingScreen(
             Column(Modifier.fillMaxWidth()) {
             val seekAndTransport: @Composable () -> Unit = {
                 LiveNowPlayingSeekArea(
+                    viewModel = viewModel,
                     position = positionState,
                     durationMs = durationMs,
                     onSeek = viewModel::seekTo,
@@ -1250,6 +1383,7 @@ internal fun SongInformationRow(
     artistModifier: Modifier = Modifier,
     metadataMotionAllowed: Boolean = true,
     commentsSourceKey: String? = null,
+    lyricModifier: Modifier = Modifier,
 ) {
     val showVipBadge = song?.requiresVipBadge() == true
     val qualityMenuKey = LocalSurfaceOwner.current?.let { "playback-quality:$it:$compact" }
@@ -1273,6 +1407,7 @@ internal fun SongInformationRow(
                     overflow = TextOverflow.Ellipsis,
                     modifier = Modifier
                         .weight(1f)
+                        .then(lyricModifier)
                         .padding(end = 8.dp),
                 )
                 IconButton(onClick = onOpenQueue, modifier = Modifier.size(48.dp)) {
@@ -1697,7 +1832,7 @@ internal fun PlayerMoreAction(
                     action()
                 }
                 onOpenEmilySettings?.let { openSettings ->
-                    DropdownMenuItem(text = { Text("封面与歌词调参") },
+                    DropdownMenuItem(text = { Text("沉浸舞台调参") },
                         opensChildSurface = true,
                         childSurfaceKey = emilyKey,
                         leadingIcon = { Icon(Icons.Filled.Tune, contentDescription = null) },
@@ -1754,8 +1889,15 @@ internal fun PlayerMoreAction(
 }
 
 @Composable
-private fun LiveNowPlayingSeekArea(position: State<Long>, durationMs: Long, onSeek: (Long) -> Unit) {
-    SeekArea(positionProvider = { position.value }, durationMs = durationMs, onSeek = onSeek)
+private fun LiveNowPlayingSeekArea(
+    viewModel: NowPlayingViewModel,
+    position: State<Long>,
+    durationMs: Long,
+    onSeek: (Long) -> Unit,
+) {
+    SeekArea(positionProvider = { position.value }, durationMs = durationMs, onSeek = onSeek) {
+        PlayerMixCue(viewModel)
+    }
 }
 
 @Composable
@@ -1775,6 +1917,7 @@ private fun SeekArea(
     durationMs: Long,
     onSeek: (Long) -> Unit,
     compact: Boolean = false,
+    centerLabel: (@Composable () -> Unit)? = null,
 ) {
     val timeInk = demoGlassForegroundColor(Color.White)
     var isDragging by remember { mutableStateOf(false) }
@@ -1822,9 +1965,11 @@ private fun SeekArea(
             onCancel = { isDragging = false },
             modifier = Modifier.fillMaxWidth(),
         )
-        Row(Modifier.fillMaxWidth()) {
+        Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
             SeekElapsedLabel(shownProvider, timeColor, style = timeStyle)
-            Spacer(Modifier.weight(1f))
+            Box(Modifier.weight(1f).padding(horizontal = 6.dp), contentAlignment = Alignment.Center) {
+                if (!isDragging) centerLabel?.invoke()
+            }
             SeekRemainingLabel(shownProvider, durationMs, durationKnown, timeColor, style = timeStyle)
         }
     }

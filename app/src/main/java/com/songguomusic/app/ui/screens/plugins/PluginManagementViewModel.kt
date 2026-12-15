@@ -282,8 +282,12 @@ internal class PluginManagementViewModel @Inject constructor(
             }
             currentCoroutineContext().ensureActive()
             if (!isCurrent() || result.externalStarted) return@operate
-            val playable = result.song ?: error(result.message ?: "此歌曲暂时无法播放")
-            if (playerController.playOnlineQueue(songs, queueIndex, playable, plugin.manifest.name, playlistKey = playlistKey)) {
+            val playable = result.song
+            val started = if (playable == null) {
+                playerController.playAfterUnavailable(songs, queueIndex, result, plugin.manifest.name, playlistKey = playlistKey)
+                    .also { if (!it) error(result.message ?: "此歌曲暂时无法播放") }
+            } else playerController.playOnlineQueue(songs, queueIndex, playable, plugin.manifest.name, playlistKey = playlistKey)
+            if (started) {
                 _state.update { it.copy(notice = "已加入播放队列") }
             }
         }

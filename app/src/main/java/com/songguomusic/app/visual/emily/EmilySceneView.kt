@@ -86,6 +86,7 @@ class EmilySceneView(
         private val diagnosticModules = setOf(
             "base", "audio", "beatmap", "camera", "gesture", "lyrics", "render", "shaders",
             "stage-motion", "transition", "song-runtime", "song-layout", "song-pose", "song-clock", "host", "webview",
+            "song-tuning", "song-stage", "song-stage-estimator", "song-stage-plan", "song-rhythm",
             "three.r128.min", "music-tempo.min",
         )
 
@@ -121,6 +122,25 @@ class EmilySceneView(
     internal var pausedSessionSnapshot: ((String) -> EmilyPausedVisualSnapshot?)? = null
     /** Read the controller's single current player; this observer never owns a second playback chain. */
     internal var currentPlayerProvider: (() -> ExoPlayer)? = null
+    internal var handoffProvider: (() -> StageHandoff?)? = null
+    private val handoffArtwork = HandoffArtwork(context.applicationContext)
+    internal var backdropMix: com.songguomusic.app.visual.immersive.StageBackdropMix?
+        get() = handoffArtwork.backdrop
+        set(value) { handoffArtwork.backdrop = value }
+    internal var stageBridgeProvider: (() -> com.songguomusic.app.player.fusion.StageBridge?)? = null
+    private var deliveredStageTrace = -1L
+    private var stageRequested = false
+    // Material availability is supplied by the actual stage. Opening its sheet must not
+    // fetch a second lyric document, read the player's queue or start the analyser.
+    internal data class TuningMedia(val key: String, val cover: Boolean, val lyrics: Boolean, val translation: Boolean)
+    internal val tuningMedia = kotlinx.coroutines.flow.MutableStateFlow<TuningMedia?>(null)
+    internal val stagePhase = kotlinx.coroutines.flow.MutableStateFlow("off")
+
+    internal fun previewTuning(kind: String) {
+        if (active && kind in listOf("", "wave", "speed", "jump", "sway", "look", "lyric", "original")) {
+            dispatch("preview", JSONObject.quote(kind))
+        }
+    }
     internal var analysisAuthorityProvider: (() -> EmilyAnalysisAuthority?)? = null
     /** Current route/Activity eligibility, rechecked at asynchronous preparation boundaries. */
     internal var presentationPreparationAllowed: (() -> Boolean)? = null
@@ -215,6 +235,10 @@ class EmilySceneView(
         onDisallowIntercept = null
         currentPlayerProvider = null
         analysisAuthorityProvider = null
+        handoffProvider = null
+        backdropMix = null
+        stageBridgeProvider = null
+        deliveredStageTrace = -1L
         presentationPreparationAllowed = null
         player = null
         spectrum = null
@@ -225,6 +249,8 @@ class EmilySceneView(
     private val coverRevision = AtomicLong()
     private val calls = ConcurrentHashMap.newKeySet<Call>()
     private val streams = ConcurrentHashMap.newKeySet<InputStream>()
+    private val stageCurves by lazy { StageCurveCache(java.io.File(context.cacheDir, "emily-stage-v1")) }
+    private val pendingCurve = AtomicBoolean(false)
     private val analysisStoreDelegate = lazy {
         VerifiedAnalysisMediaStore(java.io.File(context.cacheDir, "emily-analysis-verified"))
     }
@@ -286,6 +312,7 @@ class EmilySceneView(
     private var seedPending = true
     private val transportCadence = EmilyTransportCadence<TransportSample>()
     private var settingsJson = "{}"
+    private var lyricsKey = ""
     private var lyricsJson: String? = null
     private val settingsInput = EmilyCanonicalObjectCache(::normalizeObject)
     private val lyricsInput = EmilyCanonicalObjectCache(::normalizeObject)
@@ -294,7 +321,7 @@ class EmilySceneView(
     @Volatile private var lastVisualSnapshotSource = EmilyVisualSnapshotSource.EMPTY
     @Volatile private var lastTimelineItemCount = 0
 
-    private data class CoverResource(val key: String, val revision: Long, val bytes: ByteArray)
+    private data class CoverResource(val key: String, val revision: Long, val bytes: ByteArray, val mime: String = "image/png")
     private data class CoverSnapshot(val key: String, val revision: Long, val bitmap: Bitmap)
     private data class PresentedFrame(
         val player: ExoPlayer,
@@ -609,7 +636,8 @@ class EmilySceneView(
         val input = analysisSongSnapshot?.takeIf { it.song === song } ?: return null
         input.song.takeIf { it.stableKey == source.key && !it.isLocal && !it.usesPrivatePlaybackAccount &&
             it.source.name in authority.knownSources && it.externalPlaybackUri == null &&
-            it.remoteStreamUrl == source.uri.toString() && it.resolvedPlaybackQuality != null } ?: return null
+            it.remoteStreamUrl == source.uri.toString() &&
+            (it.source == com.songguomusic.app.data.model.MusicSource.PLUGIN || it.resolvedPlaybackQuality != null) } ?: return null
         return VerifiedAnalysisMediaStore.hash(JSONObject().apply {
             put("authority", authority.epoch); put("key", source.key); put("uri", source.uri.toString())
             put("representation", input.representation)
@@ -630,7 +658,12 @@ class EmilySceneView(
         val safe = settingsInput.canonical(json) ?: return
         if (settingsJson == safe) return
         settingsJson = safe
-        presentationInputChanged()
+        stageRequested = runCatching {
+            val value = JSONObject(safe)
+            value.optBoolean("motionEnabled", true) && value.optString("stageMode") in com.songguomusic.app.data.prefs.EmilyVisualSettings.AI_STAGE_MODES
+        }.getOrDefault(false)
+        if (!stageRequested) deliveredStageTrace = -1L
+        presentationInputChanged(preservePreparedSameTrack = true)
         dispatch("settings", safe)
     }
 
@@ -675,16 +708,20 @@ class EmilySceneView(
         }
     }
 
-    fun submitLyrics(json: String?) {
+    private fun lyricsPayload(): String =
+        """{"key":${JSONObject.quote(lyricsKey)},"document":${lyricsJson ?: "null"}}"""
+
+    fun submitLyrics(mediaKey: String, json: String?) {
         if (disposed) return
         val safe = json?.let { lyricsInput.canonical(it) ?: return }
         // Kotlin serialization may emit 0.0 where JSONObject emits 0. Comparing
         // raw input with the stored normalized value reimported/cleared lyrics
         // every time a row-layout update reached this AndroidView.
-        if (lyricsJson == safe) return
+        if (lyricsKey == mediaKey && lyricsJson == safe) return
+        lyricsKey = mediaKey
         lyricsJson = safe
-        presentationInputChanged()
-        dispatch("lyrics", safe ?: "null")
+        presentationInputChanged(preservePreparedSameTrack = true)
+        dispatch("lyrics", lyricsPayload())
     }
 
     /** Artwork identity travels with its bitmap; a retained previous cover is never a new song's input. */
@@ -706,12 +743,21 @@ class EmilySceneView(
         lastCoverMissing = missing
         lastCoverInput = bitmap
         coverPixelsPrepared = false
-        presentationInputChanged()
+        presentationInputChanged(preservePreparedSameTrack = preparingPresentation && !active &&
+            preparationFrame?.snapshot?.mediaKey == actualKey)
         val revision = coverRevision.incrementAndGet()
         pendingCover.getAndSet(null)?.bitmap?.recycle()
         if (bitmap == null || bitmap.isRecycled) {
             publishedCover = null
             lastCoverMissing = missing || bitmap?.isRecycled == true || actualKey.isBlank()
+            dispatch("cover", coverPayload())
+            return
+        }
+        val reused = handoffArtwork.reuseEncoded(actualKey, artworkIdentity)
+        if (reused != null) {
+            publishedCover = CoverResource(actualKey, revision, reused.first, reused.second)
+            lastCoverMissing = false
+            coverPixelsPrepared = true
             dispatch("cover", coverPayload())
             return
         }
@@ -752,7 +798,10 @@ class EmilySceneView(
         val cover = publishedCover?.takeIf { it.key == coverMediaKey && it.revision == coverRevision.get() }
         put("key", coverMediaKey)
         put("revision", coverRevision.get())
-        put("url", cover?.let { "$ORIGIN/emily/cover/${it.revision}.png" } ?: JSONObject.NULL)
+        put("url", cover?.let {
+            val ext = if (it.mime == "image/jpeg") "jpg" else "png"
+            "$ORIGIN/emily/cover/${it.revision}.$ext"
+        } ?: JSONObject.NULL)
         put("missing", lastCoverMissing)
     }.toString()
 
@@ -764,32 +813,65 @@ class EmilySceneView(
                     val frame = pendingCover.getAndSet(null) ?: break
                     try {
                         if (coverRevision.get() != frame.revision) continue
-                        val bytes = runCatching {
-                            ByteArrayOutputStream().use { output ->
-                                if (frame.bitmap.compress(Bitmap.CompressFormat.PNG, 100, output)) output.toByteArray()
-                                else null
+                        val encoded = runCatching {
+                            // Emily's WebGL particle cover samples at most 512x512; downscaling
+                            // and JPEG-encoding opaque artwork cuts cover latency ~15-20x vs PNG.
+                            val maxSide = 512
+                            val src = frame.bitmap
+                            val scaled = if (src.width > maxSide || src.height > maxSide) {
+                                val scale = maxSide.toFloat() / maxOf(src.width, src.height).toFloat()
+                                val w = (src.width * scale).toInt().coerceAtLeast(1)
+                                val h = (src.height * scale).toInt().coerceAtLeast(1)
+                                Bitmap.createScaledBitmap(src, w, h, true)
+                            } else src
+                            try {
+                                val useJpeg = !scaled.hasAlpha()
+                                val format = if (useJpeg) Bitmap.CompressFormat.JPEG else Bitmap.CompressFormat.PNG
+                                val quality = if (useJpeg) 92 else 100
+                                val mime = if (useJpeg) "image/jpeg" else "image/png"
+                                ByteArrayOutputStream().use { output ->
+                                    if (scaled.compress(format, quality, output)) output.toByteArray() to mime
+                                    else null
+                                }
+                            } finally {
+                                if (scaled !== src) scaled.recycle()
                             }
                         }.getOrNull()
-                        if (bytes == null) {
+                        if (encoded == null) {
                             main.post {
                                 if (!disposed && coverMediaKey == frame.key && coverRevision.get() == frame.revision) {
                                     publishedCover = null
                                     coverPixelsPrepared = false
                                     lastCoverMissing = true
-                                    presentationInputChanged()
-                                    dispatch("cover", coverPayload())
-                                    if (preparationRequested && !active) preparePresentation()
+                                    if (preparingPresentation && !active) {
+                                        presentationInputRevision++
+                                        preparationFrame = preparationFrame?.copy(inputRevision = presentationInputRevision)
+                                        dispatch("cover", coverPayload())
+                                    } else {
+                                        presentationInputChanged()
+                                        dispatch("cover", coverPayload())
+                                        if (preparationRequested && !active) preparePresentation()
+                                    }
                                 }
                             }
                             continue
                         }
+                        val (bytes, mime) = encoded
                         main.post {
                             if (!disposed && coverMediaKey == frame.key && coverRevision.get() == frame.revision) {
-                                publishedCover = CoverResource(frame.key, frame.revision, bytes)
+                                publishedCover = CoverResource(frame.key, frame.revision, bytes, mime)
                                 lastCoverMissing = false
-                                presentationInputChanged()
-                                dispatch("cover", coverPayload())
-                                if (preparationRequested && !active) preparePresentation()
+                                if (preparingPresentation && !active) {
+                                    // Preparation is actively awaiting this cover; feed it directly
+                                    // without suspending/restarting WebView or resetting uLoading.
+                                    presentationInputRevision++
+                                    preparationFrame = preparationFrame?.copy(inputRevision = presentationInputRevision)
+                                    dispatch("cover", coverPayload())
+                                } else {
+                                    presentationInputChanged()
+                                    dispatch("cover", coverPayload())
+                                    if (preparationRequested && !active) preparePresentation()
+                                }
                             }
                         }
                     } finally { frame.bitmap.recycle() }
@@ -828,10 +910,26 @@ class EmilySceneView(
         hasWindowFocus() && windowVisibility == View.VISIBLE && presentationPreparationAllowed?.invoke() == true &&
         (preparationDeadlineMs == 0L || SystemClock.uptimeMillis() < preparationDeadlineMs)
 
-    private fun presentationInputChanged() {
+    private fun presentationInputChanged(preservePreparedSameTrack: Boolean = false) {
         presentationInputRevision++
-        if (preparationRequested && !active) invalidatePreparedPresentation()
-        else preparedFrame = null
+        if (preparationRequested && !active) {
+            val activeKey = song?.stableKey
+            if (preservePreparedSameTrack && !activeKey.isNullOrBlank()) {
+                val livePrep = preparationFrame?.takeIf { preparingPresentation && it.snapshot.mediaKey == activeKey }
+                if (livePrep != null) {
+                    preparationFrame = livePrep.copy(inputRevision = presentationInputRevision)
+                    return
+                }
+                val donePrep = preparedFrame?.takeIf { it.snapshot.mediaKey == activeKey && web.alpha == 1f }
+                if (donePrep != null) {
+                    preparedFrame = donePrep.copy(inputRevision = presentationInputRevision)
+                    return
+                }
+            }
+            invalidatePreparedPresentation()
+        } else {
+            preparedFrame = null
+        }
     }
 
     private fun invalidatePreparedPresentation() {
@@ -860,17 +958,37 @@ class EmilySceneView(
         if (!active) stopObserving()
     }
 
+    private fun handOffPresentationPreparationToActive() {
+        if (!preparationRequested) return
+        preparationFrame = null
+        preparedFrame = null
+        preparingPresentation = false
+        preparationRequested = false
+        preparationDeadlineMs = 0L
+        main.removeCallbacks(expirePresentationPreparation)
+    }
+
     private fun preparationFrameIsCurrent(frame: PreparationFrame): Boolean {
         val current = player ?: return false
         val snapshot = visualSnapshot(current)
         return frame.player === current && frame.inputRevision == presentationInputRevision &&
             frame.seekRevision == seekRevision && frame.width == width && frame.height == height &&
             frame.snapshot.mediaKey == song?.stableKey &&
-            frame.snapshot.mediaKey == snapshot.mediaKey && (current.isPlaying || frame.snapshot == snapshot)
+            frame.snapshot.mediaKey == snapshot.mediaKey &&
+            (current.isPlaying || current.playWhenReady || frame.snapshot == snapshot)
     }
 
     private fun onPlayerStateChanged() {
         if (preparationRequested && !active) {
+            val current = player
+            val liveKey = current?.let { visualSnapshot(it).mediaKey }
+            val sameTrackFrame = (if (preparingPresentation) preparationFrame else preparedFrame)?.takeIf { frame ->
+                current != null &&
+                    frame.player === current &&
+                    frame.snapshot.mediaKey == liveKey &&
+                    frame.seekRevision == seekRevision
+            }
+            if (sameTrackFrame != null) return
             presentationInputChanged()
             preparePresentation()
         } else sendTransport()
@@ -899,6 +1017,12 @@ class EmilySceneView(
     override fun onSizeChanged(width: Int, height: Int, oldWidth: Int, oldHeight: Int) {
         super.onSizeChanged(width, height, oldWidth, oldHeight)
         presentationInputChanged()
+        if (width > 1 && height > 1 && (oldWidth <= 1 || oldHeight <= 1)) {
+            refreshPositionSettings()
+            if (active && presentationGate.awaiting) {
+                dispatch("requestPresentation", presentationEpoch.get().toString())
+            }
+        }
         if (preparationRequested && !active) preparePresentation()
     }
 
@@ -947,6 +1071,10 @@ class EmilySceneView(
         pausedSessionSnapshot = null
         currentPlayerProvider = null
         analysisAuthorityProvider = null
+        handoffProvider = null
+        backdropMix = null
+        stageBridgeProvider = null
+        deliveredStageTrace = -1L
         presentationPreparationAllowed = null
         song = null
         analysisSongSnapshot = null
@@ -968,15 +1096,16 @@ class EmilySceneView(
         if (disposed || active) return
         val prepared = preparedFrame
         val keepPreparedPixels = prepared != null && preparationFrameIsCurrent(prepared) &&
-            !prepared.player.isPlaying && !prepared.player.playWhenReady &&
-            prepared.snapshot == visualSnapshot(prepared.player) &&
-            isAttachedToWindow && isShown && windowVisibility == View.VISIBLE
-        // Full can briefly cover this same attached stage. Keep its acknowledged
-        // canvas on screen while the resumed WebView submits a new frame.
-        val keepCurrentPixels = presentedFrame?.let { it == currentFrameIdentity() } == true &&
             web.alpha == 1f && isAttachedToWindow && isShown && windowVisibility == View.VISIBLE
-        // Stop the bounded snapshot before starting the existing live observer/PCM path.
-        stopPresentationPreparation()
+        // Full can briefly cover this same attached stage. Keep its acknowledged
+        // active canvas on screen while the resumed WebView submits a new frame;
+        // never inherit a pre-warm preparation buffer via presentedFrame.
+        val keepCurrentPixels = prepared == null && displayedCanvasInLease &&
+            presentedFrame?.let { it == currentFrameIdentity() } == true &&
+            web.alpha == 1f && isAttachedToWindow && isShown && windowVisibility == View.VISIBLE
+        // Hand off directly from entry preparation to active playback without dispatching
+        // an intermediate suspend/onPause that would cancel in-flight cover decode or reset uLoading.
+        handOffPresentationPreparationToActive()
         holdPresentation(hide = !keepPreparedPixels && !keepCurrentPixels)
         if (keepPreparedPixels || keepCurrentPixels) web.alpha = 1f
         active = true
@@ -990,6 +1119,7 @@ class EmilySceneView(
     }
 
     private fun deactivate() {
+        handoffArtwork.clear()
         if (disposed) {
             pcmChannel.invalidate { active = false }
             ownsTouch = false
@@ -1172,6 +1302,7 @@ class EmilySceneView(
             mediaIdentity = identity
             analysisRepresentation = represented
             if (sourceChanged) generation++
+            stagePhase.value = "waiting"
             val analysis = analysisEpoch.incrementAndGet()
             cancelMediaReads()
             // Only the currently loaded native media item can become a read-only source.
@@ -1201,6 +1332,27 @@ class EmilySceneView(
             put("sampleUncertaintyMs", sampleUncertaintyMs)
             put("transportSequence", ++transportSequence)
             put("seed", seedPending)
+            if (!preparation) {
+                val handoff = handoffProvider?.invoke()
+                handoffArtwork.snapshot(handoff?.mix, key)?.let {
+                    handoff?.duet?.let { rows -> it.put("duet", rows) }
+                    put("visualMix", it)
+                }
+            }
+            if (!preparation && stageRequested) {
+                val bridge = stageBridgeProvider?.invoke()
+                if (bridge == null) deliveredStageTrace = -1L
+                else put("stageMix", JSONObject().apply {
+                    val trace = bridge.trace
+                    put("id", trace?.id ?: 0L)
+                    put("ms", bridge.audibleMs)
+                    if (trace != null && (trace.id != deliveredStageTrace || seedPending)) {
+                        put("first", trace.firstMs)
+                        put("data", android.util.Base64.encodeToString(trace.data, android.util.Base64.NO_WRAP))
+                        deliveredStageTrace = trace.id
+                    }
+                })
+            }
             put("mediaUrl", if (preparation) JSONObject.NULL else
                 mediaSource?.let { "$ORIGIN/emily/media/${it.generation}?analysis=${it.analysisEpoch}" } ?: JSONObject.NULL)
         }
@@ -1289,7 +1441,56 @@ class EmilySceneView(
         return !canceled
     }
 
+    // A renderer cache hit never grants access to a song. Recheck the same active
+    // source, analysis epoch and new byte digest as the full-song beat map.
+    private fun stageKey(epoch: Long, token: String): String? {
+        val source = mediaSource?.takeIf { it.analysisEpoch == epoch && analysisCurrent(it) } ?: return null
+        if (!StageCurveCache.validToken(token)) return null
+        val input = analysisSongSnapshot?.takeIf { it.song === song && it.song.stableKey == source.key } ?: return null
+        val scope = if (source.uri.scheme == "http" || source.uri.scheme == "https") {
+            val read = mediaReadSnapshot
+            // StageCurveCache stores only derived 50 Hz visual curves keyed by the song's
+            // decoded audio digest (token). Allow all authorized 200/304 online reads so CDNs
+            // without strong ETag (QQ, Kugou, Bodian, Qishui, plugins) cache curves like Netease.
+            if (read.generation != source.generation || read.httpStatus !in setOf(200, 304)) return null
+            analysisKey(source) ?: return null
+        } else {
+            if (!input.song.isLocal || source.uri.scheme !in setOf("file", "content")) return null
+            "local"
+        }
+        return VerifiedAnalysisMediaStore.hash("stage-v1-dbc80bc031ec\n$scope\n${source.key}\n${input.representation}\n$token")
+    }
+
     private inner class Bridge {
+        @JavascriptInterface fun onStagePhase(track: String?, grant: String?, phase: String?) {
+            val id = track?.toLongOrNull() ?: return
+            val ticket = grant?.toLongOrNull() ?: return
+            val value = phase?.takeIf { it.length <= 16 } ?: return
+            val ui = uiEpoch.get()
+            main.post {
+                if (active && !disposed && ui == uiEpoch.get() && generation == id && ticket == analysisEpoch.get()) {
+                    stagePhase.value = value
+                }
+            }
+        }
+
+        @JavascriptInterface fun saveStage(epoch: String?, token: String?, payload: String?) {
+            val id = epoch?.toLongOrNull() ?: return
+            if (payload == null || payload.length !in 12..StageCurveCache.MAX_BYTES * 4 / 3 ||
+                token == null || stageKey(id, token) == null || !pendingCurve.compareAndSet(false, true)) return
+            try {
+                analysisCleanup.execute {
+                    try {
+                        val key = stageKey(id, token) ?: return@execute
+                        val bytes = android.util.Base64.decode(payload, android.util.Base64.NO_WRAP)
+                        stageCurves.write(key, bytes) { stageKey(id, token) == key }
+                    } catch (_: Exception) {
+                        // Cache loss must never invalidate a live renderer.
+                    } finally { pendingCurve.set(false) }
+                }
+            } catch (_: java.util.concurrent.RejectedExecutionException) { pendingCurve.set(false) }
+        }
+
         @JavascriptInterface fun benchmarkSetLayerPolicy(mode: String): Long {
             if (BuildConfig.BUILD_TYPE != "benchmark" || mode !in setOf("hardware", "none")) return -1L
             val serial = benchmarkRequestSerial.incrementAndGet()
@@ -1347,7 +1548,7 @@ class EmilySceneView(
                 dispatch("setTargetFps", emilyTargetFpsFor(DisplayRefreshRateRuntime.mode).toString())
                 dispatch("subscribeState", (this@EmilySceneView.onState != null).toString())
                 dispatch("settings", settingsJson)
-                dispatch("lyrics", lyricsJson ?: "null")
+                dispatch("lyrics", lyricsPayload())
                 sendTransport()
                 dispatch("cover", coverPayload())
                 if (active) dispatch("resume", presentationEpoch.get().toString())
@@ -1391,8 +1592,6 @@ class EmilySceneView(
                                 web.alpha = 1f
                                 web.invalidate()
                                 presentedMediaKey = mediaKey
-                                presentedFrame = currentFrameIdentity()
-                                if (active) displayedCanvasInLease = true
                                 entryPresentedMs = (SystemClock.uptimeMillis() - entryStartedAt).coerceAtLeast(0L)
                                 if (preparingFrame != null) {
                                     preparedFrame = preparingFrame
@@ -1400,6 +1599,9 @@ class EmilySceneView(
                                     dispatch("suspend")
                                     // Keep the attached WebView able to draw the acknowledged canvas.
                                     // JS has stopped its work; the bounded deadline still parks it.
+                                } else {
+                                    presentedFrame = currentFrameIdentity()
+                                    if (active) displayedCanvasInLease = true
                                 }
                                 this@EmilySceneView.onPresentationReady(mediaKey)
                             }
@@ -1511,6 +1713,14 @@ class EmilySceneView(
                         ?: return empty(410, "Gone")
                     media(source, uri.getQueryParameter("full") == "1")
                 }
+                path.startsWith("/emily/stage/") -> {
+                    val epoch = uri.pathSegments.getOrNull(2)?.toLongOrNull() ?: return empty(410, "Gone")
+                    val token = uri.pathSegments.getOrNull(3) ?: return empty(410, "Gone")
+                    val key = stageKey(epoch, token)
+                    val bytes = key?.let { stageCurves.read(it) }?.takeIf { stageKey(epoch, token) == key }
+                        ?: ByteArray(0)
+                    response("application/octet-stream", ByteArrayInputStream(bytes), bytes.size.toLong())
+                }
                 path.startsWith("/emily/verified/") -> {
                     val source = mediaSource?.takeIf(::analysisCurrent) ?: return empty(410, "Gone")
                     val key = analysisKey(source) ?: return empty(410, "Gone")
@@ -1528,11 +1738,22 @@ class EmilySceneView(
                     recordMediaPhase(source.generation, "verified-file")
                     response(opened.second.mime, input, opened.second.bytes)
                 }
+                path.startsWith("/emily/mix-cover/") -> {
+                    val id = path.removePrefix("/emily/mix-cover/")
+                        .removeSuffix(".png")
+                        .removeSuffix(".jpg")
+                        .toLongOrNull()
+                    val res = handoffArtwork.resource(id) ?: return empty(410, "Gone")
+                    response(res.second, ByteArrayInputStream(res.first), res.first.size.toLong())
+                }
                 path.startsWith("/emily/cover/") -> {
-                    val wanted = path.removePrefix("/emily/cover/").removeSuffix(".png").toLongOrNull()
+                    val wanted = path.removePrefix("/emily/cover/")
+                        .removeSuffix(".png")
+                        .removeSuffix(".jpg")
+                        .toLongOrNull()
                     val cover = publishedCover?.takeIf { it.revision == wanted && it.key == coverMediaKey }
                         ?: return empty(410, "Gone")
-                    response("image/png", ByteArrayInputStream(cover.bytes), cover.bytes.size.toLong())
+                    response(cover.mime, ByteArrayInputStream(cover.bytes), cover.bytes.size.toLong())
                 }
                 else -> {
                     val asset = path.removePrefix("/")
@@ -1555,8 +1776,11 @@ class EmilySceneView(
             val ownerSong = song
             fun current(): Boolean = analysisCurrent(source) && analysisReadEpoch.get() == readEpoch && (key == null ||
                 currentAnalysisAuthority() == owner && song === ownerSong)
+            val safeHeaders = com.songguomusic.app.player.fusion.allowedAnalysisHeaders(
+                ownerSong?.takeIf { it.stableKey == source.key }?.remoteHeaders.orEmpty(),
+            )
             val gateway = VerifiedAnalysisMediaGateway(httpClient, analysisStoreDelegate.value, { calls += it }, { calls -= it })
-            return when (val reply = gateway.read(source.uri.toString(), key, source.analysisEpoch, forceFull, ::current)) {
+            return when (val reply = gateway.read(source.uri.toString(), key, source.analysisEpoch, forceFull, ::current, safeHeaders)) {
                 is VerifiedAnalysisMediaGateway.Result.Proof -> {
                     if (!current()) return empty(410, "Gone")
                     recordMediaRead(MediaReadSnapshot(source.generation, "verified-304-proof", 304, reply.value.bytes))

@@ -464,7 +464,7 @@ private fun UpdateAvailableContent(state: UpdateUiState) {
 }
 
 @Composable
-private fun ReleaseNotesFormattedBody(
+internal fun ReleaseNotesFormattedBody(
     rawNotes: String,
     ink: Color,
     muted: Color,

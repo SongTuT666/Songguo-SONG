@@ -6,6 +6,7 @@ import com.songguomusic.app.data.model.PlaybackQuality
 import com.songguomusic.app.data.model.Song
 import com.songguomusic.app.data.model.withPlaybackQuality
 import com.songguomusic.app.data.remote.PRIVATE_PLAYBACK_MARKER
+import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNotEquals
 import org.junit.Assert.assertNotNull
@@ -51,14 +52,170 @@ class FusionReuseTest {
         assertNull(key(a.copy(isTrial = true)))
     }
 
+    @Test fun qqIgnoresOnlyDeliveryArgumentsForAConfirmedAuthorizedFileAndTier() {
+        val song = a.copy(source = MusicSource.QQ, remoteId = "316",
+            platformData = a.platformData + mapOf("songmid" to "Track001", "media_mid" to "Media001"))
+        val u = "https://isure.stream.qqmusic.qq.com/F000Media001.flac"
+        fun key(url: String, bound: Boolean = true, track: Song = song) =
+            fusionReuseKey(track.copy(remoteStreamUrl = url), b, durationUs, bound)
+        val first = "$u?vkey=one&guid=old&fromtag=2&uin=7"
+        val next = u.replace("isure.", "dl.") + "?vkey=two&guid=new&fromtag=3&uin=7"
+        assertEquals(checkNotNull(key(first)),key(next))
+        assertNotEquals(key(first,false),key(next,false))
+        assertNotEquals(key(first),key("$next&master=remix"))
+        for (other in listOf(u.replace("Media001", "Media002"), u.replace("F000","M800"),
+                u.replace("qqmusic.qq.com", "qqmusic.qq.com.invalid"), u.replace("F000Media001.flac", "audio"))) {
+            assertNotEquals(key("$other?vkey=one"), key("$other?vkey=two"))
+        }
+        assertNull(key(next,track=song.copy(isTrial=true)))
+    }
+
+    @Test fun mixedLocalOnlineReuseRequiresCurrentAuthorityFileVersionDirectionAndModel() {
+        val left = checkNotNull(fusionFileKey(durationUs, "same-file-v1", null, "account-1"))
+        assertNull(fusionFileKey(durationUs, "same-file-v1", null, null))
+        assertNull(fusionFileKey(durationUs, null, null, "account-1"))
+        assertNotEquals(left, fusionFileKey(durationUs,null,"same-file-v1","account-1"))
+        assertNotEquals(left, fusionFileKey(durationUs,"same-file-v1",null,"account-2"))
+        assertNotEquals(left, fusionFileKey(durationUs,"same-file-v2",null,"account-1"))
+        assertNotEquals(left, fusionFileKey(durationUs+1,"same-file-v1",null,"account-1"))
+        val keys = FusionKeys(left,"rev1")
+        assertNotEquals(keys.standard,keys.enhanced)
+        assertNotEquals(keys.standard,FusionKeys(left,"rev2").standard)
+        assertNotEquals(keys.enhanced,FusionKeys(left,"rev2").enhanced)
+        fun issued(prefix: String) = java.security.MessageDigest.getInstance("SHA-256")
+            .digest("$prefix:rev1:$left".toByteArray()).toHexString()
+        assertNotEquals(keys.standard,issued("edit-2"))
+        assertNotEquals(keys.enhanced,issued("stems-5"))
+        assertNotEquals(keys.standard,issued("edit-3"))
+        assertNotEquals(keys.enhanced,issued("stems-6"))
+        assertNotEquals(keys.standard,issued("edit-4"))
+        assertNotEquals(keys.enhanced,issued("stems-7"))
+        assertNotEquals(keys.standard,issued("edit-6"))
+        assertNotEquals(keys.enhanced,issued("stems-10"))
+        assertNotEquals(keys.standard,issued("edit-7"))
+        assertNotEquals(keys.standard,issued("edit-8"))
+        assertNotEquals(keys.standard,issued("edit-9"))
+        assertNotEquals(keys.standard,issued("edit-10"))
+        assertNotEquals(keys.standard,issued("edit-11"))
+        assertNotEquals(keys.standard,issued("edit-12"))
+        assertNotEquals(keys.standard,issued("edit-13"))
+        assertNotEquals(keys.standard,issued("edit-14"))
+        assertNotEquals(keys.standard,issued("edit-15"))
+        assertNotEquals(keys.standard,issued("edit-16"))
+        assertNotEquals(keys.standard,issued("edit-17"))
+        assertNotEquals(keys.standard,issued("edit-18"))
+        assertNotEquals(keys.standard,issued("edit-19"))
+        assertNotEquals(keys.standard,issued("edit-20"))
+        assertNotEquals(keys.standard,issued("edit-21"))
+        assertNotEquals(keys.standard,issued("edit-22"))
+        assertNotEquals(keys.standard,issued("edit-23"))
+        assertNotEquals(keys.standard,issued("edit-24"))
+        assertNotEquals(keys.standard,issued("edit-25"))
+        assertNotEquals(keys.standard,issued("edit-26"))
+        assertNotEquals(keys.standard,issued("edit-27"))
+        assertEquals(keys.standard,issued("edit-28"))
+        assertNotEquals(keys.enhanced,issued("stems-11"))
+        assertNotEquals(keys.enhanced,issued("stems-12"))
+        assertNotEquals(keys.enhanced,issued("stems-13"))
+        assertNotEquals(keys.enhanced,issued("stems-14"))
+        assertNotEquals(keys.enhanced,issued("stems-15"))
+        assertNotEquals(keys.enhanced,issued("stems-16"))
+        assertNotEquals(keys.enhanced,issued("stems-17"))
+        assertNotEquals(keys.enhanced,issued("stems-18"))
+        assertNotEquals(keys.enhanced,issued("stems-19"))
+        assertNotEquals(keys.enhanced,issued("stems-20"))
+        assertNotEquals(keys.enhanced,issued("stems-21"))
+        assertNotEquals(keys.enhanced,issued("stems-22"))
+        assertNotEquals(keys.enhanced,issued("stems-23"))
+        assertNotEquals(keys.enhanced,issued("stems-24"))
+        assertNotEquals(keys.enhanced,issued("stems-25"))
+        assertNotEquals(keys.enhanced,issued("stems-26"))
+        assertNotEquals(keys.enhanced,issued("stems-27"))
+        assertNotEquals(keys.enhanced,issued("stems-28"))
+        assertNotEquals(keys.enhanced,issued("stems-29"))
+        assertNotEquals(keys.enhanced,issued("stems-30"))
+        assertNotEquals(keys.enhanced,issued("stems-31"))
+        assertNotEquals(keys.enhanced,issued("stems-32"))
+        assertEquals(keys.enhanced,issued("stems-33"))
+    }
+
+    @Test fun resumingAStandardBridgeDefersSourceAccessUntilRefinementAndTransfersOnce() = runBlocking {
+        val ready = PreparedFusion(bridge(), "disk")
+        var decoded = 0
+        val job = StemJob("ai", 4L, "base") {
+            decoded++
+            val clip = TrackClip(FloatArray(2), 0.0, 1.0, 48000, false)
+            clip to clip
+        }
+        ready.refinement = job
+        assertNotNull(ready.offer)
+        assertEquals(0,decoded)
+        assertNotNull(ready.refinement?.takeEdges())
+        assertNull(ready.refinement?.takeEdges())
+        assertEquals(1,decoded)
+    }
+
     @Test fun fingerprintIsOrderIndependentForHeadersButProtectsFieldBoundaries() {
-        val headers = mapOf("A" to "bc", "X" to "v")
+        val headers = mapOf("Accept" to "-Languagebc", "User-Agent" to "v")
         fun key(h: Map<String, String>) = fusionReuseKey(a, b.copy(remoteHeaders = h), durationUs)
         val expected = checkNotNull(key(headers))
-        assertEquals(expected, key(mapOf("X" to "v", "A" to "bc")))
-        assertNotEquals(expected, key(mapOf("Ab" to "c", "X" to "v")))
-        assertNotEquals(expected, key(headers + ("X" to "w")))
-        assertNull(key(headers + ("x" to "duplicate")))
+        assertEquals(expected, key(mapOf("User-Agent" to "v", "accept" to "-Languagebc")))
+        assertNotEquals(expected, key(mapOf("Accept-Language" to "bc", "User-Agent" to "v")))
+        assertNotEquals(expected, key(headers + ("User-Agent" to "w")))
+        assertNull(key(headers + ("user-agent" to "duplicate")))
+    }
+
+    @Test fun mixedPairsDistinguishProviderAndRenditionEvenForSameTrackIdAndPath() {
+        val kugou = a.copy(source = MusicSource.KUGOU)
+        val bodian = a.copy(source = MusicSource.BODIAN)
+        val qishui = a.copy(source = MusicSource.QISHUI)
+        val qq = a.copy(source = MusicSource.QQ, platformData = a.platformData + ("songmid" to "songMid"))
+        val keys = listOf(kugou, bodian, qishui, qq, a).map {
+            checkNotNull(fusionReuseKey(it, b, durationUs, accountBound = true))
+        }
+        assertEquals(5, keys.distinct().size)
+        assertNotEquals(fusionReuseKey(kugou, qq, durationUs), fusionReuseKey(qq, kugou, durationUs))
+        assertNotEquals(fusionStreamKey(qq), fusionStreamKey(qq.copy(platformData = qq.platformData + ("media_mid" to "fileMid"))))
+        assertNotEquals(fusionStreamKey(kugou), fusionStreamKey(kugou.copy(platformData = kugou.platformData + ("album_audio_id" to "1"))))
+        assertNotEquals(fusionStreamKey(qq, true), fusionStreamKey(qq.copy(remoteStreamUrl = qq.remoteStreamUrl + "2"), true))
+    }
+
+    @Test fun kugouBodianAndQishuiNormalizeCdnRotationWhenAccountBound() {
+        val kg1 = a.copy(source = MusicSource.KUGOU, remoteId = "hash1234567890",
+            remoteStreamUrl = "http://fs.ios.kugou.com/20261214/hash1234567890.flac?key=one&t=1")
+        val kg2 = kg1.copy(remoteStreamUrl = "https://fs.android.kugou.com/20261214/hash1234567890.flac?key=two&t=2")
+        assertEquals(fusionStreamKey(kg1, accountBound = true), fusionStreamKey(kg2, accountBound = true))
+        assertNotEquals(fusionStreamKey(kg1, accountBound = false), fusionStreamKey(kg2, accountBound = false))
+
+        val bd1 = a.copy(source = MusicSource.BODIAN, remoteId = "4001",
+            remoteStreamUrl = "http://ev.sycdn.kuwo.cn/resource/a1/track4001.mp3?t=1&sign=abc")
+        val bd2 = bd1.copy(remoteStreamUrl = "https://other.sycdn.kuwo.cn/resource/a1/track4001.mp3?t=2&sign=xyz")
+        assertEquals(fusionStreamKey(bd1, accountBound = true), fusionStreamKey(bd2, accountBound = true))
+
+        val qs1 = a.copy(source = MusicSource.QISHUI, remoteId = "700123",
+            remoteStreamUrl = "https://v1.douyinvod.com/media/track.m4a?x-expires=100&x-signature=aaa")
+        val qs2 = qs1.copy(remoteStreamUrl = "https://v9.douyinvod.com/media/track.m4a?x-expires=200&x-signature=bbb")
+        assertEquals(fusionStreamKey(qs1, accountBound = true), fusionStreamKey(qs2, accountBound = true))
+    }
+
+    @Test fun pluginBindsAudioMatchAndQueryWithOrWithoutAccountScope() {
+        val plugin = a.copy(
+            source = MusicSource.PLUGIN, pluginId = "first",
+            remoteStreamUrl = "https://audio.invalid/play?track=1",
+            platformData = mapOf("pluginActualSource" to "fixture", "pluginActualTrackId" to "A"),
+        )
+        for (bound in listOf(false, true)) {
+            fun key(song: Song) = fusionStreamKey(song, accountBound = bound)
+            val initial = checkNotNull(key(plugin))
+            assertTrue(initial.matches(Regex("[0-9a-f]{64}")))
+            assertNotEquals(initial, key(plugin.copy(pluginId = "second")))
+            assertNotEquals(initial, key(plugin.copy(remoteStreamUrl = "https://audio.invalid/play?track=2")))
+            for (field in listOf("pluginActualSource", "pluginActualTrackId", "pluginStreamType", "pluginQuality")) {
+                assertNotEquals(initial, key(plugin.copy(platformData = plugin.platformData + (field to "other"))))
+            }
+            assertNull(key(plugin.copy(isTrial = true)))
+            assertNull(key(plugin.copy(remoteHeaders = mapOf("Cookie" to "fixture"))))
+        }
     }
 
     @Test fun cannotLookupUnresolvedTrialOrPrivateStreamsOnEitherSide() {
@@ -99,6 +256,20 @@ class FusionReuseTest {
         cache.clear()
         assertNull(cache.get("0", 122L))
         assertNull(cache.get("16", 122L))
+    }
+
+    @Test fun includesPlaybackEnvelopeInTheSameMemoryBudgetAsCachedPcm() {
+        val nearLimit = bridge(3_120_000)
+        nearLimit.samples[1_600_000] = 1f
+        nearLimit.prepareOutput()
+        assertEquals(32_501L * Float.SIZE_BYTES, checkNotNull(nearLimit.outputGain).bytes)
+        cache.put("fitsWithoutEnvelope", nearLimit, 1L)
+        assertNull(cache.get("fitsWithoutEnvelope", 2L))
+        val silent = bridge(3_120_000)
+        silent.prepareOutput()
+        assertNull(silent.outputGain)
+        cache.put("fits", silent, 3L)
+        assertSame(silent, cache.get("fits", 4L)?.offer)
     }
 
     @Test fun respectsPcmBudgetReplacementsAndOversizedResults() {

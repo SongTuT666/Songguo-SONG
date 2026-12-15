@@ -64,6 +64,7 @@ internal fun MenuChildSheetGlass(
     glassColor: Color = LocalLiquidGlassColor.current,
     backdropCapture: Modifier? = null,
     foregroundOverlay: (@Composable BoxScope.() -> Unit)? = null,
+    surfaceTint: () -> Color = { Color.Transparent },
     content: @Composable BoxScope.() -> Unit,
 ) {
     val expansion = LocalReferenceMenuSheetExpansion.current
@@ -81,7 +82,8 @@ internal fun MenuChildSheetGlass(
                 Box(Modifier.then(expansion.motionModifier(trackSource = false))) {
                     val glassBody: @Composable BoxScope.() -> Unit = {
                         ReferenceButtonCardBackground(expansion.carrierShape(),
-                            Modifier.matchParentSize().then(expansion.carrierModifier()), expansion)
+                            Modifier.matchParentSize().then(expansion.carrierModifier()), expansion,
+                            surfaceTint = surfaceTint)
                         Box(Modifier.then(expansion.contentModifier()), content = content)
                     }
                     if (backdropCapture == null) glassBody() else Box(backdropCapture, content = glassBody)

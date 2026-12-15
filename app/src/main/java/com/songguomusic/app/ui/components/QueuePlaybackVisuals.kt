@@ -8,6 +8,7 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.State
+import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.withFrameNanos
@@ -90,22 +91,32 @@ internal fun QueueSongArtwork(
     phase: () -> Float,
     highlightAlpha: () -> Float = { 1f },
     usePreparedArtwork: Boolean = false,
+    emphasis: State<Float>? = null,
 ) {
     Box(Modifier.size(44.dp)) {
         ArtworkImage(uri = uri, modifier = Modifier.matchParentSize(), cornerRadius = 10.dp, fallbackSeed = albumId,
             usePreparedPlayerArtwork = usePreparedArtwork,
             holdPreviousPlayerArtworkWhileLoading = usePreparedArtwork)
-        if (isCurrent) {
+        // Keep the previous badge alive only until its own row has faded out.
+        // A second skip can reverse that fade without resetting the shared phase.
+        val stillVisible = emphasis?.let { remember(it) { derivedStateOf { it.value > .001f } } }
+        if (isCurrent || stillVisible?.value == true) {
             val motion = LocalSongMotion.current
             val activity = animateFloatAsState(
                 targetValue = if (isPlaying) 1f else 0f,
                 animationSpec = motion.fade(),
                 label = "queuePlaybackActivity",
             )
-            Canvas(Modifier.matchParentSize().graphicsLayer { alpha = highlightAlpha().coerceIn(0f, 1f) }) {
+            Canvas(Modifier.matchParentSize().graphicsLayer {
+                val focus = emphasis?.value ?: 1f
+                alpha = highlightAlpha().coerceIn(0f, 1f) * focus
+                scaleX = .90f + .10f * focus
+                scaleY = scaleX
+            }) {
                 // Read the clock here, not in composition: artwork/text do not recompose each frame.
-                val progress = if (animate) phase() else 0.12f
-                val pulse = if (animate) (0.5f - 0.5f * cos(progress * (2 * PI).toFloat())) else 0f
+                val retainPhase = animate || emphasis != null
+                val progress = if (retainPhase) phase() else 0.12f
+                val pulse = if (retainPhase) (0.5f - 0.5f * cos(progress * (2 * PI).toFloat())) * activity.value else 0f
                 val inset = 0.6.dp.toPx()
                 drawRoundRect(
                     color = QueueCurrentAccent.copy(alpha = 0.34f + 0.18f * pulse),

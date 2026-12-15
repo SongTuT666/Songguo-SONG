@@ -65,3 +65,14 @@ Qishui playback response handling incorporates work from [xTreeRoot/mygo-music-s
 - **Coil 3.6.3** (`coil-compose`, `coil-network-okhttp`, `coil-network-cache-control`): Apache License 2.0. License and notices retained in `app/src/main/assets/licenses/coil-3.6.3-LICENSE-Apache-2.0.txt` and `coil-3.6.3-NOTICE.txt`.
 - **ZXing Core** (`com.google.zxing:core`): Apache License 2.0.
 - **OpenCC4J** (`com.github.houbb:opencc4j`): Apache License 2.0.
+
+---
+
+## 6. Optional On-Device AI Stem Separation Runtime & Recipes
+
+SONG's optional experimental AI stem separation runtime (`app/src/main/jniLibs/arm64-v8a/libonnxruntime.so`, `app/src/main/jniLibs/arm64-v8a/libsongstems.so`, and recipes under `app/src/main/assets/stems/`) contains **no model weights** in the APK; users who manually enable AI mixing download or import compatible weights on demand.
+
+- **ONNX Runtime** (Microsoft Corporation, MIT): License and third-party notices preserved in `app/src/main/assets/stems/ORT-LICENSE.txt` and `app/src/main/assets/stems/ORT-THIRD-PARTY.txt`.
+- **SCNet** (Copyright (c) 2024 starrytong, MIT): License preserved in `app/src/main/assets/stems/SCNet-LICENSE.txt`.
+- **HT-Demucs / Demucs** (Copyright (c) Meta Platforms, Inc. and affiliates, MIT): License preserved in `app/src/main/assets/stems/HTDemucs-LICENSE.txt`.
+- **ONNX-HTDemucs** (Copyright (c) 2026 StemSplit, MIT): License preserved in `app/src/main/assets/stems/ONNX-HTDemucs-LICENSE.txt`.

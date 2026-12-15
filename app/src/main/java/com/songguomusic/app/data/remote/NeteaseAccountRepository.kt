@@ -82,6 +82,9 @@ import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.contentOrNull
+import kotlinx.serialization.json.doubleOrNull
+import kotlinx.serialization.json.intOrNull
+import kotlinx.serialization.json.longOrNull
 import okhttp3.FormBody
 import okhttp3.OkHttpClient
 import okhttp3.Request
@@ -92,11 +95,42 @@ internal fun List<Song>.withNeteasePlaylistTrack(songId: Long, added: Song?): Li
     return if (any { it.neteaseServiceId() == songId }) this else listOf(added) + this
 }
 
+/** Stable playlist key shared between Home and PlayerController for endless Netease Personal FM. */
+internal const val NETEASE_PERSONAL_FM_PLAYLIST_KEY = "NETEASE:FM"
+
 internal val Context.neteaseAuthStore: DataStore<Preferences> by preferencesDataStore(name = "netease_auth")
 internal val Context.neteaseDailyCacheStore: DataStore<Preferences> by preferencesDataStore(name = "netease_daily_cache")
 
 private val dailySongsCacheKey = stringPreferencesKey("daily_songs_json")
 private val privateRadarCacheKey = stringPreferencesKey("private_radar_json")
+private val recommendedPlaylistsCacheKey = stringPreferencesKey("recommended_playlists_json")
+private val personalFmPreviewCacheKey = stringPreferencesKey("personal_fm_preview_json")
+private val heartbeatPreviewCacheKey = stringPreferencesKey("heartbeat_preview_json")
+
+@Serializable
+private data class CachedPersonalFmPreviewPayload(
+    val loadedAt: Long,
+    val songs: List<Song>,
+    val accountId: String = "",
+)
+
+@Serializable
+data class NeteaseRecommendedPlaylist(
+    val id: Long,
+    val name: String,
+    val coverUrl: String,
+    val trackCount: Int = 0,
+    val playCount: Long = 0L,
+    val copywriter: String = "",
+    val creatorName: String = "",
+)
+
+@Serializable
+private data class CachedRecommendedPlaylistsPayload(
+    val loadedAt: Long,
+    val playlists: List<NeteaseRecommendedPlaylist>,
+    val accountId: String = "",
+)
 
 @Serializable
 private data class CachedDailySongsPayload(
@@ -258,6 +292,24 @@ class NeteaseAccountRepository @Inject constructor(
     private val dailySongLoadLock = Mutex()
     private val privateRadarCache = MutableStateFlow<CachedPrivateRadarPayload?>(null)
     private val privateRadarLoadLock = Mutex()
+    private val recommendedPlaylistsCache = MutableStateFlow<CachedRecommendedPlaylistsPayload?>(null)
+    private val recommendedPlaylistsLoadLock = Mutex()
+    val recommendedPlaylists: StateFlow<List<NeteaseRecommendedPlaylist>> = recommendedPlaylistsCache
+        .map { it?.playlists.orEmpty() }
+        .stateIn(cacheRefreshScope, SharingStarted.Eagerly, emptyList())
+    private val personalFmPreviewCache = MutableStateFlow<CachedPersonalFmPreviewPayload?>(null)
+    private val personalFmPreviewLoadLock = Mutex()
+    val personalFmPreviewSongs: StateFlow<List<Song>> = personalFmPreviewCache
+        .map { it?.songs.orEmpty() }
+        .stateIn(cacheRefreshScope, SharingStarted.Eagerly, emptyList())
+    private val heartbeatPreviewCache = MutableStateFlow<CachedPersonalFmPreviewPayload?>(null)
+    private val heartbeatPreviewLoadLock = Mutex()
+    val heartbeatPreviewSongs: StateFlow<List<Song>> = heartbeatPreviewCache
+        .map { it?.songs.orEmpty() }
+        .stateIn(cacheRefreshScope, SharingStarted.Eagerly, emptyList())
+    val likedPlaylistCoverUrl: Flow<String?> = playlistCatalog
+        .map { rows -> rows.firstOrNull { it.favorite }?.coverUrl?.takeIf(String::isNotBlank) }
+        .distinctUntilChanged()
     private val favoriteIndex = NeteaseFavoriteIndex()
     val likedSongIds = favoriteIndex.likedIds
     internal val favoriteRevision = favoriteIndex.favoriteRevision
@@ -783,6 +835,32 @@ class NeteaseAccountRepository @Inject constructor(
     /** Deletes an owned playlist or unsubscribes a collected playlist after repository validation. */
     suspend fun removePlaylistFromLibrary(playlistId: Long): List<RemotePlaylist> =
         removePlaylistFromLibraryInternal(playlistId, ownedOnly = false)
+
+    /** Subscribes or unsubscribes a public Netease playlist into the user's library. */
+    suspend fun setPlaylistCollected(playlistId: Long, collect: Boolean): Boolean = withContext(Dispatchers.IO) {
+        require(playlistId > 0L) { "网易云歌单 ID 无效" }
+        val current = session.first() ?: error("请先登录网易云音乐")
+        selectPlaylistAccount(current.profile.userId)
+        val owner = MetadataOwner(current.profile.userId, playlistAccountEpoch.get())
+        requireMetadataOwner(owner)
+        val response = if (collect) {
+            cryptoClient.subscribePlaylist(current.cookie, playlistId)
+        } else {
+            cryptoClient.unsubscribePlaylist(current.cookie, playlistId)
+        }
+        if (response.code != 200) {
+            val action = if (collect) "收藏" else "取消收藏"
+            error(
+                response.message.ifBlank {
+                    response.msg.ifBlank { "网易云歌单${action}失败（${response.code}）" }
+                },
+            )
+        }
+        requireMetadataOwner(owner)
+        libraryRevision.update { it + 1L }
+        refreshPlaylistsInBackground()
+        collect
+    }
 
     private suspend fun removePlaylistFromLibraryInternal(
         playlistId: Long,
@@ -1469,6 +1547,399 @@ class NeteaseAccountRepository @Inject constructor(
 
     suspend fun cookieOrNull(): String? = session.first()?.cookie
 
+    /** Fast local-only restore of cached recommended playlists for Home cold-start. */
+    suspend fun restoreRecommendedPlaylistsDiskCache(): List<NeteaseRecommendedPlaylist> = withContext(Dispatchers.IO) {
+        val accountId = session.first()?.profile?.userId?.toString().orEmpty()
+        recommendedPlaylistsCache.value?.takeIf { it.accountId == accountId && it.playlists.isNotEmpty() }?.let {
+            return@withContext it.playlists
+        }
+        val disk = readRecommendedPlaylistsFromDisk(accountId) ?: return@withContext emptyList()
+        if (recommendedPlaylistsCache.value?.playlists.isNullOrEmpty()) {
+            recommendedPlaylistsCache.value = disk
+        }
+        disk.playlists
+    }
+
+    /** Loads personalized Netease recommended playlists (logged-in recommend/resource + personalized fallback). */
+    suspend fun loadRecommendedPlaylists(
+        forceRefresh: Boolean = false,
+        allowStaleOnFailure: Boolean = !forceRefresh,
+    ): List<NeteaseRecommendedPlaylist> = withContext(Dispatchers.IO) {
+        val current = session.first()
+        val accountId = current?.profile?.userId?.toString().orEmpty()
+        val now = System.currentTimeMillis()
+        recommendedPlaylistsCache.value?.takeIf { cached ->
+            !forceRefresh && cached.accountId == accountId && cached.playlists.isNotEmpty() &&
+                now - cached.loadedAt < RECOMMENDED_PLAYLISTS_TTL_MS
+        }?.let { return@withContext it.playlists }
+
+        recommendedPlaylistsLoadLock.withLock {
+            val active = session.first()
+            val activeAccountId = active?.profile?.userId?.toString().orEmpty()
+            if (activeAccountId != accountId) return@withLock emptyList()
+            if (recommendedPlaylistsCache.value?.accountId != accountId) {
+                recommendedPlaylistsCache.value = readRecommendedPlaylistsFromDisk(accountId)
+            }
+            val currentCache = recommendedPlaylistsCache.value
+            if (!forceRefresh && currentCache != null && currentCache.playlists.isNotEmpty() &&
+                System.currentTimeMillis() - currentCache.loadedAt < RECOMMENDED_PLAYLISTS_TTL_MS
+            ) {
+                return@withLock currentCache.playlists
+            }
+            try {
+                val merged = LinkedHashMap<Long, NeteaseRecommendedPlaylist>()
+                if (active != null) {
+                    runCatching { cryptoClient.recommendResource(active.cookie) }
+                        .getOrNull()
+                        ?.let(::parseNeteaseRecommendedPlaylists)
+                        ?.forEach { merged.putIfAbsent(it.id, it) }
+                }
+                val personalized = runCatching {
+                    cryptoClient.personalizedPlaylists(active?.cookie.orEmpty(), limit = 16)
+                }.getOrNull() ?: runCatching {
+                    cryptoClient.personalizedPlaylistsPublic(limit = 16)
+                }.getOrNull()
+                personalized?.let(::parseNeteaseRecommendedPlaylists)?.forEach {
+                    merged.putIfAbsent(it.id, it)
+                }
+                val list = merged.values
+                    .filterNot { it.id == PRIVATE_RADAR_PLAYLIST_ID }
+                    .take(16)
+                    .toList()
+                if (list.isEmpty()) error("网易云暂未返回推荐歌单，请稍后重试")
+                val payload = CachedRecommendedPlaylistsPayload(
+                    loadedAt = System.currentTimeMillis(),
+                    playlists = list,
+                    accountId = accountId,
+                )
+                recommendedPlaylistsCache.value = payload
+                writeRecommendedPlaylistsToDisk(payload)
+                list
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (error: Exception) {
+                if (allowStaleOnFailure) {
+                    recommendedPlaylistsCache.value?.takeIf { it.accountId == accountId && it.playlists.isNotEmpty() }
+                        ?.playlists?.let { return@withLock it }
+                }
+                throw error
+            }
+        }
+    }
+
+    /** Fast local-only restore of cached Personal FM preview for Home card artwork. */
+    suspend fun restorePersonalFmPreviewDiskCache(): List<Song> = withContext(Dispatchers.IO) {
+        val accountId = session.first()?.profile?.userId?.toString().orEmpty()
+        if (accountId.isBlank()) return@withContext emptyList()
+        personalFmPreviewCache.value?.takeIf { it.accountId == accountId && it.songs.isNotEmpty() }?.let {
+            return@withContext it.songs
+        }
+        val disk = readPersonalFmPreviewFromDisk(accountId) ?: return@withContext emptyList()
+        if (personalFmPreviewCache.value?.songs.isNullOrEmpty()) {
+            personalFmPreviewCache.value = disk
+        }
+        disk.songs
+    }
+
+    /** Lightweight 1-batch fetch to populate Home's 私人漫游 card with official Netease FM artwork. */
+    suspend fun loadPersonalFmPreview(forceRefresh: Boolean = false): List<Song> = withContext(Dispatchers.IO) {
+        val current = session.first() ?: run {
+            personalFmPreviewCache.value = null
+            return@withContext emptyList()
+        }
+        val accountId = current.profile.userId.toString()
+        val now = System.currentTimeMillis()
+        personalFmPreviewCache.value?.takeIf { cached ->
+            !forceRefresh && cached.accountId == accountId && cached.songs.isNotEmpty() &&
+                now - cached.loadedAt < RECOMMENDED_PLAYLISTS_TTL_MS
+        }?.let { return@withContext it.songs }
+
+        personalFmPreviewLoadLock.withLock {
+            val active = session.first() ?: return@withLock emptyList()
+            if (active.profile.userId.toString() != accountId) return@withLock emptyList()
+            if (personalFmPreviewCache.value?.accountId != accountId) {
+                personalFmPreviewCache.value = readPersonalFmPreviewFromDisk(accountId)
+            }
+            val currentCache = personalFmPreviewCache.value
+            if (!forceRefresh && currentCache != null && currentCache.songs.isNotEmpty() &&
+                System.currentTimeMillis() - currentCache.loadedAt < RECOMMENDED_PLAYLISTS_TTL_MS
+            ) {
+                return@withLock currentCache.songs
+            }
+            val root = cryptoClient.personalFm(active.cookie)
+            val parsed = parseNeteasePersonalFmSongs(root, json)
+            if (parsed.isEmpty()) return@withLock currentCache?.songs.orEmpty()
+            val sanitized = parsed.map(::sanitizeDailySong)
+            val payload = CachedPersonalFmPreviewPayload(
+                loadedAt = System.currentTimeMillis(),
+                songs = sanitized,
+                accountId = accountId,
+            )
+            personalFmPreviewCache.value = payload
+            writePersonalFmPreviewToDisk(payload)
+            sanitized
+        }
+    }
+
+    /** Loads a fresh queue of Netease Personal FM (私人漫游) tracks enriched with quality/privilege metadata. */
+    suspend fun loadPersonalFm(
+        batches: Int = 3,
+        excludeSongIds: Set<Long> = emptySet(),
+        updatePreviewCache: Boolean = true,
+    ): List<Song> = withContext(Dispatchers.IO) {
+        val current = session.first() ?: error("请先登录网易云音乐后开启私人漫游")
+        val targetRounds = batches.coerceIn(1, 5)
+        val targetCount = targetRounds * 3
+        val maxRounds = if (excludeSongIds.isEmpty()) targetRounds else (targetRounds + 2).coerceAtMost(6)
+        val freshIds = LinkedHashSet<Long>()
+        val fallbackIds = LinkedHashSet<Long>()
+        val fallbackById = LinkedHashMap<Long, Song>()
+        for (round in 0 until maxRounds) {
+            currentCoroutineContext().ensureActive()
+            val root = try {
+                cryptoClient.personalFm(current.cookie)
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (error: Exception) {
+                if (round == 0) throw error else break
+            }
+            val parsed = parseNeteasePersonalFmSongs(root, json)
+            parsed.forEach { song ->
+                val serviceId = song.neteaseServiceId() ?: song.id
+                if (fallbackIds.add(song.id)) fallbackById[song.id] = song
+                if (serviceId !in excludeSongIds && song.id !in excludeSongIds) {
+                    freshIds.add(song.id)
+                }
+            }
+            if (freshIds.size >= targetCount && round + 1 >= targetRounds) break
+            if (excludeSongIds.isNotEmpty() && freshIds.size >= targetCount) break
+        }
+        val selectedIds = if (freshIds.isNotEmpty()) freshIds else fallbackIds
+        if (selectedIds.isEmpty()) error("网易云私人漫游暂未返回歌曲，请稍后重试")
+        val enriched = enrichNeteaseSongsByIds(selectedIds.toList(), fallbackById, current.cookie)
+        if (updatePreviewCache && enriched.isNotEmpty()) {
+            val payload = CachedPersonalFmPreviewPayload(
+                loadedAt = System.currentTimeMillis(),
+                songs = enriched.take(6).map(::sanitizeDailySong),
+                accountId = current.profile.userId.toString(),
+            )
+            personalFmPreviewCache.value = payload
+            writePersonalFmPreviewToDisk(payload)
+        }
+        enriched
+    }
+
+    /** Loads Netease Heartbeat / Intelligence Mode (心动模式) tracks based on user's liked playlist. */
+    suspend fun loadHeartbeatSongs(preferredSeedSongId: Long? = null): List<Song> = withContext(Dispatchers.IO) {
+        val current = session.first() ?: error("请先登录网易云音乐后开启心动模式")
+        val playlists = loadPlaylists(forceRefresh = false).ifEmpty { loadPlaylists(forceRefresh = true) }
+        val likedPlaylist = playlists.firstOrNull { it.favorite }
+            ?: playlists.firstOrNull { it.owned }
+            ?: error("未找到网易云“我喜欢的音乐”歌单，无法开启心动模式")
+        val likedIds = runCatching { refreshLikedSongs(forceRefresh = false) }.getOrDefault(emptySet())
+        val seedId = when {
+            preferredSeedSongId != null && preferredSeedSongId > 0L &&
+                (likedIds.isEmpty() || preferredSeedSongId in likedIds) -> preferredSeedSongId
+            likedIds.isNotEmpty() -> likedIds.random()
+            else -> {
+                val (_, tracks) = loadPlaylistSongs(likedPlaylist.id, forceRefresh = false)
+                tracks.randomOrNull()?.neteaseServiceId()
+            }
+        } ?: error("请先在网易云红心收藏几首喜欢的歌曲后再开启心动模式")
+        val root = cryptoClient.heartbeatList(
+            cookie = current.cookie,
+            songId = seedId,
+            playlistId = likedPlaylist.id,
+        )
+        val parsed = parseNeteaseHeartbeatSongs(root, json)
+        if (parsed.isEmpty()) error("网易云心动模式暂未返回推荐歌曲，请稍后重试")
+        val orderedIds = LinkedHashSet<Long>()
+        val fallbackById = LinkedHashMap<Long, Song>()
+        parsed.forEach { song ->
+            if (orderedIds.add(song.id)) fallbackById[song.id] = song
+        }
+        val enriched = enrichNeteaseSongsByIds(orderedIds.toList(), fallbackById, current.cookie)
+        if (enriched.isNotEmpty()) {
+            val payload = CachedPersonalFmPreviewPayload(
+                loadedAt = System.currentTimeMillis(),
+                songs = enriched.take(8).map(::sanitizeDailySong),
+                accountId = current.profile.userId.toString(),
+            )
+            heartbeatPreviewCache.value = payload
+            writeHeartbeatPreviewToDisk(payload)
+        }
+        enriched
+    }
+
+    /** Restores cached Heartbeat mode preview songs from disk for instant Home 心动模式 card artwork. */
+    suspend fun restoreHeartbeatPreviewDiskCache(): List<Song> = withContext(Dispatchers.IO) {
+        val current = session.first() ?: return@withContext emptyList()
+        val accountId = current.profile.userId.toString()
+        heartbeatPreviewCache.value?.takeIf { it.accountId == accountId && it.songs.isNotEmpty() }?.let {
+            return@withContext it.songs
+        }
+        val disk = readHeartbeatPreviewFromDisk(accountId) ?: return@withContext emptyList()
+        if (heartbeatPreviewCache.value?.songs.isNullOrEmpty()) {
+            heartbeatPreviewCache.value = disk
+        }
+        disk.songs
+    }
+
+    /** Lightweight fetch to populate Home's 心动模式 card with a clean real Heartbeat song cover (not the heart-marked liked cover). */
+    suspend fun loadHeartbeatPreview(forceRefresh: Boolean = false): List<Song> = withContext(Dispatchers.IO) {
+        val current = session.first() ?: run {
+            heartbeatPreviewCache.value = null
+            return@withContext emptyList()
+        }
+        val accountId = current.profile.userId.toString()
+        val now = System.currentTimeMillis()
+        heartbeatPreviewCache.value?.takeIf { cached ->
+            !forceRefresh && cached.accountId == accountId && cached.songs.isNotEmpty() &&
+                now - cached.loadedAt < RECOMMENDED_PLAYLISTS_TTL_MS
+        }?.let { return@withContext it.songs }
+
+        heartbeatPreviewLoadLock.withLock {
+            val active = session.first() ?: return@withLock emptyList()
+            if (active.profile.userId.toString() != accountId) return@withLock emptyList()
+            if (heartbeatPreviewCache.value?.accountId != accountId) {
+                heartbeatPreviewCache.value = readHeartbeatPreviewFromDisk(accountId)
+            }
+            val currentCache = heartbeatPreviewCache.value
+            if (!forceRefresh && currentCache != null && currentCache.songs.isNotEmpty() &&
+                System.currentTimeMillis() - currentCache.loadedAt < RECOMMENDED_PLAYLISTS_TTL_MS
+            ) {
+                return@withLock currentCache.songs
+            }
+            val playlists = playlistCatalog.value.ifEmpty {
+                runCatching { loadPlaylists(forceRefresh = false) }.getOrDefault(emptyList())
+            }
+            val likedPlaylist = playlists.firstOrNull { it.favorite } ?: playlists.firstOrNull { it.owned }
+                ?: return@withLock currentCache?.songs.orEmpty()
+            val likedIds = runCatching { refreshLikedSongs(forceRefresh = false) }.getOrDefault(emptySet())
+            val seedId = likedIds.randomOrNull() ?: run {
+                runCatching { loadPlaylistSongs(likedPlaylist.id, forceRefresh = false).second.randomOrNull()?.neteaseServiceId() }.getOrNull()
+            } ?: return@withLock currentCache?.songs.orEmpty()
+            val root = cryptoClient.heartbeatList(
+                cookie = active.cookie,
+                songId = seedId,
+                playlistId = likedPlaylist.id,
+            )
+            val parsed = parseNeteaseHeartbeatSongs(root, json)
+                .filter { !it.remoteArtworkUrl.isNullOrBlank() }
+            if (parsed.isEmpty()) return@withLock currentCache?.songs.orEmpty()
+            val sanitized = parsed.take(8).map(::sanitizeDailySong)
+            val payload = CachedPersonalFmPreviewPayload(
+                loadedAt = System.currentTimeMillis(),
+                songs = sanitized,
+                accountId = accountId,
+            )
+            heartbeatPreviewCache.value = payload
+            writeHeartbeatPreviewToDisk(payload)
+            sanitized
+        }
+    }
+
+    private suspend fun enrichNeteaseSongsByIds(
+        ids: List<Long>,
+        fallbackById: Map<Long, Song>,
+        cookie: String,
+    ): List<Song> {
+        if (ids.isEmpty()) return emptyList()
+        val detailsById = LinkedHashMap<Long, NeteaseTrack>()
+        val privilegesById = LinkedHashMap<Long, NeteasePrivilege>()
+        val detailGate = Semaphore(3)
+        val batches = coroutineScope {
+            ids.distinct().chunked(200).map { batch ->
+                async {
+                    detailGate.withPermit {
+                        val c = batch.joinToString(prefix = "[", postfix = "]") { "{\"id\":$it}" }
+                        runCatching { api.songDetails(c, cookie) }.getOrNull()
+                    }
+                }
+            }.awaitAll()
+        }
+        batches.forEach { response ->
+            if (response != null && response.code == 200) {
+                response.songs.forEach { detailsById[it.id] = it }
+                response.privileges.forEach { privilegesById[it.id] = it }
+            }
+        }
+        return ids.mapNotNull { id ->
+            detailsById[id]?.toSong(privilegesById[id])?.copy(remoteStreamUrl = null)
+                ?: fallbackById[id]?.copy(remoteStreamUrl = null)
+        }.distinctBy(Song::stableKey)
+    }
+
+    private suspend fun readRecommendedPlaylistsFromDisk(accountId: String): CachedRecommendedPlaylistsPayload? =
+        withContext(Dispatchers.IO) {
+            runCatching {
+                context.neteaseDailyCacheStore.data
+                    .first()[recommendedPlaylistsCacheKey]
+                    ?.let { json.decodeFromString<CachedRecommendedPlaylistsPayload>(it) }
+                    ?.let { payload ->
+                        val filtered = payload.playlists.filterNot { it.id == PRIVATE_RADAR_PLAYLIST_ID }
+                        payload.copy(playlists = filtered)
+                    }
+                    ?.takeIf { it.accountId == accountId && it.playlists.isNotEmpty() }
+            }.getOrElse { if (it is CancellationException) throw it else null }
+        }
+
+    private suspend fun readPersonalFmPreviewFromDisk(accountId: String): CachedPersonalFmPreviewPayload? =
+        withContext(Dispatchers.IO) {
+            runCatching {
+                context.neteaseDailyCacheStore.data
+                    .first()[personalFmPreviewCacheKey]
+                    ?.let { json.decodeFromString<CachedPersonalFmPreviewPayload>(it) }
+                    ?.takeIf { it.accountId == accountId && it.songs.isNotEmpty() }
+            }.getOrElse { if (it is CancellationException) throw it else null }
+        }
+
+    private suspend fun writePersonalFmPreviewToDisk(payload: CachedPersonalFmPreviewPayload) {
+        runCatching {
+            val activeAccountId = session.first()?.profile?.userId?.toString().orEmpty()
+            if (activeAccountId != payload.accountId) return
+            context.neteaseDailyCacheStore.edit { prefs ->
+                if (personalFmPreviewCache.value == payload) {
+                    prefs[personalFmPreviewCacheKey] = json.encodeToString(payload)
+                }
+            }
+        }
+    }
+
+    private suspend fun readHeartbeatPreviewFromDisk(accountId: String): CachedPersonalFmPreviewPayload? =
+        withContext(Dispatchers.IO) {
+            runCatching {
+                context.neteaseDailyCacheStore.data
+                    .first()[heartbeatPreviewCacheKey]
+                    ?.let { json.decodeFromString<CachedPersonalFmPreviewPayload>(it) }
+                    ?.takeIf { it.accountId == accountId && it.songs.isNotEmpty() }
+            }.getOrElse { if (it is CancellationException) throw it else null }
+        }
+
+    private suspend fun writeHeartbeatPreviewToDisk(payload: CachedPersonalFmPreviewPayload) {
+        runCatching {
+            val activeAccountId = session.first()?.profile?.userId?.toString().orEmpty()
+            if (activeAccountId != payload.accountId) return
+            context.neteaseDailyCacheStore.edit { prefs ->
+                if (heartbeatPreviewCache.value == payload) {
+                    prefs[heartbeatPreviewCacheKey] = json.encodeToString(payload)
+                }
+            }
+        }
+    }
+
+    private suspend fun writeRecommendedPlaylistsToDisk(payload: CachedRecommendedPlaylistsPayload) {
+        runCatching {
+            val activeAccountId = session.first()?.profile?.userId?.toString().orEmpty()
+            if (activeAccountId != payload.accountId) return
+            context.neteaseDailyCacheStore.edit { prefs ->
+                if (recommendedPlaylistsCache.value == payload) {
+                    prefs[recommendedPlaylistsCacheKey] = json.encodeToString(payload)
+                }
+            }
+        }
+    }
+
     /** Read-only membership lookup for a playback-only account, without saving a login session. */
     internal suspend fun playbackAccountSvip(cookie: String, userId: Long): Boolean? = try {
         cryptoClient.vipInfo(cookie, userId).svipActiveOrNull()
@@ -1685,10 +2156,16 @@ class NeteaseAccountRepository @Inject constructor(
             commentVoiceUrlCache.clear()
             dailySongsCache.value = null
             privateRadarCache.value = null
+            recommendedPlaylistsCache.value = null
+            personalFmPreviewCache.value = null
+            heartbeatPreviewCache.value = null
             playlistCatalogDiskCache.remove(MusicSource.NETEASE, accountId)
             context.neteaseDailyCacheStore.edit {
                 it.remove(dailySongsCacheKey)
                 it.remove(privateRadarCacheKey)
+                it.remove(recommendedPlaylistsCacheKey)
+                it.remove(personalFmPreviewCacheKey)
+                it.remove(heartbeatPreviewCacheKey)
             }
         }
     }
@@ -1799,6 +2276,7 @@ class NeteaseAccountRepository @Inject constructor(
 
     private companion object {
         const val PRIVATE_RADAR_PLAYLIST_ID = 3_136_952_023L
+        const val RECOMMENDED_PLAYLISTS_TTL_MS = 30 * 60_000L
         const val PLAYLIST_CACHE_MS = 10 * 60_000L
         const val PLAYLIST_SONG_CACHE_MS = 10 * 60_000L
         const val LIKED_SONG_CACHE_MS = 10 * 60_000L
@@ -1911,6 +2389,18 @@ private class NeteaseCryptoClient(
         )) as JsonObject
     }
 
+    suspend fun subscribePlaylist(cookie: String, playlistId: Long): NeteaseMutationResponse =
+        withContext(Dispatchers.IO) {
+            val body = eapiPost(
+                path = "/api/playlist/subscribe",
+                sessionCookie = cookie,
+                payload = buildJsonObject {
+                    put("id", JsonPrimitive(playlistId))
+                },
+            ).first
+            json.decodeFromString(body)
+        }
+
     suspend fun unsubscribePlaylist(cookie: String, playlistId: Long): NeteaseMutationResponse =
         withContext(Dispatchers.IO) {
             val body = eapiPost(
@@ -1922,6 +2412,66 @@ private class NeteaseCryptoClient(
             ).first
             json.decodeFromString(body)
         }
+
+    suspend fun recommendResource(cookie: String): JsonObject = withContext(Dispatchers.IO) {
+        val body = weapiPost(
+            path = "/api/v1/discovery/recommend/resource",
+            sessionCookie = cookie,
+            payload = buildJsonObject {},
+        )
+        json.parseToJsonElement(body) as JsonObject
+    }
+
+    suspend fun personalizedPlaylists(cookie: String, limit: Int = 16): JsonObject = withContext(Dispatchers.IO) {
+        val body = weapiPost(
+            path = "/api/personalized/playlist",
+            sessionCookie = cookie,
+            payload = buildJsonObject {
+                put("limit", JsonPrimitive(limit.coerceIn(1, 30)))
+                put("total", JsonPrimitive(true))
+                put("n", JsonPrimitive(1000))
+            },
+        )
+        json.parseToJsonElement(body) as JsonObject
+    }
+
+    suspend fun personalizedPlaylistsPublic(limit: Int = 16): JsonObject = withContext(Dispatchers.IO) {
+        val request = Request.Builder()
+            .url("https://music.163.com/api/personalized/playlist?limit=${limit.coerceIn(1, 30)}")
+            .header("Referer", "https://music.163.com/")
+            .header("User-Agent", WEAPI_USER_AGENT)
+            .get()
+            .build()
+        client.newCall(request).execute().use { response ->
+            val body = response.body?.string().orEmpty()
+            if (!response.isSuccessful || body.isBlank()) error("网易云推荐歌单接口异常（${response.code}）")
+            json.parseToJsonElement(body) as JsonObject
+        }
+    }
+
+    suspend fun personalFm(cookie: String): JsonObject = withContext(Dispatchers.IO) {
+        val body = weapiPost(
+            path = "/api/v1/radio/get",
+            sessionCookie = cookie,
+            payload = buildJsonObject {},
+        )
+        json.parseToJsonElement(body) as JsonObject
+    }
+
+    suspend fun heartbeatList(cookie: String, songId: Long, playlistId: Long): JsonObject = withContext(Dispatchers.IO) {
+        val body = weapiPost(
+            path = "/api/playmode/intelligence/list",
+            sessionCookie = cookie,
+            payload = buildJsonObject {
+                put("songId", JsonPrimitive(songId))
+                put("type", JsonPrimitive("fromPlayOne"))
+                put("playlistId", JsonPrimitive(playlistId))
+                put("startMusicId", JsonPrimitive(songId))
+                put("count", JsonPrimitive(1))
+            },
+        )
+        json.parseToJsonElement(body) as JsonObject
+    }
 
     suspend fun manipulatePlaylistTracks(
         cookie: String,
@@ -2261,4 +2811,64 @@ internal class NeteaseSessionCrypto {
             resolved
         }
     }
+}
+
+internal fun parseNeteaseRecommendedPlaylists(root: JsonObject): List<NeteaseRecommendedPlaylist> {
+    val code = (root["code"] as? JsonPrimitive)?.intOrNull
+    if (code != null && code != 200) return emptyList()
+    val rows = (root["recommend"] as? JsonArray)
+        ?: (root["result"] as? JsonArray)
+        ?: return emptyList()
+    return rows.mapNotNull { element ->
+        val obj = element as? JsonObject ?: return@mapNotNull null
+        val id = (obj["id"] as? JsonPrimitive)?.longOrNull?.takeIf { it > 0L } ?: return@mapNotNull null
+        val name = (obj["name"] as? JsonPrimitive)?.contentOrNull?.trim()?.takeIf(String::isNotEmpty)
+            ?: return@mapNotNull null
+        val rawCover = (obj["picUrl"] as? JsonPrimitive)?.contentOrNull
+            ?: (obj["coverImgUrl"] as? JsonPrimitive)?.contentOrNull
+            ?: ""
+        val cover = if (rawCover.startsWith("http://")) "https://${rawCover.removePrefix("http://")}" else rawCover
+        val trackCount = (obj["trackCount"] as? JsonPrimitive)?.intOrNull?.coerceAtLeast(0) ?: 0
+        val playCount = (obj["playcount"] as? JsonPrimitive)?.longOrNull
+            ?: (obj["playCount"] as? JsonPrimitive)?.longOrNull
+            ?: (obj["playCount"] as? JsonPrimitive)?.doubleOrNull?.toLong()
+            ?: (obj["playcount"] as? JsonPrimitive)?.doubleOrNull?.toLong()
+            ?: 0L
+        val copywriter = (obj["copywriter"] as? JsonPrimitive)?.contentOrNull?.trim().orEmpty()
+        val creatorName = ((obj["creator"] as? JsonObject)?.get("nickname") as? JsonPrimitive)?.contentOrNull?.trim().orEmpty()
+        NeteaseRecommendedPlaylist(
+            id = id,
+            name = name,
+            coverUrl = cover,
+            trackCount = trackCount,
+            playCount = playCount.coerceAtLeast(0L),
+            copywriter = copywriter,
+            creatorName = creatorName,
+        )
+    }.distinctBy(NeteaseRecommendedPlaylist::id)
+}
+
+internal fun parseNeteasePersonalFmSongs(root: JsonObject, json: Json): List<Song> {
+    val code = (root["code"] as? JsonPrimitive)?.intOrNull
+    if (code != 200) return emptyList()
+    val rows = root["data"] as? JsonArray ?: return emptyList()
+    return rows.mapNotNull { element ->
+        val obj = element as? JsonObject ?: return@mapNotNull null
+        runCatching {
+            com.songguomusic.app.data.remote.catalog.parseNeteaseCatalogSong(obj, json)
+        }.getOrNull()
+    }.distinctBy(Song::stableKey)
+}
+
+internal fun parseNeteaseHeartbeatSongs(root: JsonObject, json: Json): List<Song> {
+    val code = (root["code"] as? JsonPrimitive)?.intOrNull
+    if (code != 200) return emptyList()
+    val rows = root["data"] as? JsonArray ?: return emptyList()
+    return rows.mapNotNull { element ->
+        val obj = element as? JsonObject ?: return@mapNotNull null
+        val songObj = (obj["songInfo"] as? JsonObject) ?: obj
+        runCatching {
+            com.songguomusic.app.data.remote.catalog.parseNeteaseCatalogSong(songObj, json)
+        }.getOrNull()
+    }.distinctBy(Song::stableKey)
 }

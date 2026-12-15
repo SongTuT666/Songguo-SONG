@@ -118,6 +118,7 @@ class NowPlayingViewModel @Inject constructor(
     val isPlaying = playerController.isPlaying
     internal val playbackControlShowsPause = playerController.miniPlayPauseShowsPause
     val positionMs = playerController.positionMs
+    val mixStatus = playerController.mixStatus
     val durationMs = playerController.durationMs
     val shuffleEnabled = playerController.shuffleEnabled
     val repeatMode = playerController.repeatMode
@@ -151,28 +152,22 @@ class NowPlayingViewModel @Inject constructor(
 
     val showLyricsTranslation: StateFlow<Boolean> = settingsRepository.showLyricsTranslation
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000L), true)
-    private val liveEmilyVisualSettings = MutableStateFlow<EmilyVisualSettings?>(null)
-    val emilyVisualSettings: StateFlow<EmilyVisualSettings> = combine(
+    // The first sheet snapshot is a real saved (or pending) profile, so Compare and Undo
+    // cannot accidentally target the defaults while DataStore is resuming.
+    internal val emilyPanel = combine(
         settingsRepository.emilyVisualSettings,
-        liveEmilyVisualSettings,
-    ) { persisted, live -> live ?: persisted }
-        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000L), EmilyVisualSettings())
-    private var emilySettingsWriteJob: Job? = null
+        settingsRepository.showLyricsTranslation,
+        settingsRepository.lyricsOffsetMs,
+    ) { visual, translation, offset -> Triple(visual, translation, offset) }
 
     fun setEmilyVisualSettings(settings: EmilyVisualSettings) {
-        val normalized = settings.normalized()
-        // Publish immediately in memory for smooth live stage preview, while debouncing
-        // DataStore disk persistence so continuous slider drags never thrash I/O.
-        liveEmilyVisualSettings.value = normalized
-        emilySettingsWriteJob?.cancel()
-        emilySettingsWriteJob = viewModelScope.launch {
-            delay(120L)
-            settingsRepository.setEmilyVisualSettings(normalized)
-            if (liveEmilyVisualSettings.value == normalized) {
-                liveEmilyVisualSettings.value = null
-            }
-        }
+        settingsRepository.emilyEditor.edit(viewModelScope, settings)
     }
+
+    internal fun compareEmilyVisualSettings(settings: EmilyVisualSettings?) {
+        settingsRepository.emilyEditor.compare(settings)
+    }
+
     val lyricsOffsetMs: StateFlow<Long> = settingsRepository.lyricsOffsetMs
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000L), 0L)
     val lyricsFontSizeSp: StateFlow<Float> = settingsRepository.lyricsFontSizeSp

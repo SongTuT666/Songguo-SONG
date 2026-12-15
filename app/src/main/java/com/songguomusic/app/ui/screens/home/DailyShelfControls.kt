@@ -1,7 +1,33 @@
 package com.songguomusic.app.ui.screens.home
 
+import androidx.compose.animation.AnimatedContent
+import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.Animatable
+import androidx.compose.animation.core.LinearEasing
+import androidx.compose.animation.core.RepeatMode
+import androidx.compose.animation.core.animateFloat
+import androidx.compose.animation.core.infiniteRepeatable
+import androidx.compose.animation.core.rememberInfiniteTransition
+import androidx.compose.animation.core.spring
+import androidx.compose.animation.core.tween
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.scaleIn
+import androidx.compose.animation.scaleOut
+import androidx.compose.animation.slideInVertically
+import androidx.compose.animation.slideOutVertically
+import androidx.compose.animation.togetherWith
+import androidx.compose.foundation.Canvas
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.ui.geometry.CornerRadius
+import androidx.compose.ui.geometry.Size
+import com.songguomusic.app.ui.components.LocalPlaybackLight
+import com.songguomusic.app.ui.motion.LocalSongMotion
+import kotlin.math.PI
+import kotlin.math.sin
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -141,11 +167,13 @@ internal fun DailyShelfMetadata(song: Song, modifier: Modifier = Modifier) {
 internal fun DailyShelfControls(
     song: Song,
     isFavorite: Boolean?,
+    isPlayingSelected: Boolean = false,
     busy: Boolean,
     playBusy: Boolean,
     favoriteBusy: Boolean,
     canStartPlayback: () -> Boolean,
     onPlay: () -> Unit,
+    onTogglePlaying: () -> Unit = {},
     onToggleFavorite: () -> Unit,
     onPlayNext: () -> Unit,
     onAddToPlaylist: () -> Unit,
@@ -172,9 +200,16 @@ internal fun DailyShelfControls(
             )
         }
         DailyShelfPlayButton(
-            connecting = playBusy,
-            enabled = !busy && !playBusy && canStartPlayback(),
-            onClick = { if (canStartPlayback()) onPlay() },
+            state = when {
+                playBusy -> DailyShelfPlayState.CONNECTING
+                isPlayingSelected -> DailyShelfPlayState.PLAYING
+                else -> DailyShelfPlayState.IDLE
+            },
+            enabled = !busy && !playBusy && (isPlayingSelected || canStartPlayback()),
+            onClick = {
+                if (isPlayingSelected) onTogglePlaying()
+                else if (canStartPlayback()) onPlay()
+            },
             modifier = Modifier.weight(1f),
         )
         Box {
@@ -345,31 +380,187 @@ internal fun DailyShelfGlassAction(
     }
 }
 
+internal enum class DailyShelfPlayState { IDLE, CONNECTING, PLAYING }
+
 @Composable
-private fun DailyShelfPlayButton(connecting: Boolean, enabled: Boolean, onClick: () -> Unit, modifier: Modifier) {
+private fun DailyShelfPlayButton(
+    state: DailyShelfPlayState,
+    enabled: Boolean,
+    onClick: () -> Unit,
+    modifier: Modifier,
+) {
     val shape = RoundedCornerShape(50)
+    val motion = LocalSongMotion.current
+    val accent = LocalPlaybackLight.current
+    val playing = state == DailyShelfPlayState.PLAYING
+    val connecting = state == DailyShelfPlayState.CONNECTING
+
+    // Q-elastic spring pop whenever the pill transitions between idle / connecting / playing.
+    val popScale = remember { Animatable(1f) }
+    LaunchedEffect(state) {
+        if (!motion.animationsEnabled || !motion.spatialMotionEnabled) {
+            popScale.snapTo(1f)
+            return@LaunchedEffect
+        }
+        val targetPeak = if (playing) 1.06f else 0.965f
+        popScale.animateTo(targetPeak, animationSpec = tween(durationMillis = 105))
+        popScale.animateTo(1f, animationSpec = spring(dampingRatio = 0.46f, stiffness = 460f))
+    }
+
+    val activeFill by animateColorAsState(
+        targetValue = if (playing) accent.copy(alpha = 0.24f) else Color.Transparent,
+        animationSpec = motion.optical(240),
+        label = "dailyShelfPlayFill",
+    )
+    val activeBorder by animateColorAsState(
+        targetValue = if (playing) Color.White.copy(alpha = 0.34f) else Color.Transparent,
+        animationSpec = motion.optical(240),
+        label = "dailyShelfPlayBorder",
+    )
+
     RecommendationGlassAction(
         materialAvailable = rememberSongChromeNavigationMaterial() != null,
         enabled = enabled,
         onClick = onClick,
         tag = "daily_shelf_play",
         elasticTap = true,
-        modifier = modifier.height(PageHeaderMetrics.TouchSize),
-        glassModifier = Modifier.shadow(6.dp, shape, clip = false,
-            ambientColor = Color.Black.copy(alpha = .22f), spotColor = Color.Black.copy(alpha = .22f)),
+        modifier = modifier
+            .height(PageHeaderMetrics.TouchSize)
+            .graphicsLayer {
+                scaleX = popScale.value
+                scaleY = popScale.value
+            }
+            .semantics {
+                stateDescription = when (state) {
+                    DailyShelfPlayState.PLAYING -> "播放中"
+                    DailyShelfPlayState.CONNECTING -> "正在连接"
+                    DailyShelfPlayState.IDLE -> "播放这首"
+                }
+            },
+        glassModifier = Modifier
+            .shadow(
+                elevation = if (playing) 10.dp else 6.dp,
+                shape = shape,
+                clip = false,
+                ambientColor = if (playing) accent.copy(alpha = 0.36f) else Color.Black.copy(alpha = .22f),
+                spotColor = if (playing) accent.copy(alpha = 0.36f) else Color.Black.copy(alpha = .22f),
+            )
+            .clip(shape)
+            .background(activeFill)
+            .border(1.dp, activeBorder, shape),
     ) {
-        Row(Modifier.fillMaxSize().graphicsLayer { alpha = if (enabled || connecting) 1f else .55f },
-            horizontalArrangement = Arrangement.Center,
-            verticalAlignment = Alignment.CenterVertically) {
-            SoftLiquidIcon(glyph = SoftLiquidGlyph.PLAY, tint = SoftLiquidPearlWhite,
-                modifier = Modifier.size(PageHeaderMetrics.IconSize))
-            Spacer(Modifier.width(PageHeaderMetrics.ButtonContentGap))
-            Text(if (connecting) "正在连接" else "播放这首", color = SoftLiquidPearlWhite,
-                style = MaterialTheme.typography.labelLarge.copy(
-                    fontFamily = FontFamily.SansSerif, fontWeight = FontWeight.SemiBold,
-                    fontSize = PageHeaderMetrics.ButtonLabelSize,
-                    lineHeight = PageHeaderMetrics.ButtonLabelLineHeight, letterSpacing = .25.sp,
-                ), maxLines = 1)
+        AnimatedContent(
+            targetState = state,
+            modifier = Modifier
+                .fillMaxSize()
+                .graphicsLayer { alpha = if (enabled || connecting) 1f else .55f },
+            transitionSpec = {
+                val enter = fadeIn(motion.optical(170)) +
+                    scaleIn(motion.spatialSpring(.56f, 520f), initialScale = 0.84f) +
+                    slideInVertically(motion.spatialSpring(.62f, 500f)) { it / 4 }
+                val exit = fadeOut(motion.optical(110)) +
+                    scaleOut(motion.optical(130), targetScale = 0.88f) +
+                    slideOutVertically(motion.optical(120)) { -it / 4 }
+                enter togetherWith exit
+            },
+            contentAlignment = Alignment.Center,
+            label = "dailyShelfPlayState",
+        ) { current ->
+            Row(
+                Modifier.fillMaxSize(),
+                horizontalArrangement = Arrangement.Center,
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                when (current) {
+                    DailyShelfPlayState.IDLE -> {
+                        SoftLiquidIcon(
+                            glyph = SoftLiquidGlyph.PLAY,
+                            tint = SoftLiquidPearlWhite,
+                            modifier = Modifier.size(PageHeaderMetrics.IconSize),
+                        )
+                    }
+                    DailyShelfPlayState.CONNECTING -> {
+                        CircularProgressIndicator(
+                            modifier = Modifier.size(18.dp),
+                            color = SoftLiquidPearlWhite,
+                            trackColor = SoftLiquidPearlWhite.copy(alpha = 0.22f),
+                            strokeWidth = 2.dp,
+                        )
+                    }
+                    DailyShelfPlayState.PLAYING -> {
+                        DailyShelfPlayingWave(
+                            color = SoftLiquidPearlWhite,
+                            animate = motion.animationsEnabled,
+                            modifier = Modifier.size(width = 20.dp, height = 18.dp),
+                        )
+                    }
+                }
+                Spacer(Modifier.width(PageHeaderMetrics.ButtonContentGap))
+                Text(
+                    text = when (current) {
+                        DailyShelfPlayState.IDLE -> "播放这首"
+                        DailyShelfPlayState.CONNECTING -> "正在连接"
+                        DailyShelfPlayState.PLAYING -> "播放中"
+                    },
+                    color = SoftLiquidPearlWhite,
+                    style = MaterialTheme.typography.labelLarge.copy(
+                        fontFamily = FontFamily.SansSerif,
+                        fontWeight = FontWeight.SemiBold,
+                        fontSize = PageHeaderMetrics.ButtonLabelSize,
+                        lineHeight = PageHeaderMetrics.ButtonLabelLineHeight,
+                        letterSpacing = .25.sp,
+                    ),
+                    maxLines = 1,
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun DailyShelfPlayingWave(
+    color: Color,
+    animate: Boolean,
+    modifier: Modifier = Modifier,
+) {
+    val phase = if (animate) {
+        val infinite = rememberInfiniteTransition(label = "dailyShelfPlayingWave")
+        infinite.animateFloat(
+            initialValue = 0f,
+            targetValue = (2.0 * PI).toFloat(),
+            animationSpec = infiniteRepeatable(
+                animation = tween(durationMillis = 1150, easing = LinearEasing),
+                repeatMode = RepeatMode.Restart,
+            ),
+            label = "wavePhase",
+        ).value
+    } else 0.9f
+
+    Canvas(modifier) {
+        val bars = 4
+        val gap = size.width * 0.11f
+        val barWidth = (size.width - gap * (bars - 1)) / bars
+        val radius = CornerRadius(barWidth * 0.5f, barWidth * 0.5f)
+        val speeds = floatArrayOf(1.0f, 1.5f, 1.25f, 0.85f)
+        val offsets = floatArrayOf(0f, 1.4f, 2.8f, 4.1f)
+        val mins = floatArrayOf(0.30f, 0.42f, 0.34f, 0.26f)
+        val maxs = floatArrayOf(0.86f, 1.00f, 0.92f, 0.76f)
+        for (i in 0 until bars) {
+            val wave = if (animate) {
+                (sin(phase * speeds[i] + offsets[i]) * 0.5f + 0.5f)
+            } else {
+                floatArrayOf(0.55f, 0.95f, 0.72f, 0.45f)[i]
+            }
+            val frac = mins[i] + (maxs[i] - mins[i]) * wave
+            val h = (size.height * frac).coerceAtLeast(barWidth)
+            val x = i * (barWidth + gap)
+            val y = (size.height - h) * 0.5f
+            drawRoundRect(
+                color = color,
+                topLeft = Offset(x, y),
+                size = Size(barWidth, h),
+                cornerRadius = radius,
+            )
         }
     }
 }

@@ -411,3 +411,13 @@ second player, replacement analysis algorithm or guessed beat source is added.
 All shader, particle count, resolution, camera, lyric layout, stage motion and
 transition algorithms remain the retained effect baseline. These changes do not
 establish a battery/thermal improvement percentage or every-device qualification.
+
+## Optional SONG stage controls, 2026-12-14
+
+This revision adds local 50 Hz control curves, instrumental onset and vocal-envelope modulation, and a visual clock for approved mixed transitions. The source changes in beatmap.js, song-runtime.js, render.js, shaders.js, lyrics.js and the rhythm integration remain part of this adaptation. The independent lab uses the same renderer. All pre-existing notices and licenses are retained.
+
+The lightweight temporal network was trained locally on a subset of the SoundSafari/CC0-1.0-Music collection, commit 655388f987eacf6d08d73080fcc3e727f267bfde. The training manifest and the source of the embedded WebAssembly arithmetic are in tools/AutoMixLab/stage. No training recordings, user recordings or teacher-model audio weights are included in these stage assets.
+
+## Stage tuning and independent visual controls, 2026-12-14
+
+SONG adds song-tuning.js and adapts the camera, pose, stage motion, particle shaders, lyrics, layout, stage controls and runtime. The original gesture and beat sources feed separate forward and lateral controls. Local visual auditions have no playback transport. Lyrics reuse motion parameters across rows, batch initial preparation and fit the native bilingual layout. Section and instrument responses may be selected separately. Retained GPL-3.0-only sources and notices remain applicable.

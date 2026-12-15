@@ -8,6 +8,8 @@ internal class AdaptiveBridge(
     val startSecA: Double,
     val endSecB: Double,
     val splitUs: Long,
+    val choice: String,
+    val span: StemSpan? = null,
 )
 
 /**
@@ -145,13 +147,55 @@ internal object AdaptiveMix {
 
     private class Plan(
         val overlap: Int, val pivot: Int, val conflict: Double, val brightness: Double,
-        val locked: Double, val impact: Double,
+        val locked: Double, val impact: Double, val beat: Double, val choice: MixChoice,
+        val end: Int = 0, val early: Boolean = false,
     )
 
-    private fun plan(a: Edge, b: Edge): Plan? {
+    /**
+     * A strong final stop can leave a bed of room sound for several
+     * seconds. There are many plausible hits in applause. Align to
+     * the level change instead of maximising an accidental hit match.
+     * Units are 10 ms RMS hops. No cue is inferred from the track tag.
+     */
+    internal fun roomRelease(a: Edge): Pair<Int,Int>? {
+        if (a.end<240 || a.ref<=0) return null
+        val end=(a.end-5 downTo a.end-40).firstOrNull {
+            a.mean(a.level,it-5,it+5)>.018*a.ref
+        } ?: return null
+        if ((end+5 until a.end).any { a.level[it]>.08*a.ref }) return null
+        var best=.0
+        var stop=-1
+        for (i in max(40,end-650)..end-145) {
+            val live=a.mean(a.level,i-34,i)/a.ref
+            val quiet=a.mean(a.level,i+5,i+53)/a.ref
+            val fall=live-1.6*quiet
+            if (live<.62 || quiet>.35*live || fall<=best) continue
+            val room=a.mean(a.level,i+55,end-35)/a.ref
+            if (room !in .065..0.45 || (i+55 until end).any { a.level[it]>.85*a.ref }) continue
+            best=fall
+            stop=i
+        }
+        return if (stop<0) null else stop to end
+    }
+
+    // A long mastered fade can cross below the measured tail gate
+    // before Media3 starts priming the next period. Only allow the
+    // early clock if the end of the recording also reaches a low
+    // absolute floor. Edge.end is AFTER the last audible stereo block.
+    internal fun hasQuietTail(a: Edge): Boolean {
+        if (a.ref <= 0 || a.count - a.end !in 720..2500) return false
+        val floor = min(.00080, .006*a.ref)
+        return (a.count-80 until a.count).all { a.level[it] <= floor }
+    }
+
+    private fun plans(a: Edge, b: Edge, harmony: PairHarmony, detailed: Boolean,
+                      pickup: Boolean = false): List<Plan> {
         val audible = max(25, min(a.end - a.first, b.end - b.first))
-        val maxLength = minOf(min(560, audible), a.end - 85, b.count - b.first - 85)
-        if (maxLength < 25) return null
+        // Bound the unmetered overlap by how far ahead Media3 can prime B.
+        val limit = if (detailed) min(1350,2*(864-(a.count-a.end))).coerceAtLeast(560) else 560
+        val maxLength = minOf(min(limit, audible), a.end - 85, b.count - b.first - 85)
+        if (maxLength < 25) return emptyList()
+        val extend = detailed && hasQuietTail(a)
         val a0 = max(a.first, a.end - 760)
         val b1 = min(b.end, b.first + 760)
         val pa = pulse(a, a0, a.end)
@@ -168,11 +212,39 @@ internal object AdaptiveMix {
         val brightness = ((brightB - brightA) * 3.2).coerceIn(-1.0, 1.0)
         val decay = 1.0 - unit(a.mean(a.level, max(a0, a.end - 75), a.end) / a.ref * 2.0)
         val loose = 245.0 + 110 * decay - 116 * drums
-        val target = ((loose + locked * (beat * 6 - loose)) *
+        val normal = ((loose + locked * (beat * 6 - loose)) *
             (1.0 - .73 * conflict)).coerceIn(50.0, max(50.0, maxLength.toDouble()))
 
-        var best = Double.NEGATIVE_INFINITY
-        var chosen: Plan? = null
+        // An unmetered overlap is long only if there is no strong competing
+        // pulse. A pair with two incompatible drum grids keeps its short cut.
+        val target = if (detailed) {
+            val room = max(locked, (1.0-max(pa.confidence,pb.confidence))*(1-.48*conflict))
+            val desired = (if (locked>.35) beat*23 else 1110.0)*(1-.24*conflict)
+            (normal+(desired-normal)*room).coerceIn(normal,max(normal,maxLength.toDouble()))
+        } else normal
+
+        if (pickup && b.first+48<b.end && b.mean(b.level,b.first,b.first+48)>.14*b.ref) {
+            roomRelease(a)?.let { (stop,end) ->
+                val room=end-stop
+                val lead=(room*2/5).coerceIn(60,215)
+                val length=room+lead
+                val pivot=lead+room/6
+                val left=(stop+room/6)*.01
+                val right=(b.first+pivot)*.01
+                if (length<=maxLength && stop-lead>85 && a.count-(stop+room/6)<855) {
+                    val h=harmony.match(left,right,.5,.5)
+                    val supply=a.mean(a.level,stop+35,end-35)/a.ref
+                    val prior=unit(.49+.13*h-.14*conflict+.11*unit(supply*4))
+                    val choice=MixChoice("release",prior,1,harmony.keys(left,right),h)
+                    return listOf(Plan(length,pivot,conflict,brightness,.0,.0,.5,choice,end))
+                }
+            }
+        }
+
+        // Keep a distinct overlap per 250 ms region, so an unmetered
+        // track can also be judged on the resulting stereo audio.
+        val buckets = arrayOfNulls<Plan>(maxLength/25+1)
+        val ranks = DoubleArray(buckets.size) { Double.NEGATIVE_INFINITY }
         for (n in 25..maxLength) {
             if (n % 32 == 0) ensureFusionActive()
             val start = a.end - n
@@ -196,6 +268,7 @@ internal object AdaptiveMix {
                 val sb = b.strength(y)
                 gap += span * (1.0 - max(sa, sb))
                 if (u < .23 || u > .77) continue
+                if (detailed && !extend && a.count-a.end+n-k > 900) continue
                 val accent = b.accent[y] * (.60 + .40 * a.accent[x])
                 val location = u - .5 - bodyShift
                 // Favour a strong incoming accent at a valley in the outgoing line.
@@ -208,14 +281,28 @@ internal object AdaptiveMix {
                 }
             }
             val distance = (n - target) / target
-            val score = (1.35 + .95 * locked) * match / (weights + .75) + .35 * pivotScore -
+            val at = (start+pivot)*.01
+            val bt = (b.first+pivot)*.01
+            val period = if (locked > .15) beat*.01 else .5
+            val h = harmony.match(at,bt,period,period)
+            val score = .24*h*min(1.0,n/160.0) + (1.35 + .95 * locked) * match / (weights + .75) + .35 * pivotScore -
                 .87 * distance * distance - (1.1 * masking + 1.5 * gap) / n
-            if (score > best) {
-                best = score
-                chosen = Plan(n, pivot, conflict, brightness, locked, impact)
+            val region = n/25
+            if (score > ranks[region]) {
+                ranks[region] = score
+                buckets[region] = Plan(n, pivot, conflict, brightness, locked, impact, period,
+                    MixChoice("native",unit(.50+.30*score),maxLength-24,harmony.keys(at,bt),h),
+                    early = extend && a.count-start-pivot > 865)
             }
         }
-        return chosen
+        val selected = ArrayList<Plan>(3)
+        for (index in buckets.indices.sortedByDescending { ranks[it] }) {
+            val candidate = buckets[index] ?: continue
+            if (selected.any { abs(it.overlap-candidate.overlap)<22 }) continue
+            selected.add(candidate)
+            if (selected.size == 3) break
+        }
+        return selected
     }
 
     // A narrow-band pickup can be in counterphase at exactly the best onset match.
@@ -282,14 +369,25 @@ internal object AdaptiveMix {
         val tb = Gains()
         val ratio = (a.ref / b.ref).pow(.25).coerceIn(.74, 1.35)
         val pivot = p.pivot * HOP.toDouble() / length
+        // No tempo change. Decompose only the actual overlap, even on the
+        // low-memory route, and leave a single lead above the two beds.
+        val left = a.pcm.copyOfRange(2*x,2*(x+length))
+        val right = b.pcm.copyOfRange(2*y,2*(y+length))
+        val lineA = VocalSplit.analyze(left)
+        val lineB = VocalSplit.analyze(right)
+        val drums = DrumFusion.arrange(DrumFusion.analyze(left),DrumFusion.analyze(right),
+            0.0,0.0,length.toDouble()/RATE,p.pivot*.01,p.beat)
+        val dg = DoubleArray(6)
+        var pullA = 0.0
+        var pullB = 0.0
         val bassWidth = min(.48, (26.0 - 13 * p.locked - 8 * p.impact) / p.overlap)
-        val bassCenter = pivot - .45 * p.impact * bassWidth
-        val bodyWidth = .92 - .57 * p.conflict
+        val bassCenter = drums.bassPivot * RATE / length - .45 * p.impact * bassWidth
+        val bodyWidth = (.92 - .57 * p.conflict) * (1+.43*min(0.0,p.choice.harmony))
         val airCenter = pivot - .13 + .1 * p.brightness
         fun envelope(frame: Int) {
             val u = frame.toDouble() / (length - 1)
             val k = min(p.overlap - 1, frame / HOP)
-            val i = a.end - p.overlap + k
+            val i = (if (p.end!=0) p.end else a.end) - p.overlap + k
             val j = b.first + k
             val va = a.mean(a.level, max(0, i - 6), min(a.count, i + 7)) / a.ref
             val vb = b.mean(b.level, max(0, j - 6), min(b.count, j + 7)) / b.ref
@@ -309,6 +407,13 @@ internal object AdaptiveMix {
             val gainB = 1 + (ratio - 1) * middle
             ga.set(cos(bass) * leave, max(holdA, cos(body)) * leave, cos(air) * leave, gainA)
             gb.set(sin(bass) * enter, max(holdB, sin(body)) * enter, sin(air) * enter, gainB)
+            drums.gains(frame.toDouble()/RATE,dg)
+            ga.low *= dg[0]
+            ga.mid *= dg[1]
+            ga.high *= dg[2]
+            gb.low *= dg[3]
+            gb.mid *= dg[4]
+            gb.high *= dg[5]
             // Even a very early accent or quiet tail must not step at the dry joins.
             if (enter < 1) {
                 ga.low += (1 - ga.low) * (1 - enter)
@@ -339,10 +444,18 @@ internal object AdaptiveMix {
             val bl = (gb.low - tb.low) * step
             val bm = (gb.mid - tb.mid) * step
             val bh = (gb.high - tb.high) * step
+            val sec = end.toDouble()/RATE
+            val trade = ease((end-p.pivot*HOP)/(RATE*.43)+.62)
+            val da = (.9*trade*ease(lineB.presence(sec)*1.7)-pullA)*step
+            val db = (.9*(1-trade)*ease(lineA.presence(sec)*1.7)-pullB)*step
             while (at < end) {
+                val reduceA = (pullA*lineA.sample(at)).toFloat()
+                val reduceB = (pullB*lineB.sample(at)).toFloat()
+                pullA += da
+                pullB += db
                 for (c in 0..1) {
-                    val first = fa.sample(a.pcm[2 * (x + at) + c], c, ta.low, ta.mid, ta.high)
-                    val second = fb.sample(b.pcm[2 * (y + at) + c], c, tb.low, tb.mid, tb.high)
+                    val first = fa.sample(a.pcm[2 * (x + at) + c]-reduceA, c, ta.low, ta.mid, ta.high)
+                    val second = fb.sample(b.pcm[2 * (y + at) + c]-reduceB, c, tb.low, tb.mid, tb.high)
                     out[2 * (lead + at) + c] = (first + second).toFloat()
                 }
                 ta.low += al
@@ -361,14 +474,18 @@ internal object AdaptiveMix {
         val x: Int, val y: Int, val length: Int,
     )
 
-    private fun align(a: FloatArray, b: FloatArray): Alignment? {
+    private fun alignments(a: FloatArray, b: FloatArray, harmony: PairHarmony, detailed: Boolean = false,
+                           edges: MixEdges? = null): List<Alignment> {
         ensureFusionActive()
-        if (a.size % 2 != 0 || b.size % 2 != 0 || min(a.size, b.size) < RATE * 5) return null
-        val tail = Edge(a)
-        val head = Edge(b)
-        if (!tail.analyze() || !head.analyze()) return null
-        val p = plan(tail, head) ?: return null
-        val endA = min(tail.frames, tail.end * HOP)
+        if (a.size % 2 != 0 || b.size % 2 != 0 || min(a.size,b.size) < RATE*5) return emptyList()
+        val tail = edges?.tail ?: Edge(a)
+        val head = edges?.head ?: Edge(b)
+        if (edges==null && (!tail.analyze() || !head.analyze())) return emptyList()
+        return plans(tail,head,harmony,detailed,pickup=edges!=null).mapNotNull { align(tail,head,it) }
+    }
+
+    private fun align(tail: Edge, head: Edge, p: Plan): Alignment? {
+        val endA = min(tail.frames, (if (p.end!=0) p.end else tail.end) * HOP)
         val y = head.first * HOP
         val base = endA - p.overlap * HOP
         val pivot = p.pivot * HOP
@@ -384,12 +501,34 @@ internal object AdaptiveMix {
 
     /** Time saved by the same placement, including both silent edges. No PCM is rendered. */
     fun overlapMs(a: FloatArray, b: FloatArray): Long? {
-        val aligned = align(a, b) ?: return null
+        val aligned = alignments(a,b,PairHarmony(a,b)).firstOrNull() ?: return null
         return (aligned.tail.frames - aligned.x + aligned.y) * 1000L / RATE
     }
 
-    fun render(a: FloatArray, b: FloatArray): AdaptiveBridge? {
-        val aligned = align(a, b) ?: return null
+    fun render(a: FloatArray, b: FloatArray, harmony: PairHarmony = PairHarmony(a,b)): AdaptiveBridge? {
+        val aligned = alignments(a,b,harmony).firstOrNull() ?: return null
+        return render(aligned)
+    }
+
+    fun prepare(a: TrackClip, b: TrackClip, durationUs: Long, harmony: PairHarmony,
+                compact: Boolean, grid: String, detailed: Boolean = false,
+                 edges: MixEdges? = null): List<MixCandidate> =
+        alignments(a.pcm,b.pcm,harmony,detailed,edges).map { aligned ->
+            MixCandidate(aligned.plan.choice, if (compact) "compact" else "adaptive", grid) {
+                render(aligned)?.let { bridge ->
+                    val timeline = FusionTimeline(
+                        ((a.startSec+bridge.startSecA)*1e6).toLong(),durationUs,
+                        ((b.startSec+bridge.endSecB)*1e6).toLong(),bridge.samples.size*1_000_000L/96_000L,
+                        bpmA=0.0,bpmB=0.0,splitBeat=0,nativeSplitUs=bridge.splitUs,early=aligned.plan.early,
+                    )
+                    if (timeline.valid) FusionOffer(timeline,bridge.samples,span=bridge.span) else null
+                }
+            }
+        }
+
+    private fun render(aligned: Alignment): AdaptiveBridge? {
+        val a = aligned.tail.pcm
+        val b = aligned.head.pcm
         val tail = aligned.tail
         val head = aligned.head
         val p = aligned.plan
@@ -403,9 +542,13 @@ internal object AdaptiveMix {
         val remainingA = tail.frames - x - pivot
         val lead = maxOf(55 * HOP, 125 * HOP - pivot, remainingA / 2 - pivot).coerceAtMost(x - HOP)
         val start = x - lead
-        val split = max(lead + pivot, tail.frames - start - 865 * HOP)
+        // In early mode the decoder consumes the remaining quiet tail
+        // while A is still audible. The transfer and late-seek budgets
+        // are checked independently for each offer by FusionTimeline.
+        val split = if (p.early) lead + pivot else max(lead + pivot, tail.frames - start - 865 * HOP)
         val rest = lead + length - split
-        val follow = maxOf(62 * HOP, 125 * HOP - rest, (y + length - rest) / 2 - rest)
+        val extra = if (p.early) 50 * HOP else 0
+        val follow = maxOf(62 * HOP, 125 * HOP - rest, (y + length - rest) / 2 - rest + extra)
             .coerceAtMost(head.frames - y - length)
         val resume = y + length + follow
         val frames = lead + length + follow
@@ -417,6 +560,7 @@ internal object AdaptiveMix {
         mix(tail, head, p, samples, lead, x, y, length)
         PhraseMix.protectPeaks(samples)
         return AdaptiveBridge(samples, start.toDouble() / RATE, resume.toDouble() / RATE,
-            (split * 1_000_000L + RATE / 2) / RATE)
+            (split * 1_000_000L + RATE / 2) / RATE,p.choice.describe(),
+            StemSpan(lead,lead+length,lead+pivot,false,p.choice.harmony))
     }
 }

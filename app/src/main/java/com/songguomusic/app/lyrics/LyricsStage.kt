@@ -1,6 +1,7 @@
 package com.songguomusic.app.lyrics
 
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.animateFloat
 import androidx.compose.animation.core.updateTransition
 import androidx.compose.animation.fadeIn
@@ -13,6 +14,7 @@ import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.RowScope
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -34,8 +36,11 @@ import androidx.compose.material3.LocalTextStyle
 import com.songguomusic.app.ui.theme.SongText as Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.SideEffect
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
@@ -117,6 +122,9 @@ fun LyricsStage(
     isPlaying: Boolean = false,
     lyricPositionMs: () -> Long = { 0L },
     lyricPositionExactMs: (() -> Double)? = null,
+    bodyModifier: Modifier = Modifier,
+    bodySongKey: String? = song?.stableKey,
+    trackTravel: () -> Float = { 0f },
 ) {
     Column(
         modifier = modifier
@@ -144,6 +152,7 @@ fun LyricsStage(
             Box(
                 Modifier
                     .fillMaxSize()
+                    .then(bodyModifier)
                     .testTag("lyrics_empty_artwork_return")
                     .clickable(
                         interactionSource = remember { MutableInteractionSource() },
@@ -173,22 +182,28 @@ fun LyricsStage(
             return@Column
         }
 
-        LyricsFlow(
-            document = document,
-            currentIndex = currentIndex,
-            offsetMs = offsetMs,
-            fontSizeSp = fontSizeSp,
-            showTranslation = showTranslation,
-            isPlaying = isPlaying,
-            lyricPositionMs = lyricPositionMs,
-            lyricPositionExactMs = lyricPositionExactMs,
-            onSeek = onSeek,
-            onRequestArtwork = onRequestArtwork,
-            modifier = Modifier
-                .weight(1f)
-                .fillMaxWidth()
-                .clipToBounds(),
-        )
+        // Keep one header and one list. A new song starts from its own lyric anchor
+        // rather than inheriting the old song's scroll position or browse gesture.
+        key(bodySongKey) {
+            LyricsFlow(
+                document = document,
+                currentIndex = currentIndex,
+                offsetMs = offsetMs,
+                fontSizeSp = fontSizeSp,
+                showTranslation = showTranslation,
+                isPlaying = isPlaying,
+                lyricPositionMs = lyricPositionMs,
+                lyricPositionExactMs = lyricPositionExactMs,
+                trackTravel = trackTravel,
+                onSeek = onSeek,
+                onRequestArtwork = onRequestArtwork,
+                modifier = Modifier
+                    .weight(1f)
+                    .fillMaxWidth()
+                    .clipToBounds()
+                    .then(bodyModifier),
+            )
+        }
     }
 }
 
@@ -212,6 +227,66 @@ private fun LyricsSongHeader(
         modifier = Modifier
             .fillMaxWidth()
             .height(LyricsStageHeaderHeight),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        LyricsTrackIdentity(song, onRequestArtwork)
+        Spacer(Modifier.width(6.dp))
+        LyricsSettingsAction(
+            enabled = settingsEnabled,
+            showTranslation = showTranslation,
+            offsetMs = offsetMs,
+            fontSizeSp = fontSizeSp,
+            glassColor = glassColor,
+            onShowTranslationChange = onShowTranslationChange,
+            onOffsetChange = onOffsetChange,
+            onFontSizeChange = onFontSizeChange,
+            slotSize = LyricsActionSlotSize,
+        )
+        IconButton(onClick = onOpenQueue, modifier = Modifier.size(LyricsActionSlotSize)) {
+            QueueListIcon(
+                contentDescription = stringResource(R.string.queue_title),
+                tint = SoftLiquidPearlWhite.copy(alpha = 0.78f),
+                modifier = Modifier.size(LyricsActionGlyphSize).offset(x = actionGlyphEndOffset),
+            )
+        }
+    }
+}
+
+/** One identity at a time. Actions to the right never move or change owners. */
+@Composable
+private fun RowScope.LyricsTrackIdentity(liveSong: Song?, onRequestArtwork: () -> Unit) {
+    val motion = LocalSongMotion.current
+    val latest by rememberUpdatedState(liveSong)
+    var shown by remember { mutableStateOf(liveSong) }
+    val travel = remember { Animatable(0f) }
+    val live = shown?.stableKey == liveSong?.stableKey
+    val song = if (live) liveSong else shown
+    if (live) SideEffect { shown = liveSong }
+    LaunchedEffect(liveSong?.stableKey, motion) {
+        if (!motion.animationsEnabled || shown == null || latest == null) {
+            shown = latest
+            travel.snapTo(0f)
+            return@LaunchedEffect
+        }
+        if (shown?.stableKey != latest?.stableKey) {
+            val remaining = (1f - abs(travel.value)).coerceIn(0f, 1f)
+            if (remaining > 0f) {
+                travel.animateTo(if (travel.value > 0f) 1f else -1f, motion.optical((140 * remaining).toInt()))
+            }
+            shown = latest
+            travel.snapTo(1f)
+        }
+        if (travel.value != 0f) travel.animateTo(0f, motion.optical(305))
+    }
+    Row(
+        Modifier.weight(1f).graphicsLayer {
+            val phase = travel.value.coerceIn(-1f, 1f)
+            alpha = 1f - phase * phase
+            translationY = phase * 11.dp.toPx()
+            transformOrigin = TransformOrigin(0f, .5f)
+            scaleX = 1f - abs(phase) * .035f
+            scaleY = scaleX
+        },
         verticalAlignment = Alignment.CenterVertically,
     ) {
         ArtworkImage(
@@ -250,7 +325,9 @@ private fun LyricsSongHeader(
                     fontSize = 13.sp,
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
-                    modifier = Modifier.weight(1f, fill = false).catalogArtistLink(song).songMetadataMarquee(),
+                    modifier = Modifier.weight(1f, fill = false)
+                        .catalogArtistLink(liveSong.takeIf { live })
+                        .songMetadataMarquee(),
                 )
                 if (song != null) {
                     Spacer(Modifier.width(4.dp))
@@ -264,25 +341,6 @@ private fun LyricsSongHeader(
                     SongVipBadge(song = song)
                 }
             }
-        }
-        Spacer(Modifier.width(6.dp))
-        LyricsSettingsAction(
-            enabled = settingsEnabled,
-            showTranslation = showTranslation,
-            offsetMs = offsetMs,
-            fontSizeSp = fontSizeSp,
-            glassColor = glassColor,
-            onShowTranslationChange = onShowTranslationChange,
-            onOffsetChange = onOffsetChange,
-            onFontSizeChange = onFontSizeChange,
-            slotSize = LyricsActionSlotSize,
-        )
-        IconButton(onClick = onOpenQueue, modifier = Modifier.size(LyricsActionSlotSize)) {
-            QueueListIcon(
-                contentDescription = stringResource(R.string.queue_title),
-                tint = SoftLiquidPearlWhite.copy(alpha = 0.78f),
-                modifier = Modifier.size(LyricsActionGlyphSize).offset(x = actionGlyphEndOffset),
-            )
         }
     }
 }
@@ -314,6 +372,7 @@ private fun LyricsFlow(
     isPlaying: Boolean,
     lyricPositionMs: () -> Long,
     lyricPositionExactMs: (() -> Double)?,
+    trackTravel: () -> Float,
     onSeek: (Long) -> Unit,
     onRequestArtwork: () -> Unit,
     modifier: Modifier = Modifier,
@@ -497,7 +556,17 @@ private fun LyricsFlow(
                 Column(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .graphicsLayer { translationY = followMotion.rowOffsetPx(index) }
+                        .graphicsLayer {
+                            // A short stagger belongs to the incoming sentence and
+                            // its translation together. Normal following stays intact.
+                            val entry = trackTravel().coerceIn(0f, 1f)
+                            val lag = (index - currentIndex.coerceAtLeast(0)).coerceIn(0, 4) * .055f
+                            val local = (entry / (1f - lag)).coerceAtMost(1f)
+                            val extra = local - entry
+                            translationY = followMotion.rowOffsetPx(index) + 72.dp.toPx() * extra
+                            alpha = if (entry == 0f || lag == 0f) 1f else
+                                ((1f - local * local) / (1f - entry * entry).coerceAtLeast(.001f)).coerceIn(0f, 1f)
+                        }
                         .testTag(if (seekPosition == null) "lyrics_line_$index" else "lyrics_browse_seek_row_$index")
                         .semantics { selected = playingLine }
                         .clip(LyricLineClipShape)

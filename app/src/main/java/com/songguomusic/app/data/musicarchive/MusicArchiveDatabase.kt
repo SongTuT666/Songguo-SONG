@@ -113,21 +113,37 @@ interface MusicArchiveDao {
             WHERE s.date=:date AND s.listenedMs>0 AND e.confirmedListenedMs>=:minimumListenedMs
             $CALENDAR_SOURCE_FILTER_SQL
             GROUP BY e.trackKey,e.accountScopeKey
-            ORDER BY calendarCoverRank DESC,eventCount DESC,periodListenedMs DESC,e.trackKey ASC,e.accountScopeKey ASC
+            ORDER BY calendarCoverRank DESC,eventCount DESC,periodListenedMs DESC,latestOrder DESC,e.trackKey ASC,e.accountScopeKey ASC
             LIMIT :limit OFFSET :offset) t
         INNER JOIN listening_events e ON e.recordedOrder=t.latestOrder
-        ORDER BY t.calendarCoverRank DESC,t.eventCount DESC,t.periodListenedMs DESC,t.trackKey ASC,t.accountScopeKey ASC""")
+        ORDER BY t.calendarCoverRank DESC,t.eventCount DESC,t.periodListenedMs DESC,t.latestOrder DESC,t.trackKey ASC,t.accountScopeKey ASC""")
     suspend fun dayTracks(date: String, limit: Int, offset: Int, minimumListenedMs: Long,
         excludedSourceKeys: String, calendarCoverOrder: Long? = null): List<MusicArchiveTrackRow>
 
-    /** One real, latest qualifying snapshot per day, compatible with pre-window-function SQLite. */
-    @Query("""SELECT d.date,e.eventId,e.recordedOrder,e.trackKey,e.accountScopeKey,e.metadataJson FROM
-        (SELECT s.date,MAX(e.recordedOrder) AS latestOrder FROM listening_segments s
+    /** One real snapshot per day from that day's most-played track (tie-break: listenedMs, latest play), compatible with pre-window-function SQLite. */
+    @Query("""WITH daily_tracks AS (
+        SELECT s.date,e.trackKey,e.accountScopeKey,
+            COUNT(DISTINCT e.eventId) AS eventCount,
+            SUM(s.listenedMs) AS periodListenedMs,
+            MAX(e.recordedOrder) AS latestOrder
+        FROM listening_segments s
         INNER JOIN listening_events e ON e.eventId=s.eventId
         WHERE s.date BETWEEN :from AND :to AND s.listenedMs>0 AND e.confirmedListenedMs>=:minimumListenedMs
         $CALENDAR_SOURCE_FILTER_SQL
-        GROUP BY s.date) d INNER JOIN listening_events e ON e.recordedOrder=d.latestOrder
-        ORDER BY d.date ASC""")
+        GROUP BY s.date,e.trackKey,e.accountScopeKey
+    )
+    SELECT d.date,e.eventId,e.recordedOrder,e.trackKey,e.accountScopeKey,e.metadataJson
+    FROM daily_tracks d
+    INNER JOIN listening_events e ON e.recordedOrder=d.latestOrder
+    WHERE NOT EXISTS (
+        SELECT 1 FROM daily_tracks b
+        WHERE b.date=d.date AND (
+            b.eventCount>d.eventCount
+            OR (b.eventCount=d.eventCount AND b.periodListenedMs>d.periodListenedMs)
+            OR (b.eventCount=d.eventCount AND b.periodListenedMs=d.periodListenedMs AND b.latestOrder>d.latestOrder)
+        )
+    )
+    ORDER BY d.date ASC""")
     suspend fun calendarCovers(from: String, to: String, minimumListenedMs: Long,
         excludedSourceKeys: String): List<MusicArchiveCalendarCoverRow>
 

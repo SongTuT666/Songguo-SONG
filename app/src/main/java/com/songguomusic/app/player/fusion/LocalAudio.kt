@@ -17,15 +17,6 @@ import kotlin.math.cos
 import kotlin.math.max
 import kotlin.math.sin
 
-/** Interleaved 48 kHz L/R and positions in the original track. */
-internal class TrackClip(
-    val pcm: FloatArray,
-    val startSec: Double,
-    val durationSec: Double,
-    val sourceRate: Int,
-    val hasGaplessTrim: Boolean,
-)
-
 internal object LocalAudio {
     private const val RATE = TransitionEngine.RATE
     private const val MAX_RAW_BUFFER = 1024 * 1024
@@ -34,10 +25,18 @@ internal object LocalAudio {
     private const val PHASES = 512
 
     /** Seek and ring capacity must agree. Compact keeps the original clock and stereo precision. */
-    internal class Edge(val tail: Boolean, val durationUs: Long, compact: Boolean) {
+    internal class Edge(val tail: Boolean, val durationUs: Long, compact: Boolean, bytes: Long = -1) {
         init { require(durationUs > 0L) }
         // Leave space for a long overlap, its pickup and a clean return to the original decoder.
-        val limitSeconds = if (compact) (if (tail) 12 else 10) else (if (tail) 38 else 32)
+        // For the new tail extension, leave 4 MiB of the reader's 24 MiB for headers, artwork,
+        // seek probes and codec preroll. Local clips do not have a byte limit.
+        private val networkSeconds = if (bytes > 0)
+            (durationUs / 1e6 * (20L*1024*1024) / bytes).toInt().coerceAtLeast(12) else 62
+        val limitSeconds = when {
+            compact -> if (tail) 12 else 10
+            tail -> if (durationUs >= 120_000_000L) networkSeconds.coerceIn(38,56) else 38
+            else -> minOf(62,(durationUs / 2_000_000L).toInt().coerceAtLeast(12))
+        }
         val wantedUs = if (tail) (durationUs - limitSeconds * 1_000_000L).coerceAtLeast(0L) else 0L
         val capacityFrames = minOf(limitSeconds.toLong(), 1L + durationUs / 1_000_000L).toInt() * RATE
         val blockFrames = if (compact) 2048 else 8192
@@ -65,9 +64,9 @@ internal object LocalAudio {
 
     // Only the separately validated online range reader can enter this path.
     fun decode(source: MediaDataSource, tail: Boolean, compact: Boolean = false): TrackClip =
-        decodeWindow(tail, compact) { ex -> ex.setDataSource(source) }
+        decodeWindow(tail, compact, source.size) { ex -> ex.setDataSource(source) }
 
-    private fun decodeWindow(tail: Boolean, compact: Boolean, open: (MediaExtractor) -> Unit): TrackClip {
+    private fun decodeWindow(tail: Boolean, compact: Boolean, bytes: Long = -1, open: (MediaExtractor) -> Unit): TrackClip {
         val deadlineMs = SystemClock.elapsedRealtime() + 15_000L
         ensureFusionActive()
         val ex = MediaExtractor()
@@ -82,7 +81,7 @@ internal object LocalAudio {
             val sourceRate = format.getInteger(MediaFormat.KEY_SAMPLE_RATE)
             val hasGaplessTrim = listOf(MediaFormat.KEY_ENCODER_DELAY, MediaFormat.KEY_ENCODER_PADDING)
                 .any { format.containsKey(it) && format.getInteger(it) > 0 }
-            val edge = Edge(tail, format.getLong(MediaFormat.KEY_DURATION), compact)
+            val edge = Edge(tail, format.getLong(MediaFormat.KEY_DURATION), compact, bytes)
             ex.selectTrack(track)
             val origin = ex.sampleTime
             val wanted = edge.wantedUs

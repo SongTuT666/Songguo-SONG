@@ -196,6 +196,11 @@ class AudioDecoderChoiceTest {
         assertEquals("待播放", idleStatus)
     }
 
+    @Test fun manualFusionClearAppearsAlongsideTheCacheLimitInPlaybackSettings() {
+        assertEquals(SettingsCategory.PLAYBACK, SettingsCategory.forSection("fusion-cache-clear"))
+        assertTrue("fusion-cache-clear" in SettingsCategory.PLAYBACK.sectionKeys)
+    }
+
     @Test fun fusionCacheBudgetIsIndependentOfTransitionAndRejectsUnknownLimits() = runBlocking {
         val path = File(folder.root, "fusion_cache.preferences_pb")
         val job = SupervisorJob()
@@ -259,6 +264,10 @@ class AudioDecoderChoiceTest {
                 AudioTransitionMode.entries,
             )
             assertEquals(AudioTransitionMode.CROSSFADE, AudioTransitionMode.fromStored("auto_mix"))
+            assertEquals(AudioTransitionMode.CROSSFADE, AudioTransitionMode.fromStored(null))
+            for (mode in AudioTransitionMode.entries) {
+                assertEquals(mode, AudioTransitionMode.fromStored(mode.storedValue, legacyFadeEnabled = false))
+            }
             assertEquals(SettingsCategory.PLAYBACK, SettingsCategory.forSection("audio-crossfade-duration"))
             assertTrue(shouldUseAudioOffload(AudioDecoderPreference.SYSTEM, sdk = 34))
             assertEquals(AudioTransitionMode.OFF, AudioTransitionMode.fromStored(null, legacyFadeEnabled = false))

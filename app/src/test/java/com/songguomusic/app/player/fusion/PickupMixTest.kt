@@ -37,6 +37,45 @@ class PickupMixTest {
         }
     }
 
+    @Test fun anAudibleWashCanCompeteButAHardCutAndTwoAttacksStayAlone() {
+        val a=tones(12,300) { if (it<9.0) .25 else if (it<10.3) .042 else .0008 }
+        val b=head(false)
+        val p=Plan(100.0,100.0,11.0,true,5500,pickup=true)
+        val ring=checkNotNull(MixEdges.read(a,b))
+        assertTrue(PickupMix.compareOverlap(p,ring))
+        assertFalse(PickupMix.compareOverlap(p.copy(pickup=false),ring))
+        assertFalse(PickupMix.compareOverlap(p.copy(cueSec=Double.NaN),ring))
+        val abrupt=tones(12,300) { if (it<10.95) .24 else .0 }
+        assertFalse(PickupMix.compareOverlap(p,checkNotNull(MixEdges.read(abrupt,b))))
+        val soft=tones(8,380) { if (it<.65) .016 else .28 }
+        assertTrue(PickupMix.compareOverlap(p,checkNotNull(MixEdges.read(abrupt,soft))))
+    }
+
+    @Test fun onlyPlaceAQuietReleaseUnderThePickupAndLeaveTheReturnDry() {
+        fun release(extra: Boolean=false) = tones(12,300) { sec ->
+            when {
+                sec<8.9 -> .24
+                extra && sec in 10.3..10.4 -> .12
+                sec<10.2 -> .012
+                sec<10.6 -> .005
+                else -> .0002
+            }
+        }
+        val a=release()
+        val b=head(false)
+        val p=Plan(120.0,120.0,11.0,true,(.15*rate).toInt(),pickup=true)
+        val edge=checkNotNull(MixEdges.read(a,b)).tail
+        val next=checkNotNull(PickupMix.overRing(p,edge))
+        assertEquals(9.5,next.cueSec,1e-9)
+        assertNull(PickupMix.overRing(p,checkNotNull(MixEdges.read(release(true),b)).tail))
+        assertNull(PickupMix.overRing(p.copy(cueSec=8.5),edge))
+        assertNull(PickupMix.overRing(p.copy(cueSec=Double.NaN),edge))
+        val print=PickupMix.render(a,b,next,p.cueSec-next.cueSec)
+        val stop=(print.endSecB*rate).roundToInt()*2
+        assertArrayEquals(b.copyOfRange(stop-8000,stop),print.samples.takeLast(8000).toFloatArray(),.000001f)
+        assertEquals(PickupMix.render(a,b,p).endSecB,print.endSecB,0.0)
+    }
+
     @Test fun differentMetersUseOriginalSpeedAndResumeAtFirstUnmixedFrame() {
         val a = tail()
         val b = head(false)

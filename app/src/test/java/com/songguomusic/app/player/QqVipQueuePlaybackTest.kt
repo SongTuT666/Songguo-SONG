@@ -101,7 +101,7 @@ class QqVipQueuePlaybackTest {
 
     @Test fun listLoopAndRepeatOneTryEachRealOccurrenceOnceAfterOneGracePeriod() = runBlocking<Unit> {
         for (mode in listOf(PlayMode.LIST_LOOP, PlayMode.REPEAT_ONE)) {
-            val action = QqVipQueueAdvance()
+            val action = UnavailableQueueAdvance()
             val uids = listOf("first copy", "middle", "second copy")
             val navigator = ShuffleQueueNavigator(Random(7))
             val visited = mutableListOf(2)
@@ -128,7 +128,7 @@ class QqVipQueuePlaybackTest {
         navigator.reset(uids.size, path.first())
         path.zipWithNext().forEach { (from, to) -> navigator.select(uids.size, from, to) }
         path.asReversed().zipWithNext().forEach { (from, to) -> assertEquals(to, navigator.previous(uids.size, from)) }
-        val action = QqVipQueueAdvance()
+        val action = UnavailableQueueAdvance()
         val visited = mutableListOf(0)
         var notices = 0
         var waits = 0
@@ -146,13 +146,13 @@ class QqVipQueuePlaybackTest {
     @Test fun disabledSkippingSingleItemAndReauthorizationWithoutAdvanceStillReportTheDenial() = runBlocking<Unit> {
         val navigator = ShuffleQueueNavigator(Random(14))
         var notices = 0
-        suspend fun deny(action: QqVipQueueAdvance, uids: List<String>, enabled: Boolean) = action.nextAfterDenial(
+        suspend fun deny(action: UnavailableQueueAdvance, uids: List<String>, enabled: Boolean) = action.nextAfterDenial(
             uids.first(), uids, { 0 }, { enabled }, PlayMode.REPEAT_ONE, navigator, postNotice = { notices++ },
             wait = { error("No advance scheduled") },
         )
-        assertNull(deny(QqVipQueueAdvance(), listOf("one", "two"), false))
-        assertNull(deny(QqVipQueueAdvance(), listOf("one"), true))
-        assertNull(deny(QqVipQueueAdvance(allowAdvance = false), listOf("one", "two"), true))
+        assertNull(deny(UnavailableQueueAdvance(), listOf("one", "two"), false))
+        assertNull(deny(UnavailableQueueAdvance(), listOf("one"), true))
+        assertNull(deny(UnavailableQueueAdvance(allowAdvance = false), listOf("one", "two"), true))
         assertEquals(3, notices)
     }
 
@@ -166,7 +166,7 @@ class QqVipQueuePlaybackTest {
             var account = 7L
             var uids = original
             var notices = 0
-            val next = QqVipQueueAdvance().nextAfterDenial(original[0], original,
+            val next = UnavailableQueueAdvance().nextAfterDenial(original[0], original,
                 { selection.index(request, account, uids, 0) }, { enabled }, PlayMode.LIST_LOOP, navigator,
                 postNotice = { notices++ }, wait = { duration ->
                     assertEquals(3_000L, duration)
@@ -181,14 +181,14 @@ class QqVipQueuePlaybackTest {
             assertNull(change, next)
             assertEquals(1, notices)
         }
-        assertNull(QqVipQueueAdvance().nextAfterDenial(original[0], original,
+        assertNull(UnavailableQueueAdvance().nextAfterDenial(original[0], original,
             { selection.index(11L, 7L, original, 0) }, { true }, PlayMode.LIST_LOOP, navigator,
             postNotice = { error("Notice for obsolete selection") }, wait = { error("Obsolete wait") }))
     }
 
     @Test(timeout = 5_000L) fun pauseOrReplacementCancelsTheAttachedDelayAndCannotAdvanceTheNewSelection() = runBlocking<Unit> {
         for (wholeSelection in listOf(false, true)) {
-            val action = QqVipQueueAdvance()
+            val action = UnavailableQueueAdvance()
             val waiting = CompletableDeferred<Unit>()
             var notices = 0
             var advances = 0
@@ -292,7 +292,7 @@ class QqVipQueuePlaybackTest {
     @Test(timeout = 5_000L) fun pauseAndAConcludedVipDecisionCannotBeRestartedByTheNextAccount() = runBlocking<Unit> {
         for (inGracePeriod in listOf(false, true)) {
             val reads = QqPlaybackAccountReads()
-            val advance = QqVipQueueAdvance()
+            val advance = UnavailableQueueAdvance()
             val waiting = CompletableDeferred<Unit>()
             var count = 0
             val owner = async(start = CoroutineStart.LAZY) {
@@ -323,7 +323,7 @@ class QqVipQueuePlaybackTest {
 
     @Test(timeout = 5_000L) fun accountRefreshDuringAnAutomaticSuccessorReadKeepsTheSameAdvanceAndNotice() = runBlocking<Unit> {
         val reads = QqPlaybackAccountReads()
-        val advance = QqVipQueueAdvance()
+        val advance = UnavailableQueueAdvance()
         val rows = listOf("a", "b", "c")
         val navigator = ShuffleQueueNavigator()
         var index = 0

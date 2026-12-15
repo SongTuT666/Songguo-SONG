@@ -44,6 +44,36 @@ class SongSearchPagesTest {
         }
     }
 
+    @Test fun neteaseParsesCloudSearchArAlDtSchemaAndReports405RateLimit() {
+        val page = netease("""{
+            "code":200,
+            "result":{
+                "songCount":302,
+                "songs":[{
+                    "id":1382576173,
+                    "name":"Cruel Summer",
+                    "ar":[{"id":44266,"name":"Taylor Swift"}],
+                    "al":{"id":80752440,"name":"Lover","picUrl":"https://p2.music.126.net/cover.jpg"},
+                    "dt":178491,
+                    "fee":1
+                }]
+            }
+        }""")
+        val song = page.items.single()
+        assertEquals(1382576173L, song.id)
+        assertEquals("Cruel Summer", song.name)
+        assertEquals("Taylor Swift", song.artistNames)
+        assertEquals("Lover", song.album.name)
+        assertEquals("https://p2.music.126.net/cover.jpg", song.album.picUrl)
+        assertEquals(178491L, song.duration)
+        assertEquals(1, song.fee)
+        assertEquals(1, page.nextOffset)
+        val rateLimited = assertThrows(CatalogLoadException::class.java) {
+            netease("""{"code":405,"msg":"操作频繁，请稍候再试"}""")
+        }
+        assertTrue(rateLimited.message.orEmpty().contains("频繁"))
+    }
+
     @Test fun qqRequiresBothBusinessStatusesAndTheSongArray() {
         assertTrue(qq("", """{"nextpage":0,"sum":0}""").items.isEmpty())
         for (body in listOf(

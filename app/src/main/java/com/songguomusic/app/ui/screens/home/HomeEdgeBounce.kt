@@ -23,6 +23,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clipToBounds
+import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.TransformOrigin
 import androidx.compose.ui.graphics.graphicsLayer
@@ -191,11 +192,24 @@ internal fun HomeEdgeBounceColumn(
     val currentEnabled = rememberUpdatedState(enabled)
     var heightPx by remember { mutableFloatStateOf(0f) }
 
+    val rootBodyActivity = com.songguomusic.app.ui.components.LocalRootBodyActivityTracker.current
+    val homeRim = com.songguomusic.app.ui.components.chrome.LocalRootArchiveSelectedRim.current
+    val immersiveOverlay = LocalRootImmersiveEntryOverlay.current
+    val currentRootActivity by rememberUpdatedState(rootBodyActivity)
+    val currentHomeRim by rememberUpdatedState(homeRim)
+    val currentImmersiveOverlay by rememberUpdatedState(immersiveOverlay)
+    fun syncBounceVisualState() {
+        val active = bounce.displacementPx != 0f || bounce.isReturning
+        currentHomeRim?.setBounceActive(active)
+        currentImmersiveOverlay?.setBounceActive(active)
+        currentRootActivity?.notifyLiveTransform()
+    }
     fun cancelJob() { jobs.job?.cancel(); jobs.job = null }
     fun returnToRest(velocity: Float = 0f) {
         cancelJob()
-        if (!currentEnabled.value) { bounce.reset(); return }
+        if (!currentEnabled.value) { bounce.reset(); syncBounceVisualState(); return }
         val token = bounce.beginReturn(velocity, motion.value.spatialMotionEnabled)
+        syncBounceVisualState()
         if (!bounce.isReturning) return
         jobs.job = scope.launch {
             // Start integrating at the first callback, without inserting an idle frame
@@ -206,11 +220,14 @@ internal fun HomeEdgeBounceColumn(
                 val scale = motion.value.manualDurationScale
                 if (!currentEnabled.value || !motion.value.spatialMotionEnabled || scale <= 0f) {
                     bounce.reset()
+                    syncBounceVisualState()
                     break
                 }
                 val seconds = (next - previous).coerceAtLeast(0L) / 1_000_000_000.0 / scale
                 previous = next
-                if (!bounce.step(seconds, token)) break
+                val keepGoing = bounce.step(seconds, token)
+                syncBounceVisualState()
+                if (!keepGoing) break
             }
             // No finally reset: a cancelled older return must never erase a newly caught gesture.
         }
@@ -221,7 +238,10 @@ internal fun HomeEdgeBounceColumn(
             override fun onPreScroll(available: Offset, source: NestedScrollSource): Offset {
                 if (!currentEnabled.value || !motion.value.spatialMotionEnabled) return Offset.Zero
                 val consumed = bounce.consumeReverse(available.y)
-                if (consumed != 0f) cancelJob()
+                if (consumed != 0f) {
+                    cancelJob()
+                    syncBounceVisualState()
+                }
                 return Offset(0f, consumed)
             }
 
@@ -233,6 +253,7 @@ internal fun HomeEdgeBounceColumn(
                 if (!edge) return Offset.Zero
                 cancelJob()
                 val used = bounce.onPostScroll(available.y, source == NestedScrollSource.UserInput, atTop, atBottom)
+                syncBounceVisualState()
                 if (source == NestedScrollSource.UserInput && !bounce.pointerHeld) returnToRest()
                 return Offset(0f, used)
             }
@@ -258,11 +279,8 @@ internal fun HomeEdgeBounceColumn(
         }
     }
     LaunchedEffect(bounce, enabled, motion.value.spatialMotionEnabled) {
-        if (!enabled || !motion.value.spatialMotionEnabled) { cancelJob(); bounce.reset() }
+        if (!enabled || !motion.value.spatialMotionEnabled) { cancelJob(); bounce.reset(); syncBounceVisualState() }
     }
-    val rootBodyActivity = com.songguomusic.app.ui.components.LocalRootBodyActivityTracker.current
-    val homeRim = com.songguomusic.app.ui.components.chrome.LocalRootArchiveSelectedRim.current
-    val immersiveOverlay = LocalRootImmersiveEntryOverlay.current
     val bounceActive by remember(bounce) {
         androidx.compose.runtime.derivedStateOf { bounce.displacementPx != 0f || bounce.isReturning }
     }
@@ -281,7 +299,18 @@ internal fun HomeEdgeBounceColumn(
     DisposableEffect(bounce) {
         onDispose { jobs.job?.cancel(); jobs.job = null; bounce.reset() }
     }
-    CompositionLocalProvider(LocalOverscrollFactory provides null) {
+    val inheritedTransformObserver = com.songguomusic.app.ui.components.LocalGlassTransformObserver.current
+    val bounceTransformObserver = remember(bounce, inheritedTransformObserver) {
+        {
+            inheritedTransformObserver?.invoke()
+            bounce.displacementPx
+            Unit
+        }
+    }
+    CompositionLocalProvider(
+        LocalOverscrollFactory provides null,
+        com.songguomusic.app.ui.components.LocalGlassTransformObserver provides bounceTransformObserver,
+    ) {
         Column(
             modifier.onSizeChanged { heightPx = it.height.toFloat() }
                 .clipToBounds()
@@ -303,6 +332,9 @@ internal fun HomeEdgeBounceColumn(
                         }
                     }
                 }
+                // Subscribe outer backdrop capture (searchBackdrop) to bounce displacement so
+                // top-edge stretch updates captured pixels in lockstep instead of flashing stale frames.
+                .drawBehind { if (enabled) bounce.displacementPx }
                 .graphicsLayer {
                     val displacement = if (enabled) bounce.displacementPx else 0f
                     scaleY = if (heightPx > 0f) 1f + abs(displacement) / heightPx else 1f

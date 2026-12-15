@@ -169,6 +169,7 @@ import com.songguomusic.app.data.prefs.MineLayoutRepository
 import com.songguomusic.app.data.prefs.SearchHistoryRepository
 import com.songguomusic.app.data.prefs.SettingsRepository
 import com.songguomusic.app.data.remote.RemoteMusicRepository
+import com.songguomusic.app.data.remote.bodianTrackId
 import com.songguomusic.app.data.remote.NeteaseAccountRepository
 import com.songguomusic.app.data.remote.PlatformAccountRepository
 import com.songguomusic.app.ui.screens.player.writableForPlayerSong
@@ -895,8 +896,11 @@ class SearchViewModel @Inject constructor(
             else AppNoticeCenter.post("歌曲标识无法确认，请重新搜索", failure = true)
             return
         }
-        resolveSearchPlayback(song) { playable, message ->
-            val accepted = playerController.playOnlineQueue(list, index, playable, source = "${song.sourceDisplayName}搜索")
+        val label = "${song.sourceDisplayName}搜索"
+        resolveSearchPlayback(song, grouped = list.size > 1, onUnavailable = { failure ->
+            playerController.playAfterUnavailable(list, index, failure, label).also { if (it) onStarted() }
+        }) { playable, message ->
+            val accepted = playerController.playOnlineQueue(list, index, playable, source = label)
             if (accepted) {
                 message?.let { AppNoticeCenter.post(it) }
                 onStarted()
@@ -915,8 +919,13 @@ class SearchViewModel @Inject constructor(
         }
     }
 
-    private fun resolveSearchPlayback(song: Song, onReady: (Song, String?) -> Unit) {
-        if (mutablePlayingOnlineId.value != null || !song.canPlayFromSearch() || !isCurrentResult(song)) return
+    private fun resolveSearchPlayback(
+        song: Song,
+        grouped: Boolean = false,
+        onUnavailable: ((RemoteMusicRepository.PlaybackResolution) -> Boolean)? = null,
+        onReady: (Song, String?) -> Unit,
+    ) {
+        if (mutablePlayingOnlineId.value != null || !song.canPlayFromSearch(grouped) || !isCurrentResult(song)) return
         val generation = searchGeneration
         val key = currentSearchKey()
         val pluginAction = if (song.source == MusicSource.PLUGIN) capturePluginSearchAction(song) ?: return else null
@@ -944,7 +953,9 @@ class SearchViewModel @Inject constructor(
                     resolution.externalStarted && song.source == MusicSource.QISHUI ->
                         AppNoticeCenter.post("汽水音乐未返回可供松果播放的音频", failure = true)
                     resolution.externalStarted -> resolution.message?.let { AppNoticeCenter.post(it) }
-                    playable == null -> AppNoticeCenter.post(resolution.message ?: "这首歌暂时无法播放", failure = true)
+                    playable == null -> if (onUnavailable?.invoke(resolution) != true) {
+                        AppNoticeCenter.post(resolution.message ?: "这首歌暂时无法播放", failure = true)
+                    }
                     !song.matchesPlatformTrack(playable) -> AppNoticeCenter.post("歌曲标识无法确认，请重新搜索", failure = true)
                     else -> onReady(playable, resolution.message)
                 }
@@ -1180,7 +1191,8 @@ internal fun searchResultKinds(source: MusicSource): List<SearchResultKind> = bu
     add(SearchResultKind.SONGS)
     if (source.supportsArtistSearch) add(SearchResultKind.ARTISTS)
     if (source.supportsAlbumSearch) add(SearchResultKind.ALBUMS)
-    if (source == MusicSource.QQ || source == MusicSource.QISHUI || source == MusicSource.BODIAN) add(SearchResultKind.PLAYLISTS)
+    if (source == MusicSource.NETEASE || source == MusicSource.QQ || source == MusicSource.KUGOU ||
+        source == MusicSource.QISHUI || source == MusicSource.BODIAN) add(SearchResultKind.PLAYLISTS)
 }
 
 internal fun resolveSearchResultKind(source: MusicSource, requested: SearchResultKind): SearchResultKind =
@@ -1333,10 +1345,16 @@ internal fun Song.hasSearchRowMenu(canAddToPlaylist: Boolean): Boolean = canAddT
     else -> officialTrackUrl() != null
 }
 
-internal fun Song.canPlayFromSearch(): Boolean = when (source) {
+internal fun Song.canPlayFromSearch(grouped: Boolean = false): Boolean = when (source) {
     MusicSource.QQ -> true
     MusicSource.QISHUI -> remoteId?.let(::isQishuiCatalogId) == true
-    else -> platformData["unplayable_reason"] == null
+    else -> platformData["unplayable_reason"] == null || grouped && when (source) {
+        MusicSource.NETEASE -> neteaseServiceId() != null
+        MusicSource.KUGOU -> !remoteId.isNullOrBlank()
+        MusicSource.BODIAN -> bodianTrackId(this) != null
+        MusicSource.PLUGIN -> !pluginId.isNullOrBlank() && !remoteId.isNullOrBlank()
+        else -> false
+    }
 }
 
 private const val SEARCH_PAGE_SIZE = 20
@@ -2284,6 +2302,7 @@ private fun SearchResultsContent(
                                     isFavorite = favorites?.known?.get(song.platformRowKey()),
                                     busy = playingOnlineId == song.platformRowKey(),
                                     canStartPlayback = { inputAllowed() && canStartOnlinePlayback() },
+                                    grouped = sourceResults.size > 1,
                                     showDivider = index < sourceResults.lastIndex,
                                     onPlay = { onPlayOnline(sourceResults, index) },
                                     onToggleFavorite = { onToggleFavorite(song, favorites?.account, favorites?.known?.get(song.platformRowKey())) },
@@ -2694,6 +2713,7 @@ private fun SearchSongRow(
     onPlay: () -> Unit,
     onToggleFavorite: () -> Unit,
     onPlayNext: () -> Unit,
+    grouped: Boolean = false,
     canStartPlayback: () -> Boolean = { true },
     inputAllowed: () -> Boolean = { true },
     preparePageReturn: (() -> (() -> Unit)?)? = null,
@@ -2712,7 +2732,7 @@ private fun SearchSongRow(
         Row(
             modifier = Modifier
                 .fillMaxWidth()
-                .then(if (canPlayHere) Modifier.clickable(enabled = !busy && canStartPlayback()) {
+                .then(if (song.canPlayFromSearch(grouped)) Modifier.clickable(enabled = !busy && canStartPlayback()) {
                     if (canStartPlayback()) launchPlayer()
                 } else Modifier)
                 .padding(start = SearchResultRowMetrics.ContentStart, end = SearchResultRowMetrics.ContentEnd,

@@ -356,6 +356,8 @@ internal class InterruptionResumeGate {
     private var transientLoss = false
     private var heardOtherMedia = false
     private var quietSince: Long? = null
+    private var observedActive = false
+    private var clearedSince: Long? = null
     val pending: Boolean get() = mediaId != null
 
     fun arm(id: String, nowMs: Long, transient: Boolean = false) {
@@ -364,6 +366,8 @@ internal class InterruptionResumeGate {
         transientLoss = transient
         heardOtherMedia = false
         quietSince = null
+        observedActive = false
+        clearedSince = null
     }
 
     fun markTransient(transient: Boolean) {
@@ -380,6 +384,8 @@ internal class InterruptionResumeGate {
         if (!transient) transientLoss = false
         startedAt = nowMs
         quietSince = null
+        observedActive = false
+        clearedSince = null
     }
 
     fun rearmAfterRetry(nowMs: Long, transient: Boolean = false, heardMedia: Boolean = true) {
@@ -387,6 +393,8 @@ internal class InterruptionResumeGate {
         transientLoss = transient
         quietSince = nowMs
         heardOtherMedia = heardMedia
+        observedActive = false
+        clearedSince = null
     }
 
     fun cancel() {
@@ -394,48 +402,56 @@ internal class InterruptionResumeGate {
         quietSince = null
         heardOtherMedia = false
         transientLoss = false
+        observedActive = false
+        clearedSince = null
     }
 
-    fun sample(id: String?, nowMs: Long, musicActive: Boolean, communicationActive: Boolean): Boolean {
+    private fun quietDeadline(since: Long): Long = when {
+        transientLoss -> since + if (heardOtherMedia) TRANSIENT_OBSERVED_QUIET_MS else TRANSIENT_UNOBSERVED_LEAK_MS
+        heardOtherMedia -> since + OBSERVED_MEDIA_QUIET_MS
+        else -> maxOf(startedAt + UNOBSERVED_MIN_WAIT_MS, since + UNOBSERVED_QUIET_MS)
+    }
+
+    // Wake on the actual end of the debounce instead of rounding up to the next poll.
+    fun nextPollMs(nowMs: Long, regularMs: Long): Long {
+        val due = when {
+            !pending -> return regularMs
+            nowMs < startedAt + OWN_AUDIO_DRAIN_MS -> startedAt + OWN_AUDIO_DRAIN_MS
+            else -> quietSince?.let { quietDeadline(it) } ?: return regularMs
+        }
+        val earliest = minOf(due, clearedSince?.plus(CLEARED_QUIET_MS) ?: due)
+        return (earliest - nowMs).coerceIn(1L, regularMs)
+    }
+
+    fun sample(
+        id: String?, nowMs: Long, musicActive: Boolean, communicationActive: Boolean,
+        playbackCleared: Boolean = false,
+    ): Boolean {
         if (!pending) return false
         if (id != mediaId) { cancel(); return false }
         // Let our own AudioTrack drain; it must not count as the interrupting app.
         if (nowMs - startedAt < OWN_AUDIO_DRAIN_MS) return false
-        if (communicationActive) {
+        if (communicationActive || musicActive) {
             heardOtherMedia = true
+            observedActive = true
             quietSince = null
-            return false
-        }
-        if (musicActive) {
-            heardOtherMedia = true
-            quietSince = null
+            clearedSince = null
             return false
         }
         val quietStart = quietSince ?: nowMs.also { quietSince = it }
-        if (transientLoss) {
-            // Transient loss (call, WeChat voice message/recording, voice assistant, alarm):
-            // Well-behaved apps deliver OS AUDIOFOCUS_GAIN immediately (0ms resume).
-            // - Once interrupting audio/communication was actually heard and stopped, wait
-            //   TRANSIENT_OBSERVED_QUIET_MS (1.5s) as fallback for leaked focus.
-            // - If NO audio/communication has been observed (e.g. user holding WeChat voice record
-            //   mic or speaking to voice assistant), DO NOT steal focus back after 1.5s; wait
-            //   TRANSIENT_UNOBSERVED_LEAK_MS (15s) while AUDIOFOCUS_GAIN still resumes instantly.
-            val neededQuiet = if (heardOtherMedia) TRANSIENT_OBSERVED_QUIET_MS else TRANSIENT_UNOBSERVED_LEAK_MS
-            if (nowMs - quietStart < neededQuiet) return false
-        } else {
-            // Permanent focus loss (short video, another player): use a wider quiet window so
-            // loading/buffering/swipe gaps between short videos do not falsely blast music over them.
-            if (!heardOtherMedia && nowMs - startedAt < UNOBSERVED_MIN_WAIT_MS) return false
-            val neededQuiet = if (heardOtherMedia) OBSERVED_MEDIA_QUIET_MS else UNOBSERVED_QUIET_MS
-            if (nowMs - quietStart < neededQuiet) return false
-        }
+        // A stopped output gets a shorter debounce only after real external activity.
+        // Retained tracks, an unknown configuration and a silent focus holder (e.g.
+        // voice recording) keep the longer guard. A retry alone is never evidence.
+        clearedSince = if (observedActive && playbackCleared) clearedSince ?: nowMs else null
+        if (nowMs < quietDeadline(quietStart) &&
+            clearedSince?.let { nowMs - it >= CLEARED_QUIET_MS } != true) return false
         cancel()
         return true
     }
 
     companion object {
         internal const val OWN_AUDIO_DRAIN_MS = 450L
-        internal const val TRANSIENT_QUIET_MS = 1_500L
+        internal const val CLEARED_QUIET_MS = 600L
         internal const val TRANSIENT_OBSERVED_QUIET_MS = 1_500L
         internal const val TRANSIENT_UNOBSERVED_LEAK_MS = 15_000L
         internal const val OBSERVED_MEDIA_QUIET_MS = 2_200L

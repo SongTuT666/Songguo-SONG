@@ -122,6 +122,7 @@ import com.songguomusic.app.util.ArtworkDisplaySourceUriKey
 import com.songguomusic.app.util.artworkDisplayIdentity
 import com.songguomusic.app.util.artworkDiffusionImageRequest
 import com.songguomusic.app.util.artworkRequestPlan
+import kotlin.math.abs
 import kotlin.math.roundToInt
 import coil3.request.crossfade
 import coil3.request.allowHardware
@@ -727,7 +728,8 @@ fun ImmersiveArtworkBackground(
                     // the actor could leave a partial cover or lose the newest conflated target.
                     val policy = launch {
                         snapshotFlow { latestMotion }.collectLatest { currentMotion ->
-                            transition.animateTo(1f, currentMotion.color())
+                            val trackChange = loaded != null && previous.sourceUri != loaded.sourceUri
+                            transition.animateTo(1f, if (trackChange) currentMotion.optical(360) else currentMotion.color())
                             complete.complete(Unit)
                         }
                     }
@@ -915,6 +917,10 @@ fun ImmersiveArtworkBackground(
             )
         }
 
+        // Only move a ready pair. A sharper decode of the same image and a shared
+        // cover opening/closing must retain their native geometry.
+        val drift = motion.spatialMotionEnabled && coverPresentation?.active?.value != true &&
+            outgoingArtwork != null && currentArtwork != null && outgoingArtwork?.sourceUri != currentArtwork?.sourceUri
         outgoingArtwork?.let { artwork ->
             ImmersiveArtworkPainterLayer(
                 artwork = artwork,
@@ -925,6 +931,7 @@ fun ImmersiveArtworkBackground(
                 // Keep the old opaque layer underneath while a new artwork fades over it. This
                 // produces a true crossfade without exposing the fallback at the midpoint.
                 alpha = if (currentArtwork != null) 1f else 1f - artworkProgress,
+                travel = if (drift) -artworkProgress else 0f,
                 background = outgoingOptics?.background ?: currentOptics.background,
                 backgroundOnlyProgress = safeBackgroundProgress,
                 hideSharp = hideSharp,
@@ -939,6 +946,7 @@ fun ImmersiveArtworkBackground(
                 screenHeight = screenHeight,
                 layout = artworkLayout,
                 alpha = artworkProgress,
+                travel = if (drift) 1f - artworkProgress else 0f,
                 background = currentOptics.background,
                 backgroundOnlyProgress = safeBackgroundProgress,
                 hideSharp = hideSharp,
@@ -986,14 +994,23 @@ private fun ImmersiveArtworkPainterLayer(
     background: Brush,
     backgroundOnlyProgress: Float,
     hideSharp: Boolean,
+    travel: Float = 0f,
     edgeReveal: () -> Float = { 1f },
 ) {
     val alignment = artwork.alignment
     val safeBackgroundProgress = backgroundOnlyProgress.coerceIn(0f, 1f)
     val foregroundAlpha = 1f - safeBackgroundProgress
 
-    val transitionAlphaModifier = if (alpha < 0.999f) {
-        Modifier.graphicsLayer { this.alpha = alpha }
+    val transitionAlphaModifier = if (alpha < 0.999f || travel != 0f) {
+        // Move the mirror, foreground and wash as a unit. Overscan on both sides
+        // exceeds the drift so no empty edge is exposed, even on tall displays.
+        Modifier.graphicsLayer {
+            this.alpha = alpha
+            scaleX = 1f + abs(travel) * .056f
+            scaleY = scaleX
+            translationX = size.width * .021f * travel
+            translationY = size.height * .006f * travel
+        }
     } else {
         Modifier
     }
@@ -1612,6 +1629,19 @@ private fun peekDerivedArtworkByIdentity(sourceKey: String): ArtworkDerivedBitma
 
 private fun peekCachedArtworkDiffusion(uri: Uri?): Bitmap? =
     uri?.let { artworkDiffusionCache.peek(artworkDisplayIdentity(it.toString())) }?.takeUnless { it.isRecycled }
+
+internal suspend fun loadArtworkDiffusionBitmap(context: android.content.Context, uri: Uri): Bitmap? {
+    peekCachedArtworkDiffusion(uri)?.let { return it }
+    val key = artworkDisplayIdentity(uri.toString())
+    return artworkDiffusionCache.getOrLoad(key) {
+        val loaded = com.songguomusic.app.util.loadArtworkBitmap(context.applicationContext, uri, 96) ?: return@getOrLoad null
+        try {
+            createBlurredArtworkBitmap(loaded, 48, 3, 3).also { it.prepareToDraw() }
+        } finally {
+            if (!loaded.isRecycled) loaded.recycle()
+        }
+    }?.takeUnless { it.isRecycled }
+}
 
 private fun warmArtworkDiffusionFromBitmap(uri: Uri?, source: Bitmap) {
     val identity = uri?.toString()?.let(::artworkDisplayIdentity) ?: return

@@ -202,7 +202,7 @@ internal class SharedAudioFocusManager(
         }
         val result = runCatching {
             audioManager.requestAudioFocus(focusRequest)
-        }.getOrDefault(AudioManager.AUDIOFOCUS_REQUEST_GRANTED)
+        }.getOrDefault(AudioManager.AUDIOFOCUS_REQUEST_FAILED)
         return when (result) {
             AudioManager.AUDIOFOCUS_REQUEST_GRANTED -> {
                 state.onOsFocusGranted()

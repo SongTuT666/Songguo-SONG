@@ -1,7 +1,6 @@
 /* SONG front-facing host pose, 2026-11-01. GPL-3.0-only.
- * The original camera/gesture functions remain unchanged. This production
- * adapter changes the neutral target and removes only authored non-musical
- * sine drift; real beat analysis, impulses and original smoothing still run.
+ * This adapter removes idle drift, preserves gesture priority and separates
+ * beat-driven lateral orbit from the forward spring and lens response.
  */
 (function () {
   'use strict';
@@ -10,12 +9,10 @@
   var originalUpdateCinema = typeof updateCinema === 'function' ? updateCinema : null;
   var originalUpdateCamera = typeof updateCamera === 'function' ? updateCamera : null;
 
-  // 40% is the previous zero-extra-pulse picture on SONG's calibrated ruler.
-  // Below it, attenuate only the original music-driven zoom; above it the
-  // unmodified stage-motion module supplies the additional pulse.
+  // The stage spring and camera distance share one zoom dial. Lateral orbit,
+  // tilt and roll keep the independent camera dial. The neutral framing stays fixed.
   function jumpGain() {
-    var level = typeof fx !== 'undefined' && fx ? Number(fx.songStageJumpStrength) : NaN;
-    return Math.max(0, Math.min(1, (isFinite(level) ? level : 0.2) / .4));
+    return SongTuning.lensGain(fx && fx.songStageJumpStrength);
   }
 
   function nativeProfile() {
@@ -31,7 +28,7 @@
   if (originalUpdateCinema) updateCinema = function (dt) {
     var result = originalUpdateCinema.apply(this, arguments);
     removed.theta = removed.phi = removed.radius = 0;
-    if (!nativeProfile() || !fx) return result;
+    if (!initialized || !fx) return result;
     if (!fx.cinema) {
       var tailGain = jumpGain();
       if (tailGain < 1) orbit.cineRadius *= Math.pow(tailGain, emilyFrameScale(dt));
@@ -48,21 +45,28 @@
     removed.radius = Math.sin(cinemaT * .04 + 2) * .080 * idleDamp;
     orbit.cineTheta -= removed.theta;
     orbit.cinePhi -= removed.phi;
-    orbit.cineRadius -= removed.radius;
-    var gain = jumpGain();
-    if (gain < 1) orbit.cineRadius *= gain;
+    var focusDamp = orbit.focus.active ? (dj ? .66 : .55) : (dj ? 1.12 : 1);
+    orbit.cineRadius = -beatCam.radiusKick * focusDamp * jumpGain() * (dj ? 1.22 : 1.18);
+    var example = SongTuning.preview;
+    var handsFree = !orbit.rotating && !orbit.recentering && !orbit.focus.active;
+    if (handsFree && !dj && shake > 0 && typeof audio !== 'undefined' && audio && !audio.paused) {
+      orbit.cineTheta += SongTuning.swayAt(audio.currentTime) * shake;
+    }
+    if ((example.kind === 'sway' || example.kind === 'look') && handsFree) {
+      orbit.cineTheta = example.sway * shake;
+      orbit.cinePhi = example.nod * shake;
+    }
     cinemaFrames++;
     return result;
   };
 
   if (originalUpdateCamera) updateCamera = function (dt) {
-    var gain = nativeProfile() ? jumpGain() : 1;
-    if (gain >= 1) return originalUpdateCamera.apply(this, arguments);
+    if (!initialized || !fx) return originalUpdateCamera.apply(this, arguments);
+    var gain = jumpGain();
     // Capture before upstream decays camPunch. Keep its orbit, gestures,
     // recenter, roll and easing; replace only the music-driven FOV lens.
     var previousFov = camera.fov;
-    var shake = Math.max(0, Math.min(1.8, Number(fx.cinemaShake) || 0));
-    var punch = Math.max(camPunch * .55, beatCam.punch * .54 + beatCam.radiusKick * .16) * shake;
+    var punch = Math.max(camPunch * .55, beatCam.punch * .54 + beatCam.radiusKick * .16);
     var dj = !!(typeof djMode !== 'undefined' && djMode.active);
     var targetFov = BASE_FOV - punch * (dj ? 2.62 : 2.35) * gain;
     var ease = targetFov < previousFov ? .24 : .12;
@@ -106,7 +110,7 @@
     var o = typeof orbit !== 'undefined' && orbit;
     var c = typeof camera !== 'undefined' && camera;
     return { initialized: initialized, nativeProfile: nativeProfile(), recenterEvents: recenterEvents,
-      jumpBaselineGain: jumpGain(), jumpReference: .4,
+      jumpBaselineGain: jumpGain(), jumpReference: 2,
       cinemaFrames: cinemaFrames, removedIdle: { theta: removed.theta, phi: removed.phi, radius: removed.radius },
       baseline: o ? { theta: o.baselineTheta, phi: o.baselinePhi, radius: o.baselineRadius } : null,
       user: o ? { theta: o.userTheta, phi: o.userPhi, radius: o.userRadius } : null,

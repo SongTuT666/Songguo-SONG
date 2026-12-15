@@ -19,13 +19,25 @@ import retrofit2.http.Query
  */
 interface MusicSourceApi {
 
-    /** 按关键词搜索歌曲 */
+    /** 按关键词搜索歌曲（旧版回退入口） */
     @GET("api/search/get/web")
     suspend fun search(
         @Query("s") keyword: String,
         @Query("type") type: Int = 1,
         @Query("limit") limit: Int = 20,
         @Query("offset") offset: Int = 0,
+    ): JsonObject
+
+    /** 按关键词搜索歌曲（云搜索主入口，规避 GET api/search/get/web 的 405 风控拦截） */
+    @FormUrlEncoded
+    @POST("api/cloudsearch/pc")
+    suspend fun cloudSearch(
+        @Field("s") keyword: String,
+        @Field("type") type: Int = 1,
+        @Field("limit") limit: Int = 20,
+        @Field("offset") offset: Int = 0,
+        @Header("Referer") referer: String = "https://music.163.com/",
+        @Header("Cookie") cookie: String? = null,
     ): JsonObject
 
     /** 匿名获取标准音质播放地址；仅返回平台允许匿名播放/试听的内容。 */

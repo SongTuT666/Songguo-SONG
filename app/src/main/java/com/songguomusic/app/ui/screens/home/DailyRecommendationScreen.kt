@@ -5,12 +5,14 @@ import com.songguomusic.app.ui.components.AppNoticeCenter
 import androidx.activity.compose.BackHandler
 import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.EnterExitState
+import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.animateFloat
+import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
-import androidx.compose.animation.slideInVertically
-import androidx.compose.animation.slideOutVertically
 import androidx.compose.animation.togetherWith
+import com.songguomusic.app.ui.components.rememberArtworkDiffusion
+import com.songguomusic.app.ui.components.rememberArtworkGlassColor
 
 import androidx.compose.foundation.layout.safeDrawing
 import androidx.compose.foundation.layout.only
@@ -75,6 +77,7 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.repeatOnLifecycle
 import androidx.lifecycle.viewModelScope
 import androidx.media3.common.Player
+import kotlinx.coroutines.flow.StateFlow
 import com.songguomusic.app.data.model.MusicSource
 import com.songguomusic.app.data.model.Song
 import com.songguomusic.app.data.model.neteaseServiceId
@@ -217,7 +220,13 @@ class DailyRecommendationViewModel @Inject constructor(
 
     val loggedIn = MutableStateFlow(initialNeteaseAccountId != null)
     val songs = MutableStateFlow(initialCachedSongs)
+    val currentSong: StateFlow<Song?> = playerController.currentSong
+    val isPlaying: StateFlow<Boolean> = playerController.isPlaying
     val loading = MutableStateFlow(false)
+
+    fun toggleCurrentPlayback() {
+        playerController.togglePlay()
+    }
     val refreshing = MutableStateFlow(false)
     val resolvingKey = MutableStateFlow<String?>(null)
     val playbackRequestKey = MutableStateFlow<String?>(null)
@@ -394,7 +403,7 @@ class DailyRecommendationViewModel @Inject constructor(
             if (!playerController.isHistoryPlaybackGuardCurrent(guard)) return@launchSingle
             if (playerController.playQqQueueSelection(displayed, index, "${source.displayName} · $DAILY_RECOMMENDATION_TITLE")) {
                 if (fromCd) {
-                    if (!awaitCdPlayback(selected.stableKey)) return@launchSingle
+                    if (!awaitCdPlayback(selected.stableKey, displayed)) return@launchSingle
                     checkBatchOwner(owner)
                 }
                 onStarted()
@@ -413,19 +422,23 @@ class DailyRecommendationViewModel @Inject constructor(
             checkBatchOwner(owner)
             val playable = resolution.song
             if (!playerController.isHistoryPlaybackGuardCurrent(guard)) return@launchSingle
+            val listName = if (source == MusicSource.NETEASE) collection.title else "每日推荐"
+            val label = "${source.displayName}$listName"
             if (playable == null) {
-                postResolutionResult(resolution, "这首歌暂时无法播放")
+                if (!playerController.playAfterUnavailable(snapshot, index, resolution, label)) {
+                    postResolutionResult(resolution, "这首歌暂时无法播放")
+                    return@launchSingle
+                }
             } else {
-                val listName = if (source == MusicSource.NETEASE) collection.title else "每日推荐"
-                if (!playerController.playOnlineQueue(snapshot, index, playable, "${source.displayName}$listName")) {
+                if (!playerController.playOnlineQueue(snapshot, index, playable, label)) {
                     AppNoticeCenter.post(queuePlaybackUnavailableReason(selected) ?: "歌曲信息已变化，请重试", failure = true)
                     return@launchSingle
                 }
                 resolution.message?.let { AppNoticeCenter.post(it) }
-                if (confirmPlaying && !awaitCdPlayback(selected.stableKey)) return@launchSingle
-                checkBatchOwner(owner)
-                onStarted()
             }
+            if (confirmPlaying && !awaitCdPlayback(selected.stableKey, snapshot.takeIf { playable == null })) return@launchSingle
+            checkBatchOwner(owner)
+            onStarted()
         }
     }
 
@@ -437,10 +450,17 @@ class DailyRecommendationViewModel @Inject constructor(
 
     // Bound only the UI observation. Timeout releases the listener and button reservation,
     // leaving playback, queue resolution and audio focus entirely with PlayerController.
-    private suspend fun awaitCdPlayback(songKey: String): Boolean = withTimeoutOrNull(30_000L) {
-        // QQ accepts its logical queue before the media item reaches the real engine.
-        if (source == MusicSource.QQ) playerController.onlineTransitionPending.first { !it }
-        observeCdPlayback(songKey)
+    private suspend fun awaitCdPlayback(songKey: String, pendingQueue: List<Song>?): Boolean = withTimeoutOrNull(30_000L) {
+        if (pendingQueue == null) return@withTimeoutOrNull observeCdPlayback(songKey)
+        // A denied first track may advance within this daily batch before Media3 starts.
+        val label = playerController.queueSource.value
+        playerController.onlineTransitionPending.first { !it }
+        val queue = playerController.queue.value
+        if (playerController.queueSource.value != label || queue.size != pendingQueue.size ||
+            queue.indices.any { queue[it].stableKey != pendingQueue[it].stableKey }) return@withTimeoutOrNull false
+        val activeKey = playerController.currentSong.value?.stableKey ?: return@withTimeoutOrNull false
+        if (pendingQueue.none { it.stableKey == activeKey }) return@withTimeoutOrNull false
+        observeCdPlayback(activeKey)
     } ?: false
 
     /** Confirm this media item on the real engine, independently of the smoothed UI play flag. */
@@ -821,6 +841,9 @@ fun DailyRecommendationScreen(
     val focusManager = LocalFocusManager.current
     val loggedIn by viewModel.loggedIn.collectAsStateWithLifecycle()
     val songs = viewModel.songs.collectAsStateWithLifecycle().value
+    val currentSong by viewModel.currentSong.collectAsStateWithLifecycle()
+    val isPlaying by viewModel.isPlaying.collectAsStateWithLifecycle()
+    val playingSongKey = if (isPlaying) currentSong?.stableKey else null
     val loading by viewModel.loading.collectAsStateWithLifecycle()
     val refreshing by viewModel.refreshing.collectAsStateWithLifecycle()
     val qqDailyLoadError by viewModel.qqDailyLoadError.collectAsStateWithLifecycle()
@@ -992,8 +1015,9 @@ fun DailyRecommendationScreen(
                         badgeSongs = badgeSongs,
                         rendererOwnerKey = "${viewModel.source.name}:${viewModel.collection.name}:${accountId.orEmpty()}",
                         positionState = shelfPosition,
-                        openedSongKey = openedCdSongKey,
+                        openedSongKey = if (playingSongKey != null && songs.any { it.stableKey == playingSongKey }) playingSongKey else openedCdSongKey,
                         inspectedSongKey = inspectedCdSongKey,
+                        playingSongKey = playingSongKey,
                         onInspect = { inspectedCdSongKey = it },
                         busy = batchBusy || (resolvingKey != null && playbackRequestKey == null),
                         playBusy = playbackRequestKey != null,
@@ -1009,6 +1033,7 @@ fun DailyRecommendationScreen(
                                 }
                             }
                         },
+                        onTogglePlaying = viewModel::toggleCurrentPlayback,
                         onToggleFavorite = toggleFavorite,
                         onShowList = { showSongList = true },
                         onPlayNext = viewModel::playNext,
@@ -1062,9 +1087,18 @@ fun DailyRecommendationScreen(
             else clampDailyCoverShelfPosition(shelfPosition.floatValue, songs.size).roundToInt().coerceIn(songs.indices)
         }
     }
+    val focusedShelfSong = if (shelfAvailable) songs[focusedShelfIndex.coerceIn(songs.indices)] else null
+    val sharedShelfTint by animateColorAsState(
+        targetValue = if (focusedShelfSong != null) {
+            rememberArtworkGlassColor(focusedShelfSong.albumArtUri, focusedShelfSong.albumId)
+        } else playbackGlassColor,
+        animationSpec = motion.color(),
+        label = "dailySharedShelfTint",
+    )
+    val sharedShelfDiffuse = rememberArtworkDiffusion(focusedShelfSong?.albumArtUri)
     val pageScene: @Composable (Boolean, Boolean, State<Float>?, () -> Float) -> Unit = { displayShelf, ownsInput, exposure, swipeProgress ->
-        if (displayShelf && shelfAvailable) DailyCoverShelfScene(
-            song = songs[focusedShelfIndex.coerceIn(songs.indices)],
+        if (displayShelf && shelfAvailable && focusedShelfSong != null) DailyCoverShelfScene(
+            song = focusedShelfSong,
             playerListScope = playerListScope,
             fallbackColor = playbackGlassColor,
         ) {
@@ -1083,6 +1117,13 @@ fun DailyRecommendationScreen(
             navigationHeight = RecommendationHeaderHeight,
             refresh = SongCollectionRefresh(refreshing && ownsInput,
                 ownsInput && (refreshing || refreshAvailable && !loading), viewModel::refresh),
+            immediateUnderlay = if (shelfAvailable) ({
+                DailyCoverShelfAtmosphereLayer(
+                    tint = { sharedShelfTint },
+                    diffuse = sharedShelfDiffuse,
+                    modifier = Modifier.fillMaxSize(),
+                )
+            }) else null,
         ) {
             val wall = LocalGlassBackgroundBackdrop.current
             // Every platform and its floating pickers share this real wall outside its producer.
@@ -1092,8 +1133,14 @@ fun DailyRecommendationScreen(
         }
     }
     if (shelfAvailable) key(viewModel.source, viewModel.collection, accountId) {
-        val travel = with(density) { 16.dp.roundToPx() }
         val showReturn = showSongList && !selection.active
+        // Expand the top-right disc return capsule only after release commits the list transition,
+        // never prematurely during an unreleased upward drag on the CD shelf.
+        val returnCapsuleExpansion by animateFloatAsState(
+            targetValue = if (showReturn) 1f else 0f,
+            animationSpec = motion.spatialSpring(.68f, 480f),
+            label = "dailyReturnCapsuleExpansion",
+        )
         DailyRecommendationSwipeViewport(
             showingList = showSongList,
             showReturn = showReturn,
@@ -1105,18 +1152,21 @@ fun DailyRecommendationScreen(
                 targetState = showSongList,
                 modifier = Modifier.fillMaxSize(),
                 transitionSpec = {
-                    val direction = if (targetState) 1 else -1
-                    ((fadeIn(motion.optical(DailyPageEnterMs)) + slideInVertically(motion.response(280)) {
-                        if (motion.spatialMotionEnabled) direction * travel else 0
-                    }) togetherWith (fadeOut(motion.optical(DailyPageExitMs)) + slideOutVertically(motion.response(280)) {
-                        if (motion.spatialMotionEnabled) -direction * travel / 2 else 0
-                    })).using(null)
+                    // Keep the outgoing backdrop opaque while the incoming scene fades in (no SrcOver
+                    // transparency dip and no top-edge vertical gap exposing a black window behind glass).
+                    (fadeIn(motion.optical(DailyPageEnterMs)) togetherWith
+                        fadeOut(motion.optical(DailyPageExitMs, delayMillis = 60))).using(null)
                 },
                 label = "dailyRecommendationView",
             ) { displayedList ->
                 val ownsInput = displayedList == showSongList
                 val exposure = transition.animateFloat(
-                    transitionSpec = { motion.optical(if (targetState == EnterExitState.Visible) DailyPageEnterMs else DailyPageExitMs) },
+                    transitionSpec = {
+                        motion.optical(
+                            if (targetState == EnterExitState.Visible) DailyPageEnterMs else DailyPageExitMs,
+                            delayMillis = if (targetState == EnterExitState.Visible) 0 else 60,
+                        )
+                    },
                     label = "dailyHeaderArtwork",
                 ) { if (it == EnterExitState.Visible) 1f else 0f }
                 Box(Modifier.paintOnlyRetiringScene(!ownsInput).fillMaxSize()) {
@@ -1145,7 +1195,7 @@ fun DailyRecommendationScreen(
                     refreshEnabled = refreshAvailable && !loading,
                     onRefresh = viewModel::refresh,
                     onReturnToShelf = if (showReturn) ({ showSongList = false }) else null,
-                    shelfExpansion = swipeProgress,
+                    shelfExpansion = { returnCapsuleExpansion },
                     backdropHandoff = handoff,
                     modifier = Modifier.windowInsetsPadding(
                         WindowInsets.safeDrawing.only(WindowInsetsSides.Top + WindowInsetsSides.Horizontal)),

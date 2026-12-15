@@ -1,5 +1,6 @@
 package com.songguomusic.app.player
 
+import com.songguomusic.app.data.model.Song
 import kotlin.random.Random
 
 /**
@@ -116,6 +117,26 @@ internal class ShuffleQueueNavigator(
         return targetIndex
     }
 
+    /** Count of unplayed tracks still ahead in the current shuffle round (forward history + bag). */
+    fun remainingCount(queueSize: Int, currentIndex: Int): Int {
+        if (queueSize <= 0 || size != queueSize || history.getOrNull(cursor) != currentIndex) return 0
+        return (history.lastIndex - cursor).coerceAtLeast(0) + remaining.size
+    }
+
+    /** Appends newly loaded tail indices without disrupting history, cursor, or an already-reserved next item. */
+    fun appendRange(newSize: Int, currentIndex: Int) {
+        if (newSize <= size) return
+        if (size <= 0 || history.getOrNull(cursor) != currentIndex) {
+            reset(newSize, currentIndex)
+            return
+        }
+        val added = (size until newSize).toMutableList()
+        added.shuffle(random)
+        // Insert before existing tail so remaining.lastOrNull() (possibly reserved by crossfade/fusion) is preserved.
+        remaining.addAll(0, added)
+        size = newSize
+    }
+
     private fun ensure(queueSize: Int, currentIndex: Int): Boolean {
         if (queueSize <= 0 || currentIndex !in 0 until queueSize) {
             clear()
@@ -163,6 +184,27 @@ internal fun queueNeighborIndexes(
     return QueueNeighborIndexes(previous = inDirection(false), next = inDirection(true))
 }
 
+/**
+ * Once per anticipated queue occurrence, allow one extra URL warm-up close to a crossfade.
+ * QQ deliberately strips account-bound stream URLs from neighboring rows. A finished read
+ * can therefore still look cold on the next 16 ms tick. Never gate the arrival resolver.
+ */
+internal class CrossfadePrefetchGate {
+    private var request = -1L
+    private var revision = -1L
+    private val warmed = mutableSetOf<String>()
+
+    fun claim(queueRequest: Long, audioRevision: Long, nextUid: String?): Boolean {
+        if (nextUid.isNullOrBlank()) return false
+        if (request != queueRequest || revision != audioRevision) {
+            warmed.clear()
+            request = queueRequest
+            revision = audioRevision
+        }
+        return warmed.add(nextUid)
+    }
+}
+
 /** Plans a small circular warm-up window without ever expanding the whole online queue. */
 internal fun onlineQueuePrefetchIndexes(
     queueSize: Int,
@@ -187,4 +229,55 @@ internal fun nextOnlineQueueIndex(
     if (queueSize <= 0 || currentIndex !in 0 until queueSize) return -1
     if (queueSize == 1) return currentIndex
     return (currentIndex + 1) % queueSize
+}
+
+internal const val PERSONAL_FM_EXTEND_REMAINING_THRESHOLD = 4
+
+/** Returns true when an endless Netease Personal FM queue is close enough to its tail to prefetch more tracks. */
+internal fun shouldProactivelyExtendPersonalFm(
+    playlistKey: String?,
+    fmPlaylistKey: String,
+    queueSize: Int,
+    currentIndex: Int,
+    playMode: PlayMode,
+    shuffleRemainingCount: Int,
+): Boolean {
+    if (playlistKey != fmPlaylistKey || queueSize <= 0 || currentIndex !in 0 until queueSize) return false
+    val remaining = if (playMode == PlayMode.SHUFFLE) {
+        shuffleRemainingCount
+    } else {
+        (queueSize - 1 - currentIndex).coerceAtLeast(0)
+    }
+    return remaining <= PERSONAL_FM_EXTEND_REMAINING_THRESHOLD
+}
+
+/** Returns true when advancing forward would hit the tail of Personal FM and should wait for fresh FM tracks first. */
+internal fun shouldAwaitPersonalFmAtTail(
+    playlistKey: String?,
+    fmPlaylistKey: String,
+    queueSize: Int,
+    currentIndex: Int,
+    playMode: PlayMode,
+    shuffleRemainingCount: Int,
+): Boolean {
+    if (playlistKey != fmPlaylistKey || queueSize <= 0 || currentIndex !in 0 until queueSize) return false
+    return if (playMode == PlayMode.SHUFFLE) {
+        shuffleRemainingCount <= 0
+    } else {
+        currentIndex >= queueSize - 1
+    }
+}
+
+/** Filters freshly fetched Personal FM songs against the existing queue, falling back past recent window if Netease cycles. */
+internal fun filterFreshPersonalFmSongs(
+    candidates: List<Song>,
+    existingQueue: List<Song>,
+): List<Song> {
+    if (candidates.isEmpty()) return emptyList()
+    val existingKeys = existingQueue.mapTo(HashSet(existingQueue.size)) { it.stableKey }
+    val fresh = candidates.filter { existingKeys.add(it.stableKey) }
+    if (fresh.isNotEmpty()) return fresh
+    val recentKeys = existingQueue.takeLast(12).mapTo(HashSet()) { it.stableKey }
+    val cycled = LinkedHashSet<String>()
+    return candidates.filter { it.stableKey !in recentKeys && cycled.add(it.stableKey) }
 }

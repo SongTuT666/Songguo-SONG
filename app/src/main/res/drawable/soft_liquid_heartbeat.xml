@@ -1,0 +1,42 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:aapt="http://schemas.android.com/aapt"
+    android:width="24dp"
+    android:height="24dp"
+    android:viewportWidth="24"
+    android:viewportHeight="24">
+    <!--
+      Soft Liquid 心动模式图标：丰盈圆润珍珠质感心形，中段采用 evenOdd 真实镂空心电脉搏折线，
+      让底层液态玻璃与封面氛围透过脉搏线条自然透出，并保留左上角柔和珍珠高光。
+    -->
+    <path
+        android:fillType="evenOdd"
+        android:pathData="M12.0,20.9C11.6,20.9 11.2,20.75 10.85,20.45C6.15,16.45 2.5,13.25 2.5,8.95C2.5,5.65 5.05,3.2 8.2,3.2C9.95,3.2 11.35,4.0 12.0,5.15C12.65,4.0 14.05,3.2 15.8,3.2C18.95,3.2 21.5,5.65 21.5,8.95C21.5,13.25 17.85,16.45 13.15,20.45C12.8,20.75 12.4,20.9 12.0,20.9ZM5.5,10.65C5.1,10.65 4.8,10.95 4.8,11.35C4.8,11.75 5.1,12.05 5.5,12.05H8.05C8.35,12.05 8.62,11.86 8.72,11.58L9.65,9.05L11.25,14.65C11.35,14.98 11.65,15.2 11.98,15.2C12.31,15.2 12.6,14.97 12.69,14.65L13.92,10.35L14.55,11.65C14.68,11.9 14.94,12.05 15.22,12.05H18.5C18.9,12.05 19.2,11.75 19.2,11.35C19.2,10.95 18.9,10.65 18.5,10.65H15.68L14.55,8.35C14.41,8.08 14.13,7.92 13.83,7.95C13.53,7.98 13.28,8.19 13.19,8.48L11.98,12.7L10.38,7.15C10.29,6.83 10.0,6.6 9.67,6.6C9.34,6.6 9.05,6.81 8.95,7.12L7.52,10.65H5.5Z">
+        <aapt:attr name="android:fillColor">
+            <gradient
+                android:startX="5"
+                android:startY="3"
+                android:endX="19"
+                android:endY="21"
+                android:startColor="#FFFFFFFF"
+                android:centerColor="#FFF6F1E6"
+                android:endColor="#FFB9A99B" />
+        </aapt:attr>
+    </path>
+    <!-- Soft top-left pearl specular arc -->
+    <path
+        android:pathData="M4.6,8.2C4.8,6.1 6.4,4.7 8.4,4.6"
+        android:fillColor="#00000000"
+        android:strokeWidth="0.65"
+        android:strokeLineCap="round">
+        <aapt:attr name="android:strokeColor">
+            <gradient
+                android:startX="4.6"
+                android:startY="5"
+                android:endX="8.4"
+                android:endY="7.5"
+                android:startColor="#E0FFFFFF"
+                android:endColor="#00FFFFFF" />
+        </aapt:attr>
+    </path>
+</vector>

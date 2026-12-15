@@ -46,6 +46,9 @@ private val onlineSongSearchSources = setOf(
     MusicSource.NETEASE, MusicSource.QQ, MusicSource.KUGOU, MusicSource.QISHUI, MusicSource.BODIAN, MusicSource.PLUGIN,
 )
 
+/** Separate decisions about a single recording from account-wide and temporary failures. */
+enum class PlaybackFailureKind { TRANSIENT, TRACK_UNAVAILABLE, SESSION, RATE_LIMIT }
+
 /** 在线音源仓库：封装搜索与歌词获取逻辑 */
 @Singleton
 class RemoteMusicRepository @Inject constructor(
@@ -71,6 +74,8 @@ class RemoteMusicRepository @Inject constructor(
         val observedSong: Song? = null,
         /** The provider confirmed that this account lacks the subscription needed for this recording. */
         val vipRequired: Boolean = false,
+        /** Optional for providers which still use legacy feedback. Independent of catalog observations. */
+        val failureKind: PlaybackFailureKind? = null,
     )
 
     data class QueuePlaybackResolution(
@@ -121,7 +126,26 @@ class RemoteMusicRepository @Inject constructor(
     }
 
     private suspend fun searchNeteaseSongs(query: String, limit: Int, offset: Int): CatalogPage<Song> {
-        val page = parseNeteaseSongSearchPage(api.search(query, limit = limit, offset = offset), offset, limit, json)
+        val cookie = accountRepository.cookieOrNull()
+        val raw = try {
+            val primary = api.cloudSearch(query, type = 1, limit = limit, offset = offset, cookie = cookie)
+            if ((primary["code"] as? kotlinx.serialization.json.JsonPrimitive)?.content?.toIntOrNull() == 200) {
+                primary
+            } else {
+                runCatching { api.search(query, limit = limit, offset = offset) }.getOrDefault(primary)
+            }
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (primaryError: Exception) {
+            try {
+                api.search(query, limit = limit, offset = offset)
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (_: Exception) {
+                throw primaryError
+            }
+        }
+        val page = parseNeteaseSongSearchPage(raw, offset, limit, json)
         val detailResponse = if (page.items.isEmpty()) null else try {
             api.songDetails(
                 idsJson = page.items.joinToString(prefix = "[", postfix = "]") { "{\"id\":${it.id}}" },
@@ -192,6 +216,11 @@ class RemoteMusicRepository @Inject constructor(
         playbackResolutionCache.removeAll { it.song.stableKey == songKey }
     }
 
+    /** Only after an actual stream failure, never for proactive URL renewal. */
+    internal fun reportFailedPlaybackNode(song: Song) {
+        if (song.source == MusicSource.QQ) experimentalProviders.reportFailedQqNode(song)
+    }
+
     private val pluginPlaybackRequests = PlaybackRequestCoordinator<String, PlaybackResolution>()
 
     suspend fun resolvePlayback(
@@ -230,11 +259,11 @@ class RemoteMusicRepository @Inject constructor(
                 val resolveInput = if (song.usesPrivatePlaybackAccount) identity.song else song.withoutResolvedPlaybackQuality()
                 resolvePlaybackUncoordinated(resolveInput, qualityOverride, snapshot).also { resolved ->
                     val resolvedSong = resolved.song
-                    if (song.source == MusicSource.QISHUI &&
-                        capturePlaybackSnapshot(song, qualityOverride).identity != identity) return@also
+                    // Verify the account/settings identity did not change mid-flight before
+                    // recording observations or caching a URL under the captured scope.
+                    val scopeStillCurrent = capturePlaybackSnapshot(song, qualityOverride).identity == identity
+                    if (!scopeStillCurrent) return@also
                     if (song.source == MusicSource.QQ && (resolvedSong != null || resolved.observedSong != null)) {
-                        // QQ performs I/O with the live login. Confirm the captured scope before publishing metadata or transport.
-                        if (capturePlaybackSnapshot(song, qualityOverride).identity != identity) return@also
                         qqBadgeObservations.record(snapshot.primaryAccount, snapshot.platformCredentialGeneration, identity.song, resolved)
                     }
                     if (resolvedSong != null && !resolvedSong.isTrial && resolvedSong.qishuiPlayback == null &&
@@ -274,7 +303,11 @@ class RemoteMusicRepository @Inject constructor(
         val clean = song.withoutAccountPlaybackResolution()
         val primaryAccount = if (isNetease) activeNetease?.profile?.userId?.toString()
             else activePlatform?.takeIf { it.loggedIn }?.userId
-        val primaryCookie = if (isNetease) activeNetease?.cookie else null
+        val primaryCookie = when (song.source) {
+            MusicSource.NETEASE -> activeNetease?.cookie
+            MusicSource.KUGOU, MusicSource.BODIAN -> platformAccounts.cookieOrNull(song.source)
+            else -> null
+        }
         val primaryVipType = if (isNetease) activeNetease?.profile?.vipType else null
         val generation = activePlatform?.credentialGenerationOrNull
         val platformVipType = activePlatform?.takeIf {
@@ -353,7 +386,14 @@ class RemoteMusicRepository @Inject constructor(
         val strictQuality = qualityOverride != null && supportsQuality
         val requestedQuality = snapshot?.identity?.quality ?: effectiveRequestedQuality(song.source, qualityOverride)
         if (song.source in setOf(MusicSource.QQ, MusicSource.KUGOU, MusicSource.QISHUI, MusicSource.BODIAN)) {
-            val resolution = experimentalProviders.resolve(song, requestedQuality, strictQuality = strictQuality)
+            val pinCookie = snapshot != null && song.source in setOf(MusicSource.KUGOU, MusicSource.BODIAN)
+            val resolution = experimentalProviders.resolve(
+                song = song,
+                requestedQuality = requestedQuality,
+                playbackCookie = if (pinCookie) snapshot?.primaryCookie else null,
+                strictQuality = strictQuality,
+                pinPlaybackCookie = pinCookie,
+            )
             return if (strictQuality) {
                 resolution.requireExactQuality(song.source, requestedQuality)
             } else {

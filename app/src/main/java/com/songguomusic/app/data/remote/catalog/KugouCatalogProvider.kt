@@ -10,6 +10,7 @@ import com.songguomusic.app.data.model.Song
 import com.songguomusic.app.data.model.SongCatalogReferences
 import com.songguomusic.app.data.remote.stripAudioFileExtension
 import com.songguomusic.app.data.remote.PlatformAccountRepository
+import com.songguomusic.app.data.remote.PlatformPlaylist
 import com.songguomusic.app.util.SuspendingLruCache
 import java.security.MessageDigest
 import javax.inject.Inject
@@ -119,6 +120,69 @@ class KugouCatalogProvider @Inject constructor(
         return paged("album/song", "albumid", album.id, offset, limit) {
             parseKugouCatalogSong(it, albumContext = album)
         }
+    }
+
+    internal suspend fun searchPlaylists(query: String, offset: Int, limit: Int): CatalogPage<PlatformPlaylist> {
+        val keyword = query.trim()
+        if (keyword.isEmpty()) return CatalogPage(emptyList(), total = 0)
+        return paged(
+            path = "search/special",
+            idKey = "keyword",
+            id = keyword,
+            offset = offset,
+            limit = limit.coerceIn(1, 50),
+            extra = mapOf("version" to "9108", "sver" to "2", "filter" to "0"),
+            parse = ::parseKugouCatalogPlaylist,
+        )
+    }
+
+    internal suspend fun publicPlaylist(id: String): Pair<PlatformPlaylist, List<Song>> = coroutineScope {
+        val validId = kugouPublicPlaylistId(id)?.toString()
+            ?: throw CatalogLoadException("缺少有效的酷狗公开歌单编号")
+        val firstSongPage = async {
+            get(
+                "special/song",
+                "specialid" to validId,
+                "page" to "1",
+                "pagesize" to "100",
+                "version" to "9108",
+                "area_code" to "1",
+            )
+        }
+        val info = get("special/info", "specialid" to validId, "version" to "9108").kgObject("data")
+            ?: throw CatalogLoadException("酷狗暂未返回这张歌单的资料")
+        val playlist = parseKugouCatalogPlaylist(info)
+            ?.takeIf { it.id == validId }
+            ?: throw CatalogLoadException("酷狗返回的歌单资料不匹配，请稍后重试")
+        val extra = mapOf("version" to "9108", "area_code" to "1")
+        val songs = mutableListOf<Song>()
+        var page = paged(
+            path = "special/song",
+            idKey = "specialid",
+            id = validId,
+            offset = 0,
+            limit = 100,
+            extra = extra,
+            prefetchedFirst = firstSongPage.await(),
+        ) { parseKugouCatalogSong(it) }
+        songs += page.items
+        var pagesRead = 1
+        while (page.nextOffset != null && pagesRead < 10) {
+            val next = page.nextOffset ?: break
+            page = paged(
+                path = "special/song",
+                idKey = "specialid",
+                id = validId,
+                offset = next,
+                limit = 100,
+                extra = extra,
+            ) { parseKugouCatalogSong(it) }
+            if (page.items.isEmpty()) break
+            songs += page.items
+            pagesRead++
+        }
+        val distinctSongs = songs.distinctBy(Song::stableKey)
+        playlist.copy(trackCount = distinctSongs.size) to distinctSongs
     }
 
     override suspend fun resolveSongReferences(song: Song): SongCatalogReferences {
@@ -344,6 +408,35 @@ internal fun kugouCatalogArtistReferencesComplete(item: JsonObject): Boolean {
         }
     if (display.isBlank()) return true // Structured pairs are authoritative when no aggregate is present.
     return kgArtistNamesCoverDisplay(artists, display)
+}
+
+internal const val KUGOU_PUBLIC_PLAYLIST_KEY = "kugou_public_playlist"
+
+internal fun kugouPublicPlaylistId(text: String?): Long? =
+    text?.toLongOrNull()?.takeIf { it > 0L && it.toString() == text }
+
+internal fun parseKugouCatalogPlaylist(item: JsonObject): PlatformPlaylist? {
+    val id = kgNumericId(item.kgText("specialid", "id")) ?: return null
+    val name = kgClean(item.kgText("specialname", "name").orEmpty()).takeIf(String::isNotBlank) ?: return null
+    val cover = kgArtwork(item.kgText("imgurl", "cover")).orEmpty()
+    val creator = kgClean(item.kgText("nickname", "username").orEmpty())
+    val count = item.kgInt("songcount", "song_count")?.takeIf { it >= 0 } ?: -1
+    val description = kgClean(item.kgText("intro", "description").orEmpty()).takeIf(String::isNotBlank)
+    return PlatformPlaylist(
+        source = MusicSource.KUGOU,
+        id = id,
+        name = name,
+        artworkUrl = cover,
+        trackCount = count,
+        owned = false,
+        writable = false,
+        favorite = false,
+        creatorName = creator,
+        platformData = buildMap {
+            put(KUGOU_PUBLIC_PLAYLIST_KEY, "true")
+            description?.let { put("description", it) }
+        },
+    )
 }
 
 internal fun parseKugouCatalogAlbum(item: JsonObject, artistContext: CatalogArtist? = null): CatalogAlbum? {

@@ -1,5 +1,6 @@
 package com.songguomusic.app.ui.components
 
+import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Box
@@ -26,11 +27,10 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.State
 import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.remember
-import androidx.compose.runtime.setValue
-import androidx.compose.runtime.snapshotFlow
 import androidx.compose.runtime.staticCompositionLocalOf
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -57,7 +57,7 @@ import com.songguomusic.app.data.model.platformRowKey
 import com.songguomusic.app.ui.motion.LocalSongMotion
 import com.songguomusic.app.ui.motion.rememberSurfaceVisual
 import com.songguomusic.app.ui.glass.GlassParameters
-import kotlinx.coroutines.flow.first
+import kotlin.math.roundToInt
 
 private val LocalQueueTextColor = staticCompositionLocalOf { Color(0xFFF6F1E6) }
 private val CreamText: Color
@@ -93,9 +93,20 @@ private fun QueueTrackMetadata(
     track: QueueTrackMorph?,
     modifier: Modifier,
     sharedOwner: Any?,
+    emphasis: State<Float>?,
 ) {
     // Both endpoints retain their actual native paint; the shared renderer mixes identities.
-    val titleInk = if (isCurrent) QueueCurrentAccent else CreamText.copy(alpha = .92f)
+    val focus = emphasis?.value ?: if (isCurrent) 1f else 0f
+    val titleInk = when (focus) {
+        0f -> CreamText.copy(alpha = .92f)
+        1f -> QueueCurrentAccent
+        else -> lerp(CreamText.copy(alpha = .92f), QueueCurrentAccent, focus)
+    }
+    val titleWeight = when (focus) {
+        0f -> FontWeight.Normal
+        1f -> FontWeight.Bold
+        else -> FontWeight((400 + 300 * focus).roundToInt())
+    }
     val artistInk = CreamText.copy(alpha = if (isDragging) dragStyle.liftedArtistAlpha else .62f)
     val metadataMayAnimate by remember(track, song.stableKey) {
         derivedStateOf { track?.targetMetadataMayAnimate(song.stableKey) != false }
@@ -112,7 +123,7 @@ private fun QueueTrackMetadata(
             style = if (dragStyle == QueueDragStyle.NOW_PLAYING)
                 MaterialTheme.typography.bodyLarge.withAutoGlassReadability(titleInk, readabilityParameters)
                 else MaterialTheme.typography.bodyLarge,
-            fontWeight = if (isCurrent) FontWeight.Bold else FontWeight.Normal,
+            fontWeight = titleWeight,
             color = titleInk,
             maxLines = 1,
             overflow = TextOverflow.Ellipsis,
@@ -351,10 +362,13 @@ private fun QueueSongList(
     sharedTrack: QueueTrackMorph? = null,
     compactLayout: QueueCardLayout? = null,
 ) {
-    // The compact card knows its endpoint before LazyColumn's first measure.
-    val listState = rememberLazyListState(initialFirstVisibleItemIndex = compactLayout?.initialScrollIndex ?: 0)
+    // Open at the real row on the very first measure, then follow changes in place.
+    val anchor = compactLayout?.initialScrollIndex ?: queueFollowAnchor(currentIndex, queue.size)
+    val listState = rememberLazyListState(initialFirstVisibleItemIndex = anchor)
     val queueItemKeys = remember(queue) { buildQueueItemKeys(queue) }
     val currentItemKey = queueItemKeys.getOrNull(currentIndex)
+    val follow = if (compactLayout == null) rememberQueueFollowMotion(listState, currentItemKey, anchor) else null
+    val motion = LocalSongMotion.current
     val sharedTargetToken = remember(currentItemKey, sharedTrack) { Any() }
     DisposableEffect(sharedTrack, sharedTargetToken) {
         onDispose { sharedTrack?.clearTarget(sharedTargetToken) }
@@ -366,26 +380,16 @@ private fun QueueSongList(
         currentItemVisible = currentItemVisible,
         isPlaying = isPlaying,
         scrolling = listState.isScrollInProgress,
-        motionAllowed = LocalSongMotion.current.spatialMotionEnabled,
+        motionAllowed = motion.spatialMotionEnabled,
     )
     val playbackPhase = rememberQueuePlaybackPhase(animatePlayback, currentItemKey)
     val horizontalLayout = remember(dragStyle) { queueHorizontalLayout(dragStyle) }
     val readabilityParameters = if (dragStyle == QueueDragStyle.PLAYBACK_BAR) playbackGlassParameters()
         else glassReadabilityParameters()
 
-    LaunchedEffect(currentIndex, currentItemKey, queue.size, compactLayout?.visibleRows) {
-        if (queue.isEmpty()) return@LaunchedEffect
-        val target = compactLayout?.initialScrollIndex ?: (currentIndex - 1).coerceAtLeast(0)
-        if (compactLayout != null) {
-            // A redundant request followed by scrollToItem schedules another initial
-            // layout even when the current song already occupies the right row.
-            if (listState.firstVisibleItemIndex != target || listState.firstVisibleItemScrollOffset != 0)
-                listState.requestScrollToItem(target)
-        } else {
-            listState.requestScrollToItem(target)
-            snapshotFlow { listState.layoutInfo.visibleItemsInfo.isNotEmpty() }.first { it }
-            listState.scrollToItem(target)
-        }
+    if (compactLayout != null) LaunchedEffect(currentIndex, currentItemKey, queue.size, compactLayout.visibleRows) {
+        if (queue.isNotEmpty() && (listState.firstVisibleItemIndex != anchor || listState.firstVisibleItemScrollOffset != 0))
+            listState.requestScrollToItem(anchor)
     }
 
     // Compact layout has its real height and no filler, so it needs no second
@@ -419,6 +423,11 @@ private fun QueueSongList(
             },
         ) { song, index, isDragging ->
             val isCurrent = index == currentIndex
+            val emphasis = if (follow != null) animateFloatAsState(
+                targetValue = if (isCurrent) 1f else 0f,
+                animationSpec = motion.optical(if (isCurrent) 265 else 195),
+                label = "queueRowEmphasis",
+            ) else null
             val dividerColor = lerp(CreamText, barColor, 0.44f).copy(alpha = 0.24f)
             val sharedDragMaterial = isDragging && LocalLiquidGlassMaterialMode.current != null
             QueueDragMaterialSurface(enabled = sharedDragMaterial, style = dragStyle) {
@@ -472,12 +481,13 @@ private fun QueueSongList(
                     isPlaying = isPlaying,
                     animate = animatePlayback && !isDragging,
                     phase = { playbackPhase.value },
+                    emphasis = emphasis,
                     usePreparedArtwork = currentTrack != null,
                 )
                 }
                 Spacer(Modifier.width(12.dp))
                 QueueTrackMetadata(song, isCurrent, isDragging, dragStyle, listState.isScrollInProgress,
-                    readabilityParameters, currentTrack, Modifier.weight(1f), sharedTargetToken)
+                    readabilityParameters, currentTrack, Modifier.weight(1f), sharedTargetToken, emphasis)
                 }
                 val rowKey = song.platformRowKey()
                 val isFavorite = favoriteKeys[rowKey]
@@ -529,9 +539,10 @@ private fun QueueSongList(
     if (compactLayout != null) {
         Box(viewportModifier) { drawQueue(0.dp) }
     } else {
-        BoxWithConstraints(viewportModifier) {
-            val targetOffset = QueueSongRowHeight * (currentIndex - 1).coerceAtLeast(0)
-            drawQueue((targetOffset - (QueueSongRowHeight * queue.size - maxHeight)).coerceAtLeast(0.dp))
+        val playerFollow = checkNotNull(follow)
+        BoxWithConstraints(viewportModifier.then(playerFollow.viewportModifier())) {
+            val reserved = maxOf(anchor, playerFollow.reservedAnchor).coerceAtMost((queue.size - 2).coerceAtLeast(0))
+            drawQueue((maxHeight - QueueSongRowHeight * (queue.size - reserved)).coerceAtLeast(0.dp))
         }
     }
 }

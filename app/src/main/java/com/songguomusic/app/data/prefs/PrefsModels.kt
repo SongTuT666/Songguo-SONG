@@ -261,7 +261,18 @@ data class EmilyVisualSettings(
     val lyricMotionStyle: String = "float",
     val lyricTranslationMode: String = "multi",
     val lyricGlow: Boolean = true,
+    val stageMode: String = "original",
+    // Stored only while off. Existing "parts" / "arrange" documents keep their exact meaning.
+    val previousStageMode: String? = null,
 ) {
+    val stageEnabled: Boolean get() = stageMode in AI_STAGE_MODES
+
+    fun withStageEnabled(enabled: Boolean): EmilyVisualSettings = when {
+        enabled == stageEnabled -> this
+        enabled -> copy(stageMode = previousStageMode ?: "arrange", previousStageMode = null)
+        else -> copy(stageMode = "original", previousStageMode = stageMode)
+    }.normalized()
+
     fun normalized(): EmilyVisualSettings = copy(
         stageJumpStrength = stageJumpStrength.finiteIn(0f, 2f, DEFAULT_STAGE_JUMP),
         intensity = intensity.finiteIn(0f, 1.6f, .85f),
@@ -276,6 +287,8 @@ data class EmilyVisualSettings(
             in DISPLAY_MODES -> lyricDisplayMode
             else -> "cinema"
         },
+        stageMode = stageMode.takeIf { it in AI_STAGE_MODES } ?: "original",
+        previousStageMode = previousStageMode?.takeIf { !stageEnabled && it in AI_STAGE_MODES },
         lyricMotionStyle = lyricMotionStyle.takeIf { it in MOTION_STYLES } ?: "float",
         lyricTranslationMode = lyricTranslationMode.takeIf { it in TRANSLATION_MODES } ?: "multi",
     )
@@ -296,6 +309,8 @@ data class EmilyVisualSettings(
             .put("lyricMotionStyle", value.lyricMotionStyle)
             .put("lyricTranslationMode", value.lyricTranslationMode)
             .put("lyricGlow", value.lyricGlow)
+            .put("stageMode", value.stageMode)
+            .apply { value.previousStageMode?.let { put("previousStageMode", it) } }
             .toString()
     }
 
@@ -303,6 +318,7 @@ data class EmilyVisualSettings(
         const val DEFAULT_STAGE_JUMP = .2f
         const val DEFAULT_CAMERA = .2f
         internal const val STORED_SCHEMA_VERSION = 6
+        val AI_STAGE_MODES = setOf("parts", "sections", "arrange")
         val DISPLAY_MODES = setOf("dual", "triple", "cinema")
         val MOTION_STYLES = setOf("float", "glass", "smooth", "quick", "shine", "glitch")
         val TRANSLATION_MODES = setOf("off", "current", "dual", "multi")
@@ -352,6 +368,8 @@ data class EmilyVisualSettings(
                     lyricMotionStyle = json.optString("lyricMotionStyle", "float"),
                     lyricTranslationMode = json.optString("lyricTranslationMode", "multi"),
                     lyricGlow = json.optBoolean("lyricGlow", true),
+                    stageMode = json.optString("stageMode", "original"),
+                    previousStageMode = json.optString("previousStageMode", "").takeIf { it in AI_STAGE_MODES },
                 ).normalized()
             }.getOrDefault(EmilyVisualSettings())
         }
@@ -368,6 +386,7 @@ enum class HomeModule(
 ) {
     NETEASE_DAILY("recommendation:NETEASE", RecommendationProvider.NETEASE),
     NETEASE_RADAR("recommendation:NETEASE_RADAR", RecommendationProvider.NETEASE_RADAR),
+    NETEASE_MODE_PAIR("recommendation:NETEASE_MODES"),
     QQ_DAILY("recommendation:QQ", RecommendationProvider.QQ),
     KUGOU_DAILY("recommendation:KUGOU", RecommendationProvider.KUGOU),
     QISHUI_DAILY("recommendation:QISHUI", RecommendationProvider.QISHUI),
@@ -384,6 +403,7 @@ private val legacyHomeModuleOrder = HomeModule.entries.filterNot { it == HomeMod
 val DEFAULT_HOME_MODULE_ORDER: List<HomeModule> = listOf(
     HomeModule.NETEASE_DAILY,
     HomeModule.NETEASE_RADAR,
+    HomeModule.NETEASE_MODE_PAIR,
     HomeModule.QQ_DAILY,
     HomeModule.KUGOU_DAILY,
     HomeModule.QISHUI_DAILY,
@@ -418,9 +438,17 @@ internal fun restoredHomeModuleLayout(
     }
     val defaults = if (legacyProviders.isEmpty()) DEFAULT_HOME_MODULE_ORDER
         else legacyProviders.mapNotNull(homeModulesByProvider::get) + legacyHomeModuleOrder
-    val order = (savedOrder.orEmpty() + defaults.map(HomeModule::id)).filter(String::isNotBlank).distinct()
+    var order = (savedOrder.orEmpty() + defaults.map(HomeModule::id)).filter(String::isNotBlank).distinct()
     // Keep unknown IDs so a temporary downgrade preserves unavailable module settings.
     val hiddenIds = hidden.filterTo(linkedSetOf(), String::isNotBlank)
+    val modesId = HomeModule.NETEASE_MODE_PAIR.id
+    if (savedOrder != null && modesId !in savedOrder) {
+        val anchorIndex = order.indexOf(HomeModule.NETEASE_RADAR.id)
+            .takeIf { it >= 0 } ?: order.indexOf(HomeModule.NETEASE_DAILY.id)
+        order = (order - modesId).toMutableList().apply {
+            add(if (anchorIndex >= 0) (anchorIndex + 1).coerceAtMost(size) else 0, modesId)
+        }
+    }
     val curveId = HomeModule.LISTENING_CURVE.id
     if (savedOrder?.contains(curveId) == true) return HomeModuleLayout(order, hiddenIds)
 
@@ -428,7 +456,8 @@ internal fun restoredHomeModuleLayout(
     val orderWithCurve = (order - curveId).toMutableList().apply {
         add(indexOf(wallId) + 1, curveId)
     }
-    return HomeModuleLayout(orderWithCurve, if (wallId in hiddenIds) hiddenIds + curveId else hiddenIds)
+    if (wallId in hiddenIds) hiddenIds.add(curveId)
+    return HomeModuleLayout(orderWithCurve, hiddenIds)
 }
 
 internal data class HomeModuleLayout(

@@ -83,7 +83,9 @@ class AppStatementViewModel @Inject constructor(
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000L), null)
 
     fun acknowledge() {
-        viewModelScope.launch { settingsRepository.acknowledgeAppStatement() }
+        viewModelScope.launch {
+            settingsRepository.acknowledgeAppStatement(com.songguomusic.app.BuildConfig.VERSION_CODE)
+        }
     }
 }
 

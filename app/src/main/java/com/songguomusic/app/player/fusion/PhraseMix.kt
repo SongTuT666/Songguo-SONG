@@ -15,6 +15,7 @@ internal class FusionBridge(
     val bpmA: Double,
     val bpmB: Double,
     val splitBeat: Int = 24,
+    val layers: FusionLayers? = null,
 )
 
 /**
@@ -29,6 +30,12 @@ internal object PhraseMix {
         val t = value.coerceIn(0.0,1.0)
         return t*t*(3.0-2.0*t)
     }
+
+    // Audio similarity is a normalized inner product. Reserving the
+    // opening requires a projection that explains at least three quarters
+    // of the waveform energy. Availability below this is unchanged.
+    internal fun reserveOpening(p: Plan): Boolean = p.smart && !p.pickup && !p.short &&
+        !p.decay && p.correlation>0 && p.correlation*p.correlation>=.75
 
     fun available(a: FloatArray, b: FloatArray, p: Plan): Boolean {
         if (p.pickup) return PickupMix.available(a,b,p)
@@ -49,16 +56,29 @@ internal object PhraseMix {
             p.firstFrame.toLong() + 2 * p.loopFrames + rate <= b.size / 2
     }
 
-    internal class Clock(val a: Double, val b: Double, beats: Int = 32) {
-        val length = 2 * beats * 60.0 / (a+b)
+    internal class Clock(val a: Double, val b: Double, beats: Int = 32, val pivot: Int = 0) {
+        val hinged = pivot in 1 until beats
+        private val mid = (a+b)*.5
+        private val first = if (hinged) 120*pivot/(a+mid) else 0.0
+        val length = if (hinged) first+120*(beats-pivot)/(mid+b) else 120*beats/(a+b)
         private val slope = (b-a) / length
-        fun time(beat: Double) = 120 * beat / (a + sqrt(a*a + 120*slope*beat))
-        fun beats(time: Double) = time * (a + .5*slope*time) / 60
+        private val before = if (hinged) (mid-a)/first else slope
+        private val after = if (hinged) (b-mid)/(length-first) else slope
+        fun time(beat: Double): Double {
+            if (!hinged || beat<=pivot) return 120*beat/(a+sqrt(a*a+120*before*beat))
+            val delta = beat-pivot
+            return first+120*delta/(mid+sqrt(mid*mid+120*after*delta))
+        }
+        fun beats(time: Double): Double {
+            if (!hinged || time<=first) return time*(a+.5*before*time)/60
+            val delta = time-first
+            return pivot+delta*(mid+.5*after*delta)/60
+        }
         val up = slope / (2*a*rate)
         val down = -slope / (2*b*rate)
     }
 
-    fun render(a: FloatArray, b: FloatArray, p: Plan): FusionBridge {
+    fun render(a: FloatArray, b: FloatArray, p: Plan, harmony: Double = 0.0): FusionBridge {
         require(available(a, b, p))
         ensureFusionActive()
         if (p.pickup) return PickupMix.render(a,b,p)
@@ -72,7 +92,7 @@ internal object PhraseMix {
         // Reuse the outgoing buffer for the result to keep down peak heap use.
         val out = BeatWarp.stretch(a, ramp, end, clock.up)
         val inc = BeatWarp.stretch(b, bAnchor, end-entry, clock.down, backwards = true)
-        blend(out, inc, entry, end, clock)
+        val layers = blend(out, inc, entry, end, clock, harmony)
         protectPeaks(out)
         return FusionBridge(
             samples = out,
@@ -81,6 +101,7 @@ internal object PhraseMix {
             overlapSec = entry.toDouble() / rate,
             bpmA = clock.a,
             bpmB = clock.b,
+            layers = layers,
         )
     }
 
@@ -244,9 +265,23 @@ internal object PhraseMix {
         return accents
     }
 
-    private fun blend(a: FloatArray, b: FloatArray,
-                      start: Int, end: Int, clock: Clock) {
+    internal fun blend(a: FloatArray, b: FloatArray,
+                      start: Int, end: Int, clock: Clock, harmony: Double,
+                      isolatedA: FloatArray? = null, isolatedB: FloatArray? = null, meter: StageMeter? = null): FusionLayers {
         val accents = alignPickup(a,b,start,clock)
+        // Analyze after pickup alignment. Keep the original beat treatment,
+        // attenuating only the overlapping voiced part of the opposite deck.
+        val overlap = a.copyOfRange(2*start,2*end)
+        val drums = DrumFusion.arrange(DrumFusion.analyze(overlap),DrumFusion.analyze(b),
+            0.0,0.0,(end-start).toDouble()/rate,clock.time(24.0)-start.toDouble()/rate,
+            120.0/(clock.a+clock.b))
+        val dg = DoubleArray(6)
+        val filterA = AdaptiveMix.Filter()
+        val filterB = AdaptiveMix.Filter()
+        val leadA = if (isolatedA==null) VocalSplit.analyze(overlap) else null
+        val leadB = if (isolatedB==null) VocalSplit.analyze(b) else null
+        var pullA = 0.0
+        var pullB = 0.0
         val low = Split(false)
         val high = Split(true)
         // These bands shape the recorded mix, without assuming isolated
@@ -278,6 +313,22 @@ internal object PhraseMix {
         // feedback. An even ring length keeps both stereo channels separate.
         val taps = FloatArray(2*(rate/18))
         var pos = 0
+        val block = rate/20
+        var powerA = 0.0
+        var powerB = 0.0
+        var dual = 0
+        val leads = LeadMeter()
+        val refA = referencePower(overlap)
+        val refB = referencePower(b)
+        // Let the pluck and kick body through independently of the shaker.
+        // A dissonant pickup shares less of its pitched middle. A strongly
+        // mastered intro should not erase the quieter record's last word.
+        val ratio = sqrt((refA + 1e-8)/(refB + 1e-8)).coerceIn(.6,1.2)
+        val pitched = ratio*(1+.60*min(0.0,harmony))
+        val wood = Split(false).also { it.tune(860.0,.82) }
+        val kick = Split(false).also { it.tune(138.0,.84) }
+        var woodGain = 0.0
+        var kickGain = 0.0
         var aWet = 0.0
         var bWet = 0.0
         var aGain = 1.0
@@ -286,7 +337,12 @@ internal object PhraseMix {
             val j = i-start
             if (j % 24 == 0) {
                 ensureFusionActive()
+                drums.gains(j.toDouble()/rate,dg)
                 val beat = clock.beats(i.toDouble()/rate) - 16
+                val trade = smooth((beat-7.35)/1.05)
+                val incomingVoice = leadB?.presence(j.toDouble()/rate) ?: 0.0
+                pullA = .87*trade*smooth(incomingVoice*1.8)
+                pullB = .90*(1-trade)*smooth((leadA?.presence(j.toDouble()/rate) ?: 0.0)*1.8)
                 // Keep the last line present, then pull its top down as the
                 // incoming transients appear. Bass changes hands last.
                 val cutoffA = max(410.0,1460.0 * 2.0.pow((8-beat)*.22 - .6*smooth((beat-9)/3.8)))
@@ -315,6 +371,10 @@ internal object PhraseMix {
                 val downbeat = .42*smooth((beat-7.74)/.22)*(1-smooth((beat-8.12)/.31))
                 bGain = smooth((beat-1.3)/3.8) * (.66+.15*smooth((beat-8)/3)+.19*smooth((beat-14.4)/1.5)-downbeat)
                 color = smooth((beat-7.5)/.52)*(1-smooth((beat-15.1)/.78))
+                val handover = smooth((j.toDouble()/rate-drums.bassPivot+.02)/.38)
+                val room = (1-smooth((beat-13.5)/2.25)) * (1-.88*incomingVoice)
+                woodGain = (.108-.088*handover)*pitched*room*smooth((beat-.55)/2.05)
+                kickGain = .23*ratio*handover*room
                 lift = .088*color
                 release = color * (1-smooth((beat-10.7)/1.40))
                 support = turn * (1-smooth((beat-14)/1.7))
@@ -326,9 +386,14 @@ internal object PhraseMix {
                 join = 1-.24*smooth((beat-14.45)/.90)*(1-smooth((beat-15.75)/.185))
                 detail += (target-detail)*(if (target<detail) .21 else .027)
             }
+            val voiceA = leadA?.sample(j)?.toDouble() ?: isolatedA!![2*j].toDouble()
+            val voiceB = leadB?.sample(j)?.toDouble() ?: isolatedB!![2*j].toDouble()
+            leads.sample(voiceA*(1-pullA)*aGain,voiceB*(1-pullB)*bGain,j)
+            val reduceA = (pullA*voiceA).toFloat()
+            val reduceB = (pullB*voiceB).toFloat()
             for (ch in 0..1) {
-                val va = a[i*2+ch]
-                val vb = b[j*2+ch]
+                val va = a[i*2+ch] - reduceA
+                val vb = b[j*2+ch] - reduceB
                 val thinned = (va + subWet*(sub.tick(va,ch)-va)).toFloat()
                 val sa = thinned + aWet * (low.tick(thinned,ch)-thinned)
                 val sb = vb + bWet * (high.tick(vb,ch)-vb)
@@ -349,10 +414,36 @@ internal object PhraseMix {
                 taps[pos] = dry.toFloat()
                 pos = (pos+1)%taps.size
                 val pickup = (dry + wash*reflections)*join
-                val outgoing = sa*drum + carried + (.12*release+.12*support)*midrange
-                val incoming = pickup*bGain*(1-(.32-.33*ending)*accent*color)
-                a[i*2+ch] = (outgoing + incoming).toFloat()
+                val outgoing = (sa*drum + carried + (.12*release+.12*support)*midrange) *
+                    (1+.17*support)
+                val bass = kick.tick(vb,ch)
+                val bed = (wood.tick(vb,ch)-bass)*woodGain + bass*kickGain
+                val incoming = pickup*bGain*(1-(.32-.33*ending)*accent*color) + bed
+                val left = filterA.sample(outgoing.toFloat(),ch,dg[0],dg[1],dg[2])
+                val right = filterB.sample(incoming.toFloat(),ch,dg[3],dg[4],dg[5])
+                a[i*2+ch] = (left+right).toFloat()
+                if (meter != null && j%8 == 0) meter.balance(j,left,right)
+                powerA += left*left
+                powerB += right*right
+            }
+            if ((j+1)%block == 0) {
+                if (min(powerA,powerB) >= max(powerA,powerB)*.003981 &&
+                    powerA > refA*.000631*2*block && powerB > refB*.000631*2*block) dual += 50
+                powerA = 0.0
+                powerB = 0.0
             }
         }
+        return FusionLayers(start*1000/rate,(end*1000+rate-1)/rate,dual,drums.reducedHits,leads.overlap())
+    }
+
+    private fun referencePower(pcm: FloatArray): Double {
+        val size = rate/100*2
+        val levels = DoubleArray(pcm.size/size) { k ->
+            var power = 0.0
+            for (i in k*size until (k+1)*size) power += pcm[i]*pcm[i]
+            power/size
+        }
+        levels.sort()
+        return levels[levels.size*85/100]
     }
 }

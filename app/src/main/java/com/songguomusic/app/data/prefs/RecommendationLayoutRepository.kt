@@ -21,7 +21,7 @@ import kotlinx.serialization.json.Json
 internal val Context.recommendationLayoutStore: DataStore<Preferences> by
     preferencesDataStore(
         name = "recommendation_layout",
-        produceMigrations = { listOf(ListeningCurveLayoutMigration) },
+        produceMigrations = { listOf(ListeningCurveLayoutMigration, NeteaseModesLayoutMigration) },
     )
 
 enum class RecommendationProvider { NETEASE, NETEASE_RADAR, QQ, KUGOU, QISHUI, BODIAN }
@@ -78,6 +78,18 @@ internal object ListeningCurveLayoutMigration : DataMigration<Preferences> {
         val savedOrder = currentData.readSavedHomeModuleOrder()
         if (savedOrder != null) return HomeModule.LISTENING_CURVE.id !in savedOrder
         return currentData.readSavedProviders().isNotEmpty() || !currentData[hiddenHomeModulesKey].isNullOrEmpty()
+    }
+
+    override suspend fun migrate(currentData: Preferences): Preferences =
+        currentData.toMutablePreferences().apply { writeHomeModuleSelection(readHomeModuleLayout(currentData)) }
+
+    override suspend fun cleanUp() = Unit
+}
+
+internal object NeteaseModesLayoutMigration : DataMigration<Preferences> {
+    override suspend fun shouldMigrate(currentData: Preferences): Boolean {
+        val savedOrder = currentData.readSavedHomeModuleOrder() ?: return false
+        return HomeModule.NETEASE_MODE_PAIR.id !in savedOrder
     }
 
     override suspend fun migrate(currentData: Preferences): Preferences =

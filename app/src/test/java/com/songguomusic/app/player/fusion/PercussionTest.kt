@@ -8,6 +8,34 @@ class PercussionTest {
     private val rate = TransitionEngine.RATE
     private val plan = Plan(120.0,120.0,14.0,true,0,4*rate,.91)
 
+    @Test fun coalescingHatsRetainsTheOtherHandsAndTheOriginalSwing() {
+        val intent = PartScore.Plan(PartScore.Style.CARRY,2000,6140,7540,3120,15510,.42,true)
+        val fallback = requireNotNull(intent.followKit(6000,1000,.85))
+        assertEquals(2000,intent.top)
+        assertEquals(6000,fallback.top)
+        assertEquals(intent.drum,fallback.drum)
+        assertEquals(intent.bass,fallback.bass)
+        assertEquals(intent.bed,fallback.bed)
+        assertEquals(intent.voice,fallback.voice)
+        assertEquals(intent.answer,fallback.answer,0.0)
+        assertEquals(intent.style,fallback.style)
+        assertTrue(fallback.pickup)
+    }
+
+    @Test fun isolatedOrWeakKitCannotPullHatsToAnUnrelatedBeat() {
+        val intent = PartScore.Plan(PartScore.Style.REPLY,800,5400,8100,5300,10000,.4,false)
+        assertNull(intent.followKit(5400,1000,.09))
+        assertNull(intent.followKit(5000,1000,.89))
+        assertNull(intent.followKit(6000,1000,.89))
+    }
+
+    @Test fun doNotRetryAHighLaneAlreadyFollowingTheKick() {
+        for (top in intArrayOf(4210,5000,7620)) {
+            val intent=PartScore.Plan(PartScore.Style.MOTIF,top,5100,9000,3110,7000,.0,false)
+            assertNull(intent.followKit(5000,1000,.98))
+        }
+    }
+
     @Test fun carriesBassThroughLastAttackAndEndsOnCleanIncomingSamples() {
         val a = FloatArray(20*rate*2) { (.12*sin(2*PI*165*(it/2)/rate)).toFloat() }
         val b = FloatArray(16*rate*2)

@@ -40,7 +40,7 @@
             'uniform sampler2D uNew,uOld,uNewEdge,uOldEdge;\n' +
             'uniform float uProgress,uFlow,uEdge;\n' + shared + '\n' +
             'void main(){vec2 uv=safeCoverUv(vUv);float p=clamp(uProgress,0.0,1.0);' +
-            'float t=uFlow>.5?songCoverFlowMix(uv,p):p;' +
+            'float t=uFlow>1.5?songCoverMixField(uv,p).x:(uFlow>.5?songCoverFlowMix(uv,p):p);' +
             'if(uEdge>.5){vec4 c=texture2D(uNewEdge,uv);' +
               'if(uFlow>.5&&p<1.0)c=mix(texture2D(uOldEdge,uv),c,t);gl_FragColor=c;}' +
             'else{vec4 c=texture2D(uNew,uv);' +
@@ -54,10 +54,10 @@
       }
       function capture(uniforms) {
         var p = Math.max(0, Math.min(1, Number(uniforms.uColorMixT.value) || 0));
-        var flow = uniforms.uCoverFlow.value > .5;
+        var flow = uniforms.uCoverFlow.value;
         if (p >= 1) return {color: uniforms.uCoverTex.value, edge: uniforms.uEdgeTex.value};
         if (p <= 0) return {color: uniforms.uPrevCoverTex.value,
-          edge: flow ? uniforms.uPrevEdgeTex.value : uniforms.uEdgeTex.value};
+          edge: flow > .5 ? uniforms.uPrevEdgeTex.value : uniforms.uEdgeTex.value};
         initialize();
         var gl = renderer.getContext();
         if (gl.isContextLost()) throw new Error('CoverFlowContextLost');
@@ -80,7 +80,7 @@
         var u = material.uniforms;
         u.uNew.value = uniforms.uCoverTex.value; u.uOld.value = uniforms.uPrevCoverTex.value;
         u.uNewEdge.value = uniforms.uEdgeTex.value; u.uOldEdge.value = uniforms.uPrevEdgeTex.value;
-        u.uProgress.value = p; u.uFlow.value = flow ? 1 : 0;
+        u.uProgress.value = p; u.uFlow.value = flow;
         try {
           renderer.autoClear = false; renderer.setScissorTest(false);
           u.uEdge.value = 0; renderer.setRenderTarget(pair.color); renderer.render(scene, camera); passes++;

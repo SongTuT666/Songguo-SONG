@@ -7,6 +7,7 @@
   'use strict';
   var ready=false,disposed=false,nativeRequested=false,visible=false,motion=true,raf=0,last=0,lastState=0,lastPcm=0,targetFps=0,lastUserTouchMs=0;
   var current=null,settingsValue=null,lyricValue=null,coverValue=null,sourceUrl='',lastSeek=-1;
+  var pendingBeatLoad=null;
   var intent=false,resumePending=false,resumePendingOwner=null,hostSeed=true,fps=0,fpsFrames=0,fpsStart=0;
   var lastLyricOptions='';
   var lyricOptionsTimer=0,pendingLyricOptions=null;
@@ -167,6 +168,7 @@
   }
   function external(value){var result={
     generation:value.generation,mediaKey:value.key||'',title:value.title||'',
+    visualMix:value.visualMix||null,stageMix:!!value.stageMix,playWhenReady:!!value.playWhenReady,
     positionMs:value.positionMs||0,durationMs:value.durationMs||0,
     playing:!!value.playing,ended:!!value.ended||value.state===4,error:value.error||'',
     playbackSpeed:value.playbackSpeed||1,seekRevision:value.seekRevision,transportSequence:value.transportSequence
@@ -200,6 +202,12 @@
     if(s.lyricGlow!=null)fx.lyricGlow=!!s.lyricGlow;
     if(typeof emilySyncUniforms==='function')emilySyncUniforms();
     motion=s.motionEnabled!==false;
+    if(!motion)SongTuning.reset();
+    else if(s.particleLyrics===false&&SongTuning.preview.kind==='lyric')SongTuning.clear();
+    if(window.SongStage&&SongStage.settings(s)&&visible&&current&&sourceUrl&&!preparingPresentation){
+      EmilyBeatMap.enableStage(sourceUrl,current.generation,
+        {mediaKey:current.key,durationMs:current.durationMs,generation:current.generation,analysisEpoch:current.analysisEpoch});
+    }
     EmilyScene.setMotionEnabled(motion);
     var options={};
     ['particleLyrics','lyricDisplayMode','lyricMotionStyle','lyricTranslationMode'].forEach(function(k){if(s[k]!=null)options[k]=s[k];});
@@ -236,8 +244,7 @@
   function lyrics(value){
     lyricValue=value;
     if(!ready||!restoreParkedDrawingBuffer())return;
-    if(value&&value.lines&&value.lines.some(function(l){return !!l.text;}))EmilyLyrics.setLyrics(value,'json');
-    else EmilyLyrics.clear();
+    SongLyricHandoff.lyrics(value);
   }
   function invalidateCover(){emilyCoverToken++;coverRequest=null;}
   function clearCover(){
@@ -309,8 +316,11 @@
     if(!entryStillCurrent(entry)||!entry.peak||!entry.prepared)return;
     var commit=entry.prepared;entry.prepared=null;
     if(commit()===false)return;
-    if(!motion||uniforms.uLoading.value<=.001){
-      if(!motion)cancelLoadingAlpha(true);
+    if(!motion||preparingPresentation||uniforms.uLoading.value<=.001){
+      if(!motion||preparingPresentation){
+        cancelLoadingAlpha(true);
+        if(uniforms.uAlpha.value<.96)uniforms.uAlpha.value=.96;
+      }
       if(loadingTween){cancelAnimationFrame(loadingTween.raf);loadingTween=null;}
       uniforms.uLoading.value=0;entryLoading=null;return;
     }
@@ -320,15 +330,26 @@
   }
   function ensureEntryLoading(){
     if(!ready||!visible||document.hidden||!current||!current.key||current.error)return;
+    if(SongCoverHandoff.holding(current.key))return;
     if(trackVisual&&EmilyTransitions.state().trackActive)return;
     if(loadedCover&&loadedCover.key===current.key&&(uniforms.uHasCover.value>.5||loadedCover.missing))return;
     if(entryLoading&&entryStillCurrent(entryLoading))return;
     cancelEntryLoading(true);
+    var hasVisibleCover=uniforms.uHasCover.value>.5;
     var entry={key:current.key,epoch:visualEpoch,ticket:++entryTicket,
-      phase:motion?'expand':'cover-wait',peak:!motion,prepared:null};
+      startedAt:performance.now(),
+      phase:!motion||!hasVisibleCover?'cover-wait':'expand',
+      peak:!motion||!hasVisibleCover,prepared:null};
     entryLoading=entry;
     if(!motion){uniforms.uLoading.value=0;return;}
     if(uniforms.uAlpha.value<.8){loadingAlphaTarget=.96;continueLoadingAlpha();}
+    if(!hasVisibleCover){
+      // Never draw a flat neutral white particle square at uLoading=0 and then scatter it.
+      // Start directly in the dispersed mist state while awaiting the real cover texture.
+      if(loadingTween){cancelAnimationFrame(loadingTween.raf);loadingTween=null;}
+      uniforms.uLoading.value=.78;
+      return;
+    }
     // Reuse the original track's .78 peak, 90ms gather and its shader trajectory.
     tweenLoading(.78,90,function(){
       if(!entryStillCurrent(entry))return;
@@ -356,7 +377,11 @@
       loadedCover={key:request.key,revision:request.revision,missing:request.missing,epoch:request.epoch,token:token};
       return true;
     }
-    if(request.transaction){
+    if(SongCoverHandoff.holding(request.key)){
+      if(!request.missing&&SongCoverHandoff.commitCurrent(request.key,commitWinning))return;
+      SongCoverHandoff.reset();
+      commitWinning();
+    }else if(request.transaction){
       if(!trackVisual||trackVisual.identity!==request.transaction)return;
       EmilyTransitions.onCoverPrepared({identity:request.transaction,commit:commitWinning});
     }else if(request.entry){
@@ -368,6 +393,10 @@
     if(!ready||!visible||document.hidden||!current||!current.key||!coverValue||coverValue.key!==current.key)return;
     ensureEntryLoading();
     var packet=coverValue;
+    if(SongCoverHandoff.ownsPreview(packet.key)){
+      if(packet.url&&loadedCover)loadedCover.revision=packet.revision;
+      return;
+    }
     if(packet.usedEpoch!=null&&packet.usedEpoch!==visualEpoch)return;
     var signature=packet.key+'\n'+packet.revision+'\n'+(packet.url||'')+'\n'+!!packet.missing;
     if(coverRequest&&coverRequest.signature===signature)return;
@@ -383,7 +412,7 @@
     if(packet.missing){acceptPrepared(request,missingCommit(request),emilyCoverToken);return;}
     // A pending image retains the previous texture only while it gathers.
     if(!packet.url)return;
-    EmilyScene.setCover(packet.url,{transaction:!!inTrack||!!request.entry,
+    EmilyScene.setCover(packet.url,{transaction:!!inTrack||!!request.entry||SongCoverHandoff.holding(packet.key),
       onPrepared:function(commit,token){acceptPrepared(request,commit,token);},
       onError:function(token){request.missing=true;acceptPrepared(request,missingCommit(request),token);}});
   }
@@ -400,6 +429,18 @@
     }
     coverLatestRevision=packet.revision;coverValue=packet;applyCover();
   }
+  function mixBusyForBeatAnalysis(value){
+    if(value&&(value.visualMix||value.stageMix))return true;
+    var hs=window.SongCoverHandoff&&SongCoverHandoff.state&&SongCoverHandoff.state();
+    return !!(hs&&hs.live);
+  }
+  function flushPendingBeatLoad(){
+    if(!pendingBeatLoad||!visible||document.hidden||!current)return;
+    var job=pendingBeatLoad;
+    if(job.url!==sourceUrl||job.generation!==current.generation){pendingBeatLoad=null;return;}
+    pendingBeatLoad=null;
+    EmilyBeatMap.load(job.url,job.generation,job.context);
+  }
   function transport(value){
     if(!value||disposed)return;
     if(preparingPresentation){applyPreparationSnapshot(value);return;}
@@ -409,14 +450,21 @@
     var trackChanged=!!previous&&previous.key!==value.key;
     if(trackChanged)presentedKey='';
     var sourceChanged=sourceUrl!==(value.mediaUrl||'');
+    if(!previous||trackChanged||previous.generation!==value.generation||previous.playing!==value.playing||
+        previous.seekRevision!==value.seekRevision)SongTuning.reset();
     var seekChanged=lastSeek!==-1&&lastSeek!==value.seekRevision;
     if(!previous||trackChanged||seekChanged||previous.generation!==value.generation||previous.playing!==value.playing)pcmPausedDrained=false;
     if(!previous||trackChanged||seekChanged||previous.generation!==value.generation)resetPcmWire();
     var seed=hostSeed||!!value.seed||!previous;
     current=value;lastSeek=value.seekRevision;
+    if(window.SongStage)SongStage.transport(value,visible&&!document.hidden);
     if(!previous)EmilyAudio.bindExternal(external(value));
     else EmilyAudio.updateExternal(external(value));
+    SongLyricHandoff.transport(value);
+    if(visible&&!document.hidden)SongDuet.transport(value);
     if(!value.key){
+      pendingBeatLoad=null;
+      SongCoverHandoff.reset();
       cancelEntryLoading(false);
       visualEpoch++;trackVisual=null;loadedCover=null;invalidateCover();clearCover();
       EmilyTransitions.cancel();intent=false;resumePending=false;resumePendingOwner=null;hostSeed=true;return;
@@ -430,12 +478,22 @@
     }
     if(sourceChanged){
       sourceUrl=value.mediaUrl||'';
+      pendingBeatLoad=null;
       EmilyBeatMap.reset();
-      if(sourceUrl)EmilyBeatMap.load(sourceUrl,value.generation,{mediaKey:value.key,durationMs:value.durationMs,generation:value.generation,analysisEpoch:value.analysisEpoch});
+      if(sourceUrl){
+        var beatCtx={mediaKey:value.key,durationMs:value.durationMs,generation:value.generation,analysisEpoch:value.analysisEpoch};
+        if(mixBusyForBeatAnalysis(value))pendingBeatLoad={url:sourceUrl,generation:value.generation,context:beatCtx};
+        else EmilyBeatMap.load(sourceUrl,value.generation,beatCtx);
+      }
+    }else if(pendingBeatLoad&&!mixBusyForBeatAnalysis(value)){
+      flushPendingBeatLoad();
     }
-    if(seekChanged)EmilyLyrics.previewSeek(Math.max(0,value.positionMs||0)/1000,false);
+    if(!sourceChanged&&!pendingBeatLoad&&seed&&sourceUrl&&window.SongStage&&SongStage.needsAnalysis()&&!mixBusyForBeatAnalysis(value))
+      EmilyBeatMap.enableStage(sourceUrl,value.generation,{mediaKey:value.key,durationMs:value.durationMs,generation:value.generation,analysisEpoch:value.analysisEpoch});
+    if(seekChanged&&!trackChanged&&SongLyricHandoff.matches(value.key))EmilyLyrics.previewSeek(Math.max(0,value.positionMs||0)/1000,false);
     var nextIntent=!!value.playWhenReady&&!value.error&&value.state!==4;
     if(value.error){
+      SongCoverHandoff.reset();
       cancelEntryLoading(false);
       resumePending=false;resumePendingOwner=null;hostSeed=false;
       // Keep the requested play level: clearing an error alone is not a new
@@ -445,6 +503,20 @@
       if(coverValue)coverValue.usedEpoch=null;
       if(!loadedCover||loadedCover.key!==value.key)clearCover();
       EmilyTransitions.cancel();EmilyTransitions.seedPlayback(false);
+      return;
+    }
+    var canBlend=motion&&!hostSeed&&!preparingPresentation&&!!previous&&!!previous.key&&
+      !!loadedCover&&!loadedCover.missing&&uniforms.uHasCover.value>.5&&
+      !entryLoading&&!EmilyTransitions.state().trackActive;
+    if(SongCoverHandoff.transport(value,trackChanged,canBlend)){
+      // Changing the native player (dual-deck) can also set seed. Preserve the shared field.
+      hostSeed=false;intent=nextIntent;resumePending=false;resumePendingOwner=null;
+      visualEpoch++;trackVisual=null;invalidateCover();
+      EmilyTransitions.cancel();EmilyTransitions.seedPlayback(!!value.playing);
+      if(SongCoverHandoff.ownsPreview(value.key)){
+        loadedCover={key:value.key,revision:-1,missing:false,epoch:visualEpoch};
+      }
+      applyCover();
       return;
     }
     if(seed){
@@ -465,7 +537,7 @@
       resumePending=false;resumePendingOwner=null;
       visualEpoch++;invalidateCover();
       trackVisual={key:value.key,identity:value.key+'#'+visualEpoch};
-      EmilyStageMotion.reset();
+      if(!nextIntent)EmilyStageMotion.reset();
       EmilyTransitions.onTrackChange({assembleImmediately:true,waitForCover:true,identity:trackVisual.identity});
       continueLoadingAlpha();
       EmilyTransitions.seedPlayback(!!value.playing);
@@ -497,6 +569,11 @@
     suspendEffective();
   }
   function suspendEffective(){
+    pendingBeatLoad=null;
+    if(window.SongTuning)SongTuning.reset();
+    lastStagePhase='';lastStageCheck=0;
+    if(window.SongStage)SongStage.suspend();
+    if(window.EmilyBeatMap&&EmilyBeatMap.suspendStage)EmilyBeatMap.suspendStage();
     resetPcmWire();
     if(raf){cancelAnimationFrame(raf);raf=0;}
     // Background lyric workers have their own timers; stopping only the host RAF is insufficient.
@@ -508,6 +585,8 @@
     visualEpoch++;trackVisual=null;invalidateCover();
     if(coverValue)coverValue.usedEpoch=null;
     if(ready){
+      cleanupStep(function(){SongDuet.dispose();},'cleanup-duet');
+      cleanupStep(function(){SongCoverHandoff.reset();},'cleanup-handoff');
       cleanupStep(function(){EmilyTransitions.cancel();},'cleanup-transition');
       // This scene is already hidden. Settle only the last committed real
       // texture, silently, so loadedCover still describes the visible endpoint
@@ -546,10 +625,14 @@
     var visualPaused=Object.assign(external(snapshot),{playing:false});
     // Bootstrap has already bound the external clock before ready becomes true.
     EmilyAudio.updateExternal(visualPaused);
-    EmilyLyrics.previewSeek(Math.max(0,snapshot.positionMs||0)/1000,false);
+    SongLyricHandoff.transport(snapshot);
+    if(SongLyricHandoff.matches(snapshot.key))EmilyLyrics.previewSeek(Math.max(0,snapshot.positionMs||0)/1000,false);
     intent=false;resumePending=false;resumePendingOwner=null;hostSeed=true;trackVisual=null;
     if(!loadedCover||loadedCover.key!==snapshot.key)clearCover();
-    cancelEntryLoading(false);EmilyTransitions.cancel();EmilyTransitions.seedPlayback(false);
+    if(!entryLoading||!entryStillCurrent(entryLoading)){
+      cancelEntryLoading(false);EmilyTransitions.cancel();
+    }
+    EmilyTransitions.seedPlayback(false);
     ensureEntryLoading();continueLoadingAlpha();applyCover();
     return true;
   }
@@ -564,6 +647,10 @@
     visible=!document.hidden;last=0;
     if(!visible){current=value.snapshot;return;}
     clockHostActive(true);lyricHostActive(true);
+    if(window.EmilySongLayout&&settingsValue&&settingsValue.layout){
+      EmilySongLayout.configure(settingsValue.layout);
+      EmilySongLayout.resize();
+    }
     if(!applyPreparationSnapshot(value.snapshot)){suspendScene();return;}
     requestFrame();
   }
@@ -582,6 +669,12 @@
     visible=true;hostSeed=true;last=0;fpsStart=0;fpsFrames=0;pcmPausedDrained=false;
     clockHostActive(true);
     if(ready)lyricHostActive(true);
+    if(ready){
+      if(window.EmilySongLayout&&settingsValue&&settingsValue.layout){
+        EmilySongLayout.configure(settingsValue.layout);
+        EmilySongLayout.resize();
+      }
+    }
     if(ready&&current){
       transport(Object.assign({},current,{seed:true}));
       var map=EmilyBeatMap.state();
@@ -595,18 +688,27 @@
   }
   function presentationReady(){
     if(!visible||document.hidden||disposed||!current||!current.key||presentedKey===current.key)return;
-    // A new native lease may still hold a compositor buffer from another song.
-    // Release it only after a real spiral peak/current cover draw, never the flat
-    // neutral particle grid at the start of the unchanged gathering trajectory.
-    var entry=entryLoading&&entryStillCurrent(entryLoading)&&(!motion||entryLoading.peak);
+    var hasRealCover=uniforms.uHasCover.value>.5;
     var transition=EmilyTransitions.state();
     var track=trackVisual&&trackVisual.key===current.key&&transition.trackActive&&transition.phase!=='expand';
     var prepared=loadedCover&&loadedCover.key===current.key&&(!coverRequest||coverRequest.committed);
     var neutral=neutralPresentedKey===current.key;
-    // This reports a rendered particle presentation, including the actual
-    // loading spiral. It no longer gates a static artwork overlay.
-    if(!entry&&!track&&!(prepared&&(uniforms.uHasCover.value>.5||neutral)))return;
+    if(preparingPresentation){
+      // Bounded entry preparation must reveal only a real cover (or confirmed missing cover),
+      // never a transient white neutral placeholder that would later re-scatter on activate().
+      if(!(prepared&&(hasRealCover||(loadedCover.missing&&neutral))))return;
+    }else{
+      // On active entry for a newly-selected song whose cover is still decoding/fetching, hold the
+      // WebView briefly (up to 450ms) so fast covers appear directly in real colors without flashing
+      // neutral white particles; slower networks still reveal the dispersed mist (uLoading=0.78).
+      var entryActive=entryLoading&&entryStillCurrent(entryLoading)&&(!motion||entryLoading.peak);
+      var entryFallbackReady=entryActive&&(hasRealCover||
+        (entryLoading.startedAt!=null&&(performance.now()-entryLoading.startedAt)>=450));
+      if(!entryFallbackReady&&!track&&!(prepared&&(hasRealCover||neutral)))return;
+    }
     if(!(uniforms.uAlpha.value>.02))return;
+    // Never reveal the WebView before EmilySongLayout has mapped the cover to the real viewport.
+    if(window.EmilySongLayout&&typeof EmilySongLayout.hasValidMapping==='function'&&!EmilySongLayout.hasValidMapping())return;
     if(window.Android&&Android.onPresentationReady){
       presentedKey=current.key;
       Android.onPresentationReady(current.key,nativePresentationEpoch);
@@ -616,8 +718,10 @@
     var s=EmilyAudio.state();
     s.host={ready:ready,requested:nativeRequested,visible:visible,stateSubscribed:stateSubscribed,mediaKey:current?current.key:'',seekRevision:lastSeek,
       rafScheduled:!!raf,solePlayer:'ExoPlayer'};
+    if(window.SongStage)s.stageAI=SongStage.state();
     s.host.play={requested:intent,pending:resumePending,owner:resumePendingOwner};
     s.host.entryLoading=entryLoading?{key:entryLoading.key,phase:entryLoading.phase,peak:entryLoading.peak}:null;
+    s.host.handoff=SongCoverHandoff.state();
     s.host.cover={epoch:visualEpoch,pending:!!(coverRequest&&!coverRequest.committed),
       requestedKey:coverRequest?coverRequest.key:'',revision:coverRequest?coverRequest.revision:-1,
       loadedKey:loadedCover?loadedCover.key:'',missing:!!(loadedCover&&loadedCover.missing)};
@@ -635,6 +739,31 @@
     s.diagnostics=diagnosticErrors.slice();
     return s;
   }
+  // Show the actual analysis state in the sheet. No polling of the detailed diagnostic
+  // snapshot, no track metadata and no Android bridge traffic while the phase is unchanged.
+  var lastStageCheck=0,lastStagePhase='',lastStageGeneration=-1,lastStageGrant=-1;
+  function publishStagePhase(now){
+    if(!current||!window.SongStage||!window.Android||now-lastStageCheck<220)return;
+    lastStageCheck=now;
+    if(typeof Android.onStagePhase!=='function')return;
+    var phase=SongStage.phase();
+    if(phase==='idle'||phase==='suspended'){
+      var waiting=typeof emilyStagePending!=='undefined'&&!!emilyStagePending;
+      var base=typeof emilyBeatStatus!=='undefined'&&emilyBeatStatus.phase;
+      phase=!current.mediaUrl||base==='unavailable'||(base==='ready'&&!waiting)?'pcm':'waiting';
+    }
+    if(phase===lastStagePhase&&lastStageGeneration===current.generation&&lastStageGrant===current.analysisEpoch)return;
+    lastStageGeneration=current.generation;lastStageGrant=current.analysisEpoch;lastStagePhase=phase;
+    try{Android.onStagePhase(String(lastStageGeneration),String(lastStageGrant),phase);}catch(ignored){}
+  }
+  function preview(kind){
+    if(!ready||disposed||!visible||!motion||!current||!current.key||preparingPresentation||!kind){
+      SongTuning.clear();return;
+    }
+    if(kind==='lyric'&&!lyricsLines.length){SongTuning.clear();return;}
+    lastUserTouchMs=performance.now();
+    SongTuning.show(kind,lastUserTouchMs);
+  }
   function step(now){
     raf=0;
     if(disposed)return;
@@ -643,7 +772,7 @@
     requestFrame();
     // Pace WebGL frames when an explicit target FPS cap is configured, OR smoothly pace down to 24fps
     // while paused and idle (no playback, transition, loading, or recent touch) to cut GPU/CPU by ~80%.
-    var pausedIdle=!preparingPresentation&&current&&!current.playing&&!entryLoading&&
+    var pausedIdle=!preparingPresentation&&current&&!current.playing&&!entryLoading&&!SongTuning.preview.kind&&
       !(EmilyTransitions.state().trackActive)&&(now-lastUserTouchMs)>1500;
     var effectiveFps=pausedIdle?(targetFps>0?Math.min(targetFps,24):24):targetFps;
     if(effectiveFps>0&&last&&!preparingPresentation&&(now-last)<(1000.0/effectiveFps-1.5))return;
@@ -659,16 +788,23 @@
       EmilyStageMotion.restore();
       if(window.EmilySongLayout)EmilySongLayout.restore();
       framePhase='audio';
-      if(!preparingPresentation)EmilyAudio.step(dt,false);
+      if(!preparingPresentation){
+        EmilyAudio.step(dt,false);
+        if(window.SongStage)SongStage.sample(audio?audio.currentTime:0,dt,!!(current&&current.playing));
+      }
+      SongTuning.frame(now, !!(stageLyrics && stageLyrics.current));
       framePhase='particles';
       EmilyScene.step(dt);
       framePhase='transition';
       EmilyTransitions.step(dt);
+      SongCoverHandoff.step(dt);
+      if(pendingBeatLoad&&current&&!mixBusyForBeatAnalysis(current))flushPendingBeatLoad();
       framePhase='camera';
       if(motion)EmilyCamera.step(dt);
       framePhase='gesture';
       EmilyGestures.step(dt);
       framePhase='lyrics';
+      SongDuet.step(dt);
       EmilyLyrics.step(dt);
       framePhase='layout';
       if(window.EmilySongLayout)EmilySongLayout.apply();
@@ -686,17 +822,21 @@
         suspendEffective();
       }
       framePhase='idle';
+      if(!preparingPresentation)publishStagePhase(now);
       fpsFrames++;if(!fpsStart)fpsStart=now;
       if(now-fpsStart>1000){fps=fpsFrames*1000/(now-fpsStart);fpsFrames=0;fpsStart=now;}
       if(stateSubscribed&&window.Android&&Android.onState&&now-lastState>500){lastState=now;notify(state());}
     }catch(error){renderFailure(error,framePhase);}
   }
   function dispose(){
+    pendingBeatLoad=null;
+    if(window.SongStage)SongStage.clear();
     if(disposed)return;
     if(lyricOptionsTimer){clearTimeout(lyricOptionsTimer);lyricOptionsTimer=0;}
     pendingLyricOptions=null;
     suspendScene();disposed=true;cancelAnimationFrame(raf);
     parkedDrawingBuffer=null;parkedResizePending=false;
+    SongDuet.dispose();
     if(window.EmilySongClock)EmilySongClock.dispose();
     restoreParticleSampling(true);
     if(!ready)return;
@@ -712,6 +852,8 @@
     ready=false;
   }
   function analysisInvalidated(){
+    pendingBeatLoad=null;
+    if(window.SongStage)SongStage.clear();
     EmilyBeatMap.reset();if(EmilyBeatMap.clearCache)EmilyBeatMap.clearCache();sourceUrl='';
   }
   function setTargetFps(value){
@@ -719,7 +861,7 @@
     targetFps=isFinite(n)&&n>0?n:0;
   }
   window.EmilyHost={transport:transport,settings:settings,lyrics:lyrics,cover:cover,resume:resume,prepare:prepare,suspend:suspendScene,analysisInvalidated:analysisInvalidated,
-    setTargetFps:setTargetFps,
+    setTargetFps:setTargetFps,preview:preview,
     dispose:dispose,state:state,subscribeState:subscribeState,requestPresentation:requestPresentation,
     parkDrawingBuffer:parkDrawingBuffer,restoreParkedDrawingBuffer:restoreParkedDrawingBuffer,
     recenter:function(){if(ready){if(window.EmilySongPose)EmilySongPose.recenter();else EmilyGestures.recenter();}}};

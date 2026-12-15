@@ -215,7 +215,9 @@ function buildEdgeAndDepth(srcCanvas) {
     imgOut.data[di] = Math.round(depth[i] * 255);
     imgOut.data[di + 1] = Math.round(edge[i] * 255);
     imgOut.data[di + 2] = Math.round(fg[i] * 255);
-    imgOut.data[di + 3] = Math.round(lum[i] * 255);
+    // Alpha was unused in the material. Opaque storage keeps low-luminance
+    // relief from vanishing through Canvas' premultiplied colour round trip.
+    imgOut.data[di + 3] = 255;
   }
   octx.putImageData(imgOut, 0, 0);
   return out;
@@ -394,7 +396,9 @@ prevCoverEdgeTex.minFilter = THREE.LinearFilter; prevCoverEdgeTex.magFilter = TH
 prevCoverEdgeTex.image = coverEdgeTex.image; prevCoverEdgeTex.needsUpdate = true;
   uniforms = {
   uTime: { value: 0 },
+  uSurfaceTime: { value: 0 },
   uBass: { value: 0 },
+  uSongSurface: { value: new THREE.Vector4(0,0,0,0) },
   uMid: { value: 0 },
   uTreble: { value: 0 },
   uBeat: { value: 0 },
@@ -481,7 +485,7 @@ prevCoverEdgeTex.image = coverEdgeTex.image; prevCoverEdgeTex.needsUpdate = true
   return window.EmilyScene;
 }
 function emilyCaptureCoverField() {
-  if (!emilyCoverFlow) emilyCoverFlow = EmilyCoverFlow.create(renderer, GRID_X);
+  if (!emilyCoverFlow) emilyCoverFlow = EmilyCoverFlow.create(renderer, (geo && geo.userData.grid) || GRID_X);
   var field = emilyCoverFlow.capture(uniforms);
   // Immutable Canvas references are shared, never the Texture object that will
   // receive the next image. Baked render-target textures remain GPU endpoints.
@@ -581,10 +585,10 @@ function emilySetCover(dataUrl, options) {
     coverEdgeTex.image=depthCanvas;coverEdgeTex.needsUpdate=true;
     emilyDepthFrom=uniforms.uHasDepth.value;emilyAiFrom=uniforms.uAiBoost.value;
     emilyDepthAge=emilyCoverFlowActive?1:0;
-    if (window.EmilyScene.onCoverReady) window.EmilyScene.onCoverReady({token:token,url:dataUrl});
+    if (!options.preview && window.EmilyScene.onCoverReady) window.EmilyScene.onCoverReady({token:token,url:dataUrl});
     return true;
     }
-    if (typeof options.onPrepared === 'function') options.onPrepared(commit,token);
+    if (typeof options.onPrepared === 'function') options.onPrepared(commit,token,canvas);
     else commit();
   };
   image.onerror = function() {
@@ -602,6 +606,8 @@ function emilyStep(dt) {
   if (emilyUniformsDirty) emilySyncUniforms();
   if (emilyMotionEnabled) {
     uniforms.uTime.value+=dt;
+    // Integrate the rate, never multiply time-since-launch by a newly dragged speed.
+    uniforms.uSurfaceTime.value+=dt*uniforms.uSpeed.value;
     if (typeof bass !== 'undefined') uniforms.uBass.value=Number(bass)||0;
     if (typeof mid !== 'undefined') uniforms.uMid.value=Number(mid)||0;
     if (typeof treble !== 'undefined') uniforms.uTreble.value=Number(treble)||0;
@@ -612,6 +618,26 @@ function emilyStep(dt) {
     uniforms.uBass.value*=decay;uniforms.uMid.value*=decay;
     uniforms.uTreble.value*=decay;uniforms.uEnergy.value*=decay;
     uniforms.uBeat.value*=Math.pow(.82,dt*60);
+  }
+  // Source envelopes only modulate the render inputs. The beat detector keeps its own history.
+  const control=window.SongStage&&SongStage.controls;
+  const surface=uniforms.uSongSurface.value;
+  if (emilyMotionEnabled && control && control.amount>.001) {
+    const reveal=1-Math.max(0,Math.min(1,uniforms.uLoading.value));
+    const a=control.parts*reveal,drive=.85*a;
+    uniforms.uBass.value=uniforms.uBass.value*(1-a*.69)+drive*(control.bass*.55+control.hit*.14);
+    uniforms.uMid.value=uniforms.uMid.value*(1-a*.60)+drive*(control.bed*.32+control.voice*.08);
+    uniforms.uTreble.value=uniforms.uTreble.value*(1-a*.55)+drive*control.air*.36;
+    uniforms.uBeat.value*=1+a*(.50*control.hit+.23*control.drum-.40);
+    const strength=uniforms.uIntensity.value;
+    surface.set(control.age,a*strength*control.hit,a*strength*control.air,
+      control.amount*reveal*strength*(control.lift-.55*control.build));
+  } else surface.set(0,0,0,0);
+  const example=window.SongTuning&&SongTuning.preview;
+  if(emilyMotionEnabled&&example&&example.wave>0){
+    uniforms.uBass.value=Math.max(uniforms.uBass.value,.61*example.wave);
+    uniforms.uMid.value=Math.max(uniforms.uMid.value,.38*example.wave);
+    uniforms.uTreble.value=Math.max(uniforms.uTreble.value,.16*example.wave);
   }
   // updateRipples reads the same post-envelope bass that the original main loop writes.
   var inputBass=bass; bass=uniforms.uBass.value;
@@ -636,6 +662,13 @@ function emilyStep(dt) {
 window.EmilyScene={
   init:emilyInit,setCover:emilySetCover,resize:emilyResize,step:emilyStep,
   beginCoverFlow:emilyBeginCoverFlow,endCoverFlow:emilyEndCoverFlow,
+  // Keep the original canvases (not GPU textures) until the audible owner changes.
+  // A backwards seek can then return to A without a second image request.
+  coverEndpoint:function(){return {color:coverTex.image,edge:coverEdgeTex.image};},
+  restoreEndpoint:function(old){
+    coverTex.image=old.color;coverTex.needsUpdate=true;
+    coverEdgeTex.image=old.edge;coverEdgeTex.needsUpdate=true;
+  },
   clearCoverFlow:emilyClearCoverFlow,disposeCoverFlow:emilyClearCoverFlow,
   render:function(){if(renderer&&scene&&camera){emilySyncCoverFlow();renderer.render(scene,camera);}},
   setIntensity:function(value){if(typeof fx==='undefined'||!fx)window.fx={};fx.intensity=Math.max(0,Math.min(1.6,Number(value)||0));emilySyncUniforms();},

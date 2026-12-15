@@ -57,6 +57,48 @@ private enum class DailyCdSwitchPhase(val description: String) {
     COMPACTING("准备抽出"), IDLE("停稳"),
 }
 
+/** Shared luminous blurred cover atmosphere reused by both the CD shelf and the list underlay. */
+@Composable
+internal fun DailyCoverShelfAtmosphereLayer(
+    tint: () -> Color,
+    diffuse: android.graphics.Bitmap?,
+    modifier: Modifier = Modifier,
+) {
+    val motion = LocalSongMotion.current
+    Box(modifier.drawWithCache {
+        val glowCenter = androidx.compose.ui.geometry.Offset(size.width * .5f, size.height * .32f)
+        val glowRadius = maxOf(size.width, size.height) * .72f
+        var cachedTint = Color.Unspecified
+        var cachedGlow: Brush? = null
+        onDrawBehind {
+            val currentTint = tint()
+            drawRect(currentTint)
+            val glow = cachedGlow?.takeIf { cachedTint == currentTint }
+                ?: Brush.radialGradient(
+                    colors = listOf(lerp(currentTint, Color.White, .18f).copy(alpha = .45f), Color.Transparent),
+                    center = glowCenter,
+                    radius = glowRadius,
+                ).also {
+                    cachedTint = currentTint
+                    cachedGlow = it
+                }
+            drawRect(glow)
+        }
+    }) {
+        Crossfade(diffuse, animationSpec = motion.color(), label = "dailyShelfArtworkAtmosphere") { bitmap ->
+            if (bitmap != null) Image(
+                bitmap.asImageBitmap(), null,
+                Modifier.fillMaxSize().graphicsLayer { alpha = .78f },
+                contentScale = ContentScale.Crop,
+            )
+        }
+        Box(Modifier.fillMaxSize().background(Brush.verticalGradient(listOf(
+            Color.Black.copy(alpha = .36f), Color.Black.copy(alpha = .16f),
+            Color.Black.copy(alpha = .54f),
+        ))))
+    }
+}
+
 /** Only the selected real artwork produces the backdrop sampled by the sibling controls. */
 @Composable
 internal fun DailyCoverShelfScene(song: Song, playerListScope: String, fallbackColor: Color, content: @Composable () -> Unit) {
@@ -79,38 +121,11 @@ internal fun DailyCoverShelfScene(song: Song, playerListScope: String, fallbackC
     com.songguomusic.app.ui.components.GlassMaterialTheme(colorScheme = scheme) {
         Box(Modifier.fillMaxSize().clipToBounds()) {
             CompositionLocalProvider(LocalGlassBackgroundBackdrop provides null, LocalCoverBackdrop provides null) {
-                Box(Modifier.fillMaxSize().captureGlassBackdrop(backdrop).drawWithCache {
-                    val glowCenter = androidx.compose.ui.geometry.Offset(size.width * .5f, size.height * .32f)
-                    val glowRadius = maxOf(size.width, size.height) * .72f
-                    var cachedTint = Color.Unspecified
-                    var cachedGlow: Brush? = null
-                    onDrawBehind {
-                        val currentTint = tint.value
-                        drawRect(currentTint)
-                        val glow = cachedGlow?.takeIf { cachedTint == currentTint }
-                            ?: Brush.radialGradient(
-                                colors = listOf(lerp(currentTint, Color.White, .18f).copy(alpha = .45f), Color.Transparent),
-                                center = glowCenter,
-                                radius = glowRadius,
-                            ).also {
-                                cachedTint = currentTint
-                                cachedGlow = it
-                            }
-                        drawRect(glow)
-                    }
-                }) {
-                    Crossfade(diffuse, animationSpec = motion.color(), label = "dailyShelfArtworkAtmosphere") { bitmap ->
-                        if (bitmap != null) Image(
-                            bitmap.asImageBitmap(), null,
-                            Modifier.fillMaxSize().graphicsLayer { alpha = .78f },
-                            contentScale = ContentScale.Crop,
-                        )
-                    }
-                    Box(Modifier.fillMaxSize().background(Brush.verticalGradient(listOf(
-                        Color.Black.copy(alpha = .36f), Color.Black.copy(alpha = .16f),
-                        Color.Black.copy(alpha = .54f),
-                    ))))
-                }
+                DailyCoverShelfAtmosphereLayer(
+                    tint = { tint.value },
+                    diffuse = diffuse,
+                    modifier = Modifier.fillMaxSize().captureGlassBackdrop(backdrop),
+                )
             }
             CompositionLocalProvider(
                 LocalGlassBackgroundBackdrop provides backdrop,
@@ -139,6 +154,7 @@ internal fun DailyCoverShelf(
     positionState: MutableFloatState,
     openedSongKey: String?,
     inspectedSongKey: String?,
+    playingSongKey: String? = null,
     onInspect: (String?) -> Unit,
     busy: Boolean,
     playBusy: Boolean,
@@ -146,6 +162,7 @@ internal fun DailyCoverShelf(
     canStartPlayback: () -> Boolean,
     favoriteFor: (Song) -> Boolean?,
     onPlay: (Int) -> Unit,
+    onTogglePlaying: () -> Unit = {},
     onToggleFavorite: (Song) -> Unit,
     onShowList: () -> Unit,
     onPlayNext: (Song) -> Unit,
@@ -447,11 +464,13 @@ internal fun DailyCoverShelf(
             DailyShelfControls(
                 song = song,
                 isFavorite = favoriteFor(song),
+                isPlayingSelected = playingSongKey != null && song.stableKey == playingSongKey,
                 busy = busy,
                 playBusy = playBusy,
                 favoriteBusy = song.platformRowKey() in favoritePendingKeys,
                 canStartPlayback = canStartPlayback,
                 onPlay = playSelected,
+                onTogglePlaying = onTogglePlaying,
                 onToggleFavorite = { onToggleFavorite(song) },
                 onPlayNext = { onPlayNext(song) },
                 onAddToPlaylist = { onAddToPlaylist(song) },

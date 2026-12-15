@@ -65,6 +65,10 @@
         </provider>
 
         <service
+            android:name=".player.fusion.StemService"
+            android:exported="false"
+            android:process=":stems" />
+        <service
             android:name=".player.PlaybackService"
             android:exported="true"
             android:foregroundServiceType="mediaPlayback">

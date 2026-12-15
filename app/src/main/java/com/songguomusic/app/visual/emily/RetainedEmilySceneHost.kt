@@ -65,7 +65,10 @@ internal class RetainedEmilyScene(private val layer: GraphicsLayer) {
     }
 
     fun resize(lease: EmilySceneRetainer.Lease, size: IntSize) {
-        if (lease.isCurrent && currentLease === lease && size.width > 0 && size.height > 0 && viewport != size) {
+        // onSizeChanged can fire during layout before DisposableEffect calls bind(lease);
+        // accept any current lease so the first-frame viewport size is never dropped.
+        if (lease.isCurrent && (currentLease === lease || currentLease == null) &&
+            size.width > 0 && size.height > 0 && viewport != size) {
             viewport = size
         }
     }

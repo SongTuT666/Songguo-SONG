@@ -115,9 +115,9 @@ android {
 
         targetSdk = 34
 
-        versionCode = 42
+        versionCode = 43
 
-        versionName = "1.0.38"
+        versionName = "1.0.39"
 
         buildConfigField("boolean", "SONG_RENDER_OBSERVATION",
             providers.gradleProperty("song.renderTracing")
@@ -263,6 +263,8 @@ android {
     }
 
     packaging {
+        // The optional stem runtime stays compressed in the universal offline APK.
+        jniLibs.useLegacyPackaging = true
 
         resources {
 

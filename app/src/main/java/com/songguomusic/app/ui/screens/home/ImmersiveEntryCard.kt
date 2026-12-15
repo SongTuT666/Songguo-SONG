@@ -240,47 +240,35 @@ internal fun RootImmersiveEntryDecorationOverlay(
     DisposableEffect(overlay) { onDispose { overlay.placeOverlay(null) } }
     val cachedClip = remember { arrayOfNulls<Pair<Pair<Size, Float>, Path>>(1) }
     Box(modifier.onGloballyPositioned(overlay::placeOverlay)) {
-        val pose = overlay.projection
-        if (pose != null) {
-            val boxLeft = kotlin.math.floor(pose.offset.x + pose.clipBounds.left).toInt()
-            val boxTop = kotlin.math.floor(pose.offset.y + pose.clipBounds.top).toInt()
-            val boxRight = kotlin.math.ceil(pose.offset.x + pose.clipBounds.right).toInt()
-            val boxBottom = kotlin.math.ceil(pose.offset.y + pose.clipBounds.bottom).toInt()
-            val boxW = (boxRight - boxLeft).coerceAtLeast(1)
-            val boxH = (boxBottom - boxTop).coerceAtLeast(1)
-            Box(
-                Modifier
-                    .layout { measurable, _ ->
-                        val placeable = measurable.measure(Constraints.fixed(boxW, boxH))
-                        layout(boxW, boxH) { placeable.place(boxLeft, boxTop) }
-                    }
-                    .graphicsLayer()
-                    .drawBehind {
-                        val live = overlay.projection ?: return@drawBehind
-                        val geometry = overlay.currentGeometry ?: return@drawBehind
-                        val phase = overlay.currentPhase ?: return@drawBehind
-                        val radius = overlay.currentCornerRadiusPx
-                        val key = live.size to radius
-                        val clip = cachedClip[0]?.takeIf { it.first == key }?.second ?: Path().apply {
-                            addRoundRect(RoundRect(Rect(Offset.Zero, live.size), CornerRadius(radius, radius)))
-                        }.also { cachedClip[0] = key to it }
-                        val dx = live.offset.x - boxLeft
-                        val dy = live.offset.y - boxTop
-                        translate(dx, dy) {
-                            clipRect(
-                                left = live.clipBounds.left,
-                                top = live.clipBounds.top,
-                                right = live.clipBounds.right,
-                                bottom = live.clipBounds.bottom,
-                            ) {
-                                clipPath(clip) {
-                                    drawImmersiveEntryDecoration(geometry, overlay.currentColor, phase.floatValue, live.clipBounds)
-                                }
+        // Keep the sibling paint node mounted so touch/bounce projection handoffs stay in
+        // the draw phase without a 1-frame composition mount/unmount flicker.
+        Box(
+            Modifier
+                .fillMaxSize()
+                .graphicsLayer()
+                .drawBehind {
+                    val live = overlay.projection ?: return@drawBehind
+                    val geometry = overlay.currentGeometry ?: return@drawBehind
+                    val phase = overlay.currentPhase ?: return@drawBehind
+                    val radius = overlay.currentCornerRadiusPx
+                    val key = live.size to radius
+                    val clip = cachedClip[0]?.takeIf { it.first == key }?.second ?: Path().apply {
+                        addRoundRect(RoundRect(Rect(Offset.Zero, live.size), CornerRadius(radius, radius)))
+                    }.also { cachedClip[0] = key to it }
+                    translate(live.offset.x, live.offset.y) {
+                        clipRect(
+                            left = live.clipBounds.left,
+                            top = live.clipBounds.top,
+                            right = live.clipBounds.right,
+                            bottom = live.clipBounds.bottom,
+                        ) {
+                            clipPath(clip) {
+                                drawImmersiveEntryDecoration(geometry, overlay.currentColor, phase.floatValue, live.clipBounds)
                             }
                         }
-                    },
-            )
-        }
+                    }
+                },
+        )
     }
 }
 

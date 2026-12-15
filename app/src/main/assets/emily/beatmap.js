@@ -18,6 +18,9 @@ var beatMapBusy = false, beatMapToken = 0, beatMapNextIdx = 0, beatAnalysisTimer
 var djBeatMapNextIdx = 0, djBeatPulseNextIdx = 0;
 var emilyBeatAbortController = null, emilyTempoCancel = null, emilyHandoffTimer = null, emilyHandoffResolve = null;
 var emilyBeatGeneration = 0, emilyLastMapTime = -1;
+// Keep no extra strong reference to a decoded song after the beat analysis. A user may enable
+// the stage while that analysis is running. Reuse its buffer and its exact byte identity.
+var emilyStageInput = null, emilyStagePending = null;
 var emilyBeatStatus = { phase: 'idle', message: '', error: '', generation: 0 };
 // Only verified final data survives reset/track changes. Keys/URIs never enter diagnostics.
 var emilyBeatResultCache = (function () {
@@ -353,9 +356,11 @@ async function analyzeAudioBeats(audioUrl, durationSec, token, options) {
         if (ProofCtx) preparedDecodeContext = new ProofCtx();
         cacheIdentity = emilyBeatResultCache.identityFromDigest(proof.digest, options, preparedDecodeContext && preparedDecodeContext.sampleRate);
         var earlyMap = emilyBeatResultCache.lookup(cacheIdentity, cacheEpoch);
-        if (earlyMap) {
+        var stageHit = (earlyMap || options.stageOnly) && (!window.SongStage || await SongStage.restore(cacheIdentity));
+        if (stageHit || token !== beatMapToken) {
           // Release the unused private-file pin; this same-origin request never reads audio.
           fetch(proof.url + '?release=1').catch(function () {});
+          if (token !== beatMapToken) return null;
           emilyClosePreparedBeatDecode(preparedDecodeContext); preparedDecodeContext = null; return earlyMap;
         }
         try { resp = await fetch(proof.url, emilyBeatAbortController ? { signal: emilyBeatAbortController.signal } : undefined); }
@@ -383,7 +388,9 @@ async function analyzeAudioBeats(audioUrl, durationSec, token, options) {
         await emilyBeatResultCache.identity(ab, options, preparedDecodeContext && preparedDecodeContext.sampleRate);
       if (token !== beatMapToken) return null;
       var remembered = emilyBeatResultCache.lookup(cacheIdentity, cacheEpoch);
-      if (remembered) { showBeatChip('节奏缓冲中…'); return remembered; }
+      var readyForStage = (remembered || options.stageOnly) && (!window.SongStage || await SongStage.restore(cacheIdentity));
+      if (token !== beatMapToken) return null;
+      if (readyForStage) { if (!options.stageOnly) showBeatChip('节奏缓冲中…'); return remembered; }
     }
 
     // 用临时 AudioContext 解码 (我们不能复用 audioCtx 因为它可能 closed)
@@ -391,6 +398,12 @@ async function analyzeAudioBeats(audioUrl, durationSec, token, options) {
     if (!TmpCtx) { hideBeatChip(); return null; }
     var DecodeCtx = window.AudioContext || window.webkitAudioContext;
     var dc = preparedDecodeContext || new DecodeCtx();
+    // A valid curve can light up the stage while the separate rhythm map is
+    // decoding. Reuse this read below; the private store checks the current grant.
+    const stageLookup = window.SongStage && SongStage.selected() && cacheIdentity ?
+      (remembered || earlyMap || options.stageOnly ? Promise.resolve(false) :
+        SongStage.restore(cacheIdentity).catch(function(){return false;})) : null;
+    var decodeStart = typeof performance === 'undefined' ? 0 : performance.now();
     var buffer = await new Promise(function (resolve, reject) {
       // Modern WebView also rejects the returned Promise when invoking the error
       // callback. Observe both paths from one decode, including on retired tracks.
@@ -401,6 +414,20 @@ async function analyzeAudioBeats(audioUrl, durationSec, token, options) {
     if (token !== beatMapToken) return null;
     if (!buffer) { hideBeatChip(); return null; }
 
+    // Use the same authorised decode as the beat engine. Errors in the optional
+    // controls must never stop the PCM analyser or the real beat map.
+    if (window.SongStage) {
+      const decodeMs = decodeStart ? performance.now()-decodeStart : 0;
+      emilyStageInput = {token:token, key:cacheIdentity, buffer:buffer, decodeMs:decodeMs};
+      try {
+        if (window.SongLab && SongLab.observedDecode) SongLab.observedDecode(buffer);
+        const restored = stageLookup ? await stageLookup : await SongStage.restore(cacheIdentity);
+        if (token !== beatMapToken) return null;
+        if (!restored) SongStage.decoded(buffer, cacheIdentity, emilyBeatGeneration, decodeMs);
+      } catch (ignored) {}
+    }
+    if (options.stageOnly) return null;
+    if (remembered || earlyMap) return remembered || earlyMap;
     var musicTempoBeats = [];
     var musicTempoGridStep = 0;
     var musicTempoTask = options.skipMusicTempo ? Promise.resolve(null) : analyzeMusicTempoInWorker(buffer, token);
@@ -451,7 +478,7 @@ async function analyzeAudioBeats(audioUrl, durationSec, token, options) {
           s += v * v;
         }
         out[f] = Math.sqrt(s / winSize);
-        if (f > 0 && f % 520 === 0) {
+        if (f > 0 && f % 240 === 0) {
           await yieldToPaint();
           if (token !== beatMapToken) return null;
         }
@@ -476,8 +503,10 @@ async function analyzeAudioBeats(audioUrl, durationSec, token, options) {
     var snapEnergy = frameBands[3];
     var nFrames = Math.min(energy.length, bodyEnergy.length, vocalEnergy.length, snapEnergy.length);
     function percentile(arr, p) {
-      var copy = Array.prototype.slice.call(arr).sort(function (a, b) { return a - b; });
-      return copy.length ? copy[Math.floor(copy.length * p)] : 0.001;
+      if (!arr || !arr.length) return 0.001;
+      var copy = new Float32Array(arr);
+      copy.sort();
+      return copy[Math.min(copy.length - 1, Math.floor(copy.length * p))];
     }
     function bandAt(arr, f) {
       var a = arr[Math.max(0, f - 1)] || 0;
@@ -487,8 +516,12 @@ async function analyzeAudioBeats(audioUrl, durationSec, token, options) {
     }
     var lowRef = Math.max(0.0008, percentile(energy, 0.86));
     var bodyRef = Math.max(0.0008, percentile(bodyEnergy, 0.86));
+    await yieldToPaint();
+    if (token !== beatMapToken) return null;
     var vocalRef = Math.max(0.0008, percentile(vocalEnergy, 0.86));
     var snapRef = Math.max(0.0008, percentile(snapEnergy, 0.86));
+    await yieldToPaint();
+    if (token !== beatMapToken) return null;
 
     // 计算 onset (能量正向差分), 然后取峰
     function makeOnset(arr) {
@@ -504,8 +537,12 @@ async function analyzeAudioBeats(audioUrl, durationSec, token, options) {
     var snapOnset = makeOnset(snapEnergy);
     var lowOnsetRef = Math.max(0.00025, percentile(onset, 0.88));
     var bodyOnsetRef = Math.max(0.00025, percentile(bodyOnset, 0.88));
+    await yieldToPaint();
+    if (token !== beatMapToken) return null;
     var vocalOnsetRef = Math.max(0.00025, percentile(vocalOnset, 0.88));
     var snapOnsetRef = Math.max(0.00025, percentile(snapOnset, 0.88));
+    await yieldToPaint();
+    if (token !== beatMapToken) return null;
 
     function softGrooveFrameScore(frame) {
       var sf = Math.max(0, Math.min(nFrames - 1, Math.round(frame)));
@@ -1126,6 +1163,10 @@ async function analyzeAudioBeats(audioUrl, durationSec, token, options) {
     return null;
   } finally {
     emilyClosePreparedBeatDecode(preparedDecodeContext);
+    if (emilyStageInput && emilyStageInput.token===token && emilyStageInput.buffer) {
+      if(typeof WeakRef==='function')emilyStageInput.weak=new WeakRef(emilyStageInput.buffer);
+      emilyStageInput.buffer=null;
+    }
     if (token === beatMapToken) beatMapBusy = false;
   }
 }
@@ -1236,6 +1277,7 @@ function triggerScheduledBeat(beat) {
   }
   function reset() {
     beatMapToken++;
+    emilyStageInput=null;emilyStagePending=null;
     if (emilyBeatAbortController) emilyBeatAbortController.abort();
     emilyBeatAbortController = null;
     if (emilyTempoCancel) emilyTempoCancel();
@@ -1252,6 +1294,39 @@ function triggerScheduledBeat(beat) {
     scheduledBeatPulse = 0; scheduledBeatFlag = false;
     emilyLastMapTime = -1;
     emilyBeatStatus = { phase: 'idle', message: '', error: '', generation: emilyBeatGeneration };
+  }
+  async function enableStage(url, generation, context) {
+    if (!url || !window.SongStage || !SongStage.needsAnalysis() || emilyStagePending || document.hidden) return;
+    const source=emilyStageInput, owner=beatMapToken;
+    const job=emilyStagePending={};
+    try {
+      if(source && source.token===owner) {
+        const input=source.buffer || (source.weak && source.weak.deref());
+        if(await SongStage.restore(source.key))return;
+        if(owner!==beatMapToken || !SongStage.needsAnalysis())return;
+        if(input) {
+          SongStage.decoded(input, source.key, generation, 0);
+          return;
+        }
+      }
+      // Enabling AI later may need a new authorised read if the original AudioBuffer
+      // has already been collected. The running beat map stays in place throughout.
+      if (emilyBeatStatus.phase==='ready' || emilyBeatStatus.phase==='buffering') {
+        const title=window.EmilyAudio?EmilyAudio.state().title:'';
+        await analyzeAudioBeats(url,audio&&audio.duration,owner,{
+          background:true,stageOnly:true,song:{name:title},emilyCacheContext:emilyBeatResultCache.context(context)
+        });
+      }
+    } catch (ignored) {}
+    finally {if(job===emilyStagePending)emilyStagePending=null;}
+  }
+  function suspendStage() {
+    if(!emilyStagePending)return;
+    if(emilyBeatStatus.phase==='ready'&&emilyBeatAbortController){
+      emilyBeatAbortController.abort();
+      emilyBeatAbortController=typeof AbortController!=='undefined'?new AbortController():null;
+      emilyStagePending=null;
+    }
   }
   async function load(url, audioGeneration, context) {
     reset();
@@ -1314,5 +1389,5 @@ function triggerScheduledBeat(beat) {
     tickBeatMap();
   }
   window.EmilyBeatMap = { load: load, step: step, reset: reset, state: state,
-    clearCache: emilyBeatResultCache.clear };
+    clearCache: emilyBeatResultCache.clear,enableStage:enableStage,suspendStage:suspendStage };
 })();

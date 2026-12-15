@@ -2,7 +2,7 @@
 <html lang="zh-CN"><head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no">
-<meta http-equiv="Content-Security-Policy" content="default-src 'self' data: blob:; script-src 'self' blob:; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; media-src 'none'; connect-src 'self' blob:; worker-src 'self' blob:">
+<meta http-equiv="Content-Security-Policy" content="default-src 'self' data: blob:; script-src 'self' blob: 'wasm-unsafe-eval'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; media-src 'none'; connect-src 'self' blob:; worker-src 'self' blob:">
 <title>SONG Emily 沉浸舞台</title>
 <style>
 html,body{margin:0;width:100%;height:100%;overflow:hidden;background:transparent;touch-action:none;-webkit-user-select:none;user-select:none}
@@ -13,10 +13,14 @@ canvas{display:block;outline:0;touch-action:none}
 <script src="vendor/three.r128.min.js"></script>
 <script src="base.js"></script><script src="shaders.js"></script>
 <script src="song-cover-flow.js"></script><script src="render.js"></script><script src="camera.js"></script>
+<script src="song-stage-model.js"></script><script src="song-stage-estimator.js"></script>
+<script src="song-stage-plan.js"></script><script src="song-stage.js"></script>
 <script src="song-rhythm.js"></script><script src="song-clock.js"></script><script src="audio.js"></script><script src="beatmap.js"></script>
 <script src="lyrics.js"></script><script src="gesture.js"></script>
 <script src="transition.js"></script><script src="stage-motion.js"></script>
 <script src="song-layout.js"></script>
-<script src="song-pose.js"></script>
+<script src="song-tuning.js"></script><script src="song-pose.js"></script>
+<script src="song-duet-palette.js"></script><script src="song-duet.js"></script>
+<script src="song-lyric-handoff.js"></script><script src="song-cover-handoff.js"></script>
 <script src="song-runtime.js"></script>
 </body></html>

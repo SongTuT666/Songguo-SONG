@@ -390,19 +390,32 @@ class LocalBackupRepository @Inject constructor(
         const val MAX_STRING_SET_ITEMS = 10_000
         const val MAX_BYTE_ARRAY_BYTES = 4 * 1024 * 1024
         val backupJson = Json { ignoreUnknownKeys = true }
-        val EXCLUDED_KEYS = setOf("pkce_verifier", "oauth_state", "last_update_check_ms", "private_radar_json")
+        val EXCLUDED_KEYS = setOf(
+            "pkce_verifier",
+            "oauth_state",
+            "last_update_check_ms",
+            "last_seen_release_notes_version_code_v1",
+            "private_radar_json",
+        )
         val DEVICE_LOCAL_BACKGROUND_KEYS = setOf("home_background_image_v1", "home_background_source_v1", "home_background_crop_v1")
         val KNOWN_TYPES = mapOf(
             "settings" to mapOf(
                 "private_playback_account_enabled" to "boolean",
                 "resume_after_interruption" to "boolean",
                 "allow_concurrent_playback" to "boolean",
+                "auto_adapt_quality_by_network_v1" to "boolean",
+                "auto_skip_vip_songs_v1" to "boolean",
+                "audio_fade_enabled_v1" to "boolean",
+                "audio_crossfade_duration_sec_v1" to "int",
+                "fusion_cache_limit_mb_v1" to "int",
                 "neighbor_prefetch_count_v1" to "int",
                 "immersive_shelf_open" to "boolean",
                 "show_lyrics_translation" to "boolean",
                 "only_logged_in_search_sources" to "boolean",
                 "archive_include_short_previews" to "boolean",
                 "skip_listening_day_replay_prompt_v1" to "boolean",
+                "app_statement_acknowledged_v1" to "boolean",
+                "last_seen_release_notes_version_code_v1" to "int",
                 "lyrics_offset_ms" to "long",
                 "lyrics_font_size_sp" to "float",
                 "last_update_check_ms" to "long",
@@ -427,6 +440,8 @@ class LocalBackupRepository @Inject constructor(
             "settings" to setOf(
                 "play_mode", "netease_playback_quality", "qq_playback_quality", "kugou_playback_quality",
                 "qishui_playback_quality", "bodian_playback_quality",
+                "audio_decoder_preference_v1", "audio_transition_mode_v1", "display_refresh_rate_v1",
+                "seen_onboarding_scenes_v1",
                 "listening_calendar_excluded_sources_v1", "player_menu_material_mode_v1",
                 "liquid_glass_configuration_v1", "animation_speed_v1", "emily_visual_settings_v1",
                 "home_background_image_v1", "home_background_source_v1", "home_background_crop_v1",

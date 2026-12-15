@@ -393,6 +393,81 @@ internal fun Modifier.coverAmbientPageBackground(hue: Color?): Modifier {
 }
 
 /**
+ * Smooth dual-layer crossfade version of [coverAmbientPageBackground] for cover-switching pages
+ * (e.g., RecommendedPlaylistsScreen): bakes each target cover atmosphere once and crossfades
+ * optically in the draw phase without 1-frame bitmap snaps or per-frame bitmap allocations.
+ */
+internal fun Modifier.crossfadingCoverAmbientPageBackground(
+    hue: Color,
+    diffuse: android.graphics.Bitmap?,
+): Modifier = composed {
+    val motion = LocalSongMotion.current
+    var viewportSize by remember { mutableStateOf(Size.Zero) }
+    var previousImage by remember { mutableStateOf<ImageBitmap?>(null) }
+    var currentImage by remember { mutableStateOf<ImageBitmap?>(null) }
+    var activeSignature by remember { mutableStateOf<Triple<Int, Int, Int>?>(null) }
+    val crossfade = remember { androidx.compose.animation.core.Animatable(1f) }
+    val liveDiffuse = diffuse?.takeUnless { it.isRecycled }
+    val targetSignature = remember(hue, liveDiffuse) {
+        Triple(
+            hue.toArgb(),
+            if (liveDiffuse != null) System.identityHashCode(liveDiffuse) else 0,
+            liveDiffuse?.generationId ?: 0,
+        )
+    }
+
+    LaunchedEffect(targetSignature, viewportSize, motion.animationsEnabled) {
+        if (viewportSize.width <= 0f || viewportSize.height <= 0f) return@LaunchedEffect
+        if (activeSignature == targetSignature && currentImage != null) return@LaunchedEffect
+        val baked = AmbientPageBackgroundCache.getOrCreate(hue, liveDiffuse, viewportSize.width, viewportSize.height)
+            ?: return@LaunchedEffect
+        activeSignature = targetSignature
+        val old = currentImage
+        if (old == null || !motion.animationsEnabled) {
+            previousImage = null
+            currentImage = baked
+            crossfade.snapTo(1f)
+        } else {
+            previousImage = old
+            currentImage = baked
+            crossfade.snapTo(0f)
+            crossfade.animateTo(1f, motion.optical(durationMillis = 500))
+            if (currentImage === baked) previousImage = null
+        }
+    }
+
+    this.drawWithCache {
+        val w = size.width
+        val h = size.height
+        if (w > 0f && h > 0f && (viewportSize.width != w || viewportSize.height != h)) {
+            viewportSize = Size(w, h)
+        }
+        val dstSize = IntSize(ceil(w).toInt().coerceAtLeast(1), ceil(h).toInt().coerceAtLeast(1))
+        val fallbackHue = coverAmbientHue(hue)
+        val fallbackBrush = Brush.linearGradient(
+            listOf(coverAmbientBase(fallbackHue), coverAmbientCenter(fallbackHue), coverAmbientBase(fallbackHue)),
+            start = Offset.Zero,
+            end = Offset(w * .7f, h),
+        )
+        onDrawBehind {
+            val prev = previousImage
+            val curr = currentImage
+            val p = crossfade.value.coerceIn(0f, 1f)
+            if (curr != null) {
+                if (prev != null && p < 0.999f) {
+                    drawImage(image = prev, dstSize = dstSize, filterQuality = FilterQuality.Medium)
+                    drawImage(image = curr, dstSize = dstSize, alpha = p, filterQuality = FilterQuality.Medium)
+                } else {
+                    drawImage(image = curr, dstSize = dstSize, filterQuality = FilterQuality.Medium)
+                }
+            } else {
+                drawRect(fallbackBrush)
+            }
+        }
+    }
+}
+
+/**
  * Clear neutral film with opposing specular rims and an inset lens highlight. The cover hue lives
  * behind it, never in an opaque card fill. No per-card blur/readback or continuously running timer.
  * Joined playlist rows suppress horizontal rims so the collection reads as a single glass sheet.

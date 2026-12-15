@@ -68,6 +68,8 @@ import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.compose.ui.zIndex
 import androidx.core.graphics.drawable.toBitmap
+import com.songguomusic.app.visual.emily.loadStageArtwork
+import com.songguomusic.app.visual.immersive.StageBackdropMix
 import androidx.core.content.ContextCompat
 import androidx.core.view.WindowCompat
 import androidx.hilt.navigation.compose.hiltViewModel
@@ -76,9 +78,6 @@ import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.repeatOnLifecycle
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
-import coil3.imageLoader
-import coil3.request.ImageRequest
-import coil3.request.SuccessResult
 import com.songguomusic.app.data.model.LyricDocument
 import com.songguomusic.app.data.model.Song
 import com.songguomusic.app.R
@@ -97,7 +96,6 @@ import com.songguomusic.app.ui.motion.LocalPageBackGesture
 import com.songguomusic.app.ui.motion.LocalSongMotion
 import com.songguomusic.app.ui.motion.SongMotionDurations
 import com.songguomusic.app.ui.motion.SourceSurfaceKind
-import com.songguomusic.app.util.ArtworkRequest
 import com.songguomusic.app.visual.immersive.ImmersiveSceneView
 import com.songguomusic.app.visual.immersive.StageCard
 import com.songguomusic.app.visual.immersive.StageFrame
@@ -107,15 +105,11 @@ import com.songguomusic.app.visual.emily.RetainedEmilySceneProjection
 import com.songguomusic.app.visual.immersive.StageShelfGlassFaces
 import com.songguomusic.app.visual.emily.EmilyLyricsPayload
 import com.songguomusic.app.visual.emily.EmilyStageLayout
+import com.songguomusic.app.visual.emily.emilyLayoutDocument
 import com.songguomusic.app.visual.emily.EmilyPositionSettingsJsonCache
 import com.songguomusic.app.data.prefs.EmilyVisualSettings
-import kotlinx.coroutines.CancellationException
-import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.withContext
 import kotlin.math.roundToInt
 import kotlin.math.abs
-import coil3.request.allowHardware
-import coil3.asDrawable
 
 private val StageInk = Color(0xFFF2F0EE)
 private val StageMuted = Color(0xFFB0B4C4)
@@ -235,16 +229,23 @@ fun ImmersiveScreen(
     val song by viewModel.song.collectAsStateWithLifecycle()
     val queueLabel by viewModel.queueSource.collectAsStateWithLifecycle()
     val queuePlaylistKey by viewModel.queuePlaylistKey.collectAsStateWithLifecycle()
-    val lyrics by viewModel.lyrics.collectAsStateWithLifecycle()
-    var retainedLyrics by remember { mutableStateOf<Pair<String, LyricDocument>?>(null) }
+    val lyricState by viewModel.lyrics.collectAsStateWithLifecycle()
+    val lyricKey = song?.stableKey
+    val matchingLyrics = lyricState.takeIf { lyricKey != null && it.songKey == lyricKey }
+    var retainedLyrics by remember(lyricKey) { mutableStateOf<LyricDocument?>(null) }
     SideEffect {
-        val key = song?.stableKey
-        if (key == null) retainedLyrics = null
-        else if (lyrics != null) retainedLyrics = key to lyrics!!
-        else if (retainedLyrics?.first != key) retainedLyrics = null
+        if (matchingLyrics != null && !matchingLyrics.loading) retainedLyrics = matchingLyrics.document
     }
-    val stageLyrics = lyrics ?: retainedLyrics?.takeIf { !active && hasBeenResumed && it.first == song?.stableKey }?.second
-    val lyricsLoading by viewModel.lyricsLoading.collectAsStateWithLifecycle()
+    // Preserve a matching document through parking and same-track metadata refreshes only.
+    val stageLyrics = if (matchingLyrics == null || matchingLyrics.loading) retainedLyrics else matchingLyrics.document
+    val loadingLyrics = active && matchingLyrics?.loading == true && stageLyrics == null
+    var showLyricsLoading by remember(lyricKey, loadingLyrics) { mutableStateOf(false) }
+    LaunchedEffect(lyricKey, loadingLyrics) {
+        if (loadingLyrics) {
+            kotlinx.coroutines.delay(350)
+            showLyricsLoading = true
+        }
+    }
     val translated by viewModel.translation.collectAsStateWithLifecycle()
     val lyricOffset by viewModel.lyricOffset.collectAsStateWithLifecycle()
     val emilySettings by viewModel.emilySettings.collectAsStateWithLifecycle()
@@ -349,6 +350,7 @@ fun ImmersiveScreen(
         viewModel.closeDetail()
     }
     val artworkUri = song?.albumArtUri?.toString()
+    val backdropMix = remember { StageBackdropMix() }
     val artworkFrame = rememberStageArtwork(artworkUri, 512, foreground || prepareEntry)
     val artwork = artworkFrame.bitmap
     val emilyArtwork = artworkFrame.bitmap.takeIf { artworkFrame.bitmapUri == artworkUri }
@@ -398,7 +400,7 @@ fun ImmersiveScreen(
             backgroundContent = {
                 if (!renderError) {
                     StageScene(
-                        viewModel, active, reducedMotion, song?.stableKey.orEmpty(), song?.title.orEmpty(), song?.displayArtist.orEmpty(),
+                        viewModel, backdropMix, active, reducedMotion, song?.stableKey.orEmpty(), song?.title.orEmpty(), song?.displayArtist.orEmpty(),
                         artwork, emptyList(), shelfPosition,
                         shelfInteractionEnabled && (shelfMotion.isDragging || shelfMotion.isSettling),
                         shelfOpen, detail != null, shelfRevealState, detailRevealState, orbitX, orbitY, stageScale,
@@ -411,7 +413,7 @@ fun ImmersiveScreen(
                     )
                 }
                 key(emilyReload) { EmilyStage(
-                        viewModel = viewModel, song = song, artworkIdentity = artworkUri,
+                        viewModel = viewModel, backdropMix = backdropMix, song = song, artworkIdentity = artworkUri,
                         artwork = emilyArtwork, artworkMissing = emilyArtworkMissing, document = stageLyrics,
                         translated = translated, offsetMs = lyricOffset, settings = emilySettings,
                         active = active && !detailRevealFull && emilyFailure == null,
@@ -522,7 +524,7 @@ fun ImmersiveScreen(
                 horizontalAlignment = Alignment.Start,
             ) {
                 playbackError?.let { Text("播放提示：$it", color = Color(0xFFE4B9B9), fontSize = 11.sp, maxLines = 2) }
-                if (detail == null && song != null && lyrics?.lines.isNullOrEmpty() && lyricsLoading) {
+                if (detail == null && showLyricsLoading) {
                     Text("正在读取歌词…", color = StageMuted, fontSize = 10.sp)
                 }
             }
@@ -624,7 +626,7 @@ private fun IsolatedShelfGlassFacesHost(
 
 @Composable
 private fun StageScene(
-    viewModel: ImmersiveViewModel, active: Boolean, reduced: Boolean, songKey: String, title: String, artist: String,
+    viewModel: ImmersiveViewModel, backdropMix: StageBackdropMix, active: Boolean, reduced: Boolean, songKey: String, title: String, artist: String,
     artwork: Bitmap?, cards: List<StageCard>, shelfPosition: Float,
     shelfPositionMoving: Boolean,
     shelfOpen: Boolean, detailOpen: Boolean, shelfRevealState: State<Float>, detailRevealState: State<Float>, orbitX: Float, orbitY: Float, stageScale: Float,
@@ -636,7 +638,7 @@ private fun StageScene(
     val playing by viewModel.playing.collectAsStateWithLifecycle()
     val context = LocalContext.current
     val lifecycleOwner = LocalLifecycleOwner.current
-    val scene = remember(context) { ImmersiveSceneView(context) }
+    val scene = remember(context) { ImmersiveSceneView(context).apply { handoff = backdropMix } }
     val renderErrorCallback by rememberUpdatedState(onError)
     LaunchedEffect(scene, lifecycleOwner, viewModel, active) {
         if (!active) return@LaunchedEffect
@@ -691,7 +693,7 @@ private fun StageScene(
 
 @Composable
 private fun EmilyStage(
-    viewModel: ImmersiveViewModel, song: Song?, artworkIdentity: String?, artwork: Bitmap?, artworkMissing: Boolean, document: LyricDocument?,
+    viewModel: ImmersiveViewModel, backdropMix: StageBackdropMix, song: Song?, artworkIdentity: String?, artwork: Bitmap?, artworkMissing: Boolean, document: LyricDocument?,
     translated: Boolean, offsetMs: Long, settings: EmilyVisualSettings, active: Boolean,
     prepareEntry: Boolean, preparationAllowed: () -> Boolean,
     interactive: Boolean, reduced: Boolean, modifier: Modifier,
@@ -721,16 +723,25 @@ private fun EmilyStage(
     val positionSettingsJson = remember(settings, reduced) {
         EmilyPositionSettingsJsonCache(settings.toStored(), motionEnabled = !reduced)
     }
+    val stageDocument = remember(document) { emilyLayoutDocument(document) }
     val buildPositionSettings by rememberUpdatedState { at: Long, key: String ->
-        if (song == null || key != song.stableKey) null else {
-            val layoutJson = EmilyStageLayout.encode(layoutGeometry, document,
-                (at + offsetMs).coerceAtLeast(0L), translated,
-                settings.lyricTranslationMode, settings.lyricDisplayMode)
-            positionSettingsJson.encode(layoutJson)
-        }
+        // Viewport/cover geometry is independent of track readiness; always supply it so
+        // EmilySongLayout never renders a newly selected song at unmapped (0, 0) center.
+        val activeDocument = if (song != null && key == song.stableKey) stageDocument else null
+        val layoutJson = EmilyStageLayout.encode(layoutGeometry, activeDocument,
+            (at + offsetMs).coerceAtLeast(0L), translated,
+            settings.lyricTranslationMode, settings.lyricDisplayMode)
+        positionSettingsJson.encode(layoutJson)
     }
-    val lyricJson = remember(document, song?.stableKey, offsetMs, translated) {
-        document?.takeIf { it.lines.any { line -> line.text.isNotBlank() } }?.let {
+    val tuningMedia = remember(song?.stableKey, document, artwork != null) {
+        val lines = document?.lines.orEmpty()
+        com.songguomusic.app.visual.emily.EmilySceneView.TuningMedia(
+            song?.stableKey.orEmpty(), artwork != null, lines.any { it.text.isNotBlank() },
+            lines.any { it.text.isNotBlank() && !it.translation.isNullOrBlank() },
+        )
+    }
+    val lyricJson = remember(stageDocument, song?.stableKey, offsetMs, translated) {
+        stageDocument?.takeIf { it.lines.isNotEmpty() }?.let {
             EmilyLyricsPayload.encode(it, song?.title.orEmpty(), offsetMs, translated)
         }
     }
@@ -748,6 +759,8 @@ private fun EmilyStage(
         view.onInteraction = { lock(it) }
         view.onToggleShelf = { toggle() }
         view.analysisAuthorityProvider = { viewModel.emilyAnalysisAuthority.value }
+        view.stageBridgeProvider = viewModel::emilyStageBridge
+        view.handoffProvider = { viewModel.visualHandoff(layoutGeometry) }
         view.bindPlayer(viewModel.emilyPlayer, viewModel.emilySpectrum)
         view.attach()
     }
@@ -756,6 +769,9 @@ private fun EmilyStage(
             RenderPipelineDiagnostics.section(RenderPipelineDiagnostics.Role.EMILY_UPDATE) {
                 view.pausedSessionSnapshot = viewModel::emilyPausedVisualSnapshot
                 view.currentPlayerProvider = { viewModel.emilyPlayer }
+                view.stageBridgeProvider = viewModel::emilyStageBridge
+                view.handoffProvider = { viewModel.visualHandoff(layoutGeometry) }
+                view.backdropMix = backdropMix
                 view.analysisAuthorityProvider = { viewModel.emilyAnalysisAuthority.value }
                 view.presentationPreparationAllowed = { lease.isCurrent && canPrepare() }
                 view.refreshAnalysisAuthority()
@@ -766,7 +782,8 @@ private fun EmilyStage(
                 view.submitTouchBounds(touchBounds.left, touchBounds.top, touchBounds.right, touchBounds.bottom)
                 view.submitSong(song)
                 view.refreshPositionSettings()
-                view.submitLyrics(lyricJson)
+                view.tuningMedia.value = tuningMedia
+                view.submitLyrics(song?.stableKey.orEmpty(), lyricJson)
                 view.submitCover(song?.stableKey.orEmpty(), artworkIdentity, artwork, artworkMissing)
                 if (active) view.resume()
                 else if (prepareEntry) view.preparePresentation()
@@ -1033,12 +1050,6 @@ private fun rememberStageArtwork(uri: String?, size: Int, active: Boolean): Stag
 private data class StageArtworkFrame(
     val bitmapUri: String?, val bitmap: Bitmap?, val requestedUri: String?, val resolved: Boolean,
 )
-
-private suspend fun loadStageArtwork(context: android.content.Context, uri: String, size: Int): Bitmap? = try {
-    val result = context.imageLoader.execute(ImageRequest.Builder(context).data(ArtworkRequest(android.net.Uri.parse(uri)))
-        .size(size).allowHardware(false).build())
-    withContext(Dispatchers.Default) { (result as? SuccessResult)?.image?.asDrawable(context.resources)?.toBitmap() }
-} catch (e: CancellationException) { throw e } catch (_: Exception) { null }
 
 /** Load the visible covers first without changing the bounded window or library order. */
 internal fun stageArtworkLoadOrder(catalog: List<ImmersivePlaylist>, center: Int): List<ImmersivePlaylist> {

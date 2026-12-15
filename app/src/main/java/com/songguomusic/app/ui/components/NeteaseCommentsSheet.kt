@@ -126,8 +126,9 @@ import coil3.request.crossfade
 private val CommentsText: Color
     @Composable get() = playbackGlassForegroundColor(SoftLiquidPearlWhite.copy(alpha = 0.98f))
 private val CommentsSecondaryText: Color
-    @Composable get() = playbackGlassForegroundColor(SoftLiquidPearlWhite.copy(alpha = 0.66f))
-private val CommentsDivider = SoftLiquidPearlWhite.copy(alpha = 0.13f)
+    @Composable get() = playbackGlassForegroundColor(SoftLiquidPearlWhite.copy(alpha = 0.78f))
+private val CommentsDivider: Color
+    @Composable get() = playbackGlassForegroundColor(SoftLiquidPearlWhite.copy(alpha = 0.18f))
 
 private data class CommentReplyTarget(
     val commentId: Long,
@@ -1425,6 +1426,7 @@ private fun NeteaseCommentRepliesSheet(
             shape = shape,
             heightFraction = 0.76f,
             glassColor = glassColor,
+            isSecondary = true,
             footer = { backdrop ->
                 Column {
                     if (!sendErrorMessage.isNullOrBlank()) {
@@ -2038,11 +2040,16 @@ private fun CommentsGlassSheet(
     shape: Shape,
     heightFraction: Float,
     glassColor: Color,
+    isSecondary: Boolean = false,
     onBackdrop: ((CoverBackdrop) -> Unit)? = null,
     footer: @Composable (CoverBackdrop) -> Unit,
     content: @Composable ColumnScope.() -> Unit,
 ) {
     val bounds = Modifier.fillMaxWidth().fillMaxHeight(heightFraction)
+    val lightInk = playbackGlassForegroundColor(SoftLiquidPearlWhite) != SoftLiquidPearlWhite
+    val sheetTint = remember(glassColor, lightInk, isSecondary) {
+        commentSheetSurfaceTint(glassColor, lightInk, isSecondary)
+    }
     ProvideNestedGlassBackdrop { capture, completed ->
         SideEffect { onBackdrop?.invoke(completed) }
         // Body and footer are separate siblings so the glass can't re-sample itself or its text.
@@ -2052,7 +2059,7 @@ private fun CommentsGlassSheet(
         }
         if (LocalReferenceMenuSheetExpansion.current != null) {
             MenuChildSheetGlass(shape, bounds, glassColor, backdropCapture = capture,
-                foregroundOverlay = footerOverlay) {
+                foregroundOverlay = footerOverlay, surfaceTint = { sheetTint }) {
                 Column(Modifier.fillMaxSize().glassForegroundReveal().navigationBarsPadding().imePadding(),
                     content = content)
             }
@@ -2067,7 +2074,7 @@ private fun CommentsGlassSheet(
         androidx.compose.runtime.CompositionLocalProvider(LocalPlaybackGlassOptics provides (menuMaterial || playbackMaterial)) {
             Box(bounds.clip(shape)) {
                 Box(Modifier.matchParentSize().then(capture)) {
-                    CommentGlassBackground(shape, Modifier.matchParentSize(), glassColor, opticalProgress)
+                    CommentGlassBackground(shape, Modifier.matchParentSize(), glassColor, opticalProgress, sheetTint)
                     Column(
                         Modifier.fillMaxSize().then(if (menuMaterial) Modifier else Modifier.liquidTouchLight(shape))
                             .glassForegroundReveal().navigationBarsPadding().imePadding(),
@@ -2080,21 +2087,38 @@ private fun CommentsGlassSheet(
     }
 }
 
+private fun commentSheetSurfaceTint(glassColor: Color, lightGlass: Boolean, isSecondary: Boolean): Color =
+    if (lightGlass) {
+        androidx.compose.ui.graphics.lerp(Color(0xFFF6F7F9), glassColor, if (isSecondary) 0.12f else 0.14f)
+            .copy(alpha = if (isSecondary) 0.54f else 0.46f)
+    } else {
+        androidx.compose.ui.graphics.lerp(Color(0xFF0C1014), glassColor, if (isSecondary) 0.20f else 0.24f)
+            .copy(alpha = if (isSecondary) 0.50f else 0.42f)
+    }
+
 @Composable
 private fun CommentGlassBackground(
     shape: Shape,
     modifier: Modifier,
     glassColor: Color,
     opticalProgress: (() -> Float)?,
+    surfaceTint: Color = commentSheetSurfaceTint(
+        glassColor = glassColor,
+        lightGlass = playbackGlassForegroundColor(SoftLiquidPearlWhite) != SoftLiquidPearlWhite,
+        isSecondary = false,
+    ).copy(alpha = 0.34f),
 ) {
     when {
         Build.VERSION.SDK_INT >= 31 && LocalGlassBackgroundBackdrop.current != null ->
-            ReferenceButtonCardBackground(shape, modifier, standaloneMenuProgress = opticalProgress)
-        LocalGlassConfiguration.current != null ->
-            PlaybackGlassBackground(shape, modifier, glassColor, readingSurface = true)
+            ReferenceButtonCardBackground(shape, modifier, standaloneMenuProgress = opticalProgress, surfaceTint = { surfaceTint })
+        LocalGlassConfiguration.current != null -> Box(modifier) {
+            PlaybackGlassBackground(shape, Modifier.matchParentSize(), glassColor, readingSurface = true)
+            if (surfaceTint.alpha > 0f) Box(Modifier.matchParentSize().clip(shape).background(surfaceTint))
+        }
         else -> Box(modifier) {
             CoverBackdropPanel(Modifier.matchParentSize(), fallbackColor = glassColor, transmissionWash = .24f)
             Box(Modifier.matchParentSize().clearLiquidGlass(shape))
+            if (surfaceTint.alpha > 0f) Box(Modifier.matchParentSize().clip(shape).background(surfaceTint))
         }
     }
 }

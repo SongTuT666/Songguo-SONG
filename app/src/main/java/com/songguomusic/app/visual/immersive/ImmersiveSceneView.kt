@@ -56,6 +56,7 @@ internal fun shouldReapplyImmersiveBufferSize(
 class ImmersiveSceneView(context: Context) : TextureView(context), TextureView.SurfaceTextureListener {
     var onRenderError: ((Throwable) -> Unit)? = null
 
+    @Volatile internal var handoff: StageBackdropMix? = null
     private val input = AtomicReference(StageFrame())
     private val audio = AtomicReference<AudioVisualFeatures?>(null)
     @Volatile private var consumedAudioAtBoundary: AudioVisualFeatures? = null
@@ -432,10 +433,11 @@ class ImmersiveSceneView(context: Context) : TextureView(context), TextureView.S
                         settleUntil = now + 900L
                         seenInput = revision
                     }
-                    if (artworkVersion != seenCover) {
-                        renderer?.setArtwork(cover.get())
-                        seenCover = artworkVersion
+                    val mix = handoff?.sample?.takeIf {
+                        latestBackgroundOnly && !frame.reducedMotion && (it.from == frame.songKey || it.to == frame.songKey)
                     }
+                    renderer?.updateArtwork(cover.get(), artworkVersion != seenCover, mix, frame.songKey)
+                    seenCover = artworkVersion
                     val resuming = lastFrameTimeNanos == 0L && renderedFrames.get() > 0L
                     val delta = if (lastFrameTimeNanos == 0L) 1f / 60f
                         else ((frameTimeNanos - lastFrameTimeNanos) / 1_000_000_000f).coerceIn(0.001f, 0.05f)

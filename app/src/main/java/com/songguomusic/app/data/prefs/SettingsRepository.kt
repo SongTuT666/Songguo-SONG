@@ -69,7 +69,10 @@ internal enum class AudioTransitionMode(val storedValue: String, val label: Stri
     companion object {
         fun fromStored(value: String?, legacyFadeEnabled: Boolean? = null): AudioTransitionMode =
             entries.firstOrNull { it.storedValue == value }
-                ?: if (legacyFadeEnabled == false) OFF else CROSSFADE
+                ?: when (legacyFadeEnabled) {
+                    false -> OFF
+                    true, null -> CROSSFADE
+                }
     }
 }
 
@@ -110,7 +113,8 @@ class SettingsRepository internal constructor(
         val RESUME_AFTER_INTERRUPTION = booleanPreferencesKey("resume_after_interruption")
         val ALLOW_CONCURRENT_PLAYBACK = booleanPreferencesKey("allow_concurrent_playback")
         val AUTO_ADAPT_QUALITY_BY_NETWORK = booleanPreferencesKey("auto_adapt_quality_by_network_v1")
-        val AUTO_SKIP_VIP_SONGS = booleanPreferencesKey("auto_skip_vip_songs_v1")
+        // Retain the existing on/off choice across the expansion to all unplayable tracks.
+        val AUTO_SKIP_UNAVAILABLE_SONGS = booleanPreferencesKey("auto_skip_vip_songs_v1")
         val AUDIO_DECODER = stringPreferencesKey("audio_decoder_preference_v1")
         val AUDIO_FADE_ENABLED = booleanPreferencesKey("audio_fade_enabled_v1")
         val AUDIO_TRANSITION_MODE = stringPreferencesKey("audio_transition_mode_v1")
@@ -142,13 +146,15 @@ class SettingsRepository internal constructor(
         val HOME_BACKGROUND_SOURCE = stringPreferencesKey("home_background_source_v1")
         val HOME_BACKGROUND_CROP = stringPreferencesKey("home_background_crop_v1")
         val APP_STATEMENT_ACKNOWLEDGED = booleanPreferencesKey("app_statement_acknowledged_v1")
+        val LAST_SEEN_RELEASE_NOTES_VERSION_CODE = intPreferencesKey("last_seen_release_notes_version_code_v1")
         val SEEN_ONBOARDING_SCENES = stringPreferencesKey("seen_onboarding_scenes_v1")
     }
 
-    val playbackInterruptionSettings: Flow<PlaybackInterruptionSettings> = store.data.map {
+    val playbackInterruptionSettings: Flow<PlaybackInterruptionSettings> = store.data.map { preferences ->
+        val raw = preferences.asMap()
         PlaybackInterruptionSettings(
-            resumeAfterInterruption = it[Keys.RESUME_AFTER_INTERRUPTION] ?: true,
-            allowConcurrentPlayback = it[Keys.ALLOW_CONCURRENT_PLAYBACK] ?: false,
+            resumeAfterInterruption = raw[Keys.RESUME_AFTER_INTERRUPTION] as? Boolean ?: true,
+            allowConcurrentPlayback = raw[Keys.ALLOW_CONCURRENT_PLAYBACK] as? Boolean ?: false,
         )
     }.distinctUntilChanged()
 
@@ -158,21 +164,41 @@ class SettingsRepository internal constructor(
     }.distinctUntilChanged()
 
     val appStatementAcknowledged: Flow<Boolean> = store.data.map { preferences ->
-        preferences[Keys.APP_STATEMENT_ACKNOWLEDGED] ?: false
+        preferences.asMap()[Keys.APP_STATEMENT_ACKNOWLEDGED] as? Boolean ?: false
     }.distinctUntilChanged()
 
-    suspend fun acknowledgeAppStatement() {
-        store.edit { it[Keys.APP_STATEMENT_ACKNOWLEDGED] = true }
+    suspend fun acknowledgeAppStatement(currentVersionCode: Int = 0) {
+        store.edit { preferences ->
+            preferences[Keys.APP_STATEMENT_ACKNOWLEDGED] = true
+            // Brand-new installs should not immediately show a post-update dialog right after the first-launch statement.
+            if (currentVersionCode > 0 && preferences[Keys.LAST_SEEN_RELEASE_NOTES_VERSION_CODE] == null) {
+                preferences[Keys.LAST_SEEN_RELEASE_NOTES_VERSION_CODE] = currentVersionCode
+            }
+        }
+    }
+
+    val lastSeenReleaseNotesVersionCode: Flow<Int> = store.data.map { preferences ->
+        (preferences.asMap()[Keys.LAST_SEEN_RELEASE_NOTES_VERSION_CODE] as? Int) ?: 0
+    }.distinctUntilChanged()
+
+    suspend fun markReleaseNotesSeen(versionCode: Int) {
+        if (versionCode <= 0) return
+        store.edit { preferences ->
+            val current = (preferences.asMap()[Keys.LAST_SEEN_RELEASE_NOTES_VERSION_CODE] as? Int) ?: 0
+            if (current < versionCode) {
+                preferences[Keys.LAST_SEEN_RELEASE_NOTES_VERSION_CODE] = versionCode
+            }
+        }
     }
 
     val seenOnboardingScenes: Flow<Set<String>> = store.data.map { preferences ->
-        decodeSeenOnboardingScenes(preferences[Keys.SEEN_ONBOARDING_SCENES])
+        decodeSeenOnboardingScenes(preferences.asMap()[Keys.SEEN_ONBOARDING_SCENES] as? String)
     }.distinctUntilChanged()
 
     suspend fun markOnboardingSceneSeen(sceneId: String) {
         if (sceneId.isBlank()) return
         store.edit { preferences ->
-            val current = decodeSeenOnboardingScenes(preferences[Keys.SEEN_ONBOARDING_SCENES])
+            val current = decodeSeenOnboardingScenes(preferences.asMap()[Keys.SEEN_ONBOARDING_SCENES] as? String)
             if (ONBOARDING_SKIP_ALL_TOKEN in current || sceneId in current) return@edit
             preferences[Keys.SEEN_ONBOARDING_SCENES] = encodeSeenOnboardingScenes(current + sceneId)
         }
@@ -187,7 +213,7 @@ class SettingsRepository internal constructor(
     }
 
     val autoAdaptQualityByNetwork: Flow<Boolean> = store.data.map { preferences ->
-        preferences[Keys.AUTO_ADAPT_QUALITY_BY_NETWORK] ?: true
+        preferences.asMap()[Keys.AUTO_ADAPT_QUALITY_BY_NETWORK] as? Boolean ?: true
     }.distinctUntilChanged()
 
     suspend fun setAutoAdaptQualityByNetwork(enabled: Boolean) {
@@ -256,12 +282,12 @@ class SettingsRepository internal constructor(
         setAudioTransitionMode(if (enabled) AudioTransitionMode.CROSSFADE else AudioTransitionMode.OFF)
     }
 
-    val autoSkipVipSongs: Flow<Boolean> = store.data.map { preferences ->
-        preferences.asMap()[Keys.AUTO_SKIP_VIP_SONGS] as? Boolean ?: true
+    val autoSkipUnavailableSongs: Flow<Boolean> = store.data.map { preferences ->
+        preferences.asMap()[Keys.AUTO_SKIP_UNAVAILABLE_SONGS] as? Boolean ?: true
     }.distinctUntilChanged()
 
-    suspend fun setAutoSkipVipSongs(enabled: Boolean) {
-        store.edit { it[Keys.AUTO_SKIP_VIP_SONGS] = enabled }
+    suspend fun setAutoSkipUnavailableSongs(enabled: Boolean) {
+        store.edit { it[Keys.AUTO_SKIP_UNAVAILABLE_SONGS] = enabled }
     }
 
     suspend fun setNeighborPrefetchCount(value: Int) {
@@ -270,7 +296,7 @@ class SettingsRepository internal constructor(
 
     /** An untouched install uses its configured feature; explicit user choices stay intact. */
     val privatePlaybackAccountEnabled: Flow<Boolean> = store.data.map {
-        it[Keys.PRIVATE_PLAYBACK_ACCOUNT] ?: defaultPrivatePlaybackEnabled()
+        it.asMap()[Keys.PRIVATE_PLAYBACK_ACCOUNT] as? Boolean ?: defaultPrivatePlaybackEnabled()
     }.distinctUntilChanged()
 
     /** Speed reads never rewrite missing, unknown or incorrectly typed values. */
@@ -295,7 +321,7 @@ class SettingsRepository internal constructor(
     private val emilyMigrationChecked = java.util.concurrent.atomic.AtomicBoolean(false)
 
     /** Upgrade legacy ruler units atomically before the first renderer snapshot is emitted. */
-    val emilyVisualSettings: Flow<EmilyVisualSettings> = flow {
+    private val storedEmilyVisualSettings: Flow<EmilyVisualSettings> = flow {
         if (!emilyMigrationChecked.get()) {
             val initial = store.data.first()
             val stored = initial.asMap()[Keys.EMILY_VISUAL_SETTINGS] as? String
@@ -313,6 +339,9 @@ class SettingsRepository internal constructor(
             EmilyVisualSettings.fromStored(preferences.asMap()[Keys.EMILY_VISUAL_SETTINGS] as? String)
         }.distinctUntilChanged())
     }
+
+    internal val emilyEditor = EmilySettingsEditor(storedEmilyVisualSettings, ::setEmilyVisualSettings)
+    val emilyVisualSettings: Flow<EmilyVisualSettings> = emilyEditor.settings
 
     suspend fun setEmilyVisualSettings(value: EmilyVisualSettings) {
         store.edit { preferences -> preferences[Keys.EMILY_VISUAL_SETTINGS] = value.toStored() }
@@ -390,14 +419,16 @@ class SettingsRepository internal constructor(
         store.edit { it[Keys.ALLOW_CONCURRENT_PLAYBACK] = enabled }
     }
 
-    val immersiveShelfOpen: Flow<Boolean> = store.data.map { it[Keys.IMMERSIVE_SHELF_OPEN] ?: true }.distinctUntilChanged()
+    val immersiveShelfOpen: Flow<Boolean> = store.data
+        .map { it.asMap()[Keys.IMMERSIVE_SHELF_OPEN] as? Boolean ?: true }
+        .distinctUntilChanged()
 
     suspend fun setImmersiveShelfOpen(open: Boolean) {
         store.edit { it[Keys.IMMERSIVE_SHELF_OPEN] = open }
     }
 
     val lastUpdateCheckMs: Flow<Long> = store.data
-        .map { it[Keys.LAST_UPDATE_CHECK_MS] ?: 0L }
+        .map { it.asMap()[Keys.LAST_UPDATE_CHECK_MS] as? Long ?: 0L }
         .distinctUntilChanged()
 
     suspend fun setLastUpdateCheckMs(timeMs: Long) {
@@ -412,12 +443,12 @@ class SettingsRepository internal constructor(
 
     /** 开启后，搜索源选择器只保留已登录的平台；本地音乐不依赖账号，始终可用。 */
     val onlyLoggedInSearchSources: Flow<Boolean> = store.data
-        .map { it[Keys.ONLY_LOGGED_IN_SEARCH_SOURCES] ?: false }
+        .map { it.asMap()[Keys.ONLY_LOGGED_IN_SEARCH_SOURCES] as? Boolean ?: false }
         .distinctUntilChanged()
 
     /** 只改变藏馆展示和计次；不足 45 秒的原始聆听记录始终保留。 */
     val archiveIncludeShortPreviews: Flow<Boolean> = store.data
-        .map { it[Keys.ARCHIVE_INCLUDE_SHORT_PREVIEWS] ?: false }
+        .map { it.asMap()[Keys.ARCHIVE_INCLUDE_SHORT_PREVIEWS] as? Boolean ?: false }
         .distinctUntilChanged()
 
     suspend fun setArchiveIncludeShortPreviews(enabled: Boolean) {
@@ -468,52 +499,53 @@ class SettingsRepository internal constructor(
 
     /** 歌词页是否展示 Provider 已经随歌词缓存的翻译；切换时不重新请求网络。 */
     val showLyricsTranslation: Flow<Boolean> = store.data
-        .map { it[Keys.SHOW_LYRICS_TRANSLATION] ?: true }
+        .map { it.asMap()[Keys.SHOW_LYRICS_TRANSLATION] as? Boolean ?: true }
         .distinctUntilChanged()
 
     /** 只影响歌词时间轴，不改变音频播放位置。 */
     val lyricsOffsetMs: Flow<Long> = store.data
         .map {
-            (it[Keys.LYRICS_OFFSET_MS] ?: 0L)
+            (it.asMap()[Keys.LYRICS_OFFSET_MS] as? Long ?: 0L)
                 .coerceIn(-LYRICS_OFFSET_LIMIT_MS, LYRICS_OFFSET_LIMIT_MS)
         }
         .distinctUntilChanged()
 
     val lyricsFontSizeSp: Flow<Float> = store.data
         .map {
-            (it[Keys.LYRICS_FONT_SIZE_SP] ?: 26f)
+            (it.asMap()[Keys.LYRICS_FONT_SIZE_SP] as? Float ?: 26f)
                 .coerceIn(MIN_LYRICS_FONT_SIZE_SP, MAX_LYRICS_FONT_SIZE_SP)
         }
         .distinctUntilChanged()
 
     /** 播放模式由播放器层解析，旧值或未知值会在播放器层安全回退。 */
     val playModeName: Flow<String> = store.data
-        .map { it[Keys.PLAY_MODE] ?: "LIST_LOOP" }
+        .map { it.asMap()[Keys.PLAY_MODE] as? String ?: "LIST_LOOP" }
         .distinctUntilChanged()
 
     /** 各在线平台各自记忆音质偏好，避免切换音源时互相覆盖。 */
     val playbackQualityPreferences: Flow<Map<MusicSource, PlaybackQuality>> = store.data
         .map { preferences ->
+            val raw = preferences.asMap()
             mapOf(
                 MusicSource.NETEASE to decodePlaybackQuality(
                     MusicSource.NETEASE,
-                    preferences[Keys.NETEASE_PLAYBACK_QUALITY],
+                    raw[Keys.NETEASE_PLAYBACK_QUALITY] as? String,
                 ),
                 MusicSource.QQ to decodePlaybackQuality(
                     MusicSource.QQ,
-                    preferences[Keys.QQ_PLAYBACK_QUALITY],
+                    raw[Keys.QQ_PLAYBACK_QUALITY] as? String,
                 ),
                 MusicSource.KUGOU to decodePlaybackQuality(
                     MusicSource.KUGOU,
-                    preferences[Keys.KUGOU_PLAYBACK_QUALITY],
+                    raw[Keys.KUGOU_PLAYBACK_QUALITY] as? String,
                 ),
                 MusicSource.QISHUI to decodePlaybackQuality(
                     MusicSource.QISHUI,
-                    preferences[Keys.QISHUI_PLAYBACK_QUALITY],
+                    raw[Keys.QISHUI_PLAYBACK_QUALITY] as? String,
                 ),
                 MusicSource.BODIAN to decodePlaybackQuality(
                     MusicSource.BODIAN,
-                    preferences[Keys.BODIAN_PLAYBACK_QUALITY],
+                    raw[Keys.BODIAN_PLAYBACK_QUALITY] as? String,
                 ),
             )
         }

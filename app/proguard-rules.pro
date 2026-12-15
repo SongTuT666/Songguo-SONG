@@ -40,3 +40,6 @@
     public static int v(...);
     public static int d(...);
 }
+
+# Names of the statically registered JNI entry points.
+-keep class com.songguomusic.app.ai.StemEngine { native <methods>; }

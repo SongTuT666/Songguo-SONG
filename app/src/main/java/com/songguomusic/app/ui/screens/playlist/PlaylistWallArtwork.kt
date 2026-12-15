@@ -169,6 +169,7 @@ internal fun PlaylistWallArtwork(
     artworkDataReady: Boolean = true,
     entranceDelayMs: Long = 0L,
     catalogUnderlay: (@Composable BoxScope.() -> Unit)? = null,
+    immediateUnderlay: (@Composable BoxScope.() -> Unit)? = null,
     backdropModifier: Modifier = Modifier,
     localArtworkOnly: Boolean = false,
     onLocalArtworkChange: (Uri?) -> Unit = {},
@@ -414,12 +415,19 @@ internal fun PlaylistWallArtwork(
                 }
             }
         }
-        if (catalogUnderlay == null) drawWall(Modifier.fillMaxSize().then(backdropModifier))
+        val effectiveUnderlay = immediateUnderlay ?: catalogUnderlay
+        if (effectiveUnderlay == null) drawWall(Modifier.fillMaxSize().then(backdropModifier))
         else Box(Modifier.fillMaxSize().then(backdropModifier)) {
             Box(Modifier.matchParentSize().drawWithContent {
                 if (prepared.opacity.value < 1f || prepared.rearEntrance.value < 1f) drawContent()
-            }, content = catalogUnderlay)
-            drawWall(Modifier.fillMaxSize())
+            }, content = effectiveUnderlay)
+            val wallFadeModifier = if (immediateUnderlay != null) {
+                val hasWall = slotIdentities.isNotEmpty() || artworkEntry != null || playlistCoverEntry != null
+                Modifier.fillMaxSize().graphicsLayer {
+                    alpha = if (hasWall) prepared.opacity.value else 0f
+                }
+            } else Modifier.fillMaxSize()
+            drawWall(wallFadeModifier)
         }
         if (playlistCoverEntry != null) {
             val frontIdentity = remember(playlistCoverEntry) {

@@ -1,14 +1,11 @@
 /* Emily 3D lyric stage: direct Mineradio source port, GPL-3.0-only.
  * Copyright (C) 2026 XxHuberrr. Upstream XxHuberrr/Mineradio-paused.
  * Revision d43de565acabfdc1a9c9820a27e81a98ccbebcef.
- * The original lyric state, fonts, palette, display profiles, payloads, masks,
- * GLSL, row layers, cooperative mesh builder and stage update functions follow.
- * Host-only changes: defer font warmup until init; supply disabled desktop/shelf
- * boundaries; add standalone import/control API. While the first mesh is absent,
- * the Android host also advances the original cooperative builder within its
- * original 4.2ms budget (up to 8 phases), avoiding 281 blank display frames.
- * Visual/builder coefficients are retained. The 2026-11-16 host adaptation
- * scales per-frame response weights by elapsed time with the same 60 Hz feel.
+ * The Android adaptation supplies the import/control boundary and scales
+ * response weights by elapsed time. SONG 2026-12-14 shares live motion
+ * uniforms between rows, previews the current cue and drives a bounded vocal
+ * halo. The cooperative first build batches phases within a 4.2 ms slice and
+ * measures the base row without rasterising an unused texture.
  * SONG caches static layout keys and pauses independent warmup scheduling
  * while its host lease is inactive.
  * Native audio owns lyricSun*.
@@ -27,9 +24,12 @@ var CUSTOM_LYRIC_FONT_STORE_KEY='mineradio-custom-lyric-fonts-v1';
 var CUSTOM_LYRIC_FONT_MAX_COUNT=6;
 var lyricsLines=[],lyricsTranslationLines=[],lyricsVisible=false,lyricsHasNativeKaraoke=false;
 var lyricsTimingSource='none',lyricsTranslationSource='none',lyricSourceMode='original';
-var emilyLyricGeneration=0,emilyLyricOffset=0,emilyLyricTitle='',emilyLyricsInitialized=false;
+var emilyLyricGeneration=0,emilyLyricOffset=0,emilyLyricsInitialized=false;
 var emilyLyricPreviewRequested=false;
 var emilyLyricSeekPreviewActive=false,emilyLyricSeekPreviewSeconds=0;
+// One final multiplier for every original and wrapped row, including outgoing
+// rows. Leave each shader's own karaoke, reveal and glow state unmodified.
+var emilyLyricHandoffOpacity={value:1};
 // Worker handles are local lease records, independent of the host render RAF.
 // Suspending preserves builders, generations, meshes and queued callbacks.
 var emilyLyricHostActive=true,emilyLyricScheduleClosed=false,emilyLyricScheduleId=0;
@@ -90,10 +90,13 @@ function emilyLyricCloseSchedules(){
   emilyLyricHostActive=false;emilyLyricScheduleClosed=true;
   Object.keys(emilyLyricSchedules).forEach(emilyLyricCancelSchedule);
 }
-function currentLyricFallbackText(){return emilyLyricTitle;}
 function currentAppliedLyricRenderSignature(){return emilyLyricGeneration+'|'+lyricLinesSignature(lyricsLines)+'|'+lyricLinesSignature(lyricsTranslationLines);}
 function isProgressDragPreviewActive(){return emilyLyricSeekPreviewActive;}
-function getProgressDragPreviewSeconds(){return emilyLyricSeekPreviewActive?emilyLyricSeekPreviewSeconds:(audio?Number(audio.currentTime)||0:0);}
+function getProgressDragPreviewSeconds(){
+  if(emilyLyricSeekPreviewActive)return emilyLyricSeekPreviewSeconds;
+  var time=audio?Number(audio.currentTime)||0:0;
+  return window.SongLyricHandoff?SongLyricHandoff.seconds(time):time;
+}
 function getAdjustedLyricPlaybackTime(rawTime){return Math.max(0,(Number(rawTime)||0)+emilyLyricOffset);}
 function shelfAlwaysVisible(){return false;}
 function shouldUseWallpaperSafeShelfCamera(){return !!(fx&&Number(fx.preset)===5);}
@@ -382,6 +385,7 @@ function ensureLyricStarRiver() {
       uWidth: { value: stageLyrics.starRiverWidth || 4.2 },
       uHeight: { value: stageLyrics.starRiverHeight || 0.58 },
       uOpacity: { value: 0 },
+      uLyricFade: emilyLyricHandoffOpacity,
       uColorA: { value: lyricThreeColor(stageLyrics.palette.secondary, '#9cffdf', 0.42) },
       uColorB: { value: lyricThreeColor(stageLyrics.palette.highlight, '#fff7d2', 0.44) }
     },
@@ -417,7 +421,7 @@ function ensureLyricStarRiver() {
       'precision highp float;',
       'uniform sampler2D uMap;',
       'uniform vec3 uColorA,uColorB;',
-      'uniform float uOpacity,uTime,uBeat;',
+      'uniform float uOpacity,uTime,uBeat,uLyricFade;',
       'varying float vSeed,vLane,vGlow;',
       'void main(){',
       '  vec4 tex = texture2D(uMap, gl_PointCoord);',
@@ -425,7 +429,7 @@ function ensureLyricStarRiver() {
       '  float tw = pow(0.5 + 0.5 * sin(uTime * (0.55 + fract(vSeed) * 0.35) + vSeed), 4.0);',
       '  vec3 col = mix(uColorA, uColorB, smoothstep(0.12, 0.92, vLane) * 0.45 + tw * 0.42 + vGlow * 0.26);',
       '  float alpha = tex.a * uOpacity * (0.20 + vGlow * 0.78 + tw * 0.32 + uBeat * 0.10);',
-      '  gl_FragColor = vec4(col * (0.82 + vGlow * 0.72 + tw * 0.32), alpha);',
+      '  gl_FragColor = vec4(col * (0.82 + vGlow * 0.72 + tw * 0.32), alpha * uLyricFade);',
       '}'
     ].join('\n'),
     transparent: true,
@@ -1277,7 +1281,7 @@ function lyricCurrentCoverPaletteKey() {
     return '';
   }
 }
-function updateLyricPaletteFromCover(coverCanvas) {
+function updateLyricPaletteFromCover(coverCanvas, extractOnly) {
   if (!coverCanvas) return;
   try {
     var ctx = coverCanvas.getContext('2d');
@@ -1391,6 +1395,7 @@ function updateLyricPaletteFromCover(coverCanvas) {
       palette.secondary,
       palette.highlight
     ].forEach(function (color) { lyricCoverPushUniqueColor(palette.coverColors, color); });
+    if (extractOnly) return palette;
     stageLyrics.coverPalette = palette;
     if (fx.lyricColorMode !== 'custom') setStageLyricPalette(stageLyrics.coverPalette);
     if (typeof updateSonicGroundColorControls === 'function') updateSonicGroundColorControls();
@@ -2858,8 +2863,27 @@ function getLyricSunBloomTexture() {
   return lyricSunBloomTexture;
 }
 
-function makeLyricShaderMaterial(mask, pal, motionProfile) {
-  motionProfile = motionProfile || lyricMotionProfile();
+// The six motion styles have identical glyph geometry. Keep the parameters
+// shared across resident, incoming and wrapped rows, including rows which were
+// already being prepared at the moment the user changed the style.
+var emilyLyricShaderMotion = null;
+function syncEmilyLyricMotion() {
+  var p = lyricMotionProfile();
+  var values = emilyLyricShaderMotion || (emilyLyricShaderMotion = {
+    sweep:{}, shimmer:{}, glitch:{}, slice:{}, chroma:{}, rate:{}, edge:{}
+  });
+  values.sweep.value = p.sweep;
+  values.shimmer.value = p.shimmer;
+  values.glitch.value = p.glitch;
+  values.slice.value = p.glitchSlice;
+  values.chroma.value = p.glitchChroma;
+  values.rate.value = p.glitchRate;
+  values.edge.value = p.edgeBoost;
+  return values;
+}
+
+function makeLyricShaderMaterial(mask, pal) {
+  var style = emilyLyricShaderMotion || syncEmilyLyricMotion();
   return new THREE.ShaderMaterial({
     uniforms: {
       uMap: { value: mask.texture },
@@ -2868,21 +2892,22 @@ function makeLyricShaderMaterial(mask, pal, motionProfile) {
       uTextMin: { value: mask.textMin },
       uTextMax: { value: mask.textMax },
       uOpacity: { value: 0 },
+      uLyricFade: emilyLyricHandoffOpacity,
       uBaseColor: { value: lyricThreeColor(pal.primary, '#d6f8ff', 0.38) },
       uHiColor: { value: lyricThreeColor(pal.highlight || pal.primary, '#fff0b8', 0.48) },
       uGlowColor: { value: lyricStageGlowThreeColor(pal, '#9cffdf', 0.36) },
       uSolarColor: { value: lyricBeatGlowThreeColor(pal, '#fff0b8', 0.50) },
       uFeather: { value: lyricsHasNativeKaraoke ? 0.030 : 0.055 },
       uSolar: { value: 0 },
-      uSweep: { value: motionProfile.sweep || 0 },
-      uShimmer: { value: motionProfile.shimmer || 0 },
-      uGlitch: { value: motionProfile.glitch || 0 },
-      uGlitchSlice: { value: motionProfile.glitchSlice || 0 },
-      uGlitchChroma: { value: motionProfile.glitchChroma || 0 },
-      uGlitchRate: { value: motionProfile.glitchRate || 1 },
+      uSweep: style.sweep,
+      uShimmer: style.shimmer,
+      uGlitch: style.glitch,
+      uGlitchSlice: style.slice,
+      uGlitchChroma: style.chroma,
+      uGlitchRate: style.rate,
       uGlitchSeed: { value: Math.random() * 997.0 },
       uGlitchBurst: { value: 0 },
-      uEdgeBoost: { value: motionProfile.edgeBoost || 1 },
+      uEdgeBoost: style.edge,
       uActiveMix: { value: 1 },
     },
     vertexShader: 'varying vec2 vUv; void main(){ vUv=uv; gl_Position=projectionMatrix*modelViewMatrix*vec4(position,1.0); }',
@@ -2891,6 +2916,7 @@ function makeLyricShaderMaterial(mask, pal, motionProfile) {
       'uniform sampler2D uMap;',
       'uniform float uTime,uProgress,uTextMin,uTextMax,uOpacity,uFeather,uSolar,uSweep,uShimmer,uGlitch,uGlitchSlice,uGlitchChroma,uGlitchRate,uGlitchSeed,uGlitchBurst,uEdgeBoost,uActiveMix;',
       'uniform vec3 uBaseColor,uHiColor,uGlowColor,uSolarColor;',
+      'uniform float uLyricFade;',
       'varying vec2 vUv;',
       'float hash(float n){ return fract(sin(n) * 43758.5453123); }',
       'float hash2(vec2 p){ return fract(sin(dot(p, vec2(127.1,311.7))) * 43758.5453123); }',
@@ -2931,7 +2957,7 @@ function makeLyricShaderMaterial(mask, pal, motionProfile) {
       '  float lum = dot(color, vec3(0.299, 0.587, 0.114));',
       '  color += vec3(max(0.0, 0.30 - lum));',
       '  float alpha = max(mask, max(chromaR, chromaB) * glitchGate * uGlitch * (0.30 + uGlitchBurst * 0.32));',
-      '  gl_FragColor = vec4(color, alpha * uOpacity);',
+      '  gl_FragColor = vec4(color, alpha * uOpacity * uLyricFade);',
       '}',
     ].join('\n'),
     transparent: true, depthWrite: false, depthTest: false, side: THREE.DoubleSide,
@@ -3081,6 +3107,7 @@ function makeLyricBackfaceReadableMaterial(opts) {
     uniforms: {
       uMap: { value: opts.map || null },
       uColor: { value: color },
+      uLyricFade: emilyLyricHandoffOpacity,
       uOpacity: { value: opts.opacity == null ? 0 : clampRange(Number(opts.opacity) || 0, 0, 1) }
     },
     vertexShader: [
@@ -3094,12 +3121,13 @@ function makeLyricBackfaceReadableMaterial(opts) {
       'precision highp float;',
       'uniform sampler2D uMap;',
       'uniform vec3 uColor;',
-      'uniform float uOpacity;',
+      'uniform float uOpacity,uLyricFade;',
       'varying vec2 vUv;',
       'void main(){',
       '  vec2 uv = gl_FrontFacing ? vUv : vec2(1.0 - vUv.x, vUv.y);',
       '  vec4 tex = texture2D(uMap, uv);',
       '  gl_FragColor = vec4(uColor, tex.a * uOpacity);',
+      '  gl_FragColor.a *= uLyricFade;',
       '}'
     ].join('\n'),
     transparent: true,
@@ -3291,7 +3319,7 @@ function makeLyricRowGlowMesh(row, pal, worldW, preparedGlowTexture) {
   return { glow: glow, glowMat: glowMat };
 }
 
-function beginLyricRowLayerGroupBuild(payload, mask, worldW, worldH, pal, motionProfile) {
+function beginLyricRowLayerGroupBuild(payload, mask, worldW, worldH, pal) {
   payload = normalizeStageLyricPayload(payload);
   var root = new THREE.Group();
   root.renderOrder = 43;
@@ -3327,7 +3355,6 @@ function beginLyricRowLayerGroupBuild(payload, mask, worldW, worldH, pal, motion
     worldW: worldW,
     worldH: worldH,
     pal: pal,
-    motionProfile: motionProfile,
     root: root,
     contextGroup: contextGroup,
     readabilityGroup: readabilityGroup,
@@ -3384,7 +3411,7 @@ function beginLyricRowLayerBuildEntry(state) {
   var lineGeo = new THREE.PlaneGeometry(lineWorldW, lineWorldH, 1, 1);
   var material;
   if (!entry.translationLine) {
-    material = makeLyricShaderMaterial(lineMask, state.pal, state.motionProfile);
+    material = makeLyricShaderMaterial(lineMask, state.pal);
     material.uniforms.uOpacity.value = 0;
     if (material.uniforms.uActiveMix) material.uniforms.uActiveMix.value = isActive ? 1 : 0;
   } else {
@@ -3649,8 +3676,8 @@ function cancelLyricRowLayerGroupBuild(state) {
   state.done = true;
 }
 
-function makeLyricRowLayerGroup(payload, mask, worldW, worldH, pal, motionProfile) {
-  var state = beginLyricRowLayerGroupBuild(payload, mask, worldW, worldH, pal, motionProfile);
+function makeLyricRowLayerGroup(payload, mask, worldW, worldH, pal) {
+  var state = beginLyricRowLayerGroupBuild(payload, mask, worldW, worldH, pal);
   while (!stepLyricRowLayerGroupBuild(state, 1024, Infinity)) { /* synchronous compatibility path */ }
   return finishLyricRowLayerGroupBuild(state);
 }
@@ -4278,6 +4305,22 @@ function advanceLyricRowTextMotion(row, xTarget, yTarget, zTarget, scaleTarget, 
   mesh.scale.setScalar(mesh.scale.x + (scaleTarget - mesh.scale.x) * ease);
 }
 
+function uploadLyricLayer(reveal) {
+  var mesh = reveal.mesh;
+  // Priming a texture must never submit the source plane as a visible row.
+  // That plane is deliberately unwrapped outside the native layout window,
+  // and it can still carry opacity from a previous cue or a paused prewarm.
+  var display = !reveal.transparentPrewarm && reveal.row.renderWindowActive;
+  if (!display && typeof renderer !== 'undefined' && renderer && renderer.initTexture) {
+    var material = mesh.material;
+    var map = material.uniforms && material.uniforms.uMap;
+    var texture = map ? map.value : material.map;
+    if (texture && texture.isTexture) renderer.initTexture(texture);
+  }
+  reveal.row[reveal.flag] = true;
+  mesh.visible = !!display;
+}
+
 function updateLyricRowLayers(data, opts) {
   if (!data || !data.rowLayers || !data.rowLayers.length) return;
   opts = opts || {};
@@ -4565,7 +4608,8 @@ function updateLyricRowLayers(data, opts) {
         var lineRevealPriority = lineUploadPrewarm
           ? 80 + Math.abs(rowLineOffset) + (row.isTranslation ? 1 : 0)
           : (anchorRevealPriority == null ? contextRevealPriority : anchorRevealPriority);
-        renderRevealCandidates.push({ row: row, mesh: row.mesh, flag: 'renderLineUploaded', priority: lineRevealPriority });
+        renderRevealCandidates.push({ row: row, mesh: row.mesh, flag: 'renderLineUploaded',
+          priority: lineRevealPriority, transparentPrewarm: lineUploadPrewarm });
       }
       if (row.renderLineUploaded && renderWindowActive && (row.qualityPendingTexture || (row.qualityTexture && lyricQualityCurrentMap(row) !== row.qualityTexture))) {
         renderRevealCandidates.push({ row: row, quality: true, priority: 50 + (isActive ? 0 : (currentTranslation ? 1 : Math.min(8, visibilityAbs))) });
@@ -4757,8 +4801,7 @@ function updateLyricRowLayers(data, opts) {
         commitLyricRowQuality(reveal.row);
         continue;
       }
-      reveal.row[reveal.flag] = true;
-      reveal.mesh.visible = true;
+      uploadLyricLayer(reveal);
     }
   }
   updateLyricQualityStats(lyricQualityTier);
@@ -4837,7 +4880,9 @@ function buildLyricMesh(input, preparedRowLayerBundle, preparedMasks) {
   var activePayload = activeStageLyricPayload(payload || text);
   var activeMask = preparedMasks.activeMask || lyricRowLayerBundleActiveMask(preparedRowLayerBundle) || makeLyricMask(activePayload || payload || text, maskLayout);
   var rowBasePayload = rowBaseStageLyricPayload(payload || text);
-  var rowBaseMask = preparedMasks.rowBaseMask || makeLyricMask(rowBasePayload || activePayload || payload || text, rowBaseLayout);
+  // Row geometry only needs the measured line box. Every actual glyph and halo
+  // is rasterised separately by the row builder. Do not paint a discarded texture.
+  var rowBaseMask = preparedMasks.rowBaseMask || makeLyricMaskLayoutMetrics(rowBasePayload || activePayload || payload || text, rowBaseLayout);
   var contextMask = null;
   var pal = stageLyrics.palette;
   var worldW = 6.10;
@@ -4873,13 +4918,13 @@ function buildLyricMesh(input, preparedRowLayerBundle, preparedMasks) {
   var contextMat = null;
   var readability = null;
   var readabilityMat = null;
-  var rowLayerBundle = preparedRowLayerBundle || makeLyricRowLayerGroup(payload || text, rowBaseMask || mask, worldW, rowWorldH || worldH, pal, motionProfile);
+  var rowLayerBundle = preparedRowLayerBundle || makeLyricRowLayerGroup(payload || text, rowBaseMask || mask, worldW, rowWorldH || worldH, pal);
   disposeCooperativeLyricBuildMask(rowBaseMask);
   var rowLayerGroup = rowLayerBundle && rowLayerBundle.group;
   var textMat = rowLayerBundle && rowLayerBundle.activeMat;
   var textMesh = rowLayerBundle && rowLayerBundle.activeMesh;
   if (!textMat || !textMesh) {
-    textMat = makeLyricShaderMaterial(activeMask, pal, motionProfile);
+    textMat = makeLyricShaderMaterial(activeMask, pal);
     textMesh = new THREE.Mesh(new THREE.PlaneGeometry(worldW, worldH, 1, 1), textMat);
     textMesh.renderOrder = 43.4;
     if (!rowLayerGroup) rowLayerGroup = new THREE.Group();
@@ -4948,6 +4993,7 @@ function buildLyricMesh(input, preparedRowLayerBundle, preparedMasks) {
       uMap: { value: dotTexture },
       uSize: { value: 0.052 },
       uOpacity: { value: 0 },
+      uLyricFade: emilyLyricHandoffOpacity,
       uColor: { value: lyricBeatGlowThreeColor(pal, '#fff7d2', 0.30) },
       uPixel: uniforms.uPixel
     },
@@ -4969,12 +5015,12 @@ function buildLyricMesh(input, preparedRowLayerBundle, preparedMasks) {
       'precision highp float;',
       'uniform sampler2D uMap;',
       'uniform vec3 uColor;',
-      'uniform float uOpacity;',
+      'uniform float uOpacity,uLyricFade;',
       'varying float vSeed;',
       'void main(){',
       '  vec4 tex = texture2D(uMap, gl_PointCoord);',
       '  float twinkle = 0.72 + fract(sin(vSeed * 7.31) * 91.7) * 0.28;',
-      '  gl_FragColor = vec4(uColor * twinkle, tex.a * uOpacity);',
+      '  gl_FragColor = vec4(uColor * twinkle, tex.a * uOpacity * uLyricFade);',
       '}'
     ].join('\n'),
     transparent: true, depthWrite: false, depthTest: false, blending: THREE.AdditiveBlending
@@ -5060,7 +5106,11 @@ function beginCooperativeLyricMeshBuild(input) {
 function stepCooperativeLyricMeshBuild(state, maxPhases, budgetMs) {
   if (!state || state.cancelled || state.finished) return true;
   if (state.initPhase === 0) {
-    var layoutDone = stepLyricMaskLayoutMetricsBuild(state.layoutState, 1);
+    var layoutStart = stageLyricNowMs(), layoutSteps = 0, layoutDone;
+    do {
+      layoutDone = stepLyricMaskLayoutMetricsBuild(state.layoutState, 1);
+      layoutSteps++;
+    } while (!layoutDone && layoutSteps < maxPhases && stageLyricNowMs() - layoutStart < budgetMs);
     state.completedPhases = Number(state.layoutState && state.layoutState.completedPhases) || state.completedPhases;
     state.lastPhase = 'layout-' + (state.layoutState && state.layoutState.lastPhase || 'entry');
     if (!layoutDone) return false;
@@ -5072,11 +5122,11 @@ function stepCooperativeLyricMeshBuild(state, maxPhases, budgetMs) {
   if (state.initPhase === 1) {
     var rowBaseLayout = stableStageLyricRowMaskLayout();
     state.rowBasePayload = rowBaseStageLyricPayload(state.payload || state.text);
-    state.rowBaseMask = makeLyricMask(state.rowBasePayload || state.activePayload || state.payload || state.text, rowBaseLayout);
+    state.rowBaseMask = makeLyricMaskLayoutMetrics(state.rowBasePayload || state.activePayload || state.payload || state.text, rowBaseLayout);
     var worldW = 6.10;
     var worldH = worldW * (state.layoutMask.height / state.layoutMask.width);
     var rowWorldH = worldW * ((state.rowBaseMask && state.rowBaseMask.height || state.layoutMask.height) / Math.max(1, state.rowBaseMask && state.rowBaseMask.width || state.layoutMask.width));
-    state.rowState = beginLyricRowLayerGroupBuild(state.payload || state.text, state.rowBaseMask || state.layoutMask, worldW, rowWorldH || worldH, stageLyrics.palette, lyricMotionProfile());
+    state.rowState = beginLyricRowLayerGroupBuild(state.payload || state.text, state.rowBaseMask || state.layoutMask, worldW, rowWorldH || worldH, stageLyrics.palette);
     state.totalPhases = state.layoutPhaseCount + 1 + (Number(state.rowState && state.rowState.totalPhases) || state.totalRows * 3) + 1;
     state.initPhase = 2;
     state.completedPhases += 1;
@@ -5328,7 +5378,6 @@ function stageLyricPrewarmStyleKey(options) {
     Math.round((Number(fx && fx.lyricLetterSpacing) || 0) * 1000),
     Math.round((Number(fx && fx.lyricWeight) || 700) * 10),
     Math.round((Number(fx && fx.lyricCustomLineCount) || 0) * 10),
-    fx && fx.lyricMotionStyle || '',
     fx && fx.lyricColorMode || '',
     fx && fx.lyricColor || '',
     fx && fx.lyricHighlightMode || '',
@@ -6351,7 +6400,7 @@ function startStageLyricResidentBuild(mesh, targetIndex, start, end, options) {
   var payload = buildStageLyricResidentPayload(targetIndex, start, end, { textOnly: options.textOnly === true });
   if (!payload) return false;
   var maskLayout = data.persistentMaskLayout || { fontSize: 128, lineHeight: 138 };
-  var state = beginLyricRowLayerGroupBuild(payload, maskLayout, Number(data.worldW) || 6.10, Number(data.worldH) || 1.2, stageLyrics.palette, lyricMotionProfile());
+  var state = beginLyricRowLayerGroupBuild(payload, maskLayout, Number(data.worldW) || 6.10, Number(data.worldH) || 1.2, stageLyrics.palette);
   // Resident chunks are extensions of one continuous track.  Reuse the
   // original track spacing instead of recalculating it from a compact raster.
   if (state && isFinite(Number(data.lineWorldStep))) state.lineStepWorld = Number(data.lineWorldStep);
@@ -6811,11 +6860,12 @@ function stageLyricPlaybackSeconds() {
   return audio && isFinite(Number(audio.currentTime)) ? Math.max(0, Number(audio.currentTime)) : 0;
 }
 function stageLyricProgressSeekVisualReady(seconds) {
-  if (!lyricsLines || !lyricsLines.length || !stageLyrics || !stageLyrics.current) return false;
+  if (!lyricsLines || !lyricsLines.length || !stageLyrics) return false;
   var t = Math.max(0, Number(seconds) || 0);
   var lyricT = typeof getAdjustedLyricPlaybackTime === 'function' ? getAdjustedLyricPlaybackTime(t) : t;
   var targetIndex = findStageLyricIndexAtTime(lyricT);
-  if (targetIndex < 0) return stageLyrics.currentIdx === -2;
+  if (targetIndex < 0) return !stageLyrics.current;
+  if (!stageLyrics.current) return false;
   if (Number(stageLyrics.currentIdx) !== Number(targetIndex)) return false;
   var data = stageLyrics.current.userData && stageLyrics.current.userData.lyric;
   if (!data || !data.trackPersistent) return true;
@@ -6995,7 +7045,10 @@ function runStageLyricCooperativePrewarm(job) {
   var startedAt = stageLyricNowMs();
   var done = false;
   try {
-    done = stepCooperativeLyricMeshBuild(job.state, 1, 4.2);
+    // Spend the existing post-paint slice on the first visible lyrics. Later
+    // prefetch work still yields between phases. Input always wins this slice.
+    done = stepCooperativeLyricMeshBuild(job.state, stageLyrics.current ? 1 : 18, 4.2);
+    job.advancedAt = stageLyricNowMs();
   } catch (e) {
     cancelStageLyricPrewarmBuildOnly();
     return;
@@ -7349,6 +7402,12 @@ function updateStageLyrics3D(dt) {
   var glowDrive = Math.min(1.7, Math.max(0, lyricGlowStrength / 0.50));
   var glowBreath = lyricGlowStrength > 0 ? (0.5 + 0.5 * Math.sin(t * 1.05)) : 0;
   var musicBloom = Math.max(lyricSunEnergy, beatPulse * 0.10);
+  // Leave syllable times, size, translation and the existing light switch untouched.
+  var songVoices = window.SongStage && SongStage.controls;
+  if (lyricGlowStrength > 0 && songVoices && songVoices.parts > 0) {
+    var voiceBloom = songVoices.voice * (.68 + .20 * songVoices.lift);
+    musicBloom += songVoices.parts * .74 * (voiceBloom - musicBloom);
+  }
   var beatGlowRaw = fx.lyricGlowBeat && lyricGlowStrength > 0
     ? Math.max(beatPulse * 1.22, beatCam.punch * 0.86 + beatCam.radiusKick * 1.85)
     : 0;
@@ -7508,7 +7567,13 @@ function updateStageLyrics3D(dt) {
       }
     }
     if (!holdingForLyricReveal) mesh.userData.age += dt;
+    // A deliberate paused audition reuses the current cue, its material and the
+    // selected entrance curve. Do not advance the cue, word clock or audio.
+    var audition = isCurrent && audio && audio.paused && !previewMotionLock && window.SongTuning ? SongTuning.lyricTime : -1;
     var a = Math.min(1, mesh.userData.age / (isCurrent ? lyricMotion.enter : lyricMotion.exit));
+    // Ease the visible cue back to its starting pose before replaying entry.
+    if (audition >= 0) a = audition < .20 ? a * (1 - audition / .20)
+      : Math.min(1, (audition - .20) / lyricMotion.enter);
     a = a * a * (3 - 2 * a);
     var data = mesh.userData.lyric || {};
     if (previewMotionLock) {
@@ -7538,7 +7603,11 @@ function updateStageLyrics3D(dt) {
     }
     var lineStepWorld = clampRange(Number(data.lineWorldStep) || lyricMotion.slide, 0.20, 0.94);
     var singleLineSwap = stageLyricUsesSingleLineSwap(mesh);
-    var style = mesh.userData.motionStyle || lyricMotion.style;
+    var style = lyricMotion.style;
+    if (mesh.userData.motionStyle !== style) {
+      mesh.userData.motionStyle = style;
+      mesh.userData.glitchBurst = mesh.userData.glitchHold = mesh.userData.glitchNextAt = 0;
+    }
     var seed = mesh.userData.floatSeed || 0;
     var glitchAmount = !previewMotionLock && style === 'glitch' ? clampRange(Number(lyricMotion.glitch) || 0, 0, 1.5) : 0;
     var glitchSlice = style === 'glitch' ? clampRange(Number(lyricMotion.glitchSlice) || 0, 0, 1.4) : 0;
@@ -7550,6 +7619,7 @@ function updateStageLyrics3D(dt) {
       var beatShake = clampRange(Math.abs(beatCam.rollKick) * 1.5 + Math.abs(beatCam.thetaKick) * 0.8 + Math.abs(beatCam.radiusKick) * 1.25 + beatCam.punch * 1.05, 0, 1.35);
       var rawBeatDrive = clampRange(Math.max(beatPulse * 1.12, stageLyrics.beatGlow * 0.86, beatShake) * (0.86 + clampRange(Number(fx && fx.cinemaShake) || 0, 0, 1.8) * 0.10), 0, 1.55);
       var beatFollowDrive = lyricMotion.glitchCameraBind ? rawBeatDrive : 0;
+      if (audition >= .31 && audition < .40) beatFollowDrive = .78;
       var rhythmGate = lyricMotion.glitchCameraBind ? clampRange((beatFollowDrive - 0.14) / 0.58, 0, 1) : 1;
       glitchCameraDrive = beatFollowDrive;
       if (!isFinite(mesh.userData.glitchNextAt) || mesh.userData.glitchNextAt <= 0) {
@@ -7679,6 +7749,13 @@ function updateStageLyrics3D(dt) {
       var currentLineGlow = lyricGlowStrength > 0
         ? Math.min(shelfDetailLyricProfile.glowCap * 1.05, (0.10 + solar * 0.40 + lyricBeatGlow * 0.24 * shelfDetailLyricDim + beatPulse * 0.08) * Math.min(2.4, glowDrive) * (lyricMotion.glowLift || 1))
         : 0;
+      // A modest halo should be visible even between beats. Keep a separate vocal
+      // accent, bounded below clipping, on the existing current-line texture.
+      if (lyricGlowStrength > 0 && !shelfDetailOpen && !skullLyricPreset && fx.preset === 0) {
+        var singing = songVoices ? songVoices.parts * songVoices.voice : 0;
+        var light = 0.31 + solar * 0.68 + singing * 0.18 + Math.min(1, lyricBeatGlow) * 0.10;
+        currentLineGlow = Math.min(0.68, light * glowDrive * (lyricMotion.glowLift || 1));
+      }
       updateLyricRowLayers(data, {
         opacity: opacity,
         readability: shelfDetailLyricProfile.readability,
@@ -7771,6 +7848,7 @@ function updateStageLyrics3D(dt) {
           mesh.position.z += ((1.48 + (verticalFloatOn ? Math.cos(t * 0.48 + seed) * 0.080 * previewMotionBlend : 0)) - mesh.position.z) * emilyFrameBlend(0.080, dt);
         } else {
           var enterDir = mesh.userData.enterDirection || 0;
+          if (audition >= 0 && a < 1) enterDir = -Math.min(.7, lyricMotion.slide);
           var enterOffsetY = enterDir * lineStepWorld * (1 - a);
           var progressLift = -shownProgress * 0.026;
           mesh.position.y += ((0.20 + enterOffsetY + progressLift + (verticalFloatOn ? (Math.sin(t * 0.55 + seed) * 0.046 + Math.sin(t * 1.35 + seed) * 0.012) * previewMotionBlend : 0)) - mesh.position.y) * emilyFrameBlend((enterDir ? 0.115 : 0.080), dt);
@@ -7857,6 +7935,9 @@ function updateStageLyrics3D(dt) {
     mesh.scale.setScalar(0.98 - a * 0.06);
     return a < 1;
   }
+  // Reuse the same per-frame bloom, motion, shelf and karaoke path. Render
+  // the audible duet first so a hidden solo prewarm cannot starve its upload.
+  if (window.SongDuet) SongDuet.tickMeshes(tickMesh);
   tickMesh(stageLyrics.current, true);
   for (var i = stageLyrics.outgoing.length - 1; i >= 0; i--) {
     if (!tickMesh(stageLyrics.outgoing[i], false)) {
@@ -8371,6 +8452,16 @@ function markStageLyricsPlaybackResume(reason) {
   resetStageLyricResumeFrameGates();
 }
 
+// Before the first timed line the player already shows the song title.
+// A fresh import is prewarming cue zero. Leave that work intact, and only
+// retire a visible cue once when the user actually seeks back to the intro.
+function showStageLyricIntro() {
+  if (!stageLyrics.current && !stageLyrics.outgoing.length) return;
+  clearStageLyrics();
+  scheduleStageLyricPrewarmForIndex(0, 'intro-first-line', 24);
+  scheduleStageLyricFullTrackWarmup('track-ready', 180);
+}
+
 function tickLyricsParticles() {
   if (!fx.particleLyrics) {
     if (stageLyrics.current || stageLyrics.currentText || (stageLyrics.outgoing && stageLyrics.outgoing.length)) clearStageLyrics();
@@ -8398,34 +8489,7 @@ function tickLyricsParticles() {
   var lyricT = typeof getAdjustedLyricPlaybackTime === 'function' ? getAdjustedLyricPlaybackTime(t) : t;
   var newIdx = findStageLyricIndexAtTime(lyricT);
   if (newIdx < 0) {
-    var introText = currentLyricFallbackText();
-    if (!introText) {
-      clearStageLyrics();
-      return;
-    }
-    if (stageLyrics.currentIdx !== -2 || stageLyrics.currentText !== introText) {
-      stageLyrics.currentIdx = -2;
-      stageLyrics.transitionLineStep = 0;
-      if (previewingSeek && stageLyrics.current) {
-        if (lyricsLines && lyricsLines.length) {
-          requestStageLyricWarmup('intro-first-line', 100);
-          scheduleStageLyricPrewarmForIndex(0, 'intro-first-line', 24);
-        }
-        return;
-      }
-      showStageLine(introText);
-      if (lyricsLines && lyricsLines.length) {
-        requestStageLyricWarmup('intro-first-line', 140);
-        scheduleStageLyricPrewarmForIndex(0, 'intro-first-line', 24);
-        if (typeof scheduleStageLyricFullTrackWarmup === 'function') scheduleStageLyricFullTrackWarmup('track-ready', 180);
-      }
-    }
-    if (stageLyrics.current) {
-      var firstLine = lyricsLines[0];
-      var introEnd = firstLine && firstLine.t > 0 ? firstLine.t : Math.min((audio && audio.duration) || 4.8, 4.8);
-      var introLine = { t: 0, text: introText, duration: Math.max(0.8, introEnd), charCount: Math.max(1, introText.length), fallback: true };
-      updateLyricMeshProgress(stageLyrics.current, getLyricLineProgress(introLine, null, lyricT));
-    }
+    showStageLyricIntro();
     return;
   }
   if ((stageLyrics.currentIdx < 0 || !stageLyrics.current) && stageLyricWarmupPending()) {
@@ -8903,7 +8967,7 @@ function renderLyrics(options) {
     lyricsTranslationLines=data.translationLines;
     lyricsHasNativeKaraoke=lyricsLines.some(lyricLineHasNativeKaraoke);
     lyricsTimingSource=data.format;lyricsTranslationSource=data.translationLines.length?'import':'none';
-    lyricsVisible=!!lyricsLines.length;emilyLyricOffset=data.offset;emilyLyricTitle=data.title;
+    lyricsVisible=!!lyricsLines.length;emilyLyricOffset=data.offset;
     if(lyricsLines.length){renderLyrics({reason:'lyrics-import'});emilyLyricPreviewRequested=true;}
     return state();
   }
@@ -8919,22 +8983,24 @@ function renderLyrics(options) {
   }
   function clear(){
     resetStage('clear');lyricsLines=[];lyricsTranslationLines=[];lyricsHasNativeKaraoke=false;
-    lyricsTimingSource=lyricsTranslationSource='none';lyricsVisible=false;emilyLyricTitle='';emilyLyricOffset=0;
+    lyricsTimingSource=lyricsTranslationSource='none';lyricsVisible=false;emilyLyricOffset=0;
     return state();
   }
   function step(dt){
     if(!emilyLyricsInitialized||!fx.particleLyrics)return;
-    // The upstream worker intentionally advances one phase after each paint.
-    // On a phone the initial 16-row/281-phase build otherwise leaves ~4.7s
-    // completely blank. This host-only bootstrap shares the original builder
-    // state and 4.2ms budget; rendering formulas, textures and final meshes match.
+    emilyLyricHandoffOpacity.value=(window.SongLyricHandoff?SongLyricHandoff.opacity(Number(dt)||0):1)*
+      (window.SongDuet?1-SongDuet.opacity():1);
+    // Assist only when post-paint work is delayed. Avoid a second full build
+    // slice on the same frame, retaining the cooperative builder and all layers.
     var bootstrap=stageLyricPrewarm&&stageLyricPrewarm.build;
     if(!stageLyrics.current&&bootstrap&&!bootstrap.readyToFinish
+        &&stageLyricNowMs()-(bootstrap.advancedAt||bootstrap.startedAt)>28
         &&bootstrap.token===stageLyricPrewarm.token
         &&stageLyricPrewarmBuildGuardKey()===bootstrap.guardKey
         &&!stageLyricShouldYieldToPendingInput()){
       var buildStart=stageLyricNowMs();
-      var buildDone=stepCooperativeLyricMeshBuild(bootstrap.state,8,4.2);
+      var buildDone=stepCooperativeLyricMeshBuild(bootstrap.state,12,4.2);
+      bootstrap.advancedAt=stageLyricNowMs();
       bootstrap.lastPhase=bootstrap.state&&bootstrap.state.lastPhase||'';
       updateStageLyricBuildStats(bootstrap,true,stageLyricNowMs()-buildStart);
       if(buildDone)bootstrap.readyToFinish=true;
@@ -8943,8 +9009,9 @@ function renderLyrics(options) {
     // changing transport state; subsequent pause/hold behavior is the original code.
     if(emilyLyricPreviewRequested&&audio&&audio.paused&&lyricsLines.length){
       var previewTime=getAdjustedLyricPlaybackTime(getProgressDragPreviewSeconds());
-      var idx=Math.max(0,findStageLyricIndexAtTime(previewTime));
-      var payload=buildStageLyricPlaybackPayload(idx);
+      var idx=findStageLyricIndexAtTime(previewTime);
+      if(idx<0){showStageLyricIntro();emilyLyricPreviewRequested=false;}
+      var payload=idx<0?null:buildStageLyricPlaybackPayload(idx);
       if(payload&&showStageLine(payload,false,{noSyncBuild:true})){
         stageLyrics.currentIdx=idx;emilyLyricPreviewRequested=false;
         updateLyricMeshProgress(stageLyrics.current,getLyricLineProgress(lyricsLines[idx],lyricsLines[idx+1],previewTime),{nativeKaraoke:lyricLineHasNativeKaraoke(lyricsLines[idx])});
@@ -8968,7 +9035,14 @@ function renderLyrics(options) {
     setCoverCanvas:function(canvas){if(canvas&&canvas.getContext)updateLyricPaletteFromCover(canvas);},
     setOptions:function(options){
       options=options||{};
-      Object.keys(options).forEach(function(key){if(/^lyric/.test(key)||key==='particleLyrics')fx[key]=options[key];});
+      var rebuild=false;
+      Object.keys(options).forEach(function(key){
+        if((!/^lyric/.test(key)&&key!=='particleLyrics')||fx[key]===options[key])return;
+        if(key!=='lyricMotionStyle')rebuild=true;
+        fx[key]=options[key];
+      });
+      syncEmilyLyricMotion();
+      if(!rebuild)return state();
       if(!fx.particleLyrics)clearStageLyrics();
       else if(stageLyrics.current)refreshCurrentLyricStyle();
       else if(lyricsLines.length){renderLyrics({reason:'lyric-options'});emilyLyricPreviewRequested=true;}

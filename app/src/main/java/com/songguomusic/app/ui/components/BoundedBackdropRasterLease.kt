@@ -10,6 +10,7 @@ import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
@@ -32,6 +33,12 @@ internal class RootBodyActivityTracker {
     private var activeMarqueeCount by mutableIntStateOf(0)
     private val busySources = mutableStateListOf<() -> Boolean>()
     var rootBodyRasterized by mutableStateOf(false)
+    var liveTransformSerial by mutableLongStateOf(0L)
+        private set
+
+    fun notifyLiveTransform() {
+        liveTransformSerial++
+    }
 
     val isBusy: Boolean by derivedStateOf {
         if (touchActive || activeMarqueeCount > 0) return@derivedStateOf true

@@ -102,13 +102,16 @@ class SearchResultsRegressionTest {
     @Test fun searchCategoriesExposePublicQqAndQishuiPlaylists() {
         for (source in MusicSource.entries) {
             val kinds = searchResultKinds(source)
-            val supported = source == MusicSource.QQ || source == MusicSource.QISHUI || source == MusicSource.BODIAN
+            val supported = source == MusicSource.NETEASE || source == MusicSource.QQ ||
+                source == MusicSource.KUGOU || source == MusicSource.QISHUI || source == MusicSource.BODIAN
             assertEquals(supported, SearchResultKind.PLAYLISTS in kinds)
             assertEquals(if (supported) SearchResultKind.PLAYLISTS else SearchResultKind.SONGS,
                 resolveSearchResultKind(source, SearchResultKind.PLAYLISTS))
             assertEquals(source.supportsArtistSearch, SearchResultKind.ARTISTS in kinds)
             assertEquals(source.supportsAlbumSearch, SearchResultKind.ALBUMS in kinds)
         }
+        assertEquals(listOf("歌曲", "歌手", "专辑", "歌单"), searchResultKinds(MusicSource.NETEASE).map { it.label(MusicSource.NETEASE) })
+        assertEquals(listOf("歌曲", "歌手", "专辑", "歌单"), searchResultKinds(MusicSource.KUGOU).map { it.label(MusicSource.KUGOU) })
         assertEquals(listOf("单曲", "歌手", "专辑", "歌单"), searchResultKinds(MusicSource.QISHUI).map { it.label(MusicSource.QISHUI) })
         assertEquals(listOf("歌曲", "歌手", "专辑", "歌单"), searchResultKinds(MusicSource.BODIAN).map { it.label(MusicSource.BODIAN) })
         assertEquals("歌单", SearchResultKind.PLAYLISTS.label(MusicSource.QQ))

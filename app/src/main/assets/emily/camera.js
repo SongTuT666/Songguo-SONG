@@ -207,6 +207,7 @@ function resetBeatCameraSync(t, options) {
   beatCam.lastTriggerAt = -10;
   beatCam.lastRealtimeAt = -10;
   if (!preserveMomentum) {
+    if (window.SongTuning) SongTuning.resetSway();
     beatCam.thetaKick = 0;
     beatCam.phiKick = 0;
     beatCam.radiusKick = 0;
@@ -1089,6 +1090,7 @@ function updateBeatCamera(dt) {
       radiusKick = leadPunch * leadEvent.zoomAmp;
       phiKick = -leadPunch * 0.003;
     }
+    if (!leadEvent.dj && window.SongTuning) SongTuning.acceptBeat(leadEvent, t);
     if (leadEvent.dj) {
       var djSide = sign * leadPunch * (leadEvent.thetaAmp || 0.0012) * (0.70 + (leadEvent.body || 0) * 0.65 + (leadEvent.snap || 0) * 0.35);
       thetaKick += djSide;
@@ -1239,7 +1241,7 @@ function updateCamera(dt) {
   camPunch *= Math.pow(0.86, emilyFrameScale(dt));
 }
 
-// Android host boundary. All camera maths above is the upstream implementation.
+// Android host boundary. SONG also observes accepted beats and synchronization resets above.
 djMode.active = false;
 freeCamera.active = false;
 freeCamera.locked = false;

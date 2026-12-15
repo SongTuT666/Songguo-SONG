@@ -272,7 +272,8 @@ class PlaybackReliabilityAuditTest {
         )
         assertTrue(sourceOnlineUrlMaxAgeMs(MusicSource.QQ) < sourceOnlineUrlMaxAgeMs(MusicSource.NETEASE))
         assertNotNull(pluginStreamMimeType("webm"))
-        assertEquals(10, QqVipQueueAdvance.MAX_CONSECUTIVE_AUTO_SKIPS)
+        // One visit per occurrence replaces the old ten-song cap.
+        assertFalse(UnavailableQueueAdvance().exhausted(listOf("available")))
     }
 
     @Test

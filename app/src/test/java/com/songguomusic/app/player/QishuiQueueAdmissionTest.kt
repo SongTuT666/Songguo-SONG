@@ -89,6 +89,17 @@ class QishuiQueueAdmissionTest {
         assertEquals(listOf(requireNotNull(QishuiSongProvider.playbackUnavailableReason(invalidCatalog))), notices)
     }
 
+    @Test fun lazyQueuePreservesBadIdsForTheLiveSwitchButNeverResolvesThem() {
+        val rows = listOf(local, invalidCatalog, other)
+        for (enabled in listOf(false, true)) {
+            assertEquals(rows to 0, lazyQueueSelection(rows, 0, null, false, enabled) { error(it) })
+        }
+        assertNull(lazyQueueSelection(rows, 1, null, false, false) {})
+        assertEquals(rows to 1, lazyQueueSelection(rows, 1, null, false, true) { error(it) })
+        assertTrue(queuePlaybackUnavailableReason(rows[1]) != null)
+        assertNull(lazyQueueSelection(listOf(invalidCatalog), 0, null, false, true) {})
+    }
+
     @Test fun selectingAPlayableDuplicateKeepsItsOccurrenceAcrossFilteredInvalidNeighbors() {
         val first = other.copy(title = "First copy")
         val selected = other.copy(title = "Selected copy")

@@ -74,6 +74,7 @@ internal class ImmersiveRenderer(val backgroundOnly: Boolean = false) {
     private var userOrbitY = 0f
     private var artworkBlend = 1f
     private val artworkResponse = StageScalarResponse(1f, 160)
+    private val backdrop = StageBackdropTransition()
     private val detailResponse = StageScalarResponse(0f)
     private val tintResponses = Array(3) { StageScalarResponse(tint[it], 160) }
     private var halfHeight = 3f
@@ -84,8 +85,9 @@ internal class ImmersiveRenderer(val backgroundOnly: Boolean = false) {
     private var lyricSignature = 0
     private var lyricsInitialized = false
     private val lyricRows = LinkedHashMap<String, LyricRow>()
-    val hasPendingSpatialMotion: Boolean get() = artworkResponse.isRunning || detailResponse.isRunning ||
-        shelfSpring.isRunning || tintResponses.any { it.isRunning } || lyricRows.values.any {
+    val hasPendingSpatialMotion: Boolean get() = backdrop.isRunning || artworkResponse.isRunning || detailResponse.isRunning ||
+        shelfSpring.isRunning || ((!backgroundOnly || !hasArtwork) && tintResponses.any { it.isRunning }) ||
+        lyricRows.values.any {
             it.offsetResponse.isRunning || it.opacityResponse.isRunning || it.yResponse?.isRunning == true
         }
     // This front cache follows the same keys and twelve-entry insertion order as StageTextures.
@@ -146,7 +148,29 @@ internal class ImmersiveRenderer(val backgroundOnly: Boolean = false) {
     private var ambientArtwork = 0
     private var previousAmbientArtwork = 0
 
+    private var previousPixels: IntArray? = null
+    private var currentPixels: IntArray? = null
+
     private fun uploadAmbientArtwork(sample: Bitmap) {
+        // Blur a tiny independent texture once per cover, not eighteen full-screen samples per frame.
+        val soft = Bitmap.createScaledBitmap(sample, 48, 48, true)
+        var pixels = IntArray(48 * 48)
+        soft.getPixels(pixels, 0, 48, 0, 0, 48, 48)
+        repeat(3) { pixels = com.songguomusic.app.ui.components.boxBlurArgb(pixels, 48, 48, 3) }
+        if (backgroundOnly) {
+            // A → B → C mid-fade: rebase the old texture once, without reading back the screen.
+            val a = previousPixels
+            val b = currentPixels
+            previousPixels = if (a != null && b != null && artworkBlend < 1f) {
+                val visible = visibleBackdropPixels(a, b, artworkBlend)
+                soft.setPixels(visible, 0, 48, 0, 0, 48, 48)
+                GLES20.glActiveTexture(GLES20.GL_TEXTURE0)
+                GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, ambientArtwork)
+                android.opengl.GLUtils.texSubImage2D(GLES20.GL_TEXTURE_2D, 0, 0, 0, soft)
+                visible
+            } else b
+            currentPixels = pixels
+        }
         if (previousAmbientArtwork != 0) GLES20.glDeleteTextures(1, intArrayOf(previousAmbientArtwork), 0)
         previousAmbientArtwork = ambientArtwork
         val ids = IntArray(1)
@@ -158,17 +182,48 @@ internal class ImmersiveRenderer(val backgroundOnly: Boolean = false) {
         GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_MAG_FILTER, GLES20.GL_LINEAR)
         GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_WRAP_S, GLES20.GL_CLAMP_TO_EDGE)
         GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_WRAP_T, GLES20.GL_CLAMP_TO_EDGE)
-        // Blur a tiny independent texture once per cover, not eighteen full-screen samples per frame.
-        val soft = Bitmap.createScaledBitmap(sample, 48, 48, true)
-        var pixels = IntArray(48 * 48)
-        soft.getPixels(pixels, 0, 48, 0, 0, 48, 48)
-        repeat(3) { pixels = com.songguomusic.app.ui.components.boxBlurArgb(pixels, 48, 48, 3) }
         soft.setPixels(pixels, 0, 48, 0, 0, 48, 48)
         android.opengl.GLUtils.texImage2D(GLES20.GL_TEXTURE_2D, 0, soft, 0)
         soft.recycle()
     }
 
-    fun setArtwork(bitmap: Bitmap?) {
+    private var bridge: StageBackdropMix.Sample? = null
+    private val startTint = FloatArray(3)
+    private val endTint = FloatArray(3)
+
+    // Front and back textures are the same two 48 px images used by the normal
+    // stage. Promote B once, independently of the title and the main cover callback.
+    fun updateArtwork(bitmap: Bitmap?, changed: Boolean, mix: StageBackdropMix.Sample?, key: String) {
+        val old = bridge
+        if (mix != null && (old != null || hasArtwork) && !mix.bitmap.isRecycled) {
+            if (old?.bitmap !== mix.bitmap) setArtwork(mix.bitmap)
+            bridge = mix
+            return
+        }
+        bridge = null
+        if (old != null) {
+            if (key == old.from) {
+                // Rewind or cancelled mix. Reverse the two texture roles at the visible weight.
+                val prior = previousAmbientArtwork
+                previousAmbientArtwork = ambientArtwork
+                ambientArtwork = prior
+                val pixels = previousPixels
+                previousPixels = currentPixels
+                currentPixels = pixels
+                for (i in 0..2) {
+                    val channel = startTint[i]
+                    startTint[i] = endTint[i]
+                    endTint[i] = channel
+                }
+                artworkBlend = 1f - artworkBlend
+            }
+            backdrop.settleFrom(artworkBlend)
+            if (key == old.from || key == old.to) return
+        }
+        if (changed || old != null) setArtwork(bitmap)
+    }
+
+    private fun setArtwork(bitmap: Bitmap?) {
         // A loading gap is not a new cover. Preserve the current cloud and its transition.
         if ((bitmap == null || bitmap.isRecycled) && hasArtwork) return
         val sample = if (bitmap != null && !bitmap.isRecycled) {
@@ -215,7 +270,7 @@ internal class ImmersiveRenderer(val backgroundOnly: Boolean = false) {
             }
         }
         artworkBlend = if (hasArtwork) 0f else 1f
-        artworkResponse.snap(artworkBlend)
+        if (backgroundOnly) backdrop.settleFrom(artworkBlend) else artworkResponse.snap(artworkBlend)
         hasArtwork = sample != null
         if (!backgroundOnly) {
             cloudUpload.clear()
@@ -227,7 +282,16 @@ internal class ImmersiveRenderer(val backgroundOnly: Boolean = false) {
     }
 
     private fun updateArtworkTint(sample: Bitmap?) {
-        applyTint(stageArtworkTint(sample))
+        val color = stageArtworkTint(sample)
+        if (backgroundOnly && sample != null) {
+            // Resolve luminance/hue once per endpoint. A late player palette must not
+            // recolour the retained cover or sweep through an unrelated intermediate hue.
+            val target = artworkBackgroundColor(androidx.compose.ui.graphics.Color(color))
+            tint.copyInto(startTint)
+            endTint[0] = target.red
+            endTint[1] = target.green
+            endTint[2] = target.blue
+        } else applyTint(color)
     }
 
     private fun applyTint(color: Int) {
@@ -241,7 +305,7 @@ internal class ImmersiveRenderer(val backgroundOnly: Boolean = false) {
         this.width = width
         viewportHeight = height
         textColorArgb = frame.textColorArgb
-        frame.artworkTint?.let(::applyTint)
+        if (!backgroundOnly || !hasArtwork) frame.artworkTint?.let(::applyTint)
         if (!tintInitialized) {
             desiredTint.copyInto(tint)
             for (channel in 0..2) tintResponses[channel].snap(tint[channel])
@@ -283,9 +347,15 @@ internal class ImmersiveRenderer(val backgroundOnly: Boolean = false) {
         val shelfTopInset = frame.shelfTopInsetFraction.takeIf { it.isFinite() }?.coerceIn(0f, .3f) ?: 0f
         val shelfTop = shelfCenter - shelfHeight * 0.5f - shelfTopInset - 0.020f
         lyricBottom = safeBottom + (min(safeBottom, shelfTop) - safeBottom) * shelf
-        artworkBlend = artworkResponse.advance(1f, motionDelta, frame.reducedMotion)
-        for (channel in 0..2) tint[channel] = tintResponses[channel]
-            .advance(desiredTint[channel], motionDelta, frame.reducedMotion)
+        artworkBlend = if (backgroundOnly) {
+            backdrop.advance(motionDelta, delta, frame.reducedMotion, bridge?.progress)
+        } else artworkResponse.advance(1f, motionDelta, frame.reducedMotion)
+        if (backgroundOnly && hasArtwork) {
+            for (i in 0..2) tint[i] = startTint[i] + (endTint[i] - startTint[i]) * artworkBlend
+        } else {
+            for (channel in 0..2) tint[channel] = tintResponses[channel]
+                .advance(desiredTint[channel], motionDelta, frame.reducedMotion)
+        }
         if (animated) time += motionDelta
         val aspect = width.toFloat() / height
         viewportAspect = aspect
@@ -364,15 +434,20 @@ internal class ImmersiveRenderer(val backgroundOnly: Boolean = false) {
         GLES20.glDisable(GLES20.GL_DEPTH_TEST)
         GLES20.glDisable(GLES20.GL_BLEND)
         background.use()
-        val key = Color.rgb((tint[0] * 255).toInt(), (tint[1] * 255).toInt(), (tint[2] * 255).toInt())
-        if (key != backgroundTintKey) {
-            backgroundTintKey = key
-            backgroundColor = artworkBackgroundColor(androidx.compose.ui.graphics.Color(key))
+        val resolved = backgroundOnly && hasArtwork
+        if (!resolved) {
+            val key = Color.rgb((tint[0] * 255).toInt(), (tint[1] * 255).toInt(), (tint[2] * 255).toInt())
+            if (key != backgroundTintKey) {
+                backgroundTintKey = key
+                backgroundColor = artworkBackgroundColor(androidx.compose.ui.graphics.Color(key))
+            }
         }
         val turn = (Math.PI * 2.0).toFloat()
         val state = StageBackgroundDrawState(
             width, viewportHeight, ambientArtwork, previousAmbientArtwork.takeIf { it != 0 } ?: ambientArtwork,
-            backgroundColor.red, backgroundColor.green, backgroundColor.blue,
+            if (resolved) tint[0] else backgroundColor.red,
+            if (resolved) tint[1] else backgroundColor.green,
+            if (resolved) tint[2] else backgroundColor.blue,
             if (previousAmbientArtwork == 0) 1f else artworkBlend,
             if (ambientArtwork != 0) 1f else 0f, aspect, musicMotion.intensity * motion,
             time * .13f % turn, time * .091f % turn, time * .0819f % turn,

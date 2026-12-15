@@ -1,6 +1,8 @@
 package com.songguomusic.app.data.prefs
 
 import androidx.datastore.preferences.core.PreferenceDataStoreFactory
+import androidx.datastore.preferences.core.booleanPreferencesKey
+import androidx.datastore.preferences.core.edit
 import com.songguomusic.app.ui.screens.settings.SettingsCategory
 import java.io.File
 import kotlinx.coroutines.CoroutineScope
@@ -33,22 +35,35 @@ class AutoSkipVipSongsPreferenceTest {
 
     @Test fun defaultAndBothChoicesSurviveReopeningAlongsideOtherPlaybackSettings() = runBlocking {
         withSettings { settings ->
-            assertTrue(settings.autoSkipVipSongs.first())
+            assertTrue(settings.autoSkipUnavailableSongs.first())
             settings.setAutoAdaptQualityByNetwork(false)
-            settings.setAutoSkipVipSongs(false)
+            settings.setAutoSkipUnavailableSongs(false)
         }
         withSettings { settings ->
-            assertFalse(settings.autoSkipVipSongs.first())
+            assertFalse(settings.autoSkipUnavailableSongs.first())
             assertFalse(settings.autoAdaptQualityByNetwork.first())
-            settings.setAutoSkipVipSongs(true)
+            settings.setAutoSkipUnavailableSongs(true)
         }
         withSettings { settings ->
-            assertTrue(settings.autoSkipVipSongs.first())
+            assertTrue(settings.autoSkipUnavailableSongs.first())
             assertFalse(settings.autoAdaptQualityByNetwork.first())
         }
     }
 
+    @Test fun previousVipSwitchOffIsPreservedOnUpgrade() = runBlocking<Unit> {
+        val job = SupervisorJob()
+        val store = PreferenceDataStoreFactory.create(scope = CoroutineScope(Dispatchers.IO + job)) {
+            File(temporary.root, "settings.preferences_pb")
+        }
+        try {
+            store.edit { it[booleanPreferencesKey("auto_skip_vip_songs_v1")] = false }
+        } finally {
+            job.cancelAndJoin()
+        }
+        withSettings { assertFalse(it.autoSkipUnavailableSongs.first()) }
+    }
+
     @Test fun switchBelongsToPlaybackSettings() {
-        assertEquals(SettingsCategory.PLAYBACK, SettingsCategory.forSection("auto-skip-vip-songs"))
+        assertEquals(SettingsCategory.PLAYBACK, SettingsCategory.forSection("auto-skip-unavailable-songs"))
     }
 }

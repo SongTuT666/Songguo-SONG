@@ -143,6 +143,7 @@ internal fun PlaylistBatchBar(
     removeFromFavorites: Boolean = false,
     canCollect: Boolean = true,
     playback: PlaylistPlaybackControls? = null,
+    restingLeadingAction: (@Composable (enabled: Boolean) -> Unit)? = null,
 ) {
     val entry = LocalViewModelStoreOwner.current as? NavBackStackEntry
     val shareActionRoleProgram = when (entry?.destination?.route) {
@@ -157,8 +158,8 @@ internal fun PlaylistBatchBar(
     val motion = LocalSongMotion.current
     val active = selection.active
     val progress = animateFloatAsState(if (active) 1f else 0f, motion.capsuleSurface(active), label = "batchToolbar")
-    val locate = playback?.locate
-    val hasLocator = locate != null
+    val locate = playback?.locate.takeIf { restingLeadingAction == null }
+    val hasLocator = locate != null || restingLeadingAction != null
     val lifting = LocalPlaylistSearchLift.current
     val locator = animateFloatAsState(if (hasLocator) 1f else 0f, motion.capsuleSurface(hasLocator), label = "playlistLocator")
     val showLocator by remember { derivedStateOf { locator.value > .02f } }
@@ -208,6 +209,7 @@ internal fun PlaylistBatchBar(
             if (showLocator && !active) {
                 val ready = locatorReady && nearClosed && hasLocator && !busy
                 Box(Modifier.align(Alignment.CenterEnd).padding(end = touchSize)
+                    .size(touchSize)
                     .graphicsLayer {
                         val phase = locator.value
                         translationX = (1f - phase) * touchPx * .8f
@@ -215,9 +217,14 @@ internal fun PlaylistBatchBar(
                             (1f - referenceCardSmoothPhase(progress.value, .03f, .34f))
                         scaleX = .65f + .35f * phase
                         scaleY = scaleX
-                    }.then(if (ready) Modifier else Modifier.clearAndSetSemantics { })) {
-                    PlaylistBatchIcon(Icons.Filled.MyLocation, "定位到当前歌曲", "playlist_locate_current",
-                        enabled = ready, onClick = { locate?.invoke() })
+                    }.then(if (ready) Modifier else Modifier.clearAndSetSemantics { }),
+                    contentAlignment = Alignment.Center) {
+                    if (restingLeadingAction != null) {
+                        restingLeadingAction(ready)
+                    } else {
+                        PlaylistBatchIcon(Icons.Filled.MyLocation, "定位到当前歌曲", "playlist_locate_current",
+                            enabled = ready, onClick = { locate?.invoke() })
+                    }
                 }
             }
             Box(Modifier.align(Alignment.CenterEnd).size(touchSize)

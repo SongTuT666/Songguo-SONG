@@ -68,6 +68,13 @@ class PluginAppRepository @Inject constructor(
     private val json = Json { ignoreUnknownKeys = true; encodeDefaults = true }
     val contentChanges = plugins.contentChanges
     private val accounts = plugins.accountChanges.onStart { emit("") }
+    /** Digest of enabled plugins, versions, and live account scopes for Immersive analysis authority. */
+    internal val analysisScopeFingerprint: Flow<String> = combine(plugins.store.plugins, accounts) { installed, _ ->
+        installed.filter { it.enabled }.sortedBy { it.manifest.id }.joinToString("\n") { plugin ->
+            val id = plugin.manifest.id
+            "$id:${plugin.contentHash}:${plugins.liveMetadataCacheScope(id).orEmpty()}"
+        }
+    }.distinctUntilChanged()
     private val metadata = object : LinkedHashMap<String, PlatformPlaylist>(256, .75f, true) {
         override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, PlatformPlaylist>?) = size > 512
     }

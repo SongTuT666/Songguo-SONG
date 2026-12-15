@@ -51,7 +51,8 @@ internal fun isExternalPlaybackDeviceType(deviceType: Int): Boolean = when (devi
 }
 
 /**
- * Media3 owns AudioFocus; this handler hardens recovery across real-world Android/OEM edge cases:
+ * SharedAudioFocusManager owns AudioFocus. This handler watches for a quiet output
+ * after interruptions that don't return focus via AUDIOFOCUS_GAIN.
  * - Uses real-time AudioFlinger [AudioManager.isMusicActive] as ground truth for `USAGE_MEDIA`/
  *   `USAGE_GAME` streams so stale PAUSED/IDLE AudioTracks retained by short-video/social apps in
  *   [AudioManager.getActivePlaybackConfigurations] (until the user manually leaves that app)
@@ -197,19 +198,24 @@ internal class PlaybackInterruptionHandler(
             .any { isExternalPlaybackDeviceType(it.type) }
     }.getOrDefault(false)
 
-    private fun isAudioBusy(elapsedSinceInterruptMs: Long): Pair<Boolean, Boolean> {
+    private data class AudioActivity(val active: Boolean, val communicating: Boolean, val cleared: Boolean)
+
+    private fun audioActivity(elapsedSinceInterruptMs: Long): AudioActivity {
         val communicationActive = audioManager.mode != AudioManager.MODE_NORMAL
         // Non-music interrupting streams (calls, alarms, ringtones, assistants) may not route on
         // STREAM_MUSIC, so inspect activePlaybackConfigurations specifically for them.
-        val nonMusicConfigActive = runCatching {
-            audioManager.activePlaybackConfigurations.any(::isNonMusicInterruptingAudioConfig)
-        }.getOrDefault(false)
+        val configs = runCatching { audioManager.activePlaybackConfigurations }.getOrNull()
+        val nonMusicConfigActive = configs?.any(::isNonMusicInterruptingAudioConfig) == true
         // For USAGE_MEDIA / USAGE_GAME (which always route on STREAM_MUSIC), use real-time
         // AudioFlinger `isMusicActive` so stale PAUSED/IDLE AudioTracks kept open by video/social
         // apps (or our own suppressed ExoPlayer) never block recovery until the user switches apps.
-        val musicActive = elapsedSinceInterruptMs >= InterruptionResumeGate.OWN_AUDIO_DRAIN_MS &&
-            !player.isPlaying && runCatching { audioManager.isMusicActive }.getOrDefault(false)
-        return (nonMusicConfigActive || musicActive) to communicationActive
+        val musicActive = if (elapsedSinceInterruptMs >= InterruptionResumeGate.OWN_AUDIO_DRAIN_MS &&
+            !player.isPlaying) runCatching { audioManager.isMusicActive }.getOrNull() else null
+        return AudioActivity(
+            active = nonMusicConfigActive || musicActive == true,
+            communicating = communicationActive,
+            cleared = !communicationActive && musicActive == false && configs?.isEmpty() == true,
+        )
     }
 
     private fun watchInterruption(transient: Boolean) {
@@ -269,7 +275,7 @@ internal class PlaybackInterruptionHandler(
 
         watch = scope.launch {
             try {
-                var lastActivity: Pair<Boolean, Boolean>? = null
+                var lastActivity: AudioActivity? = null
                 var retryCount = 0
                 while (gate.pending && request == generation) {
                     val now = SystemClock.elapsedRealtime()
@@ -278,11 +284,11 @@ internal class PlaybackInterruptionHandler(
                         break
                     }
                     val pollMs = when {
-                        lastActivity?.second == true && Build.VERSION.SDK_INT >= 31 -> CALL_POLL_INTERVAL_MS
-                        lastActivity?.first == true -> ACTIVE_AUDIO_POLL_INTERVAL_MS
+                        lastActivity?.communicating == true && Build.VERSION.SDK_INT >= 31 -> CALL_POLL_INTERVAL_MS
+                        lastActivity?.active == true -> ACTIVE_AUDIO_POLL_INTERVAL_MS
                         else -> POLL_INTERVAL_MS
                     }
-                    withTimeoutOrNull(pollMs) { changes.receive() }
+                    withTimeoutOrNull(gate.nextPollMs(now, pollMs)) { changes.receive() }
                     if (request != generation) break
                     val liveTrackId = activeTrackId()
                     if (!shouldContinueInterruptionWatch(
@@ -294,18 +300,18 @@ internal class PlaybackInterruptionHandler(
                     ) break
 
                     val sampleNow = SystemClock.elapsedRealtime()
-                    val activity = isAudioBusy(sampleNow - watchStartMs)
+                    val activity = audioActivity(sampleNow - watchStartMs)
                     if (activity != lastActivity) {
-                        Log.i("SongInterruption", "activeAudio=${activity.first} communication=${activity.second} transient=$transient")
+                        Log.i("SongInterruption", "activeAudio=${activity.active} communication=${activity.communicating} cleared=${activity.cleared} transient=$transient")
                         lastActivity = activity
                     }
                     // Real ongoing interrupting audio resets quiet-failure retries so a long call or
                     // multi-video session never exhausts retries before the user finishes.
-                    if (activity.first || activity.second) {
+                    if (activity.active || activity.communicating) {
                         retryCount = 0
                     }
                     val shouldResume = gate.sample(liveTrackId, sampleNow,
-                        activity.first, activity.second)
+                        activity.active, activity.communicating, activity.cleared)
                     if (shouldResume) {
                         // Last-instant headphone check before requesting audio focus.
                         if (startedWithExternalOutput && !hasExternalAudioOutput()) {

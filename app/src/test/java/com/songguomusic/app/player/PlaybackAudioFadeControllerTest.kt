@@ -222,6 +222,10 @@ class PlaybackAudioFadeControllerTest {
             mode, albumTrack1, albumTrack2, PlayMode.LIST_LOOP, 0, 1, 210_000L, 4, false, key)
         assertTrue(automatic("NETEASE:5678", AudioTransitionMode.SMART))
         assertTrue(automatic("LOCAL:13", AudioTransitionMode.SMART))
+        for (key in listOf("QQ:13","BODIAN:21","QISHUI:1","KUGOU:12","PLUGIN:p:7")) {
+            assertTrue(automatic(key, AudioTransitionMode.SMART))
+            assertFalse(automatic(key, AudioTransitionMode.CROSSFADE))
+        }
         assertFalse(automatic(null, AudioTransitionMode.SMART))
         assertFalse(automatic("NETEASE:5678", AudioTransitionMode.CROSSFADE))
 
@@ -403,5 +407,33 @@ class PlaybackAudioFadeControllerTest {
         }
         assertFalse(fade.isActiveOverlapForForeground)
         assertEquals(1f, incoming2.player.volume, 0f)
+    }
+
+    @Test fun autoTransitionFallbackFadeIgnoresPauseFadeOutAndAudioFocusDucking() = runBlocking {
+        var now = 0L
+        val fade = PlaybackAudioFadeController(this, nowMs = { now }, logOverlapStart = {})
+        val deck = Deck(playing = true)
+
+        // 1. AudioFocus ducking (0.2x) with unity logical gain must NOT arm a 500 ms silent fade-in.
+        fade.setExternalVolumeScale(0.2f, deck.player)
+        assertEquals(0.2f, deck.player.volume, 1e-4f)
+        assertFalse(fade.shouldArmAutoTransitionFallbackFadeIn(deck.player))
+
+        // 2. Active pause fade-out right before splitUs must NOT be cancelled by auto-transition fade-in.
+        fade.setExternalVolumeScale(1f, deck.player)
+        var paused = false
+        fade.fadeOutAndThen(deck.player, AUDIO_FADE_PAUSE_MS, forPause = true) { paused = true }
+        assertTrue(fade.isFadingOutToPause)
+        now += 200L
+        delay(20L)
+        assertTrue(deck.player.volume < 0.95f)
+        assertFalse(fade.shouldArmAutoTransitionFallbackFadeIn(deck.player))
+        now += 300L
+        withTimeout(2_000L) { while (!paused) delay(5L) }
+
+        // 3. Genuine fallback outro attenuation DOES arm fallback intro fade-in.
+        fade.cancelAll(deck.player, restoreVolume = true)
+        assertTrue(fade.updateFallbackOutroEnvelope(deck.player, positionMs = 179_500L, durationMs = 180_000L, eligibleForCrossfade = true))
+        assertTrue(fade.shouldArmAutoTransitionFallbackFadeIn(deck.player))
     }
 }

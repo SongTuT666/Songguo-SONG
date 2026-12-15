@@ -6,18 +6,30 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class LocalAudioTest {
+    @Test fun onlineWindowLeavesRoomForArtworkAndProbes() {
+        val size = 80L*1024*1024
+        for (tail in listOf(true,false)) {
+            val edge = LocalAudio.Edge(tail,180_000_000L,false,size)
+            assertEquals(if (tail) 45 else 62,edge.limitSeconds)
+            assertEquals(if (tail) 135_000_000L else 0L,edge.wantedUs)
+            assertEquals(edge.limitSeconds*48_000,edge.capacityFrames)
+        }
+        assertEquals(56,LocalAudio.Edge(true,180_000_000L,false,size/2).limitSeconds)
+        assertEquals(38,LocalAudio.Edge(true,100_000_000L,false).limitSeconds)
+    }
+
     @Test fun compactSeeksCloserToTheEndAndLimitsBothPcmAllocations() {
         val duration = 180_345_000L
         for (compact in listOf(false, true)) {
             val tail = LocalAudio.Edge(true, duration, compact)
             val head = LocalAudio.Edge(false, duration, compact)
-            val tailSeconds = if (compact) 12 else 38
-            val headSeconds = if (compact) 10 else 32
+            val tailSeconds = if (compact) 12 else 56
+            val headSeconds = if (compact) 10 else 62
             assertEquals(duration - tailSeconds * 1_000_000L, tail.wantedUs)
             assertEquals(0L, head.wantedUs)
             assertEquals(tailSeconds * 48_000, tail.capacityFrames)
             assertEquals(headSeconds * 48_000, head.capacityFrames)
-            assertEquals(if (compact) 8_448_000 else 26_880_000,
+            assertEquals(if (compact) 8_448_000 else 45_312_000,
                 (tail.capacityFrames + head.capacityFrames) * 2 * Float.SIZE_BYTES)
         }
     }

@@ -135,6 +135,14 @@
     rememberSignals();
   }
 
+  // A new song has a different clock origin. Re-arm the edge detectors at
+  // its first sample without cutting off a spring from the last real hit.
+  function handoff() {
+    readSignals();
+    rememberSignals();
+    previousAudioTime = NaN;
+  }
+
   function trigger(source) {
     attackFrom = envelope;
     var drive = Math.max(unit((signalBeat - 0.08) / 0.72), unit((signalPunch - 0.035) / 0.52));
@@ -176,6 +184,10 @@
     // Scale the X and Y clip rows equally. Add the Y translation multiplied by
     // clip W, so all depths and both the album and lyrics receive the same NDC
     // motion. The Z/W rows, camera.fov, aspect, world matrices and object scales stay intact.
+    // Zoom around the stage's optical centre, not the centre of the whole screen.
+    // The layout matrix already includes the cover inset. Scaling that inset again
+    // moved tall screens upwards by an extra 20+ dp at the largest pulse.
+    if (Math.abs(baseProjection[11]) > 1e-6) offsetY += (1 - scale) * baseProjection[9] / baseProjection[11];
     for (var column = 0; column < 4; column++) {
       var offset = column * 4;
       matrix[offset] = baseProjection[offset] * scale;
@@ -222,9 +234,12 @@
     updateEnvelope(dt, signalPlaying);
     var upperGain = Math.max(0, gain - 1);
     var peakZoom = .04 * gain + .02 * upperGain * upperGain;
-    outputScale = 1 + envelope * peakZoom;
+    // A requested visual audition replaces only the displayed projection, never the hit history.
+    var demo = window.SongTuning && SongTuning.preview;
+    var shown = demo && (demo.kind === 'jump' || demo.kind === 'look') ? demo.zoom : envelope;
+    outputScale = 1 + shown * peakZoom;
     // About 0.55% of the viewport height at strength 1; scaling is the main cue.
-    outputOffsetY = envelope * .011 * gain;
+    outputOffsetY = shown * .011 * gain;
     maxScale = Math.max(maxScale, outputScale);
     var cameraObject = typeof camera !== 'undefined' ? camera : null;
     if (!cameraObject || !cameraObject.projectionMatrix) return;
@@ -240,6 +255,7 @@
     restore: restore,
     step: step,
     reset: reset,
+    handoff: handoff,
     setStrength: function (value) {
       if (typeof fx === 'undefined' || !fx) window.fx = {};
       fx.stageJumpStrength = Math.max(0, Math.min(2, finite(value, 0)));

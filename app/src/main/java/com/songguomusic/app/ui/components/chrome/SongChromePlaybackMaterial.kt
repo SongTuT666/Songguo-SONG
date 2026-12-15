@@ -428,6 +428,7 @@ internal fun Modifier.songChromePlaybackMaterial(
     refractionScale: Float = 1f,
     refractionScaleAtPose: (() -> Float)? = null,
     archiveConsumer: ArchiveRimConsumer? = null,
+    surfaceTint: () -> androidx.compose.ui.graphics.Color = { androidx.compose.ui.graphics.Color.Transparent },
 ): Modifier = composed {
     val environment = LocalChromeMaterial.current
     val source = environment?.source
@@ -449,6 +450,7 @@ internal fun Modifier.songChromePlaybackMaterial(
             morphProgress = morphProgress,
             opticalSize = opticalSize, opticalShape = opticalSize?.let { { corners } },
             surfaceShape = if (opticalSize == null) shape else null,
+            surfaceTint = surfaceTint,
             fusion = fusion, accountFusion = accountFusion, opticalOffset = opticalOffset,
             rimSoftening = rimSoftening,
             detailDiffusionProgress = detailDiffusionProgress,

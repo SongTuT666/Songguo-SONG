@@ -2,11 +2,68 @@ package com.songguomusic.app.player
 
 import android.media.AudioAttributes as SystemAudioAttributes
 import android.media.AudioDeviceInfo
+import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class PlaybackInterruptionRecoveryTest {
+    @Test fun confirmedStopTakesTheShortPathAtItsDeadlineAndOnlyOnce() {
+        for (temporary in listOf(false, true)) {
+            val gate = InterruptionResumeGate()
+            gate.arm("song", 0L, transient = temporary)
+            assertEquals(100L, gate.nextPollMs(350L, 350L))
+            assertFalse(gate.sample("song", 450L, true, false))
+            assertFalse(gate.sample("song", 1_800L, false, false, playbackCleared = true))
+            assertFalse(gate.sample("song", 2_150L, false, false, playbackCleared = true))
+            assertEquals(250L, gate.nextPollMs(2_150L, 350L))
+            assertFalse(gate.sample("song", 2_399L, false, false, playbackCleared = true))
+            assertTrue(gate.sample("song", 2_400L, false, false, playbackCleared = true))
+            assertFalse(gate.sample("song", 2_600L, false, false, playbackCleared = true))
+        }
+    }
+
+    @Test fun cancelledWatchOrNewPlaybackCannotInheritAClearedOutput() {
+        val gate = InterruptionResumeGate()
+        gate.arm("song", 0L)
+        assertFalse(gate.sample("song", 500L, true, false))
+        assertFalse(gate.sample("song", 900L, false, false, true))
+        assertFalse(gate.sample("song", 1_350L, true, false))
+        assertFalse(gate.sample("song", 1_500L, false, false, true))
+        assertFalse(gate.sample("song", 2_100L, false, true))
+        assertFalse(gate.sample("song", 2_400L, false, false, true))
+        gate.cancel()
+        assertFalse(gate.sample("song", 3_000L, false, false, true))
+        assertFalse(gate.pending)
+    }
+
+    @Test fun uncertainOutputAndNewFocusLossCannotUseAnOldClearSignal() {
+        val gate = InterruptionResumeGate()
+        gate.arm("song", 0L)
+        assertFalse(gate.sample("song", 500L, true, false))
+        assertFalse(gate.sample("song", 900L, false, false, true))
+        assertFalse(gate.sample("song", 1_350L, false, false, false))
+        assertFalse(gate.sample("song", 1_500L, false, false, true))
+        gate.onAdditionalFocusLoss(1_800L, transient = false)
+        assertFalse(gate.sample("song", 2_250L, false, false, true))
+        assertFalse(gate.sample("song", 2_850L, false, false, true))
+        assertFalse(gate.sample("different", 4_500L, false, false, true))
+    }
+
+    @Test fun silentFocusHolderIsNotAConfirmedStopAndPollingAddsNoExtraWait() {
+        val gate = InterruptionResumeGate()
+        gate.arm("song", 0L)
+        assertFalse(gate.sample("song", 100L, true, false)) // still draining our own track
+        assertFalse(gate.sample("song", 450L, false, false, true))
+        assertFalse(gate.sample("song", 3_875L, false, false, true))
+        assertEquals(125L, gate.nextPollMs(3_875L, 350L))
+        assertTrue(gate.sample("song", 4_000L, false, false, true))
+        gate.arm("song", 5_000L, transient = true)
+        assertFalse(gate.sample("song", 5_450L, false, false, true))
+        assertFalse(gate.sample("song", 20_000L, false, false, true))
+        assertTrue(gate.sample("song", 20_450L, false, false, true))
+    }
+
     @Test fun permanentFocusLossIgnoresBriefShortVideoGapBeforeResuming() {
         val gate = InterruptionResumeGate()
         gate.arm("track-1", nowMs = 1_000L, transient = false)

@@ -1,0 +1,25 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:aapt="http://schemas.android.com/aapt"
+    android:width="24dp" android:height="24dp"
+    android:viewportWidth="24" android:viewportHeight="24">
+    <!-- Raised folder tab, paper edge and tilted front flap. -->
+    <path android:pathData="M1.5,6.45Q1.5,3.6 4.45,3.6H8.15Q9.25,3.6 10.1,4.48L11.74,6.05H18Q20.6,6.05 20.6,8.73V17.3Q20.6,20.3 17.64,20.3H4.32Q1.5,20.3 1.5,17.48Z">
+        <aapt:attr name="android:fillColor">
+            <gradient android:type="linear" android:startX="10" android:startY="3.6"
+                android:endX="10" android:endY="14" android:startColor="#FFFFFFFF"
+                android:centerColor="#FFCCB39D" android:endColor="#FF8A694E" />
+        </aapt:attr>
+    </path>
+    <path android:pathData="M3.6,10Q3.6,8.15 5.36,8.15H17.57Q19.3,8.15 19.3,10V16H3.6Z"
+        android:fillColor="#FFFDFBFA" />
+    <path android:pathData="M2.87,18.48L4.48,11.6Q4.86,10.05 6.52,10.05H20.7Q23.23,10.05 22.61,12.45L21.16,18.18Q20.64,20.4 18.41,20.4H4.22Q2.41,20.4 2.87,18.48Z">
+        <aapt:attr name="android:fillColor">
+            <gradient android:type="linear" android:startX="10" android:startY="10"
+                android:endX="13" android:endY="21" android:startColor="#FFFFFFFF"
+                android:centerColor="#FFFFF6E8" android:endColor="#FFD9B18C" />
+        </aapt:attr>
+    </path>
+    <path android:pathData="M5.54,12.9Q5.75,11.24 7.48,11.24H17.34"
+        android:strokeColor="#D9FFFFFF" android:strokeWidth=".75" android:strokeLineCap="round"/>
+</vector>

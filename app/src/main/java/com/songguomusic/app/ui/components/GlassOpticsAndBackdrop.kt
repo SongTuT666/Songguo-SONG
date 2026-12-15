@@ -747,6 +747,7 @@ internal fun ReferenceButtonCardBackground(
     expansion: ButtonGlassExpansion? = null,
     restingBackdrop: CoverBackdrop? = null,
     standaloneMenuProgress: (() -> Float)? = null,
+    surfaceTint: () -> Color = { Color.Transparent },
 ) {
     if (Build.VERSION.SDK_INT < 31) {
         PlaybackGlassBackground(shape, modifier)
@@ -775,7 +776,8 @@ internal fun ReferenceButtonCardBackground(
             opticalOffset = expansion?.takeIf { it.alignCarrierToOutline }?.let { it::carrierOpticalOffset },
             rimSoftening = expansion?.rimSoftening,
             refractionScaleAtPose = expansion?.refractionScaleAtPose,
-            detailDiffusionProgress = { expansion?.detailDiffusionProgress() ?: standaloneProgress?.invoke() ?: 1f }))
+            detailDiffusionProgress = { expansion?.detailDiffusionProgress() ?: standaloneProgress?.invoke() ?: 1f },
+            surfaceTint = surfaceTint))
     }
 }
 

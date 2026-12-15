@@ -10,7 +10,7 @@
   var LOGICAL_WIDTH = 768, REST_DISTANCE = 6.6, REST_TILT = 0, REST_FOV = 45;
   var REST_CURRENT_Y = .20, REST_CURRENT_Z = 1.48, REST_CURRENT_SCALE = 1.015;
   var COVER_HALF_NDC = 2.4 / (REST_DISTANCE * Math.tan(REST_FOV * Math.PI / 360));
-  var layout = null, width = 0, height = 0, mapping = null, reference = null;
+  var layout = null, layoutText = '', width = 0, height = 0, mapping = null, reference = null;
   var projectionBase = new Float64Array(16), projectionApplied = new Float64Array(16), inverseBase = new Float64Array(16);
   var projectionCamera = null, projectionSaved = false, inverseSaved = false;
   var transforms = [], rowMap = Object.create(null), calibrationCache = Object.create(null);
@@ -82,7 +82,7 @@
   if (oldOffsets) lyricDisplayOffsetsForMode = function (mode) { return profile(mode) ? [-1, 0, 1, 2, 3, 4, 5] : oldOffsets(mode); };
   if (oldViewportFit) lyricRowLiveViewportScale = function (row, intendedScale) {
     var line = row && (row.isTranslation ? finite(row.parentIndex, row.lineIndex) : row.lineIndex);
-    if (layout && rowMap[String(line)]) {
+    if (layout && (row && row.songDuet || rowMap[String(line)])) {
       // Native measured em/wrap owns the available width; fitting the canonical
       // pre-layout viewport again would shrink the same source glyphs twice.
       row.viewportFitScale = 1; return 1;
@@ -199,6 +199,12 @@
     reference.projectionMatrixInverse.copy(reference.projectionMatrix).invert();
   }
   function configure(value) {
+    // Slider changes carry a fresh copy of the same native layout. Preserve the
+    // calibrated glyphs and projection while dragging. Use all row data so a
+    // new cue, translation or type size is never confused with the previous one.
+    var serialized = value ? JSON.stringify(value) : '';
+    if (mapping && layout && serialized === layoutText) return;
+    layoutText = '';
     if (window.EmilyStageMotion && EmilyStageMotion.restore) EmilyStageMotion.restore();
     restore();
     layout = value && finite(value.viewportWidth, 0) > 0 && finite(value.viewportHeight, 0) > 0 ? value : null;
@@ -211,6 +217,7 @@
     if (layout) (layout.rows || []).forEach(function (row) { rowMap[String(row.lineIndex)] = row; });
     prepareWindow();
     resize();
+    layoutText = serialized;
   }
   function resize() {
     if (typeof renderer === 'undefined' || !renderer || typeof camera === 'undefined' || !camera) return;
@@ -300,15 +307,15 @@
     var center = project(anchor);
     var tx = finite(active.primaryCenterX, finite(layout.lyricCenterX, layout.coverCenterX)) * mapping.ratioX;
     var ty = finite(active.primaryCenterY, finite(layout.lyricCenterY, layout.coverCenterY)) * mapping.ratioY;
-    var result = { scale: scale, offset: worldAtPixel(tx, ty, center.z).sub(anchor) };
+    var result = { scale: scale, offset: worldAtPixel(tx, ty, center.z).sub(anchor), anchorY: anchor.y };
     calibrationCache[key] = result;
     return result;
   }
-  function rowRest(row, data) {
+  function rowRest(row, data, duet) {
     // Native anchors and the neutral row basis must describe the same packet.
     // The lyric presentation can lead it by 50ms; subtracting that newer row's
     // basis from older native anchors first pushes the whole track backwards.
-    var targetLine = finite(layout.activeIndex, finite(data.trackPresentationLineIndex, data.trackTargetLineIndex));
+    var targetLine = duet ? 0 : finite(layout.activeIndex, finite(data.trackPresentationLineIndex, data.trackTargetLineIndex));
     var activeVirtual = typeof lyricPrimaryVirtualIndex === 'function' ? lyricPrimaryVirtualIndex(targetLine) : targetLine;
     var virtual = finite(row.virtualIndex, finite(row.lineIndex, 0));
     var delta = virtual - activeVirtual, abs = Math.min(5.5, Math.abs(delta));
@@ -370,9 +377,49 @@
     object.scale.z *= Math.max(.001, state.shownScale.z) / Math.max(.001, continuityScale.z);
     state.at = now;
   }
+  // A stale span (e.g. a provider's original whitespace versus the texture's
+  // collapsed spaces) must not expose the uncropped source. Keep the measured
+  // baselines and choose cuts on the displayed text, once per changed signature.
+  function recoverVisualLines(text, lines, prefix) {
+    var edges = [], at = 0;
+    if (typeof Intl !== 'undefined' && Intl.Segmenter) {
+      var segments = new Intl.Segmenter(undefined, { granularity: 'grapheme' }).segment(text);
+      for (var segment of segments) edges.push(segment.index + segment.segment.length);
+    } else {
+      Array.from(text).forEach(function (ch) { at += ch.length; edges.push(at); });
+    }
+    if (edges.length < lines.length) return null;
+    var ranges = [], start = 0, first = 0;
+    for (var i = 0; i < lines.length; i++) {
+      var remaining = lines.length - i, p0 = prefix(start), end = text.length;
+      if (remaining > 1) {
+        var target = p0 + (1 - p0) / remaining;
+        var lo = first, hi = edges.length - remaining;
+        while (lo < hi) {
+          var mid = (lo + hi) >> 1;
+          if (prefix(edges[mid]) < target) lo = mid + 1; else hi = mid;
+        }
+        // Prefer a nearby word boundary. For CJK or one unbroken word use
+        // the glyph boundary nearest the target width.
+        var split = lo, radius = Math.max(1, Math.round((edges.length - first) / remaining * .32));
+        for (var d = 0; d <= radius; d++) {
+          if (lo - d >= first && text.charAt(edges[lo - d]) === ' ') { split = lo - d; break; }
+          if (lo + d <= edges.length - remaining && text.charAt(edges[lo + d]) === ' ') { split = lo + d; break; }
+        }
+        end = edges[split];
+        first = split + 1;
+      }
+      if (end <= start) return null;
+      ranges.push({ start: start, end: end, p0: p0, p1: prefix(end),
+        offset: finite(lines[i].centerYOffsetPx, 0), omitted: false });
+      start = end;
+      if (text.charAt(start) === ' ') { start++; first++; }
+    }
+    return ranges;
+  }
   function visualLineRanges(row, nativeRow) {
     var lines = nativeRow[row.isTranslation ? 'translationVisualLines' : 'primaryVisualLines'];
-    if (!Array.isArray(lines) || lines.length < 2 || lines.length > 2) return null;
+    if (!Array.isArray(lines) || lines.length < 2 || lines.length > 4) return null;
     var text = String(row.text || ''), mask = row.lineMask || {};
     if (!text || typeof lyricMeasureTextAtSize !== 'function') return null;
     var entry = mask.entries && mask.entries[0] || {};
@@ -380,7 +427,7 @@
     var font = Math.max(1, finite(mask.logicalFontSize, finite(mask.fontSize, 128) / Math.max(.001, finite(mask.rasterScale, 1)))) * (finite(entry.scale, 1) || 1);
     var cached = visualRangesByRow.get(row);
     var letterSpacing = typeof fx !== 'undefined' && fx.lyricLetterSpacing;
-    var sameInputs = cached && cached.text === text && cached.font === font && cached.weight === weight &&
+    var sameInputs = cached && cached.lines.length === lines.length && cached.text === text && cached.font === font && cached.weight === weight &&
       cached.letterSpacing === letterSpacing;
     if (sameInputs) for (var n = 0; n < lines.length; n++) {
       var current = lines[n], saved = cached.lines[n];
@@ -413,7 +460,12 @@
       var end = Math.floor(finite(line.visibleEnd, finite(line.end, -1)));
       var omitted = finite(line.ellipsisCount, 0) > 0;
       if (omitted) end = Math.min(end, start + Math.max(0, finite(line.ellipsisStart, 0)));
-      if (start < 0 || end <= start || end > text.length || splitSurrogate(start) || splitSurrogate(end)) return null;
+      if (start < 0 || end <= start || end > text.length || splitSurrogate(start) || splitSurrogate(end) ||
+          (i && start < result[i - 1].end)) {
+        result = recoverVisualLines(text, lines, prefix);
+        if (!result) return null;
+        break;
+      }
       result.push({ start: start, end: end, p0: Math.max(0, Math.min(1, prefix(start))),
         p1: Math.max(0, Math.min(1, prefix(end))), offset: finite(line.centerYOffsetPx, 0), omitted: omitted });
     }
@@ -422,7 +474,7 @@
       layerKey: result.map(function (r) { return [r.start, r.end, r.p0, r.p1].join(','); }).join(';') });
     return result;
   }
-  function cropMaterial(source, u0, u1) {
+  function cropMaterial(source, u0, u1, halo) {
     var marker = 'vec2 uv = gl_FrontFacing ? vUv : vec2(1.0 - vUv.x, vUv.y);';
     if (!source.isShaderMaterial || source.fragmentShader.indexOf(marker) < 0) return null;
     var material = source.clone();
@@ -432,6 +484,14 @@
     material.fragmentShader = source.fragmentShader
       .replace('precision highp float;', 'precision highp float;\nuniform vec2 uSongCropUV;')
       .replace(marker, 'vec2 uv = gl_FrontFacing ? vUv : vec2(uSongCropUV.x + uSongCropUV.y - vUv.x, vUv.y);');
+    // The glow texture is wider than the glyphs. Only feather its cropped interior
+    // edges, leaving the primary and the karaoke UV interval completely untouched.
+    if (halo) material.fragmentShader = material.fragmentShader.replace(
+      'gl_FragColor = vec4(uColor, tex.a * uOpacity);',
+      'float softEdge = min(0.055, (uSongCropUV.y - uSongCropUV.x) * 0.16);' +
+      'float left = uSongCropUV.x > 0.0001 ? smoothstep(0.0, softEdge, uv.x - uSongCropUV.x) : 1.0;' +
+      'float right = uSongCropUV.y < 0.9999 ? smoothstep(0.0, softEdge, uSongCropUV.y - uv.x) : 1.0;' +
+      'gl_FragColor = vec4(uColor, tex.a * uOpacity * left * right);');
     material.needsUpdate = true;
     return material;
   }
@@ -474,7 +534,7 @@
         var u0 = range.start === 0 ? 0 : ink0;
         var u1 = range.p1 >= 1 - 1e-8 ? 1 : ink1;
         u0 = Math.max(0, u0); u1 = Math.min(1, u1);
-        var derived = cropMaterial(material, u0, u1);
+        var derived = cropMaterial(material, u0, u1, kind === 'glow');
         if (!derived || !(u1 > u0)) {
           if (derived) derived.dispose();
           record.clones.forEach(function (m) { if (m.parent) m.parent.remove(m); m.geometry.dispose(); m.material.dispose(); });
@@ -512,8 +572,7 @@
     visualVisibility.push({ source: source, visible: wasVisible }); source.visible = false;
     visualStats.layers++; visualStats.planes += record.clones.length;
   }
-  function applyVisualLines(row, nativeRow, metric) {
-    var ranges = visualLineRanges(row, nativeRow);
+  function applyVisualLines(row, nativeRow, metric, ranges) {
     if (!ranges) return;
     var font = finite(nativeRow[row.isTranslation ? 'translationFontPx' : 'primaryFontPx'], 0);
     if (!(font > 0)) return;
@@ -522,36 +581,56 @@
     applyVisualLayer(row.readability, row, ranges, metric, font, 'readability');
     applyVisualLayer(row.glow, row, ranges, metric, font, 'glow');
   }
-  function adaptRows(mesh, calibration, diagnostics) {
+  function hideSource(object) {
+    if (object && object.visible) {
+      visualVisibility.push({ source: object, visible: true });
+      object.visible = false;
+    }
+  }
+  function adaptRows(mesh, calibration, diagnostics, duetRow, lane, shiftY) {
     var data = mesh && mesh.userData && mesh.userData.lyric;
     if (!data || !Array.isArray(data.rowLayers)) return;
     var continuityKey = [layout.activeIndex, data.trackPresentationLineIndex, data.trackTargetLineIndex].join(':');
+    if (duetRow) continuityKey += ':' + lane + ':' + shiftY;
     data.rowLayers.forEach(function (row) {
       var line = row.isTranslation ? finite(row.parentIndex, row.lineIndex) : row.lineIndex;
-      var nativeRow = rowMap[String(line)];
+      var nativeRow = duetRow || rowMap[String(line)];
+      if (duetRow && row.isTranslation && !nativeRow.translationVisible) {
+        hideSource(row.mesh); hideSource(row.readability); hideSource(row.glow);
+        return;
+      }
       // The native seven-row window drops its trailing row at an integer boundary,
       // while that exact original mesh is still fading. Keep its own last profile
       // through the authored fade instead of exposing canonical coordinates for a
       // frame. Weak row identity prevents a profile leaking into another song.
       if (nativeRow) nativeProfileByRow.set(row, nativeRow);
-      else if (row.mesh && row.mesh.visible) nativeRow = nativeProfileByRow.get(row);
+      else if (row.renderWindowActive && row.mesh && row.mesh.visible) nativeRow = nativeProfileByRow.get(row);
       else nativeProfileByRow.delete(row);
+      // Only a measured row can own pixels in the seven-line view. Never let
+      // an uploaded source, shadow or glow bypass the cropped visual lines.
+      // Other display modes keep their authored basis.
+      if (data.usesTrack && profile(data.displayMode) && (!nativeRow || row.renderWindowActive === false)) {
+        hideSource(row.mesh); hideSource(row.readability); hideSource(row.glow);
+        return;
+      }
       if (!nativeRow || !row.mesh) return;
       var metric = glyphMetrics(row, data);
       if (!metric) return;
       var translation = !!row.isTranslation;
+      var ranges = visualLineRanges(row, nativeRow);
       var targetFont = finite(nativeRow[translation ? 'translationFontPx' : 'primaryFontPx'], 0) * mapping.ratioY;
       if (!(targetFont > 0)) return;
       var key = [data.trackPresentationLineIndex, data.trackTargetLineIndex, row.virtualIndex,
         metric.em, metric.centerY, row.fontScale, calibration.scale].join(':');
+      if (duetRow) key += ':' + continuityKey + ':' + targetFont + ':' + nativeRow.translationCenterY;
       var cached = rowCalibrations.get(row);
       if (!cached || cached.key !== key) {
-        var rest = rowRest(row, data);
+        var rest = rowRest(row, data, duetRow);
         var anchorLocal = rest.position.clone().add(new THREE.Vector3(0, metric.centerY * rest.scale, 0));
         var anchorWorld = anchorLocal.clone().multiplyScalar(REST_CURRENT_SCALE)
           .add(new THREE.Vector3(0, REST_CURRENT_Y, REST_CURRENT_Z)).multiplyScalar(calibration.scale).add(calibration.offset);
         var nativeX = nativeRow[translation ? 'translationCenterX' : 'primaryCenterX'] * mapping.ratioX;
-        var nativeY = nativeRow[translation ? 'translationCenterY' : 'primaryCenterY'] * mapping.ratioY;
+        var nativeY = (nativeRow[translation ? 'translationCenterY' : 'primaryCenterY'] + (shiftY || 0)) * mapping.ratioY;
         var desiredWorld = worldAtPixel(nativeX, nativeY, project(anchorWorld).z);
         var sourceFont = fontPixels(desiredWorld, metric.em * rest.scale * REST_CURRENT_SCALE * calibration.scale);
         if (!(sourceFont > .001)) return;
@@ -559,12 +638,27 @@
         var desired = desiredWorld.sub(calibration.offset)
           .multiplyScalar(1 / calibration.scale).sub(new THREE.Vector3(0, REST_CURRENT_Y, REST_CURRENT_Z)).multiplyScalar(1 / REST_CURRENT_SCALE);
         cached = { key: key, rest: rest, factor: factor,
+          widthLimit: window.SongTuning ? SongTuning.lyricLimit(nativeRow, layout.viewportWidth) : 1.4,
           targetPosition: desired.sub(new THREE.Vector3(0, metric.centerY * rest.scale * factor, 0)),
           diagnostic: { lineIndex: Number(line), translation: translation, targetFontPx: targetFont,
             neutralFontPx: sourceFont * factor, targetX: nativeX, targetY: nativeY, factor: factor,
             logicalFontSize: metric.logicalFontSize, entryScale: metric.entryScale } };
         rowCalibrations.set(row, cached);
       }
+      var size = typeof fx !== 'undefined' && fx ? finite(fx.lyricScale, 1) : 1;
+      var widthLimit = cached.widthLimit;
+      // Canvas font weight, letter spacing and fallback fonts can exceed
+      // StaticLayout's advances. Fit the widest *visible* fragment only.
+      var mask = metric.mask, ink = finite(mask.textMax, 0) - finite(mask.textMin, 0);
+      if (ink > 0 && row.lineWorldW > 0 && size > 0) {
+        var fraction = ranges ? 0 : 1;
+        if (ranges) for (var r = 0; r < ranges.length; r++)
+          fraction = Math.max(fraction, ranges[r].p1 - ranges[r].p0);
+        var inkPx = row.lineWorldW * ink * fraction * targetFont / metric.em;
+        if (ranges) inkPx /= Math.max(.01, finite(mask.fitScaleX, 1));
+        if (inkPx > 0) widthLimit = Math.min(widthLimit, .88 * mapping.width / inkPx);
+      }
+      var pairFactor = cached.factor * (size > widthLimit ? widthLimit / size : 1);
       var nodes = cached.nodes || (cached.nodes = [null, null, null]);
       nodes[0] = row.mesh; nodes[1] = row.readability; nodes[2] = row.glow;
       for (var i = 0; i < nodes.length; i++) {
@@ -575,12 +669,34 @@
         // Multiplying movement by each row's different font factor separates a
         // sentence from its translation during fast cue/seek motion.
         object.position.sub(cached.rest.position).add(cached.targetPosition);
-        object.scale.multiplyScalar(cached.factor);
+        object.scale.multiplyScalar(pairFactor);
         carryRowTransform(object, continuityKey);
         seal(saved);
       }
-      applyVisualLines(row, nativeRow, metric);
+      applyVisualLines(row, nativeRow, metric, ranges);
       diagnostics.push(cached.diagnostic);
+    });
+  }
+  function adaptDuet(calibration, diagnostics, requested) {
+    if (!window.SongDuet || !SongDuet.forEachMesh) return;
+    // Both singers are active lines on their own clocks. Keep a shared seam, so
+    // a newly wrapped sentence cannot push the other singer up or down mid-word.
+    var center = finite(layout.lyricCenterY, layout.coverCenterY);
+    var zoom = Math.max(1, finite(requested, 1));
+    var top = Math.max(0, Math.min(center - mapping.coverSide / mapping.ratioY * .5, layout.viewportHeight * .04));
+    var bottom = finite(layout.lyricBottom, layout.viewportHeight);
+    SongDuet.forEachMesh(function (mesh, row, lane) {
+      if (!row || !(row.primaryFontPx > 0) || !isFinite(row.primaryCenterY)) return;
+      var above = finite(row.primaryBlockHeightPx, row.primaryFontPx * 1.2) * .5;
+      var below = row.translationVisible ? Math.max(above, row.translationCenterY -
+        row.primaryCenterY + row.translationBlockHeightPx * .5) : above;
+      var gap = row.primaryFontPx * .36;
+      var offset = lane === 'from'
+        ? Math.max(-below - gap, (top - center) / zoom + above)
+        : Math.min(above + gap, (bottom - center) / zoom - below);
+      // Pass one translation for the entire measured pair. The same native UTF-16
+      // cuts, shader uniforms, word progress and glow geometry serve both lanes.
+      adaptRows(mesh, calibration, diagnostics, row, lane, center + offset - row.primaryCenterY);
     });
   }
   function apply() {
@@ -597,6 +713,14 @@
       visualStats.layers = visualStats.planes = visualStats.ellipsisOmitted = visualStats.failures = 0;
     }
     if (!available()) { sweepVisuals(true); return; }
+    // Keep mapping synchronized with live DOM viewport even before an async window resize event fires.
+    var container = typeof emilyContainer !== 'undefined' && emilyContainer;
+    var liveW = Math.max(1, finite(container && container.clientWidth, finite(window.innerWidth, 1)));
+    var liveH = Math.max(1, finite(container && container.clientHeight, finite(window.innerHeight, 1)));
+    if (liveW > 1 && liveH > 1 && (mapping.width !== liveW || mapping.height !== liveH)) {
+      resize();
+      if (!available()) { sweepVisuals(true); return; }
+    }
     var e = camera.projectionMatrix.elements;
     for (var i = 0; i < 16; i++) projectionBase[i] = e[i];
     inverseSaved = !!camera.projectionMatrixInverse;
@@ -613,9 +737,18 @@
       calibration = rootCalibration(glyphMetrics(activeRow(data), data));
       var record = remember(stageLyrics.group);
       stageLyrics.group.scale.multiplyScalar(calibration.scale);
-      stageLyrics.group.position.add(calibration.offset); seal(record);
+      stageLyrics.group.position.add(calibration.offset);
+      // Font size changes text in its own plane. Scaling its camera distance too
+      // causes 1.40x to project at ~1.57x and cuts the first and last glyphs.
+      var requested = typeof fx !== 'undefined' && fx ? finite(fx.lyricScale, 1) : 1;
+      if (requested > 0 && requested !== 1) {
+        stageLyrics.group.scale.z /= requested;
+        stageLyrics.group.position.y += (1 - requested) * (calibration.anchorY || 0);
+      }
+      seal(record);
       adaptRows(current, calibration, rows);
       (stageLyrics.outgoing || []).forEach(function (mesh) { adaptRows(mesh, calibration, rows); });
+      adaptDuet(calibration, rows, requested);
     }
     sweepVisuals(false);
     // Commit only after the full original apply path succeeds. A failed apply
@@ -643,11 +776,23 @@
   function reset() {
     continuityByObject = new WeakMap(); nativeProfileByRow = new WeakMap(); continuityGeometry = '';
     if (window.EmilyStageMotion && EmilyStageMotion.restore) EmilyStageMotion.restore();
-    layout = null; restore(); mapping = null; rowMap = Object.create(null); calibrationCache = Object.create(null);
+    layoutText = ''; layout = null; restore(); mapping = null; rowMap = Object.create(null); calibrationCache = Object.create(null);
     sweepVisuals(true);
     rowCalibrations = new WeakMap(); glyphMetricsByMesh = new WeakMap(); visualRangesByRow = new WeakMap(); disableDiagnosticState();
   }
+  function hasValidMapping() {
+    if (!available() || !mapping || !layout) return false;
+    var container = typeof emilyContainer !== 'undefined' && emilyContainer;
+    var liveW = finite(container && container.clientWidth, finite(window.innerWidth, 0));
+    var liveH = finite(container && container.clientHeight, finite(window.innerHeight, 0));
+    if (liveW <= 1 || liveH <= 1 || mapping.width <= 1 || mapping.height <= 1) return false;
+    if (Math.abs(mapping.width - liveW) > 2 || Math.abs(mapping.height - liveH) > 2) return false;
+    var layoutAspect = Number(layout.viewportWidth) / Number(layout.viewportHeight);
+    var liveAspect = liveW / liveH;
+    return isFinite(layoutAspect) && isFinite(liveAspect) && Math.abs(layoutAspect - liveAspect) < 0.08;
+  }
   window.EmilySongLayout = { configure: configure, resize: resize, restore: restore, apply: apply,
     reset: reset, state: diagnosticState, glyphMetrics: glyphMetrics,
-    hasNativeProfile: function () { return !!layout; } };
+    hasNativeProfile: function () { return !!layout; },
+    hasValidMapping: hasValidMapping };
 })();

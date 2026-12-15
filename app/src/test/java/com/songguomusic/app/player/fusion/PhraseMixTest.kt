@@ -59,6 +59,9 @@ class PhraseMixTest {
             }
         }
         assertTrue(x.samples.all { it.isFinite() })
+        val layers = requireNotNull(x.layers)
+        assertTrue(layers.dualMs in 1..(layers.lastMs-layers.firstMs))
+        assertEquals(x.overlapSec,layers.firstMs*.001,.001)
     }
 
     @Test fun tooLittlePrerollOrUnclearSecondCycleDeclinesMix() {

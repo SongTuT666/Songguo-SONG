@@ -161,6 +161,7 @@ fun HomeScreen(
     onAccountVisibilityChanged: (Boolean) -> Unit = {},
     onScrollAtTopChanged: (Boolean) -> Unit = {},
     onOpenPluginPlaylist: (PlatformPlaylist) -> Unit = {},
+    onOpenRecommendedPlaylists: (MusicSource, Int) -> Unit = { _, _ -> },
     onTrayVisibilityChanged: (Boolean) -> Unit = {},
     browseBottomPadding: (() -> Dp)? = null,
 ) {
@@ -195,6 +196,13 @@ fun HomeScreen(
     val neteaseRadarCount by viewModel.neteaseRadarCount.collectAsStateWithLifecycle()
     val neteaseRadarSongs by viewModel.neteaseRadarSongs.collectAsStateWithLifecycle()
     val neteaseRadarMosaic by viewModel.neteaseRadarMosaicSnapshot.collectAsStateWithLifecycle()
+    val neteaseRecommendedPlaylists by viewModel.neteaseRecommendedPlaylists.collectAsStateWithLifecycle()
+    val neteaseRoamCoverUrl by viewModel.neteaseRoamCoverUrl.collectAsStateWithLifecycle()
+    val neteaseHeartbeatCoverUrl by viewModel.neteaseHeartbeatCoverUrl.collectAsStateWithLifecycle()
+    val neteaseRoamBusy by viewModel.neteaseRoamBusy.collectAsStateWithLifecycle()
+    val neteaseHeartbeatBusy by viewModel.neteaseHeartbeatBusy.collectAsStateWithLifecycle()
+    val activeNeteaseMode by viewModel.activeNeteaseMode.collectAsStateWithLifecycle()
+    val playerIsPlaying by viewModel.playerIsPlaying.collectAsStateWithLifecycle()
     val qqLoggedIn by viewModel.qqLoggedIn.collectAsStateWithLifecycle()
     val qqDailyCount by viewModel.qqDailyCount.collectAsStateWithLifecycle()
     val qqDailySongs by viewModel.qqDailySongs.collectAsStateWithLifecycle()
@@ -275,8 +283,23 @@ fun HomeScreen(
             loggedIn && (selectedBuiltin == null || selectedBuiltin == card.musicSource.name)
         }
     }
-    val requestedContent = HomeSourcePresentation(browsingSource, recommendations, recentPlayback,
-        selectedPlugin, pluginHomeState, resolvedPluginSelection != null)
+    val visibleRecommendedPlaylists = remember(neteaseRecommendedPlaylists, pluginSelected, selectedBuiltin) {
+        if (!pluginSelected && (selectedBuiltin == null || selectedBuiltin == MusicSource.NETEASE.name)) {
+            neteaseRecommendedPlaylists
+        } else emptyList()
+    }
+    val showNeteaseModePair = !pluginSelected && neteaseLoggedIn &&
+        (selectedBuiltin == null || selectedBuiltin == MusicSource.NETEASE.name)
+    val requestedContent = HomeSourcePresentation(
+        source = browsingSource,
+        recommendations = recommendations,
+        recents = recentPlayback,
+        recommendedPlaylists = visibleRecommendedPlaylists,
+        showNeteaseModes = showNeteaseModePair,
+        plugin = selectedPlugin,
+        pluginState = pluginHomeState,
+        pluginResolved = resolvedPluginSelection != null,
+    )
     var lastReadyContent by remember(viewModel) { mutableStateOf<HomeSourcePresentation?>(null) }
     val retainedContent = lastReadyContent?.takeIf { it.source != browsingSource && !dataReady }
     val displayedContent = retainedContent ?: requestedContent
@@ -289,7 +312,7 @@ fun HomeScreen(
         neteaseLoggedIn, neteaseDailySongs, neteaseRadarSongs, qqLoggedIn, qqDailySongs,
         kugouLoggedIn, kugouDailySongs, qishuiLoggedIn, qishuiDailySongs,
         bodianLoggedIn, bodianDailySongs,
-        recentPlayback, pluginSelected, selectedBuiltin, homeModuleOrder,
+        visibleRecommendedPlaylists, recentPlayback, pluginSelected, selectedBuiltin, homeModuleOrder,
     ) {
         val visibleModules = homeModuleOrder.orEmpty()
         buildSet {
@@ -315,7 +338,12 @@ fun HomeScreen(
             }
             // The tray has no Home artwork callback. Wait for the lead and first preview only when shown.
             if (HomeModule.RECENT_PLAYBACK in visibleModules) {
-                recentPlayback.take(2).mapNotNullTo(this, HomeRecentPlayback::artworkUri)
+                if (visibleRecommendedPlaylists.isNotEmpty()) {
+                    visibleRecommendedPlaylists.take(2)
+                        .mapNotNullTo(this) { it.coverUrl.takeIf(String::isNotBlank)?.let(android.net.Uri::parse) }
+                } else {
+                    recentPlayback.take(2).mapNotNullTo(this, HomeRecentPlayback::artworkUri)
+                }
             }
         }
     }
@@ -480,8 +508,9 @@ fun HomeScreen(
             returningCard = HomeModuleReturn(module, origin, fromDrag = dropY != null)
         }
         val placementMessage = if (module in availableModules) null else when (module) {
+            HomeModule.NETEASE_MODE_PAIR -> "已加入主页，登录网易云音乐账号后显示"
             HomeModule.PLUGIN_RECOMMENDATIONS -> "已加入主页，切换到有推荐内容的插件音源后显示"
-            HomeModule.RECENT_PLAYBACK -> "已加入主页，有当前音源的播放记录后显示"
+            HomeModule.RECENT_PLAYBACK -> "已加入主页，有推荐歌单或当前音源的播放记录后显示"
             else -> module.recommendationProvider?.let { provider ->
                 "已加入主页，使用已登录的${allRecommendationCards.getValue(provider).name}时显示"
             }
@@ -538,12 +567,23 @@ fun HomeScreen(
                     openRecentPlayer()
                 }
                 is HomePlaybackRequest.PluginRecommendation -> viewModel.playPluginRecommendation(request.card, ::isCurrent)
+                HomePlaybackRequest.NeteaseRoam -> {
+                    viewModel.playNeteasePersonalFm(::isCurrent)
+                }
+                HomePlaybackRequest.NeteaseHeartbeat -> {
+                    viewModel.playNeteaseHeartbeat(::isCurrent)
+                }
             }
         } catch (cancelled: CancellationException) {
             throw cancelled
         } catch (error: Exception) {
             if (isCurrent()) {
-                val reason = if (request is HomePlaybackRequest.Recent) "最近播放暂时无法恢复" else "此推荐暂时无法播放"
+                val reason = when (request) {
+                    is HomePlaybackRequest.Recent -> "最近播放暂时无法恢复"
+                    HomePlaybackRequest.NeteaseRoam -> "私人漫游暂时无法开启"
+                    HomePlaybackRequest.NeteaseHeartbeat -> "心动模式暂时无法开启"
+                    is HomePlaybackRequest.PluginRecommendation -> "此推荐暂时无法播放"
+                }
                 AppNoticeCenter.post(error.message ?: reason, failure = true)
             }
         } finally {
@@ -585,6 +625,26 @@ fun HomeScreen(
                             }
                         },
                     )
+                }
+                module == HomeModule.NETEASE_MODE_PAIR -> {
+                    if (content.showNeteaseModes || !onHome) {
+                        HomeNeteaseModesRow(
+                            roamCoverUrl = neteaseRoamCoverUrl.takeIf { onHome && !retiring },
+                            heartbeatCoverUrl = neteaseHeartbeatCoverUrl.takeIf { onHome && !retiring },
+                            roamBusy = neteaseRoamBusy && onHome && !retiring,
+                            heartbeatBusy = neteaseHeartbeatBusy && onHome && !retiring,
+                            activeMode = activeNeteaseMode.takeIf { onHome && !retiring },
+                            isPlaying = playerIsPlaying,
+                            clickEnabled = onHome && !lifted && !retiring && !editingCards && content.showNeteaseModes,
+                            onStartRoam = {
+                                if (canOpen() && acceptsHomePlayback) playbackRequest = HomePlaybackRequest.NeteaseRoam
+                            },
+                            onStartHeartbeat = {
+                                if (canOpen() && acceptsHomePlayback) playbackRequest = HomePlaybackRequest.NeteaseHeartbeat
+                            },
+                            modifier = Modifier.progressivePageItem().testTag("home_motion_netease_modes"),
+                        )
+                    }
                 }
                 module == HomeModule.PLUGIN_RECOMMENDATIONS -> {
                     val plugin = content.plugin
@@ -658,16 +718,33 @@ fun HomeScreen(
                     }
                 }
                 module == HomeModule.RECENT_PLAYBACK -> {
+                    val recPlaylists = content.recommendedPlaylists
+                        .ifEmpty { if (onHome) emptyList() else neteaseRecommendedPlaylists }
                     val recents = content.recents.ifEmpty { if (onHome) emptyList() else allRecentPlayback }
-                    if (recents.isEmpty() && !onHome) {
-                        Box(Modifier.fillMaxWidth().padding(horizontal = PageCardMetrics.HorizontalPadding)) {
-                            HomeRecommendationMessage("最近播放")
+                    when {
+                        recPlaylists.isNotEmpty() -> {
+                            HomeMoreRecommendationsCard(
+                                playlists = recPlaylists,
+                                modifier = Modifier.progressivePageItem(),
+                                marqueeAllowed = onHome && isPageActive && !retiring && !lifted && !editingCards,
+                                sourceKey = MoreRecommendationsCardSourceKey.takeIf { onHome && !retiring },
+                                onArtworkSettled = if (onHome) onArtworkSettled else { _ -> },
+                                onOpenPlaylistAt = { index ->
+                                    if (canOpen()) onOpenRecommendedPlaylists(MusicSource.NETEASE, index)
+                                },
+                            )
                         }
-                    } else {
-                        HomeRecentPlaybackCard(entries = recents.take(4), modifier = Modifier.progressivePageItem(),
-                            marqueeAllowed = onHome && isPageActive && !retiring && !lifted && !editingCards,
-                            onArtworkSettled = if (onHome) onArtworkSettled else { _ -> }) { session ->
-                            if (canOpen() && acceptsHomePlayback) playbackRequest = HomePlaybackRequest.Recent(session)
+                        recents.isEmpty() && !onHome -> {
+                            Box(Modifier.fillMaxWidth().padding(horizontal = PageCardMetrics.HorizontalPadding)) {
+                                HomeRecommendationMessage("推荐歌单")
+                            }
+                        }
+                        else -> {
+                            HomeRecentPlaybackCard(entries = recents.take(4), modifier = Modifier.progressivePageItem(),
+                                marqueeAllowed = onHome && isPageActive && !retiring && !lifted && !editingCards,
+                                onArtworkSettled = if (onHome) onArtworkSettled else { _ -> }) { session ->
+                                if (canOpen() && acceptsHomePlayback) playbackRequest = HomePlaybackRequest.Recent(session)
+                            }
                         }
                     }
                 }
@@ -691,7 +768,7 @@ fun HomeScreen(
         source = searchBackdrop,
         enabled = isBackdropExposed && LocalWindowInfo.current.isWindowFocused &&
             homeLifecycleState == Lifecycle.State.RESUMED && isPageActive,
-        isScrolling = { homeScrollState.isScrollInProgress },
+        isScrolling = { homeScrollState.isScrollInProgress || rootBodyActivity?.isBusy == true },
         rootBodyRasterized = { rootBodyActivity?.rootBodyRasterized == true },
     )
     HomeFlowBackgroundSurface(
@@ -893,19 +970,23 @@ private val recommendationCardSpacing = 12.dp
 private sealed interface HomePlaybackRequest {
     data class Recent(val session: RecentSession) : HomePlaybackRequest
     data class PluginRecommendation(val card: PluginHomeCard) : HomePlaybackRequest
+    data object NeteaseRoam : HomePlaybackRequest
+    data object NeteaseHeartbeat : HomePlaybackRequest
 }
 
 private data class HomeSourcePresentation(
     val source: HomeBrowsingSource?,
     val recommendations: Map<RecommendationProvider, RecommendationVisual>,
     val recents: List<HomeRecentPlayback>,
+    val recommendedPlaylists: List<com.songguomusic.app.data.remote.NeteaseRecommendedPlaylist>,
+    val showNeteaseModes: Boolean,
     val plugin: PluginAppSource?,
     val pluginState: PluginHomeState,
     val pluginResolved: Boolean,
 )
 
 private val homeModulesWithoutRecommendations = HomeModule.entries.filter {
-    it.recommendationProvider == null && it != HomeModule.PLUGIN_RECOMMENDATIONS
+    it.recommendationProvider == null && it != HomeModule.PLUGIN_RECOMMENDATIONS && it != HomeModule.NETEASE_MODE_PAIR
 }
 
 private val HomeBrowsingSource?.supportsHomeRecommendations: Boolean
@@ -926,9 +1007,10 @@ internal fun HomeBrowsingSource?.homeRecommendationMessage(
 
 private fun HomeSourcePresentation.availableModules(): List<HomeModule> = source.configurableHomeModules().filter { module ->
     module.recommendationProvider?.let(recommendations::containsKey) ?: when (module) {
+        HomeModule.NETEASE_MODE_PAIR -> showNeteaseModes
         HomeModule.PLUGIN_RECOMMENDATIONS -> plugin != null
         HomeModule.WEEKLY_LISTENING, HomeModule.LISTENING_CURVE -> true
-        HomeModule.RECENT_PLAYBACK -> recents.isNotEmpty()
+        HomeModule.RECENT_PLAYBACK -> recommendedPlaylists.isNotEmpty() || recents.isNotEmpty()
         HomeModule.IMMERSIVE -> true
         else -> false
     }

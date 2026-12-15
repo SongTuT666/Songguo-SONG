@@ -41,15 +41,16 @@ internal enum class SettingsCategory(
         title = "播放与搜索",
         description = "过渡、解码、焦点与搜索",
         sectionKeys = setOf(
-            "audio-fade", "audio-crossfade-duration", "fusion-cache-limit", "audio-decoder", "auto-adapt-quality",
+            "audio-fade", "audio-crossfade-duration", "ai-stems", "fusion-cache-limit", "fusion-cache-clear",
+            "audio-decoder", "auto-adapt-quality",
             "resume-after-interruption", "concurrent-playback", "background-playback",
-            "neighbor-prefetch", "auto-skip-vip-songs", "logged-in-sources", "private-playback",
+            "neighbor-prefetch", "auto-skip-unavailable-songs", "logged-in-sources", "private-playback",
         ),
     ),
     APPEARANCE(
         title = "外观与动效",
-        description = "背景、字体、帧率与动效",
-        sectionKeys = setOf("home-background", "font-color", "refresh-rate", "animation-speed"),
+        description = "背景、字体、帧率与 AI 舞台",
+        sectionKeys = setOf("home-background", "font-color", "refresh-rate", "animation-speed", "ai-stage"),
     ),
     LISTENING(
         title = "聆听藏馆",

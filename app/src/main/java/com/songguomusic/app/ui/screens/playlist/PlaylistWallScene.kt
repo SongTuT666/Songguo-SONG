@@ -151,6 +151,7 @@ internal fun PlaylistDetailScene(
     hasHeroContent: Boolean = true,
     navigationHeight: androidx.compose.ui.unit.Dp = 52.dp,
     refresh: SongCollectionRefresh? = null,
+    immediateUnderlay: (@Composable androidx.compose.foundation.layout.BoxScope.() -> Unit)? = null,
     overlay: @Composable androidx.compose.foundation.layout.BoxScope.() -> Unit = {},
     content: @Composable ColumnScope.() -> Unit,
 ) {
@@ -280,6 +281,7 @@ internal fun PlaylistDetailScene(
                 if (selectionActive) animate(state.offsetPx, wallRange + heroHeightPx, animationSpec = motion.micro()) { value, _ -> state.setOffset(value) }
             }
             val wallEntranceDelayMs = when {
+                immediateUnderlay != null -> 0L
                 coverEntry != null -> 28L
                 catalogArtworkArrival -> 18L
                 else -> 52L
@@ -299,6 +301,7 @@ internal fun PlaylistDetailScene(
                     onLocalArtworkChange = onLocalArtworkChange,
                     entranceDelayMs = wallEntranceDelayMs,
                     catalogUnderlay = catalogUnderlay,
+                    immediateUnderlay = immediateUnderlay,
                     backdropModifier = captureModifier) }
                 if (playlistArrival) {
                     // Unified with Album arrival: rear collage wall fades smoothly in behind the

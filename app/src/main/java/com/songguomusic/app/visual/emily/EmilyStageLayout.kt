@@ -8,6 +8,8 @@ import android.text.StaticLayout
 import android.text.TextPaint
 import android.text.TextUtils
 import com.songguomusic.app.data.model.LyricDocument
+import com.songguomusic.app.data.model.LyricLine
+import com.songguomusic.app.lyrics.LrcParser
 import org.json.JSONArray
 import org.json.JSONObject
 import kotlin.math.abs
@@ -82,8 +84,6 @@ internal object EmilyStageLayout {
         val textureHeight get() = primaryHeight + if (translationTextHeight > 0) translationTextHeight + 16 else 0
     }
     private val measurements = LinkedHashMap<MeasureKey, Measure>(96, .75f, true)
-    private var layoutSourceDocument: LyricDocument? = null
-    private var layoutVisibleDocument: LyricDocument? = null
     private var lastGeometry: Geometry? = null
     private var lastDocument: LyricDocument? = null
     private var lastIndex = Int.MIN_VALUE
@@ -96,21 +96,32 @@ internal object EmilyStageLayout {
     @Synchronized
     fun encode(
         geometry: Geometry,
-        document: LyricDocument?,
+        visibleDocument: LyricDocument?,
         positionMs: Long,
         showTranslation: Boolean,
         translationMode: String = "multi",
         displayMode: String = "cinema",
     ): String {
-        if (layoutSourceDocument !== document) {
-            layoutSourceDocument = document
-            layoutVisibleDocument = emilyLayoutDocument(document)
-        }
-        val visibleDocument = layoutVisibleDocument
         val activeIndex = visibleDocument?.indexAt(positionMs.coerceAtLeast(0L)) ?: -1
         if (lastGeometry == geometry && lastDocument === visibleDocument && lastIndex == activeIndex &&
             lastTranslation == showTranslation && lastTranslationMode == translationMode &&
             lastDisplayMode == displayMode) lastJson?.let { return it }
+        val result = buildLayout(geometry, visibleDocument, activeIndex, showTranslation, translationMode, displayMode).toString()
+        lastGeometry = geometry; lastDocument = visibleDocument; lastIndex = activeIndex
+        lastTranslation = showTranslation; lastJson = result
+        lastTranslationMode = translationMode; lastDisplayMode = displayMode
+        return result
+    }
+
+    /** Use the ordinary current-row metrics without evicting the single-song layout cache. */
+    @Synchronized
+    fun currentRow(geometry: Geometry, document: LyricDocument, displayMode: String): JSONObject =
+        buildLayout(geometry, document, 0, true, "current", displayMode).getJSONArray("rows").getJSONObject(0)
+
+    private fun buildLayout(
+        geometry: Geometry, visibleDocument: LyricDocument?, activeIndex: Int, showTranslation: Boolean,
+        translationMode: String, displayMode: String,
+    ): JSONObject {
         val lines = visibleDocument?.lines.orEmpty()
         val rows = LinkedHashMap<Int, Pair<Int, Measure>>()
         if (lines.isNotEmpty()) {
@@ -171,7 +182,7 @@ internal object EmilyStageLayout {
             fun visualLines(lines: List<VisualLine>): JSONArray = JSONArray().apply {
                 lines.forEach { line ->
                     put(JSONObject().apply {
-                        // All offsets refer to the unmodified original string's UTF-16 units.
+                        // Offsets address the exact UTF-16 string sent to the glyph builder.
                         put("start", line.start); put("end", line.end); put("visibleEnd", line.visibleEnd)
                         put("centerYOffsetPx", line.centerYOffset * texturePixel)
                         put("widthPx", line.width * texturePixel)
@@ -217,10 +228,7 @@ internal object EmilyStageLayout {
             put("primaryHeightPx", activePrimaryHeight); put("activeIndex", activeIndex)
             put("lyricBottom", geometry.viewportHeight * geometry.lyricBottomFraction)
             put("rows", jsonRows)
-        }.toString()
-        lastGeometry = geometry; lastDocument = visibleDocument; lastIndex = activeIndex
-        lastTranslation = showTranslation; lastJson = result
-        lastTranslationMode = translationMode; lastDisplayMode = displayMode
+        }
         return result
     }
 
@@ -238,7 +246,9 @@ internal object EmilyStageLayout {
         while (paint.textSize > 76f && measurePrimary().lineCount > 2) paint.textSize -= 4f
         val primary = StaticLayout.Builder.obtain(text, 0, text.length, paint, 928)
             .setAlignment(Layout.Alignment.ALIGN_CENTER).setBreakStrategy(Layout.BREAK_STRATEGY_SIMPLE)
-            .setIncludePad(false).setMaxLines(2).setEllipsize(TextUtils.TruncateAt.END)
+            .setIncludePad(false)
+            .setMaxLines(if (LrcParser.isLyricCreditLine(text)) 2 else 4)
+            .setEllipsize(TextUtils.TruncateAt.END)
             .setLineSpacing(3f, 1f).build()
         val secondary = secondaryText?.let {
             val secondaryPaint = TextPaint(paint).apply {
@@ -246,7 +256,7 @@ internal object EmilyStageLayout {
             }
             StaticLayout.Builder.obtain(it, 0, it.length, secondaryPaint, 912)
                 .setAlignment(Layout.Alignment.ALIGN_CENTER).setIncludePad(false)
-                .setMaxLines(2).setEllipsize(TextUtils.TruncateAt.END).build()
+                .setMaxLines(4).setEllipsize(TextUtils.TruncateAt.END).build()
         }
         fun visualLines(layout: StaticLayout): List<VisualLine> = List(layout.lineCount) { line ->
             VisualLine(
@@ -269,25 +279,41 @@ internal object EmilyStageLayout {
     }
 }
 
-/**
- * The retained Emily importer trims and removes empty cues, then stably sorts by
- * time. Native layout indexes and UTF-16 cuts must address that same visible list.
- * Keep the authoritative document (and its blank cues) intact for other screens.
- * Word duration/progress normalization belongs to Emily and is not layout input.
- */
+// Same character set and collapsing as normalizeStageLyricText in Emily.
+// Regex \s and Char.isWhitespace on Android differ from ECMAScript (e.g. BOM).
+private val stageSpaces = Regex("""[\u0009-\u000D \u00A0\u1680\u2000-\u200A\u2028\u2029\u202F\u205F\u3000\uFEFF]+""")
+
+/** One display copy for layout, texture UVs and word cues. Never edit the provider document. */
+internal fun LyricLine.emilyDisplayLine(): LyricLine {
+    val primary = text.replace(stageSpaces, " ").trim(' ')
+    val secondary = translation?.replace(stageSpaces, " ")?.trim(' ')?.takeIf { it.isNotEmpty() && it != primary }
+    val at = timeMs.coerceAtLeast(0L)
+    if (text == primary && translation == secondary && timeMs == at) return this
+    val mapped = if (primary == text || words.isEmpty()) words else {
+        // Map original UTF-16 boundaries, including a space run across adjacent word cues.
+        val offsets = IntArray(text.length + 1)
+        var cursor = 0
+        for (i in text.indices) {
+            if (cursor < primary.length && (primary[cursor] == ' ' || primary[cursor] == text[i])) cursor++
+            offsets[i + 1] = cursor
+        }
+        words.mapNotNull { word ->
+            if (word.startChar !in text.indices || word.endChar !in (word.startChar + 1)..text.length ||
+                text.substring(word.startChar, word.endChar) != word.text) return@mapNotNull null
+            val start = offsets[word.startChar]
+            val end = offsets[word.endChar]
+            if (end <= start) null else word.copy(
+                text = primary.substring(start, end), startChar = start, endChar = end,
+            )
+        }
+    }
+    return copy(timeMs = at, text = primary, translation = secondary, words = mapped)
+}
+
 internal fun emilyLayoutDocument(document: LyricDocument?): LyricDocument? {
     document ?: return null
     val visible = document.lines.mapNotNull { line ->
-        val text = line.text.trim { char ->
-            // ECMAScript String.trim's WhiteSpace and LineTerminator set.
-            char in '\u0009'..'\u000D' || char == ' ' || char == '\u00A0' || char == '\u1680' ||
-                char in '\u2000'..'\u200A' || char == '\u2028' || char == '\u2029' ||
-                char == '\u202F' || char == '\u205F' || char == '\u3000' || char == '\uFEFF'
-        }
-        if (text.isEmpty()) null else {
-            val time = line.timeMs.coerceAtLeast(0L)
-            if (text == line.text && time == line.timeMs) line else line.copy(timeMs = time, text = text)
-        }
+        line.emilyDisplayLine().takeIf { it.text.isNotEmpty() }
     }.sortedBy { it.timeMs }
     return if (visible == document.lines) document else document.copy(lines = visible)
 }

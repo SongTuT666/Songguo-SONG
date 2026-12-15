@@ -97,6 +97,10 @@ enum class SoftLiquidGlyph {
     UPDATE_NOTES,
     STATEMENT,
     ALBUM,
+    LOCAL_FOLDER,
+    CLOUD_DOWNLOAD,
+    NETEASE_ROAM,
+    NETEASE_HEARTBEAT,
 }
 
 /**
@@ -305,5 +309,9 @@ internal fun softLiquidDrawableFor(glyph: SoftLiquidGlyph): Int = when (glyph) {
     SoftLiquidGlyph.UPDATE_NOTES -> R.drawable.soft_liquid_update_notes
     SoftLiquidGlyph.STATEMENT -> R.drawable.soft_liquid_statement
     SoftLiquidGlyph.ALBUM -> R.drawable.soft_liquid_album
+    SoftLiquidGlyph.LOCAL_FOLDER -> R.drawable.soft_liquid_local_folder
+    SoftLiquidGlyph.CLOUD_DOWNLOAD -> R.drawable.soft_liquid_cloud_download
+    SoftLiquidGlyph.NETEASE_ROAM -> R.drawable.soft_liquid_roam
+    SoftLiquidGlyph.NETEASE_HEARTBEAT -> R.drawable.soft_liquid_heartbeat
 }
 

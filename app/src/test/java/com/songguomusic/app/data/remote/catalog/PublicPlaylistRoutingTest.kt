@@ -34,5 +34,47 @@ class PublicPlaylistRoutingTest {
         assertFalse(row.bindQishuiDirectory("private-generation", "42").isPublicPlaylistResult())
         assertFalse(row.copy(writable = true).isPublicPlaylistResult())
         assertFalse(row.copy(source = MusicSource.LOCAL).isPublicPlaylistResult())
+
+        assertTrue(publicPlaylistIdAllowed(MusicSource.NETEASE, "2230318386"))
+        assertFalse(publicPlaylistIdAllowed(MusicSource.NETEASE, "0"))
+        assertTrue(
+            PlatformPlaylist(
+                source = MusicSource.NETEASE,
+                id = "2230318386",
+                name = "网易公开歌单",
+                writable = false,
+                platformData = mapOf(NETEASE_PUBLIC_PLAYLIST_KEY to "true"),
+            ).isPublicPlaylistResult(),
+        )
+        assertFalse(
+            PlatformPlaylist(
+                source = MusicSource.NETEASE,
+                id = "2230318386",
+                name = "网易公开歌单",
+                writable = false,
+                platformData = emptyMap(),
+            ).isPublicPlaylistResult(),
+        )
+
+        assertTrue(publicPlaylistIdAllowed(MusicSource.KUGOU, "6409645"))
+        assertFalse(publicPlaylistIdAllowed(MusicSource.KUGOU, "-1"))
+        assertTrue(
+            PlatformPlaylist(
+                source = MusicSource.KUGOU,
+                id = "6409645",
+                name = "酷狗公开歌单",
+                writable = false,
+                platformData = mapOf(KUGOU_PUBLIC_PLAYLIST_KEY to "true"),
+            ).isPublicPlaylistResult(),
+        )
+        assertFalse(
+            PlatformPlaylist(
+                source = MusicSource.KUGOU,
+                id = "6409645",
+                name = "酷狗公开歌单",
+                writable = true,
+                platformData = mapOf(KUGOU_PUBLIC_PLAYLIST_KEY to "true"),
+            ).isPublicPlaylistResult(),
+        )
     }
 }

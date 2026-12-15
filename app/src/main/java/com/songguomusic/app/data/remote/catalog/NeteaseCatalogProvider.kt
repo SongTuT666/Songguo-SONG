@@ -10,7 +10,9 @@ import com.songguomusic.app.data.model.Song
 import com.songguomusic.app.data.model.SongCatalogReferences
 import com.songguomusic.app.data.remote.NeteaseAlbum
 import com.songguomusic.app.data.remote.NeteaseArtist
+import com.songguomusic.app.data.remote.NeteasePrivilege
 import com.songguomusic.app.data.remote.NeteaseTrack
+import com.songguomusic.app.data.remote.PlatformPlaylist
 import com.songguomusic.app.data.remote.withNeteasePlaybackAvailability
 import com.songguomusic.app.util.SuspendingLruCache
 import java.text.SimpleDateFormat
@@ -20,6 +22,11 @@ import java.util.TimeZone
 import javax.inject.Inject
 import javax.inject.Singleton
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.sync.withPermit
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonObject
@@ -49,9 +56,7 @@ class NeteaseCatalogProvider @Inject constructor(
         if (keyword.isEmpty()) return CatalogPage(emptyList(), total = 0)
         val safeOffset = offset.coerceAtLeast(0)
         val safeLimit = limit.coerceIn(1, 100)
-        val root = read("api/search/get/web", mapOf(
-            "s" to keyword, "type" to "100", "offset" to "$safeOffset", "limit" to "$safeLimit",
-        ))
+        val root = searchCatalog(type = 100, keyword = keyword, offset = safeOffset, limit = safeLimit)
         return parseNeteaseArtistSearch(root, safeOffset, safeLimit)
     }
 
@@ -60,9 +65,76 @@ class NeteaseCatalogProvider @Inject constructor(
         if (keyword.isEmpty()) return CatalogPage(emptyList(), total = 0)
         val start = offset.coerceAtLeast(0)
         val size = limit.coerceIn(1, 100)
-        return parseNeteaseAlbumSearch(read("api/search/get/web", mapOf(
-            "s" to keyword, "type" to "10", "offset" to "$start", "limit" to "$size",
-        )), start, size)
+        return parseNeteaseAlbumSearch(searchCatalog(type = 10, keyword = keyword, offset = start, limit = size), start, size)
+    }
+
+    internal suspend fun searchPlaylists(query: String, offset: Int, limit: Int): CatalogPage<PlatformPlaylist> {
+        val keyword = query.trim()
+        if (keyword.isEmpty()) return CatalogPage(emptyList(), total = 0)
+        val start = offset.coerceAtLeast(0)
+        val size = limit.coerceIn(1, 50)
+        return parseNeteasePlaylistSearch(searchCatalog(type = 1000, keyword = keyword, offset = start, limit = size), start, size)
+    }
+
+    internal suspend fun publicPlaylist(id: String): Pair<PlatformPlaylist, List<Song>> {
+        val validId = neteasePublicPlaylistId(id)?.toString()
+            ?: throw CatalogLoadException("缺少有效的网易云公开歌单编号")
+        val root = read("api/v6/playlist/detail", mapOf("id" to validId, "n" to "1000"))
+        requireNeteaseCatalogSuccess(root)
+        val rawPlaylist = root.obj("playlist") ?: throw invalidNeteaseCatalog()
+        val parsedPlaylist = parseNeteaseCatalogPlaylist(rawPlaylist)
+            ?.takeIf { it.id == validId }
+            ?: throw invalidNeteaseCatalog()
+        val songsById = LinkedHashMap<Long, Song>()
+        val privilegesById = LinkedHashMap<Long, NeteasePrivilege>()
+        root.array("privileges").orEmpty().forEach { element ->
+            runCatching { json.decodeFromJsonElement<NeteasePrivilege>(element) }.getOrNull()?.let {
+                if (it.id > 0L) privilegesById[it.id] = it
+            }
+        }
+        val embeddedTracks = rawPlaylist.array("tracks").orEmpty()
+        embeddedTracks.forEach { element ->
+            val obj = element as? JsonObject ?: return@forEach
+            val song = parseNeteaseCatalogSong(obj, json, privilegesById[obj.long("id")]) ?: return@forEach
+            songsById[song.id] = song
+        }
+        val orderedIds = rawPlaylist.array("trackIds").orEmpty().mapNotNull { element ->
+            (element as? JsonObject)?.long("id")?.takeIf { it > 0L }
+        }
+        val missingIds = orderedIds.filterNot(songsById::containsKey).distinct()
+        if (missingIds.isNotEmpty()) {
+            val detailGate = Semaphore(3)
+            val batches = coroutineScope {
+                missingIds.chunked(200).map { batch ->
+                    async {
+                        detailGate.withPermit {
+                            val c = batch.joinToString(prefix = "[", postfix = "]") { "{\"id\":$it}" }
+                            read("api/v3/song/detail", mapOf("c" to c))
+                        }
+                    }
+                }.awaitAll()
+            }
+            batches.forEach { response ->
+                if (response.number("code") == 200) {
+                    response.array("privileges").orEmpty().forEach { element ->
+                        runCatching { json.decodeFromJsonElement<NeteasePrivilege>(element) }.getOrNull()?.let {
+                            if (it.id > 0L) privilegesById[it.id] = it
+                        }
+                    }
+                    response.array("songs").orEmpty().forEach { element ->
+                        val obj = element as? JsonObject ?: return@forEach
+                        val song = parseNeteaseCatalogSong(obj, json, privilegesById[obj.long("id")]) ?: return@forEach
+                        songsById[song.id] = song
+                    }
+                }
+            }
+        }
+        val songs = if (orderedIds.isEmpty()) {
+            songsById.values.toList()
+        } else {
+            orderedIds.mapNotNull { trackId -> songsById[trackId] }
+        }.distinctBy(Song::stableKey)
+        return parsedPlaylist.copy(trackCount = songs.size) to songs
     }
 
     override suspend fun getArtist(artist: CatalogArtist): CatalogArtistDetail {
@@ -133,6 +205,34 @@ class NeteaseCatalogProvider @Inject constructor(
             parseNeteaseAlbumPayload(read("api/v1/album/$id"), id, json)
         } ?: throw CatalogLoadException("暂时无法读取专辑资料")
 
+    private suspend fun searchCatalog(type: Int, keyword: String, offset: Int, limit: Int): JsonObject {
+        val params = mapOf(
+            "s" to keyword,
+            "type" to "$type",
+            "offset" to "$offset",
+            "limit" to "$limit",
+        )
+        return try {
+            val primary = http.postForm(
+                url = "https://music.163.com/api/cloudsearch/pc",
+                fields = params,
+                referer = "https://music.163.com/",
+            )
+            if (primary.number("code") == 200) primary
+            else runCatching { read("api/search/get/web", params) }.getOrDefault(primary)
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (primaryError: Exception) {
+            try {
+                read("api/search/get/web", params)
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (_: Exception) {
+                throw primaryError
+            }
+        }
+    }
+
     private suspend fun read(path: String, params: Map<String, String> = emptyMap()): JsonObject {
         val url = "https://music.163.com/$path".toHttpUrl().newBuilder().apply {
             params.forEach { (name, value) -> addQueryParameter(name, value) }
@@ -158,7 +258,7 @@ internal fun requireNeteaseCatalogSuccess(root: JsonObject) {
         200 -> Unit
         301, 302, 401, 403, -462 -> throw CatalogLoadException("网易云音乐暂不允许访问这项资料，请稍后重试")
         404 -> throw CatalogLoadException("网易云音乐未找到这项资料")
-        429 -> throw CatalogLoadException("请求较频繁，请稍后重试")
+        429, 405 -> throw CatalogLoadException("请求较频繁，请稍后重试")
         else -> throw CatalogLoadException("网易云音乐资料暂时无法读取，请稍后重试")
     }
 }
@@ -201,6 +301,48 @@ internal fun parseNeteaseAlbumSearch(root: JsonObject, offset: Int, limit: Int):
     val end = offset.coerceAtLeast(0).toLong() + rows.size
     val more = rows.isNotEmpty() && if (total != null) end < total else rows.size >= limit.coerceIn(1, 100)
     return CatalogPage(albums, end.takeIf { more && it <= Int.MAX_VALUE }?.toInt(), total)
+}
+
+internal const val NETEASE_PUBLIC_PLAYLIST_KEY = "netease_public_playlist"
+
+internal fun neteasePublicPlaylistId(text: String?): Long? =
+    text?.toLongOrNull()?.takeIf { it > 0L && it.toString() == text }
+
+internal fun parseNeteasePlaylistSearch(root: JsonObject, offset: Int, limit: Int): CatalogPage<PlatformPlaylist> {
+    requireNeteaseCatalogSuccess(root)
+    val result = root.obj("result") ?: throw invalidNeteaseCatalog()
+    val total = result.number("playlistCount")?.takeIf { it >= 0 }
+    val rows = result.array("playlists") ?: if (total == 0) JsonArray(emptyList()) else throw invalidNeteaseCatalog()
+    val playlists = rows.mapNotNull { (it as? JsonObject)?.let(::parseNeteaseCatalogPlaylist) }
+        .distinctBy(PlatformPlaylist::id)
+    if (rows.isNotEmpty() && playlists.isEmpty()) throw invalidNeteaseCatalog()
+    val end = offset.coerceAtLeast(0).toLong() + rows.size
+    val more = rows.isNotEmpty() && if (total != null) end < total else rows.size >= limit.coerceIn(1, 50)
+    return CatalogPage(playlists, end.takeIf { more && it <= Int.MAX_VALUE }?.toInt(), total)
+}
+
+internal fun parseNeteaseCatalogPlaylist(raw: JsonObject): PlatformPlaylist? {
+    val id = raw.long("id")?.takeIf { it > 0L } ?: return null
+    val name = raw.text("name")?.trim()?.takeIf(String::isNotEmpty) ?: return null
+    val cover = neteaseCatalogArtwork(raw.text("coverImgUrl")) ?: neteaseCatalogArtwork(raw.text("picUrl")).orEmpty()
+    val creator = raw.obj("creator")?.text("nickname")?.trim().orEmpty()
+    val count = raw.number("trackCount")?.takeIf { it >= 0 } ?: -1
+    val description = raw.text("description")?.trim()?.takeIf(String::isNotBlank)
+    return PlatformPlaylist(
+        source = MusicSource.NETEASE,
+        id = id.toString(),
+        name = name,
+        artworkUrl = cover,
+        trackCount = count,
+        owned = false,
+        writable = false,
+        favorite = false,
+        creatorName = creator,
+        platformData = buildMap {
+            put(NETEASE_PUBLIC_PLAYLIST_KEY, "true")
+            description?.let { put("description", it) }
+        },
+    )
 }
 
 internal fun parseNeteaseArtistPayload(root: JsonObject, expectedId: String, json: Json): NeteaseArtistCatalogPayload {
@@ -299,7 +441,11 @@ internal fun NeteaseAlbum.toCatalogAlbum(artists: List<CatalogArtist> = emptyLis
         artists = artists,
     ) else null
 
-internal fun parseNeteaseCatalogSong(raw: JsonObject, json: Json): Song? {
+internal fun parseNeteaseCatalogSong(
+    raw: JsonObject,
+    json: Json,
+    privilegeOverride: NeteasePrivilege? = null,
+): Song? {
     if (raw.long("id")?.let { it > 0 } != true || raw.text("name").isNullOrBlank()) return null
     val track = try {
         // Artist pagination returns the legacy artists/album/duration structure; keep
@@ -334,7 +480,7 @@ internal fun parseNeteaseCatalogSong(raw: JsonObject, json: Json): Song? {
         platformData = mapOf("fee" to track.fee.toString()),
         catalogArtists = artists,
         catalogAlbum = track.al.toCatalogAlbum(artists),
-    ).withNeteasePlaybackAvailability(track, track.privilege)
+    ).withNeteasePlaybackAvailability(track, privilegeOverride ?: track.privilege)
 }
 
 internal fun parseNeteaseArtistSongs(root: JsonObject, offset: Int, limit: Int, json: Json): CatalogPage<Song> {

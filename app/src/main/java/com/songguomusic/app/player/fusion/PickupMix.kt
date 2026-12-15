@@ -97,7 +97,47 @@ internal object PickupMix {
             p.firstFrame + side + HOP < b.size / 2
     }
 
-    fun render(a: FloatArray, b: FloatArray, p: Plan): FusionBridge {
+    /** Some releases are long, diffuse decays. Conversely a soft pad can
+     * begin well before the first strong attack of the following song.
+     * A native overlap can fill this space without seeking past the pickup. */
+    fun compareOverlap(p: Plan, edges: MixEdges): Boolean {
+        if (!p.pickup || !p.cueSec.isFinite()) return false
+        val a=edges.tail
+        val b=edges.head
+        val at=(p.cueSec*100).roundToInt()
+        if (at !in 180 until a.count || b.first+210>=b.end) return false
+        val hush=a.mean(a.level,at-50,at)/a.ref
+        val ring=a.mean(a.level,at-180,at-90)/a.ref
+        val rise=b.mean(b.level,b.first,b.first+48)/b.ref
+        val bed=b.mean(b.level,b.first+80,b.first+210)/b.ref
+        return (hush<.025 && ring in .024..0.40 && ring>3*hush) ||
+            (rise<.115 && bed>.16 && bed>2.2*rise)
+    }
+
+    /** On a long reverb-only release the file can still have a second
+     * of near silence before the nominal splice. Try the same pickup
+     * over that existing wash. Never replay or amplify the old recording. */
+    fun overRing(p: Plan, a: AdaptiveMix.Edge): Plan? {
+        if (!p.pickup || !p.cueSec.isFinite() || p.bpmA !in 64.0..160.0 || a.ref<=0) return null
+        val at=(p.cueSec*100).roundToInt()
+        if (at !in 220 until a.count || a.mean(a.level,at-42,at)>.012*a.ref) return null
+        val beat=60/p.bpmA
+        // Keep at least one beat of unused space before the exact B return.
+        for (count in 3 downTo 1) {
+            val sec=p.cueSec-count*beat
+            val first=(sec*100).roundToInt()
+            if (sec<4 || first<0 || count*beat !in .55..2.05 || a.frames.toDouble()/RATE-sec>8.9) continue
+            val onset=a.mean(a.level,first,first+20)/a.ref
+            if (onset !in .025..0.10) continue
+            if ((first until at).any { a.level[it]>.155*a.ref || a.hit[it]>.30 }) continue
+            // Avoid a new syllable or an attack returning behind the tail.
+            if ((first+20 until at-10 step 10).any { a.mean(a.level,it,it+10)>1.4*onset*a.ref }) continue
+            return p.copy(cueSec=sec)
+        }
+        return null
+    }
+
+    fun render(a: FloatArray, b: FloatArray, p: Plan, hold: Double = .0): FusionBridge {
         require(available(a,b,p))
         ensureFusionActive()
         val side = frames(240.0 / p.bpmA)
@@ -108,6 +148,8 @@ internal object PickupMix {
         val entry = pickup - min(p.firstFrame, frames(.050))
         val resume = p.firstFrame + 2 * side - pickup
         val output = FloatArray(4 * side)
+        val carry=if (hold.isFinite()) hold.coerceIn(.0,min(side.toDouble()/RATE-.45,
+            max(.0,a.size/(2.0*RATE)-p.cueSec-.40))) else .0
         a.copyInto(output, 0, start * 2, (start + entry) * 2)
         val energy = levels(b, p.firstFrame, side)
         val ref = reference(energy)
@@ -119,7 +161,7 @@ internal object PickupMix {
             val sec = (i - pickup).toDouble() / RATE
             val inGain = smooth((i - entry) / (RATE * .0015)) *
                 (1 + lift * (1 - smooth((sec - release * .01 + .16) / .16)))
-            val outGain = 1 - smooth((sec - .21) / .15)
+            val outGain = 1 - smooth((sec - carry - .21) / .15)
             for (ch in 0..1) {
                 val tail = if (outGain > 0) a[(start + i) * 2 + ch] * outGain else 0.0
                 output[i * 2 + ch] = (tail + b[(p.firstFrame + i - pickup) * 2 + ch] * inGain).toFloat()

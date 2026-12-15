@@ -36,9 +36,11 @@ import com.songguomusic.app.data.model.MusicSource
 import com.songguomusic.app.data.model.Song
 import com.songguomusic.app.data.model.hasPlatformFavoriteKey
 import com.songguomusic.app.data.model.isQishuiCatalogId
+import com.songguomusic.app.data.model.neteaseServiceId
 import com.songguomusic.app.data.model.platformRowKey
 import com.songguomusic.app.data.remote.catalog.PublicPlaylistCatalog
 import com.songguomusic.app.data.remote.BODIAN_PLAYLIST_DESC_KEY
+import com.songguomusic.app.data.remote.NeteaseAccountRepository
 import com.songguomusic.app.data.remote.PlatformAccountRepository
 import com.songguomusic.app.data.remote.PlatformPlaylist
 import com.songguomusic.app.data.remote.RemoteMusicRepository
@@ -140,6 +142,7 @@ class PlatformPlaylistViewModel @Inject constructor(
     private val libraryHistory: com.songguomusic.app.data.prefs.LibraryHistoryRepository,
     savedStateHandle: SavedStateHandle,
     private val accountRepository: PlatformAccountRepository,
+    private val neteaseAccountRepository: NeteaseAccountRepository,
     private val publicCatalog: PublicPlaylistCatalog,
     private val remoteMusicRepository: RemoteMusicRepository,
     private val playerController: PlayerController,
@@ -148,7 +151,7 @@ class PlatformPlaylistViewModel @Inject constructor(
     private val playlistId: String = checkNotNull(savedStateHandle["playlistId"])
     internal val playback = PlaylistPlaybackBinding(playerController, "${source.name}:$playlistId")
     internal val publicPlaylist = savedStateHandle.get<Boolean>("fromPlaylistSearch") == true &&
-        source in setOf(MusicSource.QQ, MusicSource.QISHUI, MusicSource.BODIAN)
+        source in setOf(MusicSource.NETEASE, MusicSource.QQ, MusicSource.KUGOU, MusicSource.QISHUI, MusicSource.BODIAN)
     private val privateQishuiPlaylist = source == MusicSource.QISHUI && !publicPlaylist
     private val legacyLibrarySearch = publicPlaylist && source == MusicSource.QISHUI &&
         (savedStateHandle.get<String>("qishuiOwner") != null || savedStateHandle.get<String>("qishuiGeneration") != null)
@@ -176,10 +179,12 @@ class PlatformPlaylistViewModel @Inject constructor(
     private var loadRequest = 0L
     private var writableRequest = 0L
     private val playlistSession = accountRepository.playlistSession(source, playlistId)
-    private val pageAccounts = (if (source == MusicSource.PLUGIN) {
-        accountRepository.playlistAccountOwner(source, playlistId).map { PlaylistPageAccount(it) }
-    } else {
-        playlistSession.map { session ->
+    private val pageAccounts = (when (source) {
+        MusicSource.NETEASE -> neteaseAccountRepository.session.map { session ->
+            PlaylistPageAccount(session?.profile?.userId?.toString())
+        }
+        MusicSource.PLUGIN -> accountRepository.playlistAccountOwner(source, playlistId).map { PlaylistPageAccount(it) }
+        else -> playlistSession.map { session ->
             val active = session?.takeIf { it.loggedIn }
             PlaylistPageAccount(active?.userId, active?.credentialGenerationOrNull?.takeIf { source == MusicSource.QQ || source == MusicSource.QISHUI })
         }
@@ -202,6 +207,13 @@ class PlatformPlaylistViewModel @Inject constructor(
         if (!state.isRefreshing && state.errorMessage != null) "${source.displayName}歌单刷新失败，请重试" else null
     }.distinctUntilChanged()
     internal fun favoriteLookup(owner: String?, favoritePlaylist: Boolean): Flow<(Song) -> Boolean?> = when (source) {
+        MusicSource.NETEASE -> neteaseAccountRepository.favoriteRevision.map {
+            { song: Song ->
+                val songId = song.neteaseServiceId()
+                if (owner == null || songId == null) null
+                else neteaseAccountRepository.cachedLiked(songId, owner)
+            }
+        }
         MusicSource.QQ, MusicSource.KUGOU, MusicSource.QISHUI, MusicSource.BODIAN -> accountRepository.favoriteSnapshots
             .map { it[source] }.distinctUntilChanged().map { snapshot ->
                 { song: Song -> snapshot?.lookup(song, owner) }
@@ -224,6 +236,12 @@ class PlatformPlaylistViewModel @Inject constructor(
     val collectingPlaylist = MutableStateFlow(false)
     val batchBusy = MutableStateFlow(false)
     internal val playlistCollected: Flow<Boolean> = when (source) {
+        MusicSource.NETEASE -> {
+            val targetId = playlistId.toLongOrNull()
+            neteaseAccountRepository.playlistCatalog.map { catalog ->
+                targetId != null && catalog.any { row -> !row.owned && !row.favorite && row.id == targetId }
+            }.distinctUntilChanged()
+        }
         MusicSource.BODIAN -> {
             val targetRawId = parseBodianPlaylistId(playlistId)?.rawId
             accountRepository.playlistCatalog.map { catalog ->
@@ -246,9 +264,11 @@ class PlatformPlaylistViewModel @Inject constructor(
         }
         else -> kotlinx.coroutines.flow.flowOf(false)
     }
-    val accountAvatarUrl = playlistSession
-        .map { it?.takeIf { account -> account.loggedIn }?.avatarUrl.orEmpty() }
-        .distinctUntilChanged()
+    val accountAvatarUrl = (if (source == MusicSource.NETEASE) {
+        neteaseAccountRepository.session.map { it?.profile?.avatarUrl.orEmpty() }
+    } else {
+        playlistSession.map { it?.takeIf { account -> account.loggedIn }?.avatarUrl.orEmpty() }
+    }).distinctUntilChanged()
 
     init {
         if (source != MusicSource.QQ && source != MusicSource.QISHUI) viewModelScope.launch {
@@ -303,6 +323,10 @@ class PlatformPlaylistViewModel @Inject constructor(
                     savedStateHandle["qqGeneration"] = account.credentialGeneration
                 }
                 if (publicPlaylist) {
+                    if (source == MusicSource.NETEASE && account.owner != null) {
+                        neteaseAccountRepository.restoreCachedPlaylists()
+                        neteaseAccountRepository.restoreLikedSongs()
+                    }
                     if (source == MusicSource.BODIAN && account.owner != null) {
                         accountRepository.restoreCachedPlaylists(MusicSource.BODIAN)
                     }
@@ -412,7 +436,7 @@ class PlatformPlaylistViewModel @Inject constructor(
         account.matches(pageAccounts.first()) && pageAccount.value === account
 
     private fun accountForWrite(account: PlaylistPageAccount): String? = when (source) {
-        MusicSource.QQ, MusicSource.KUGOU, MusicSource.BODIAN, MusicSource.PLUGIN ->
+        MusicSource.NETEASE, MusicSource.QQ, MusicSource.KUGOU, MusicSource.BODIAN, MusicSource.PLUGIN ->
             account.owner?.takeIf(String::isNotBlank) ?: error("请先登录${source.displayName}账号")
         MusicSource.QISHUI -> account.owner?.takeIf(String::isNotBlank)
         else -> null
@@ -431,15 +455,15 @@ class PlatformPlaylistViewModel @Inject constructor(
         val snapshot = songs.value
         val song = snapshot.getOrNull(index) ?: return
         if (source == MusicSource.QISHUI) clearNotice()
-        unavailablePlaybackReason(song)?.let { message ->
-            AppNoticeCenter.post(message, failure = true)
-            return
+        val unavailable = unavailablePlaybackReason(song)?.let { message ->
+            // A missing ID can be skipped, never resolved. A foreign source invalidates the selection.
+            if (song.source != source || source != MusicSource.QISHUI || snapshot.size < 2) {
+                AppNoticeCenter.post(message, failure = true)
+                return
+            }
+            RemoteMusicRepository.PlaybackResolution(song = null, message = message)
         }
         val rowKey = song.platformRowKey()
-        song.platformData["unplayable_reason"]?.takeUnless { song.source == MusicSource.QQ || song.source == MusicSource.QISHUI }?.let {
-            notice.value = it
-            return
-        }
         val account = pageAccount.value ?: return
         val playerGuard = playerController.captureHistoryPlaybackGuard()
         resolvingIndex.value = index
@@ -456,19 +480,29 @@ class PlatformPlaylistViewModel @Inject constructor(
                     }
                     return@launch
                 }
-                playerController.warmTrackForPlayback(song)
-                val resolution = remoteMusicRepository.resolvePlayback(song)
+                val resolution = unavailable ?: run {
+                    playerController.warmTrackForPlayback(song)
+                    remoteMusicRepository.resolvePlayback(song)
+                }
                 val playable = resolution.song
                 if (!isCurrent(account) || !playerController.isHistoryPlaybackGuardCurrent(playerGuard)) return@launch
                 val currentSongs = songs.value
                 if (currentSongs.getOrNull(index)?.platformRowKey() != rowKey) return@launch
+                val sourceLabel = playlist.value?.name ?: source.displayName
                 if (playable == null) {
+                    if (playerController.playAfterUnavailable(
+                            currentSongs, index, resolution, sourceLabel, playlistKey = playback.key,
+                            playlistArtworkUrl = playlist.value?.artworkUrl, shuffle = shuffle,
+                        )) {
+                        notice.value = null
+                        onStarted()
+                        return@launch
+                    }
                     val message = resolution.message ?: "当前账号暂不支持播放这首歌"
                     notice.value = message
                     if (source == MusicSource.QISHUI || source == MusicSource.BODIAN) AppNoticeCenter.post(message, failure = true)
                     return@launch
                 }
-                val sourceLabel = playlist.value?.name ?: source.displayName
                 val started = playerController.playOnlineQueue(
                     songs = currentSongs,
                     startIndex = index,
@@ -606,8 +640,15 @@ class PlatformPlaylistViewModel @Inject constructor(
             try {
                 if (!isCurrent(account) || displayedIndex(song) == null) return@launch
                 if (source == MusicSource.QISHUI) check(!account.credentialGeneration.isNullOrBlank()) { "请重新确认汽水音乐登录状态" }
-                val liked = accountRepository.toggleFavoriteFromUi(song, expectedOwner = accountForWrite(account),
-                    expectedCredentialGeneration = account.credentialGeneration, displayedLiked = displayedLiked)
+                val liked = if (source == MusicSource.NETEASE) {
+                    val songId = song.neteaseServiceId() ?: error("缺少有效的网易云歌曲标识")
+                    val desired = displayedLiked != true
+                    neteaseAccountRepository.setSongLiked(songId, desired, expectedOwner = accountForWrite(account))
+                    desired
+                } else {
+                    accountRepository.toggleFavoriteFromUi(song, expectedOwner = accountForWrite(account),
+                        expectedCredentialGeneration = account.credentialGeneration, displayedLiked = displayedLiked)
+                }
                 if (!isCurrent(account)) return@launch
                 val message = if (liked) "已添加到$favoriteName" else "已从${favoriteName}移除"
                 notice.value = message
@@ -635,10 +676,28 @@ class PlatformPlaylistViewModel @Inject constructor(
             try {
                 if (!isCurrent(account) || request != writableRequest) return@launch
                 check(source != MusicSource.PLUGIN || !pluginId.isNullOrBlank()) { "插件歌单来源无效" }
-                val targets = accountRepository.loadPlaylists(source, forceRefresh = forceRefresh, pluginId = pluginId,
-                    allowStaleOnFailure = false).filter { target ->
-                    target.writable && target.source == source &&
-                        (source != MusicSource.PLUGIN || target.platformData["pluginId"] == pluginId)
+                val targets = if (source == MusicSource.NETEASE) {
+                    neteaseAccountRepository.loadPlaylists(forceRefresh = forceRefresh)
+                        .filter { it.owned }
+                        .map { row ->
+                            PlatformPlaylist(
+                                source = MusicSource.NETEASE,
+                                id = row.id.toString(),
+                                name = row.name,
+                                artworkUrl = row.coverUrl,
+                                trackCount = row.trackCount,
+                                owned = row.owned,
+                                writable = row.owned,
+                                favorite = row.favorite,
+                                creatorName = row.creatorName,
+                            )
+                        }
+                } else {
+                    accountRepository.loadPlaylists(source, forceRefresh = forceRefresh, pluginId = pluginId,
+                        allowStaleOnFailure = false).filter { target ->
+                        target.writable && target.source == source &&
+                            (source != MusicSource.PLUGIN || target.platformData["pluginId"] == pluginId)
+                    }
                 }
                 if (isCurrent(account) && request == writableRequest) writablePlaylists.value = targets
             } catch (cancelled: CancellationException) {
@@ -668,7 +727,13 @@ class PlatformPlaylistViewModel @Inject constructor(
         viewModelScope.launch {
             try {
                 if (!isCurrent(account) || displayedIndex(song) == null) return@launch
-                accountRepository.addToPlaylist(target, song, expectedOwner = accountForWrite(account))
+                if (source == MusicSource.NETEASE) {
+                    val targetId = target.id.toLongOrNull() ?: error("目标网易云歌单编号无效")
+                    val songId = song.neteaseServiceId() ?: error("缺少有效的网易云歌曲标识")
+                    neteaseAccountRepository.addSongToPlaylist(targetId, songId, expectedOwner = accountForWrite(account))
+                } else {
+                    accountRepository.addToPlaylist(target, song, expectedOwner = accountForWrite(account))
+                }
                 if (isCurrent(account)) {
                     notice.value = "已收藏到《${target.name}》"
                     AppNoticeCenter.post("已加入《${target.name}》")
@@ -793,8 +858,15 @@ class PlatformPlaylistViewModel @Inject constructor(
                     if (!isCurrent(account)) return@launch
                     try {
                         // Captured songs retain stable identity even as cache updates remove rows.
-                        if (removing) accountRepository.removeFromPlaylist(target, song, expectedOwner = owner)
-                        else accountRepository.addToPlaylist(target, song, expectedOwner = owner)
+                        if (source == MusicSource.NETEASE) {
+                            val targetId = target.id.toLongOrNull() ?: error("目标网易云歌单编号无效")
+                            val songId = song.neteaseServiceId() ?: error("缺少有效的网易云歌曲标识")
+                            if (removing) neteaseAccountRepository.removeSongFromPlaylist(targetId, songId, expectedOwner = owner)
+                            else neteaseAccountRepository.addSongToPlaylist(targetId, songId, expectedOwner = owner)
+                        } else {
+                            if (removing) accountRepository.removeFromPlaylist(target, song, expectedOwner = owner)
+                            else accountRepository.addToPlaylist(target, song, expectedOwner = owner)
+                        }
                         currentCoroutineContext().ensureActive()
                         if (!isCurrent(account)) return@launch
                         completed++
@@ -923,17 +995,23 @@ class PlatformPlaylistViewModel @Inject constructor(
     internal fun togglePlaylistCollected(collect: Boolean, account: PlaylistPageAccount?) {
         if (account == null || pageAccount.value !== account || collectingPlaylist.value || deletingPlaylist.value || batchBusy.value) return
         val target = playlist.value ?: return
-        if ((target.source != MusicSource.BODIAN && target.source != MusicSource.QISHUI) || target.owned || target.favorite) return
+        if ((target.source != MusicSource.NETEASE && target.source != MusicSource.BODIAN && target.source != MusicSource.QISHUI) ||
+            target.owned || target.favorite) return
         collectingPlaylist.value = true
         viewModelScope.launch {
             try {
                 if (!isCurrent(account)) return@launch
-                accountRepository.setPlaylistCollected(
-                    source = target.source,
-                    playlistId = target.id,
-                    collect = collect,
-                    expectedOwner = accountForWrite(account),
-                )
+                if (target.source == MusicSource.NETEASE) {
+                    val numericId = target.id.toLongOrNull() ?: error("网易云歌单编号无效")
+                    neteaseAccountRepository.setPlaylistCollected(numericId, collect)
+                } else {
+                    accountRepository.setPlaylistCollected(
+                        source = target.source,
+                        playlistId = target.id,
+                        collect = collect,
+                        expectedOwner = accountForWrite(account),
+                    )
+                }
                 if (isCurrent(account)) {
                     val message = if (collect) "已收藏歌单《${target.name}》" else "已取消收藏歌单《${target.name}》"
                     notice.value = message
@@ -1023,7 +1101,7 @@ fun PlatformPlaylistScreen(
         )
     } == true
     val canCollectPlaylist = playlist?.let { current ->
-        (current.source == MusicSource.BODIAN || current.source == MusicSource.QISHUI) &&
+        (current.source == MusicSource.NETEASE || current.source == MusicSource.BODIAN || current.source == MusicSource.QISHUI) &&
             !current.owned && !current.favorite && account?.owner != null
     } == true
     val canDeletePlaylist = playlist?.let { current ->

@@ -6,6 +6,7 @@
  */
 package com.songguomusic.app.ui.components
 
+import androidx.compose.animation.animateContentSize
 import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.VectorConverter
 import androidx.compose.foundation.Canvas
@@ -43,6 +44,7 @@ import androidx.compose.material.icons.rounded.Add
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Remove
+import androidx.compose.material.icons.rounded.Visibility
 import androidx.compose.material3.Icon
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
@@ -99,7 +101,9 @@ import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.disabled
+import androidx.compose.ui.semantics.onClick
 import androidx.compose.ui.semantics.progressBarRangeInfo
+import androidx.compose.ui.semantics.role
 import androidx.compose.ui.semantics.selected
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.semantics.setProgress
@@ -146,76 +150,6 @@ import kotlinx.coroutines.launch
 
 internal const val EmilySettingsReturnKey = "emily-settings"
 
-private enum class EmilyTuningSection(val label: String) {
-    COVER("封面粒子"),
-    RHYTHM("节拍镜头"),
-    LYRICS("歌词舞台"),
-}
-
-private data class EmilyStagePreset(
-    val id: String,
-    val label: String,
-    val apply: (EmilyVisualSettings) -> EmilyVisualSettings,
-)
-
-private val EmilyStagePresets = listOf(
-    EmilyStagePreset("balanced", "均衡沉浸") { base ->
-        base.copy(
-            stageJumpStrength = EmilyVisualSettings.DEFAULT_STAGE_JUMP,
-            intensity = .85f,
-            cameraStrength = EmilyVisualSettings.DEFAULT_CAMERA,
-            depth = .28f,
-            pointScale = 1.0f,
-            colorBoost = 1.1f,
-            flowSpeed = 1.0f,
-        )
-    },
-    EmilyStagePreset("live", "律动现场") { base ->
-        base.copy(
-            stageJumpStrength = 1.25f,
-            intensity = 1.25f,
-            cameraStrength = 1.05f,
-            depth = .42f,
-            pointScale = 1.12f,
-            colorBoost = 1.32f,
-            flowSpeed = 1.35f,
-        )
-    },
-    EmilyStagePreset("sculpt", "立体浮雕") { base ->
-        base.copy(
-            stageJumpStrength = .35f,
-            intensity = .70f,
-            cameraStrength = .35f,
-            depth = .78f,
-            pointScale = .88f,
-            colorBoost = 1.20f,
-            flowSpeed = .80f,
-        )
-    },
-    EmilyStagePreset("calm", "静谧极简") { base ->
-        base.copy(
-            stageJumpStrength = 0f,
-            intensity = .35f,
-            cameraStrength = .12f,
-            depth = .18f,
-            pointScale = .92f,
-            colorBoost = .95f,
-            flowSpeed = .55f,
-        )
-    },
-)
-
-private fun matchingPresetId(value: EmilyVisualSettings): String? = EmilyStagePresets.firstOrNull { preset ->
-    val target = preset.apply(value)
-    kotlin.math.abs(value.stageJumpStrength - target.stageJumpStrength) < .03f &&
-        kotlin.math.abs(value.intensity - target.intensity) < .03f &&
-        kotlin.math.abs(value.cameraStrength - target.cameraStrength) < .03f &&
-        kotlin.math.abs(value.depth - target.depth) < .03f &&
-        kotlin.math.abs(value.pointScale - target.pointScale) < .03f &&
-        kotlin.math.abs(value.colorBoost - target.colorBoost) < .03f &&
-        kotlin.math.abs(value.flowSpeed - target.flowSpeed) < .03f
-}?.id
-
 /** The immersive player's more card and this card share the existing continuous glass carrier. */
 @Composable
 internal fun EmilySettingsSheet(
@@ -223,6 +157,13 @@ internal fun EmilySettingsSheet(
     showTranslation: Boolean,
     lyricsOffsetMs: Long,
     glassColor: Color,
+    playing: Boolean,
+    stagePhase: String?,
+    hasCover: Boolean?,
+    hasLyrics: Boolean?,
+    hasTranslation: Boolean?,
+    onPreview: (String) -> Unit,
+    onCompare: (EmilyVisualSettings?) -> Unit,
     onSettingsChange: (EmilyVisualSettings) -> Unit,
     onShowTranslationChange: (Boolean) -> Unit,
     onLyricsOffsetChange: (Long) -> Unit,
@@ -233,40 +174,67 @@ internal fun EmilySettingsSheet(
     val currentChange by rememberUpdatedState(onSettingsChange)
     val currentTranslationChange by rememberUpdatedState(onShowTranslationChange)
     val currentOffsetChange by rememberUpdatedState(onLyricsOffsetChange)
-    // Keep the finger's current value independent of asynchronous preference write acknowledgements.
-    // Opening the card again always starts from the persisted settings shared with the renderer.
-    var draft by remember { mutableStateOf(settings.normalized()) }
+    val currentCompare by rememberUpdatedState(onCompare)
+    val currentPreview by rememberUpdatedState(onPreview)
+    val opening = remember { settings.normalized() }
+    var draft by remember { mutableStateOf(opening) }
     var translation by remember { mutableStateOf(showTranslation) }
     var offset by remember { mutableLongStateOf(lyricsOffsetMs) }
-    var edited by remember { mutableStateOf(false) }
-    var section by remember { mutableStateOf(EmilyTuningSection.COVER) }
-    LaunchedEffect(settings, showTranslation, lyricsOffsetMs) {
-        if (!edited) { draft = settings.normalized(); translation = showTranslation; offset = lyricsOffsetMs }
-    }
+    var section by remember { mutableStateOf(EmilyTuningSection.STAGE) }
     val policy = LocalSongMotion.current
+    val reduced = !policy.spatialMotionEnabled
     val haptics = LocalHapticFeedback.current
-    // Lock a single consistent half-screen height across all three tabs so switching
-    // between Cover / Rhythm / Lyrics never causes uncomfortable card height jumps.
     val fixedSheetHeight = (LocalConfiguration.current.screenHeightDp * .52f).dp.coerceIn(360.dp, 468.dp)
-    val coverScroll = rememberScrollState()
-    val rhythmScroll = rememberScrollState()
-    val lyricsScroll = rememberScrollState()
-    val sectionItems = remember {
-        EmilyTuningSection.entries.map { GlassTabItem(it.label, SoftLiquidGlyph.HOME) }
-    }
+    val scrolls = EmilyTuningSection.entries.map { rememberScrollState() }
+    val sectionItems = remember { EmilyTuningSection.entries.map { GlassTabItem(it.label, SoftLiquidGlyph.HOME) } }
+    val before = section.copyLook(draft, opening)
+    var holding by remember(section) { mutableStateOf(false) }
     fun acceptsInput() = !panelMotion.closing && panelMotion.referenceChildInput?.returningToBrowse != true
-    fun change(value: EmilyVisualSettings) {
-        if (!acceptsInput()) return
-        edited = true
-        draft = value.normalized()
-        currentChange(draft)
+    val compareAi = section == EmilyTuningSection.STAGE && before == draft &&
+        playing && !reduced && draft.stageEnabled && stagePhase in setOf("ready", "memory", "disk", "mix")
+    val canCompare = before != draft || compareAi
+    val comparing = holding && acceptsInput() && canCompare
+    var audition by remember(section, playing, reduced) { mutableStateOf("") }
+    var previewAt by remember { mutableLongStateOf(0L) }
+    fun preview(kind: String) {
+        audition = kind
+        previewAt = android.os.SystemClock.elapsedRealtime()
+        currentPreview(kind)
     }
-    val dismiss: () -> Unit = { panelMotion.dismiss { currentDismiss() } }
+    LaunchedEffect(previewAt, audition) {
+        if (audition.isNotEmpty()) {
+            kotlinx.coroutines.delay(2_400L)
+            audition = ""
+        }
+    }
+    DisposableEffect(comparing, compareAi, before) {
+        if (comparing) {
+            if (compareAi) currentPreview("original") else currentCompare(before)
+        }
+        onDispose {
+            if (comparing) {
+                if (compareAi) currentPreview("") else currentCompare(null)
+            }
+        }
+    }
+    DisposableEffect(section, playing, reduced) { onDispose { currentPreview("") } }
+    fun change(value: EmilyVisualSettings) {
+        if (!acceptsInput() || comparing) return
+        val next = value.normalized()
+        if (draft == next) return
+        draft = next
+        currentChange(next)
+    }
+    val dismiss: () -> Unit = {
+        currentPreview("")
+        currentCompare(null)
+        panelMotion.dismiss { currentDismiss() }
+    }
     SourceModalSheet(panelMotion = panelMotion, onDismissRequest = dismiss,
         scrimColor = Color.Black.copy(alpha = .08f), title = "沉浸舞台调参") {
         val backdrop = LocalPopupCoverBackdrop.current ?: LocalCoverBackdrop.current
         ProvideSongChromePlaybackMaterial(backdrop, dark = LocalSongChromeDark.current,
-            reducedMotion = !policy.spatialMotionEnabled) {
+            reducedMotion = reduced) {
             val ink = playbackGlassForegroundColor(ClearGlassInk)
             val secondary = playbackGlassForegroundColor(ClearGlassSecondaryInk)
             Box(Modifier.fillMaxWidth().navigationBarsPadding().padding(horizontal = 12.dp, vertical = 8.dp)) {
@@ -278,208 +246,102 @@ internal fun EmilySettingsSheet(
                             .width(UiLayerSpec.SheetHandleWidth).height(UiLayerSpec.SheetHandleHeight)
                             .clip(UiLayerSpec.SheetHandleShape).background(UiLayerSpec.SheetHandleColor))
                         Spacer(Modifier.height(6.dp))
-                        val active = acceptsInput()
+                        val active = acceptsInput() && !comparing
                         Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
                             Column(Modifier.weight(1f)) {
-                                Text("沉浸舞台调参", color = ink, fontSize = 19.sp, fontWeight = FontWeight.SemiBold)
-                                Text("上方舞台实时预览，参数即时生效", color = secondary, fontSize = 11.sp)
+                                Text("沉浸舞台", color = ink, fontSize = 19.sp, fontWeight = FontWeight.SemiBold)
+                                Text(when {
+                                    comparing -> if (compareAi) "原版律动" else "调整前的画面"
+                                    audition == "look" -> "正在预演风格"
+                                    audition == "lyric" -> "正在预演换句"
+                                    audition.isNotEmpty() -> "预演 · " + EmilyDial.rhythm.firstOrNull { it.example == audition }?.label.orEmpty()
+                                    compareAi -> "按住暂时隐藏 AI 效果"
+                                    section == EmilyTuningSection.STAGE -> if (EmilyStagePresets.any { it.matches(draft) })
+                                        "风格只改粒子和律动" else "自定义粒子和律动"
+                                    section == EmilyTuningSection.RHYTHM && reduced -> "律动已暂停"
+                                    section == EmilyTuningSection.RHYTHM && hasCover == true -> "点眼睛预演律动"
+                                    section == EmilyTuningSection.RHYTHM -> "点数值恢复默认"
+                                    section == EmilyTuningSection.COVER -> "点数值恢复默认"
+                                    else -> "复原仅影响样式"
+                                }, color = secondary, fontSize = 11.sp, lineHeight = 15.sp)
+                            }
+                            if (canCompare) {
+                                EmilyHoldToCompare(acceptsInput(), ink, comparing, compareAi) { holding = it }
                             }
                             EmilyHeaderActionCapsule(
-                                enabled = active,
-                                ink = ink,
+                                enabled = active, ink = ink, resetLabel = section.resetLabel,
                                 onReset = {
                                     haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                                    change(EmilyVisualSettings())
+                                    preview("")
+                                    change(section.copyLook(draft, EmilyVisualSettings()))
                                 },
                                 onClose = dismiss,
                             )
                         }
                         Spacer(Modifier.height(8.dp))
-                        // Home-navigation-bar liquid glass lens for Cover / Beat / Lyrics tabs.
                         SongChromeNavigationLens(
-                            selectedIndex = section.ordinal,
-                            items = sectionItems,
+                            selectedIndex = section.ordinal, items = sectionItems,
                             onSelect = { index -> section = EmilyTuningSection.entries[index] },
-                            onReveal = {},
-                            collapse = { 0f },
-                            verticalCollapse = { 0f },
-                            enabled = active,
-                            navigationLabel = "沉浸调参分区",
+                            onReveal = {}, collapse = { 0f }, verticalCollapse = { 0f },
+                            enabled = active, navigationLabel = "沉浸调参分区",
                             itemTestTag = { "emily_tuning_tab_${EmilyTuningSection.entries[it].name.lowercase()}" },
                             modifier = Modifier.fillMaxWidth().height(48.dp),
                             itemContent = { index, tint ->
-                                Text(
-                                    EmilyTuningSection.entries[index].label,
-                                    color = tint,
-                                    fontSize = 13.sp,
+                                Text(EmilyTuningSection.entries[index].label,
+                                    color = tint, fontSize = 13.sp,
                                     fontWeight = if (section.ordinal == index) FontWeight.SemiBold else FontWeight.Medium,
-                                    maxLines = 1,
-                                )
+                                    maxLines = 1)
                             },
                         )
                         Spacer(Modifier.height(8.dp))
-                        val tabScroll = when (section) {
-                            EmilyTuningSection.COVER -> coverScroll
-                            EmilyTuningSection.RHYTHM -> rhythmScroll
-                            EmilyTuningSection.LYRICS -> lyricsScroll
-                        }
-                        Column(Modifier.fillMaxWidth().weight(1f).verticalScroll(tabScroll)) {
+                        Column(Modifier.fillMaxWidth().weight(1f).verticalScroll(scrolls[section.ordinal])) {
                             when (section) {
+                                EmilyTuningSection.STAGE -> EmilyStageControls(
+                                    draft, active, ink, secondary, if (comparing && compareAi) "comparing" else stagePhase,
+                                    playing, reduced, hasLyrics, ::change,
+                                    onPresetPreview = if (!playing && !reduced && (hasCover == true || hasLyrics == true))
+                                        ::preview else null,
+                                )
                                 EmilyTuningSection.COVER -> {
-                                    val activePreset = matchingPresetId(draft)
-                                    Text("快捷风格预设", color = secondary, fontSize = 12.sp)
-                                    Spacer(Modifier.height(4.dp))
-                                    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                                        EmilyStagePresets.forEach { preset ->
-                                            val chosen = activePreset == preset.id
-                                            EmilyGlassButton(
-                                                onClick = { change(preset.apply(draft)) },
-                                                enabled = active,
-                                                selected = chosen,
-                                                modifier = Modifier.weight(1f).heightIn(min = 38.dp),
-                                            ) {
-                                                Text(
-                                                    preset.label,
-                                                    color = if (chosen) ink else secondary,
-                                                    fontSize = 12.sp,
-                                                    fontWeight = if (chosen) FontWeight.SemiBold else FontWeight.Normal,
-                                                    maxLines = 1,
-                                                )
-                                            }
-                                        }
+                                    if (hasCover == false) EmilyNote("本曲暂无封面，切到有封面的歌曲可预览", secondary)
+                                    EmilyDial.cover.forEach { dial ->
+                                        EmilyStrength(dial, draft, active, ink, secondary, onChange = ::change)
                                     }
-                                    Spacer(Modifier.height(8.dp))
-                                    EmilyStrength(
-                                        label = "粒子起伏振幅",
-                                        subtitle = "封面粒子随音乐上下波动的高度",
-                                        value = draft.intensity,
-                                        minimum = 0f,
-                                        maximum = 1.6f,
-                                        enabled = active,
-                                        ink = ink,
-                                        secondary = secondary,
-                                        tag = "emily_particle_intensity",
-                                    ) { change(draft.copy(intensity = it)) }
-                                    EmilyStrength(
-                                        label = "封面立体纵深",
-                                        subtitle = "封面的 3D 浮雕景深与前后层次感",
-                                        value = draft.depth,
-                                        minimum = 0f,
-                                        maximum = 1f,
-                                        enabled = active,
-                                        ink = ink,
-                                        secondary = secondary,
-                                        tag = "emily_cover_depth",
-                                    ) { change(draft.copy(depth = it)) }
-                                    EmilyStrength(
-                                        label = "粒子颗粒大小",
-                                        subtitle = "细腻沙画质感 ↔ 饱满光斑颗粒",
-                                        value = draft.pointScale,
-                                        minimum = .55f,
-                                        maximum = 1.75f,
-                                        enabled = active,
-                                        ink = ink,
-                                        secondary = secondary,
-                                        tag = "emily_point_scale",
-                                    ) { change(draft.copy(pointScale = it)) }
-                                    EmilyStrength(
-                                        label = "色彩鲜艳度",
-                                        subtitle = "调节粒子封面的饱和与通透程度",
-                                        value = draft.colorBoost,
-                                        minimum = .6f,
-                                        maximum = 1.8f,
-                                        enabled = active,
-                                        ink = ink,
-                                        secondary = secondary,
-                                        tag = "emily_color_boost",
-                                    ) { change(draft.copy(colorBoost = it)) }
-                                    EmilyStrength(
-                                        label = "律动流动速度",
-                                        subtitle = "粒子波浪随旋律推进的快慢",
-                                        value = draft.flowSpeed,
-                                        minimum = .3f,
-                                        maximum = 2.0f,
-                                        enabled = active,
-                                        ink = ink,
-                                        secondary = secondary,
-                                        tag = "emily_flow_speed",
-                                    ) { change(draft.copy(flowSpeed = it)) }
                                 }
                                 EmilyTuningSection.RHYTHM -> {
-                                    EmilyStrength(
-                                        label = "全舞台鼓点跳动",
-                                        subtitle = "重低音鼓点触发封面与歌词同步弹跳（0% 关闭）",
-                                        value = draft.stageJumpStrength,
-                                        minimum = 0f,
-                                        maximum = 2f,
-                                        enabled = active,
-                                        ink = ink,
-                                        secondary = secondary,
-                                        tag = "emily_stage_jump",
-                                    ) { change(draft.copy(stageJumpStrength = it)) }
-                                    EmilyStrength(
-                                        label = "镜头随拍摆动",
-                                        subtitle = "3D 视角随音乐节拍的摇摆运镜幅度",
-                                        value = draft.cameraStrength,
-                                        minimum = 0f,
-                                        maximum = 1.8f,
-                                        enabled = active,
-                                        ink = ink,
-                                        secondary = secondary,
-                                        tag = "emily_camera_strength",
-                                    ) { change(draft.copy(cameraStrength = it)) }
-                                }
-                                EmilyTuningSection.LYRICS -> {
-                                    EmilyToggle("3D 粒子歌词", draft.particleLyrics, active, ink) {
-                                        change(draft.copy(particleLyrics = it))
-                                    }
-                                    EmilyStrength(
-                                        label = "3D 歌词大小",
-                                        subtitle = "缩放舞台中央悬浮歌词字号",
-                                        value = draft.lyricScale,
-                                        minimum = .65f,
-                                        maximum = 1.4f,
-                                        enabled = active && draft.particleLyrics,
-                                        ink = ink,
-                                        secondary = secondary,
-                                        tag = "emily_lyric_scale",
-                                    ) { change(draft.copy(lyricScale = it)) }
-                                    EmilyChoices("显示行数", draft.lyricDisplayMode,
-                                        listOf("dual" to "双行", "triple" to "三行", "cinema" to "影院"),
-                                        active && draft.particleLyrics, ink) { change(draft.copy(lyricDisplayMode = it)) }
-                                    EmilyChoices("歌词入场动效", draft.lyricMotionStyle,
-                                        listOf("float" to "浮动", "glass" to "玻璃", "smooth" to "平滑",
-                                            "quick" to "轻快", "shine" to "闪耀", "glitch" to "故障"),
-                                        active && draft.particleLyrics, ink, columns = 3) { change(draft.copy(lyricMotionStyle = it)) }
-                                    EmilyToggle("歌词光晕", draft.lyricGlow, active && draft.particleLyrics, ink) {
-                                        change(draft.copy(lyricGlow = it))
-                                    }
-                                    EmilyToggle("显示翻译", translation, active, ink) {
-                                        if (acceptsInput()) { edited = true; translation = it; currentTranslationChange(it) }
-                                    }
-                                    EmilyChoices("翻译行数", draft.lyricTranslationMode,
-                                        listOf("current" to "当前行", "dual" to "双行", "multi" to "多行"),
-                                        active && translation && draft.particleLyrics, ink) { change(draft.copy(lyricTranslationMode = it)) }
-                                    Row(Modifier.fillMaxWidth().heightIn(min = 48.dp), verticalAlignment = Alignment.CenterVertically) {
-                                        Column(Modifier.weight(1f)) {
-                                            Text("歌词时间偏移", color = ink, fontSize = 14.sp)
-                                            Text("${if (offset > 0) "+" else ""}${offset} ms", color = secondary, fontSize = 12.sp)
-                                        }
-                                        EmilyGlassButton(onClick = {
-                                            if (acceptsInput()) { edited = true; offset = (offset - 100L).coerceAtLeast(-LYRICS_OFFSET_LIMIT_MS); currentOffsetChange(offset) }
-                                        }, enabled = active && offset > -LYRICS_OFFSET_LIMIT_MS,
-                                            modifier = Modifier.size(44.dp)) {
-                                            Icon(Icons.Rounded.Remove, "歌词延后 100 毫秒", Modifier.size(19.dp), tint = ink)
-                                        }
-                                        Spacer(Modifier.width(6.dp))
-                                        EmilyGlassButton(onClick = {
-                                            if (acceptsInput()) { edited = true; offset = (offset + 100L).coerceAtMost(LYRICS_OFFSET_LIMIT_MS); currentOffsetChange(offset) }
-                                        }, enabled = active && offset < LYRICS_OFFSET_LIMIT_MS,
-                                            modifier = Modifier.size(44.dp)) {
-                                            Icon(Icons.Rounded.Add, "歌词提前 100 毫秒", Modifier.size(19.dp), tint = ink)
-                                        }
+                                    if (reduced) EmilyNote("已减少动态效果，恢复动效后可调节律动", secondary)
+                                    else if (hasCover == false) EmilyNote("本曲暂无封面，粒子设置会保留", secondary)
+                                    else if (!playing) EmilyNote("已暂停，调节时只预演画面", secondary)
+                                    EmilyDial.rhythm.forEach { dial ->
+                                        val speedLocked = dial == EmilyDial.SPEED && draft.intensity == 0f
+                                        val enabled = active && !reduced && !speedLocked
+                                        val visible = hasCover == true || (hasLyrics == true && draft.particleLyrics &&
+                                            (dial == EmilyDial.JUMP || dial == EmilyDial.SWAY))
+                                        EmilyStrength(dial, draft, enabled, ink, secondary,
+                                            hint = if (speedLocked) "先调高粒子起伏，才能看到流动" else dial.hint,
+                                            onPreview = if (visible && !reduced && !speedLocked) ::preview else null,
+                                            previewOnChange = !playing, previewing = audition == dial.example,
+                                            onChange = ::change)
                                     }
                                 }
+                                EmilyTuningSection.LYRICS -> EmilyLyricControls(
+                                    draft, active, ink, secondary, hasLyrics, hasTranslation,
+                                    translation, offset, ::change,
+                                    onStylePreview = if (!playing && !reduced && hasLyrics == true)
+                                        ::preview else null,
+                                    onTranslation = {
+                                        if (acceptsInput() && !comparing) {
+                                            translation = it
+                                            currentTranslationChange(it)
+                                        }
+                                    },
+                                    onOffset = {
+                                        if (acceptsInput() && !comparing) {
+                                            offset = it.coerceIn(-LYRICS_OFFSET_LIMIT_MS, LYRICS_OFFSET_LIMIT_MS)
+                                            currentOffsetChange(offset)
+                                        }
+                                    },
+                                )
                             }
                             Spacer(Modifier.height(6.dp))
                         }
@@ -490,39 +352,250 @@ internal fun EmilySettingsSheet(
     }
 }
 
+/** A pressed interaction from a nested clickable can be delayed by scroll handling.
+ * Preview on the actual down event and always restore on release, exit or cancellation. */
+@Composable
+private fun EmilyHoldToCompare(enabled: Boolean, ink: Color, comparing: Boolean, compareAi: Boolean, onHold: (Boolean) -> Unit) {
+    val hold by rememberUpdatedState(onHold)
+    val scope = rememberCoroutineScope()
+    var spokenPreview by remember { mutableStateOf<Job?>(null) }
+    DisposableEffect(Unit) { onDispose { spokenPreview?.cancel(); hold(false) } }
+    Box(Modifier.heightIn(min = 48.dp).width(68.dp).clip(EmilyCapsule)
+        .semantics(mergeDescendants = true) {
+            role = Role.Button
+            if (!enabled) disabled()
+            onClick(if (compareAi) "短暂查看原版律动" else "短暂查看调整前的效果") {
+                if (enabled) {
+                    spokenPreview?.cancel()
+                    spokenPreview = scope.launch {
+                        hold(true)
+                        kotlinx.coroutines.delay(1_500)
+                        hold(false)
+                    }
+                }
+                enabled
+            }
+        }
+        .onFocusChanged { if (!it.isFocused) hold(false) }
+        .onKeyEvent { event ->
+            if (!enabled || (event.key != Key.Enter && event.key != Key.Spacebar &&
+                    event.key != Key.DirectionCenter)) return@onKeyEvent false
+            spokenPreview?.cancel()
+            hold(event.type == KeyEventType.KeyDown)
+            true
+        }
+        .focusable(enabled)
+        .pointerInput(enabled) {
+            if (enabled) awaitEachGesture {
+                val down = awaitFirstDown()
+                down.consume()
+                spokenPreview?.cancel()
+                hold(true)
+                try {
+                    while (true) {
+                        val change = awaitPointerEvent().changes.firstOrNull { it.id == down.id } ?: break
+                        if (!change.pressed || change.isConsumed ||
+                            change.position.x !in 0f..size.width.toFloat() ||
+                            change.position.y !in 0f..size.height.toFloat()) break
+                        change.consume()
+                    }
+                } finally { hold(false) }
+            }
+        }
+        .testTag("emily_compare"), contentAlignment = Alignment.Center) {
+        Text(if (comparing) "松开还原" else if (compareAi) "按住原版" else "按住对比", fontSize = 12.sp, color = ink,
+            maxLines = 1, fontWeight = FontWeight.Medium)
+    }
+}
+
+@Composable
+private fun EmilyNote(text: String, color: Color) {
+    Text(text, color = color, fontSize = 12.sp, lineHeight = 17.sp,
+        modifier = Modifier.fillMaxWidth().padding(top = 2.dp, bottom = 6.dp))
+}
+
+@Composable
+private fun EmilyStageControls(
+    value: EmilyVisualSettings, active: Boolean, ink: Color, secondary: Color,
+    stagePhase: String?, playing: Boolean, reduced: Boolean, hasLyrics: Boolean?, change: (EmilyVisualSettings) -> Unit,
+    onPresetPreview: ((String) -> Unit)?,
+) {
+    val selected = EmilyStagePresets.firstOrNull { it.matches(value) }
+    val policy = LocalSongMotion.current
+    Column(Modifier.fillMaxWidth().animateContentSize(policy.spatialSpring(.88f, 540f))) {
+        EmilyToggle("AI 舞台", value.stageEnabled, active, ink,
+            hint = if (!value.stageEnabled) "跟随声部与段落，独立于 AI 混音"
+                else emilyStageStatus(stagePhase, playing, reduced),
+            tag = "emily_ai_stage",
+        ) { change(value.withStageEnabled(it)) }
+        if (value.stageEnabled) {
+            Spacer(Modifier.height(8.dp))
+            EmilyChoices("", value.stageMode,
+                listOf("parts" to "仅声部", "sections" to "仅段落", "arrange" to "两者联动"),
+                active, ink) { change(value.copy(stageMode = it)) }
+            Spacer(Modifier.height(4.dp))
+            EmilyNote(when {
+                value.intensity == 0f && value.stageMode == "sections" -> "调高「律动」里的粒子起伏，才能看到段落变化"
+                value.intensity == 0f -> "粒子起伏已关闭，可在「律动」里调高强度"
+                value.stageMode == "sections" -> "高潮前收拢，进入强段后舒展、提亮"
+                value.stageMode == "parts" && (!value.lyricGlow || !value.particleLyrics || hasLyrics == false) -> "鼓点扩散，贝斯起伏，伴奏推动纹理"
+                value.stageMode == "parts" -> "鼓点扩散，贝斯起伏，人声点亮歌词光晕"
+                else -> "细节跟随声部，整体随段落收放"
+            }, secondary)
+        }
+    }
+    Spacer(Modifier.height(8.dp))
+    Box(Modifier.fillMaxWidth().height(.75.dp).background(ink.copy(alpha = .12f)))
+    Spacer(Modifier.height(6.dp))
+    EmilyStagePresets.chunked(2).forEach { pair ->
+        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(2.dp)) {
+            pair.forEach { preset ->
+                val chosen = selected == preset
+                EmilyGlassButton(
+                    onClick = { change(preset.apply(value)); onPresetPreview?.invoke("look") }, enabled = active, selected = chosen,
+                    modifier = Modifier.weight(1f).heightIn(min = 66.dp).semantics { this.selected = chosen },
+                ) {
+                    Column(Modifier.padding(vertical = 9.dp), horizontalAlignment = Alignment.CenterHorizontally) {
+                        Text(preset.name, color = ink, fontSize = 14.sp, lineHeight = 20.sp,
+                            fontWeight = if (chosen) FontWeight.Bold else FontWeight.Medium, maxLines = 1)
+                        Text(preset.hint, color = if (chosen) ink else secondary, fontSize = 11.sp, lineHeight = 16.sp)
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun EmilyLyricControls(
+    value: EmilyVisualSettings, active: Boolean, ink: Color, secondary: Color,
+    hasLyrics: Boolean?, hasTranslation: Boolean?, translated: Boolean, offset: Long,
+    change: (EmilyVisualSettings) -> Unit, onStylePreview: ((String) -> Unit)?,
+    onTranslation: (Boolean) -> Unit, onOffset: (Long) -> Unit,
+) {
+    val policy = LocalSongMotion.current
+    Column(Modifier.fillMaxWidth().animateContentSize(policy.spatialSpring(.88f, 540f))) {
+        EmilyToggle("舞台歌词", value.particleLyrics, active, ink, tag = "emily_lyrics",
+            hint = when {
+                !value.particleLyrics -> "只看封面粒子"
+                hasLyrics == false -> "当前没有可显示的歌词，样式会保留"
+                else -> null
+            }) { change(value.copy(particleLyrics = it)) }
+        if (!value.particleLyrics) return@Column
+        EmilyStrength(EmilyDial.FONT, value, active, ink, secondary, onChange = change)
+        EmilyChoices("显示范围", value.lyricDisplayMode,
+            listOf("dual" to "两句", "triple" to "三句", "cinema" to "影院"),
+            active, ink) { change(value.copy(lyricDisplayMode = it)) }
+        EmilyNote(when (value.lyricDisplayMode) {
+            "dual" -> "当前句和下一句"
+            "triple" -> "当前句居中，上下各一句"
+            else -> "保留上一句，向下预览最多五句"
+        }, secondary)
+        EmilyChoices("换句动效", value.lyricMotionStyle, emilyLyricStyles, active, ink, columns = 3) {
+            change(value.copy(lyricMotionStyle = it))
+            onStylePreview?.invoke("lyric")
+        }
+        EmilyNote(emilyLyricStyleHint(value.lyricMotionStyle), secondary)
+        EmilyToggle("歌词光晕", value.lyricGlow, active, ink, tag = "emily_lyric_glow",
+            hint = if (value.stageMode in listOf("parts", "arrange") && value.lyricGlow) "有声部数据时跟随人声" else null,
+        ) { change(value.copy(lyricGlow = it)) }
+        val show = translated && value.lyricTranslationMode != "off"
+        EmilyToggle("显示翻译", show, active, ink, tag = "emily_show_translation",
+            hint = if (hasTranslation == false) "本曲暂无译文" else "开关与播放页共用",
+        ) {
+            if (it && value.lyricTranslationMode == "off") change(value.copy(lyricTranslationMode = "multi"))
+            if (translated != it) onTranslation(it)
+        }
+        if (show && hasTranslation != false) {
+            val two = value.lyricDisplayMode == "dual"
+            val options = listOf("current" to "当前句", "dual" to "当前和下句", "multi" to "全部可见句")
+            // In two-line mode there are no other rows to translate. Keep a saved
+            // multi preference when visiting this page without selecting anything.
+            val mode = if (two && value.lyricTranslationMode == "multi") "dual" else value.lyricTranslationMode
+            EmilyChoices("显示译文的句子", mode, if (two) options.take(2) else options, active, ink) {
+                if (it != mode) change(value.copy(lyricTranslationMode = it))
+            }
+        }
+        Row(Modifier.fillMaxWidth().heightIn(min = 52.dp), verticalAlignment = Alignment.CenterVertically) {
+            Column(Modifier.weight(1f)) {
+                Text("歌词时间", color = ink, fontSize = 14.sp)
+                Text(when {
+                    offset > 0 -> "提前 $offset 毫秒"
+                    offset < 0 -> "延后 ${-offset} 毫秒"
+                    else -> "与原时间一致"
+                }, color = secondary, fontSize = 12.sp)
+            }
+            EmilyGlassButton(onClick = { onOffset(offset - 100L) },
+                enabled = active && offset > -LYRICS_OFFSET_LIMIT_MS, modifier = Modifier.size(48.dp)) {
+                Icon(Icons.Rounded.Remove, "歌词延后 100 毫秒", Modifier.size(19.dp), tint = ink)
+            }
+            Spacer(Modifier.width(4.dp))
+            EmilyGlassButton(onClick = { onOffset(offset + 100L) },
+                enabled = active && offset < LYRICS_OFFSET_LIMIT_MS, modifier = Modifier.size(48.dp)) {
+                Icon(Icons.Rounded.Add, "歌词提前 100 毫秒", Modifier.size(19.dp), tint = ink)
+            }
+        }
+    }
+}
+
 @Composable
 private fun EmilyStrength(
-    label: String,
-    subtitle: String,
-    value: Float,
-    minimum: Float,
-    maximum: Float,
-    enabled: Boolean,
-    ink: Color,
-    secondary: Color,
-    tag: String,
-    onChange: (Float) -> Unit,
+    dial: EmilyDial, draft: EmilyVisualSettings, enabled: Boolean, ink: Color, secondary: Color,
+    hint: String = dial.hint, onPreview: ((String) -> Unit)? = null, previewOnChange: Boolean = false,
+    previewing: Boolean = false, onChange: (EmilyVisualSettings) -> Unit,
 ) {
-    val span = (maximum - minimum).coerceAtLeast(0.01f)
-    Column {
-        Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+    val value = dial.read(draft)
+    val formatted = dial.format(value)
+    val altered = abs(value - dial.home) > .0001f
+    val haptics = LocalHapticFeedback.current
+    val policy = LocalSongMotion.current
+    // No pre-scripted audio or fake transport. Only request an example while paused
+    // and on real value changes, never on DOWN or the start of a vertical scroll.
+    var lastPreview by remember(dial) { mutableLongStateOf(-3_000L) }
+    fun update(x: Float) {
+        if (!enabled || x == value) return
+        onChange(dial.apply(draft, x))
+        val now = android.os.SystemClock.elapsedRealtime()
+        if (previewing && x == 0f) onPreview?.invoke("")
+        else if (previewOnChange && x > 0f && onPreview != null && (!previewing || now - lastPreview >= 1_950L)) {
+            lastPreview = now
+            onPreview(dial.example)
+        }
+    }
+    Column(Modifier.fillMaxWidth()) {
+        Row(Modifier.fillMaxWidth().heightIn(min = 44.dp), verticalAlignment = Alignment.CenterVertically) {
             Column(Modifier.weight(1f)) {
-                Text(label, color = ink.copy(alpha = if (enabled) 1f else .45f), fontSize = 14.sp, fontWeight = FontWeight.Medium)
-                Text(subtitle, color = secondary.copy(alpha = if (enabled) .85f else .4f), fontSize = 11.sp)
+                Text(dial.label, color = ink.copy(alpha = if (enabled) 1f else .45f), fontSize = 14.sp, fontWeight = FontWeight.Medium)
+                Text(hint, color = secondary.copy(alpha = if (enabled) .88f else .56f), fontSize = 11.sp, lineHeight = 15.sp)
             }
-            Text("${(value * 100).roundToInt()}%", color = ink.copy(alpha = if (enabled) .85f else .4f), fontSize = 13.sp)
+            if (onPreview != null && dial.example.isNotEmpty()) {
+                val canPreview = enabled && value > 0f && policy.spatialMotionEnabled
+                Box(Modifier.size(44.dp).clip(EmilyCapsule)
+                    .rootPagerAwareClickable(enabled = canPreview, role = Role.Button, onClick = {
+                        lastPreview = android.os.SystemClock.elapsedRealtime()
+                        onPreview(dial.example)
+                    }).testTag("${dial.tag}_preview"), contentAlignment = Alignment.Center) {
+                    Icon(Icons.Rounded.Visibility, "预演${dial.label}", Modifier.size(19.dp),
+                        tint = if (previewing && canPreview) SoftLiquidActiveTint else ink.copy(alpha = if (canPreview) .90f else .32f))
+                }
+            }
+            Box(Modifier.width(72.dp).heightIn(min = 44.dp).clip(EmilyCapsule)
+                .semantics { contentDescription = "${dial.label} $formatted，恢复到${dial.format(dial.home)}" }
+                .rootPagerAwareClickable(enabled = enabled && altered, role = Role.Button, onClick = {
+                    haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                    update(dial.home)
+                }).testTag("${dial.tag}_default"), contentAlignment = Alignment.Center) {
+                Box(Modifier.clip(EmilyCapsule).background(ink.copy(alpha = if (altered && enabled) .13f else .065f))
+                    .padding(horizontal = 9.dp, vertical = 5.dp)) {
+                    Text(formatted, color = ink.copy(alpha = if (enabled) .95f else .45f),
+                        fontWeight = FontWeight.Medium, fontSize = 13.sp, maxLines = 1)
+                }
+            }
         }
         EmilyGlassSlider(
-            value = { ((value - minimum) / span).coerceIn(0f, 1f) },
-            onValue = { fraction ->
-                val raw = minimum + fraction.coerceIn(0f, 1f) * span
-                onChange((raw * 100f).roundToInt() / 100f)
-            },
-            label = label,
-            maximum = maximum,
-            tint = ink,
-            enabled = enabled,
-            modifier = Modifier.testTag(tag),
+            value = { dial.position(value) },
+            onValue = { update(dial.fromPosition(it)) },
+            dial = dial, tint = ink, enabled = enabled, modifier = Modifier.testTag(dial.tag),
         )
     }
 }
@@ -537,8 +610,7 @@ private fun EmilyStrength(
 private fun EmilyGlassSlider(
     value: () -> Float,
     onValue: (Float) -> Unit,
-    label: String,
-    maximum: Float,
+    dial: EmilyDial,
     tint: Color,
     enabled: Boolean,
     modifier: Modifier = Modifier,
@@ -567,10 +639,11 @@ private fun EmilyGlassSlider(
         modifier.fillMaxWidth().height(48.dp)
             .semantics {
                 val shown = currentValue().coerceIn(0f, 1f)
-                contentDescription = label
-                progressBarRangeInfo = ProgressBarRangeInfo(shown * maximum, 0f..maximum)
-                stateDescription = "${(shown * maximum * 100f).roundToInt()}%"
-                if (enabled) setProgress { currentChange((it / maximum).coerceIn(0f, 1f)); true }
+                contentDescription = dial.label
+                val actual = dial.fromPosition(shown)
+                progressBarRangeInfo = ProgressBarRangeInfo(actual, dial.minimum..dial.maximum)
+                stateDescription = dial.format(actual)
+                if (enabled) setProgress { currentChange(dial.position(it)); true }
                 else disabled()
             }
             .focusable(enabled)
@@ -601,9 +674,15 @@ private fun EmilyGlassSlider(
             val width = (4f + 1.5f * p).dp.toPx()
             val end = inset + length
             drawLine(tint.copy(alpha = if (enabled) .24f else .10f), Offset(inset, y), Offset(end, y), width, StrokeCap.Round)
+            val base = dial.position(dial.home)
+            val guide = inset + (if (isLtr) base else 1f - base) * length
             val fill = inset + physicalFraction() * length
             if (isLtr) drawLine(tint.copy(alpha = if (enabled) .90f else .30f), Offset(inset, y), Offset(fill, y), width, StrokeCap.Round)
             else drawLine(tint.copy(alpha = if (enabled) .90f else .30f), Offset(fill, y), Offset(end, y), width, StrokeCap.Round)
+            if (enabled) {
+                drawCircle(Color.Black.copy(alpha = .34f), 3.25.dp.toPx(), Offset(guide, y))
+                drawCircle(Color.White.copy(alpha = .96f), 2.dp.toPx(), Offset(guide, y))
+            }
         }
 
         // The pointer owner spans the complete 48dp track, not the moving lens.
@@ -795,10 +874,16 @@ private class EmilySliderPressure(private val scope: CoroutineScope, private val
 private val EmilyCapsule = RoundedCornerShape(percent = 50)
 
 @Composable
-private fun EmilyToggle(label: String, checked: Boolean, enabled: Boolean, ink: Color, onChange: (Boolean) -> Unit) {
-    Row(Modifier.fillMaxWidth().heightIn(min = 48.dp), verticalAlignment = Alignment.CenterVertically) {
-        Text(label, Modifier.weight(1f), color = ink.copy(alpha = if (enabled) 1f else .45f), fontSize = 14.sp)
-        EmilyGlassSwitch(checked, ink, label, enabled, onChange)
+private fun EmilyToggle(
+    label: String, checked: Boolean, enabled: Boolean, ink: Color,
+    hint: String? = null, tag: String, onChange: (Boolean) -> Unit,
+) {
+    Row(Modifier.fillMaxWidth().heightIn(min = 48.dp).testTag(tag), verticalAlignment = Alignment.CenterVertically) {
+        Column(Modifier.weight(1f).padding(end = 8.dp)) {
+            Text(label, color = ink.copy(alpha = if (enabled) 1f else .45f), fontSize = 14.sp, fontWeight = FontWeight.Medium)
+            if (hint != null) Text(hint, color = ink.copy(alpha = .72f), fontSize = 11.sp, lineHeight = 15.sp)
+        }
+        EmilyGlassSwitch(checked, SoftLiquidActiveTint, label, enabled, onChange)
     }
 }
 
@@ -807,6 +892,7 @@ private fun EmilyToggle(label: String, checked: Boolean, enabled: Boolean, ink: 
 private fun EmilyHeaderActionCapsule(
     enabled: Boolean,
     ink: Color,
+    resetLabel: String,
     onReset: () -> Unit,
     onClose: () -> Unit,
 ) {
@@ -855,7 +941,7 @@ private fun EmilyHeaderActionCapsule(
                     .testTag("emily_reset_button"),
                 contentAlignment = Alignment.Center,
             ) {
-                Icon(Icons.Rounded.Refresh, "重置舞台参数", Modifier.size(19.dp), tint = ink.copy(alpha = .90f))
+                Icon(Icons.Rounded.Refresh, resetLabel, Modifier.size(19.dp), tint = ink.copy(alpha = .90f))
             }
             Box(
                 Modifier.width(UiLayerSpec.ActionCapsuleDividerWidth)
@@ -1133,7 +1219,7 @@ private fun EmilyGlassSwitch(
     }, contentAlignment = Alignment.Center) {
         Layout(modifier = Modifier.size(56.dp, 34.dp), content = {
             Box(Modifier.fillMaxSize().clip(EmilyCapsule).background(trackFill).border(.75.dp, trackRim, EmilyCapsule).drawWithContent {
-                drawRoundRect(activeTint.copy(alpha = .34f * motion.value.coerceIn(0f, 1f)),
+                drawRoundRect(activeTint.copy(alpha = .76f * motion.value.coerceIn(0f, 1f)),
                     cornerRadius = CornerRadius(size.height / 2f))
                 drawContent()
                 if (focused) drawRoundRect(activeTint.copy(alpha = .75f),

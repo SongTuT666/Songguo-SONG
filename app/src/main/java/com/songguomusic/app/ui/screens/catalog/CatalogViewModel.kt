@@ -397,12 +397,19 @@ abstract class CatalogViewModel(
                 val playable = resolution.song
                 if (!current()) return@launch
                 if (playable == null) {
+                    if (player.canPlayAfterUnavailable(song, resolution)) {
+                        val queue = if (fullCollection && !randomStart) completeRows() ?: return@launch else selection.songs
+                        if (!current()) return@launch
+                        if (player.playAfterUnavailable(queue, index, resolution, queueLabel(), shuffle = shuffle)) {
+                            onStarted()
+                            return@launch
+                        }
+                    }
                     val message = resolution.message ?: "这首歌暂时无法播放"
                     _notice.value = message
                     if (song.source == MusicSource.QISHUI || song.source == MusicSource.BODIAN) AppNoticeCenter.post(message, failure = true)
                     return@launch
                 }
-                // Sequential play can report a denial immediately, before reading any additional pages.
                 val queue = if (fullCollection && !randomStart) completeRows() ?: return@launch else selection.songs
                 if (!current()) return@launch
                 if (!player.playOnlineQueue(queue, index, playable, queueLabel(), shuffle = shuffle)) {

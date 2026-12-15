@@ -42,6 +42,7 @@ var lyricSunEnergy = 0, lyricSunTarget = 0, lyricSunHold = 0, lyricSunAvg = 0, l
     playing: false, ended: false, speed: 1, seekRevision: null, clockReady: true };
   var externalQueue = [], externalSources = [], externalPartial = null, externalExpectedByte = -1;
   var externalFormat = '', externalReleased = false;
+  var externalMix = null, mixMappedBatches = 0, mixContinues = 0;
   var externalRhythmSeek = 0;
   var externalSeekFence = null, externalRejectedSeekPcm = 0, externalAcceptedSeekProofs = 0;
   function rhythmEpoch() { return String(externalTransportGeneration) + ':' + externalPcmGeneration + ':' + externalTransport.mediaKey; }
@@ -235,20 +236,26 @@ var lyricSunEnergy = 0, lyricSunTarget = 0, lyricSunHold = 0, lyricSunAvg = 0, l
     return labels[audio.error.code] || '音频播放失败';
   }
 
-  function resetAnalysis(time) {
+  function resetAnalysis(time, carry) {
     rhythmTransport(true);
     analysisElapsed = 0;
     frequencyData.fill(0); beatFrequencyData.fill(0);
     timeDomainData.fill(128); beatTimeDomainData.fill(128);
-    if (typeof resetAudioVisualState === 'function') resetAudioVisualState();
+    if (typeof resetAudioVisualState === 'function') resetAudioVisualState({preserveEnvelope: !!carry});
     else {
-      bass = mid = treble = audioEnergy = beatPulse = prevEnergy = 0;
-      smoothBass = smoothMid = smoothTreb = smoothEnergy = 0;
-      bassPeak = 0.12; midPeak = 0.10; treblePeak = 0.08; energyPeak = 0.10;
+      if (!carry) {
+        bass = mid = treble = audioEnergy = beatPulse = prevEnergy = 0;
+        smoothBass = smoothMid = smoothTreb = smoothEnergy = 0;
+        bassPeak = 0.12; midPeak = 0.10; treblePeak = 0.08; energyPeak = 0.10;
+      }
       scheduledBeatPulse = 0; scheduledBeatFlag = beatOnsetFlag = false;
     }
+    // Keep only the measured band envelopes and the spring already in flight.
+    // Neither a queued beat nor an onset from the previous song may fire on B.
+    if (carry) beatPulse = 0;
     if (typeof resetRealtimeBeatEngine === 'function') resetRealtimeBeatEngine();
-    if (typeof syncBeatCameraToTime === 'function') syncBeatCameraToTime(time || 0);
+    if (carry && typeof resetBeatCameraSync === 'function') resetBeatCameraSync(time || 0,{preserveMomentum:true});
+    else if (typeof syncBeatCameraToTime === 'function') syncBeatCameraToTime(time || 0);
     if (typeof syncBeatMapPlaybackCursor === 'function' && currentBeatMap)
       syncBeatMapPlaybackCursor(time || 0, true);
     if (typeof sonicAudioResetTransientState === 'function') sonicAudioResetTransientState(null);
@@ -683,9 +690,9 @@ var lyricSunEnergy = 0, lyricSunTarget = 0, lyricSunHold = 0, lyricSunAvg = 0, l
       lyricSunPeak = Math.max(0.48, lyricSunPeak * Math.pow(0.997, idleDecay));
     }
     audioEnergy = Math.max(smoothEnergy, beatPulse * 0.30);
-    var audioIntensity = Number(f.intensity);
-    if (!isFinite(audioIntensity)) audioIntensity = 0.85;
-    audioIntensity = Math.max(0, Math.min(1.6, audioIntensity));
+    // Keep the reference analyser gain for lyrics/camera. Surface displacement
+    // owns the user's amplitude exactly once, in the cover vertex shader.
+    var audioIntensity = 0.85;
     bass = Math.min(0.90, smoothBass * 1.05 + beatPulse * 0.18) * audioIntensity;
     mid = Math.min(0.72, smoothMid * 1.12) * audioIntensity;
     treble = Math.min(0.62, smoothTreb * 1.20) * audioIntensity;
@@ -714,6 +721,7 @@ var lyricSunEnergy = 0, lyricSunTarget = 0, lyricSunHold = 0, lyricSunAvg = 0, l
       receivedBytes: externalReceivedBytes, scheduledFrames: externalScheduledFrames,
       droppedFrames: externalDroppedFrames, pendingChunks: externalQueue.length,
       activeSources: externalSources.length, outputGain: 0,
+      mixMappedBatches: mixMappedBatches, mixContinues: mixContinues,
       mediaKey: externalTransport.mediaKey, currentTime: externalNow(),
       clockReady: externalTransport.clockReady,
       seekPcmFence: { active: !!externalSeekFence, floor: externalSeekFence ? externalSeekFence.generation : null,
@@ -738,10 +746,10 @@ var lyricSunEnergy = 0, lyricSunTarget = 0, lyricSunHold = 0, lyricSunAvg = 0, l
     externalQueue.sort(function (a, b) { return a.start - b.start; });
   }
 
-  function clearExternalPcm(resetDsp) {
-    stopExternalSources(false);
+  function clearExternalPcm(resetDsp, carry, keepScheduled) {
+    if (!keepScheduled) stopExternalSources(false);
     externalQueue = []; externalPartial = null; externalExpectedByte = -1; externalFormat = '';
-    if (resetDsp) resetAnalysis(externalNow());
+    if (resetDsp) resetAnalysis(externalNow(), carry);
   }
 
   function ensureExternalGraph() {
@@ -796,7 +804,7 @@ var lyricSunEnergy = 0, lyricSunTarget = 0, lyricSunHold = 0, lyricSunAvg = 0, l
     ensureExternalGraph();
     if (window.EmilyRhythm) EmilyRhythm.configure({
       lookahead: beatCam.lookahead,
-      camera: function (beat, source) { scheduleBeatCamera(beat, source === 'native' ? 'live' : source); },
+      camera: function (beat, source) { scheduleBeatCamera(window.SongStage ? SongStage.camera(beat) : beat, source === 'native' ? 'live' : source); },
       pulse: function (beat) {
         if (isFinite(beat.songPulse)) { scheduledBeatPulse = Math.max(scheduledBeatPulse, beat.songPulse); scheduledBeatFlag = true; }
         else triggerScheduledBeat(beat);
@@ -815,6 +823,14 @@ var lyricSunEnergy = 0, lyricSunTarget = 0, lyricSunHold = 0, lyricSunAvg = 0, l
     var hasPosition = isFinite(next.positionMs);
     var position = hasPosition ? Math.max(0, Number(next.positionMs) / 1000) : before;
     var key = next.mediaKey == null ? externalTransport.mediaKey : String(next.mediaKey);
+    var previousKey = externalTransport.mediaKey, mix = next.visualMix;
+    // A dual-deck fade (splitMs = 0) already has the primary deck's media clock.
+    // The encoded bridge instead reports a single continuous audio-sink timeline.
+    // progress = 0 may precede playback by minutes while artwork is prefetched.
+    var bridge = mix && mix.progress > 0 && mix.splitMs > 0 && (key === mix.from || key === mix.to);
+    var continuing = bridge && previousPlaying && externalMix && externalMix.from === mix.from &&
+      externalMix.to === mix.to && previousKey === mix.from && key === mix.to &&
+      mix.progress >= externalMix.progress && (mix.progress - externalMix.progress) * mix.lengthMs < 500;
     var changed = key !== externalTransport.mediaKey ||
       (next.generation != null && next.generation !== externalTransportGeneration);
     var explicitSeek = next.seekRevision != null && externalTransport.seekRevision != null &&
@@ -830,6 +846,10 @@ var lyricSunEnergy = 0, lyricSunTarget = 0, lyricSunHold = 0, lyricSunAvg = 0, l
     var correctedPosition = mapped.accepted ? position + (nextPlaying ? Math.min(.25, mapped.ageMs / 1000) * nextSpeed : 0) : before;
     var seeked = explicitSeek || hasPosition && mapped.accepted &&
       (correctedPosition + 0.08 < before || Math.abs(correctedPosition - before) > 0.30);
+    externalMix = bridge || next.stageMix ? {
+      from: mix && mix.from, to: mix && mix.to, progress: mix && mix.progress,
+      stamp: next.sampledAtMs, position: position, valid: mapped.accepted
+    } : null;
     if (changed) externalSeekFence = null;
     else if (explicitSeek) externalSeekFence = { generation: externalPcmGeneration, revision: next.seekRevision,
       position: position, stamp: next.sampledAtMs, uncertainty: next.sampleUncertaintyMs, playing: nextPlaying, speed: nextSpeed };
@@ -865,7 +885,18 @@ var lyricSunEnergy = 0, lyricSunTarget = 0, lyricSunHold = 0, lyricSunAvg = 0, l
     playing = externalTransport.playing;
     if (changed || seeked) {
       externalRhythmSeek++;
-      clearExternalPcm(true);
+      var carry = !!(previousKey && key && changed && previousKey !== key && !lastError &&
+        !externalTransport.ended && (playing || next.playWhenReady));
+      var sameOutput = continuing && playing;
+      if (sameOutput) {
+        // These analyser nodes already contain the audible mixed output (not
+        // the old song). The title switch changes only their media coordinates.
+        var delta = externalNow() - before;
+        externalSources.forEach(function(entry) { entry.start += delta; entry.end += delta; });
+        mixContinues++;
+      }
+      clearExternalPcm(true, carry, sameOutput);
+      if (carry && window.EmilyStageMotion && EmilyStageMotion.handoff) EmilyStageMotion.handoff();
       // Source PCM generation has its own monotonic sequence, independent of transport.
       if (changed) externalPcmGeneration = -1;
     } else if (previousPlaying && !playing) {
@@ -886,6 +917,7 @@ var lyricSunEnergy = 0, lyricSunTarget = 0, lyricSunHold = 0, lyricSunAvg = 0, l
 
   function resetExternal(nextGeneration) {
     if (nextGeneration != null) externalTransportGeneration = nextGeneration;
+    externalMix = null;
     clearExternalPcm(true);
     return state();
   }
@@ -1031,9 +1063,33 @@ var lyricSunEnergy = 0, lyricSunTarget = 0, lyricSunHold = 0, lyricSunAvg = 0, l
     var epoch = Number(batch.generation);
     if (!isFinite(epoch) || epoch < externalPcmGeneration) return pcmResult(snapshot);
     if (!pcmOwnsSeek(batch, epoch)) { externalRejectedSeekPcm++; return pcmResult(snapshot); }
-    if (epoch !== externalPcmGeneration) { externalPcmGeneration = epoch; clearExternalPcm(true); }
+    if (epoch !== externalPcmGeneration) {
+      var first = externalPcmGeneration < 0;
+      externalPcmGeneration = epoch;
+      // updateExternal already reset the detector at a title change. An offset
+      // change inside one bridge is also not a new audible performance.
+      if (first) rhythmTransport(true);
+      else if (externalMix && playing && !externalSeekFence) {
+        externalPartial = null; externalExpectedByte = -1;
+        rhythmTransport(true);
+      } else clearExternalPcm(true);
+    }
     ensureExternalGraph();
-    if (batch.positionUs != null && isFinite(batch.positionUs)) {
+    var offset = Number(batch.outputStreamOffsetUs);
+    if (batch.outputStreamOffsetUs == null || !isFinite(offset) || !audioCtx) return pcmResult(snapshot);
+    if (externalMix && batch.positionUs != null && isFinite(batch.positionUs)) {
+      // The sink may already use B's stream offset while the player still
+      // displays A. Sink position can even be negative in the new coordinates.
+      // Subtract PTS and position from the SAME batch. Rebase that interval
+      // against the player sample, never against packet arrival or title time.
+      var elapsedMs = batch.positionSampledAtMs - externalMix.stamp;
+      var legacy = batch.positionSampledAtMs === undefined && externalMix.stamp === undefined;
+      if (!externalMix.valid || !legacy && (!Number.isFinite(batch.positionSampledAtMs) ||
+          !Number.isFinite(externalMix.stamp) || Math.abs(elapsedMs) > 250)) return pcmResult(snapshot);
+      var mediaAtSample = externalMix.position + (playing && !legacy ? elapsedMs * externalTransport.speed / 1000 : 0);
+      offset += Number(batch.positionUs) - mediaAtSample * 1000000;
+      mixMappedBatches++;
+    } else if (!externalMix && batch.positionUs != null && isFinite(batch.positionUs)) {
       var mapped = window.EmilySongClock ? EmilySongClock.resolve({
         epoch: String(externalTransportGeneration) + ':' + externalTransport.mediaKey + ':' + String(externalTransport.seekRevision),
         sampledAtMs: batch.positionSampledAtMs, timestamped: Object.prototype.hasOwnProperty.call(batch, 'positionSampledAtMs'),
@@ -1051,10 +1107,10 @@ var lyricSunEnergy = 0, lyricSunTarget = 0, lyricSunHold = 0, lyricSunAvg = 0, l
         Number(frame.outputStreamOffsetUs) !== Number(batch.outputStreamOffsetUs)) return;
       var lo = clamp01(Number(frame.lowImpact) || 0), wide = clamp01(Number(frame.wideImpact) || 0);
       var hi = clamp01(Number(frame.highImpact) || 0), strength = Math.max(lo, wide * .72);
-      submitRhythm({ time: (Number(frame.sampleTimeUs) - Number(frame.outputStreamOffsetUs)) / 1000000,
-        decisionTime: (Number(frame.sampleTimeUs) - Number(frame.outputStreamOffsetUs)) / 1000000,
+      submitRhythm({ time: (Number(frame.sampleTimeUs) - offset) / 1000000,
+        decisionTime: (Number(frame.sampleTimeUs) - offset) / 1000000,
         onsetTime: frame.onsetTimeUs != null && isFinite(frame.onsetTimeUs) ?
-          (Number(frame.onsetTimeUs) - Number(frame.outputStreamOffsetUs)) / 1000000 : null,
+          (Number(frame.onsetTimeUs) - offset) / 1000000 : null,
         onsetFrame: frame.onsetFrame == null ? null : Number(frame.onsetFrame), attackId: Number(frame.attackId) || 0,
         sourceFrame: Number(frame.sourceFrame), lowImpact: lo, wideImpact: wide, highImpact: hi,
         sustainedLow: clamp01(Number(frame.sustainedLow) || 0), confidence: clamp01(Number(frame.confidence) || 0),
@@ -1062,8 +1118,6 @@ var lyricSunEnergy = 0, lyricSunTarget = 0, lyricSunHold = 0, lyricSunAvg = 0, l
         mass: lo, sharpness: Math.max(lo, wide), impact: strength, primary: true,
         sourceTimed: true, dj: false }, 'native');
     });
-    var offset = Number(batch.outputStreamOffsetUs);
-    if (batch.outputStreamOffsetUs == null || !isFinite(offset) || !audioCtx) return pcmResult(snapshot);
     (batch.packets || []).forEach(function (packet) {
       if (Number(packet.generation) !== externalPcmGeneration || !isFinite(packet.presentationTimeUs)) return;
       try { decodeExternalPacket(packet, offset); }

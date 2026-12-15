@@ -7,7 +7,6 @@ import androidx.datastore.preferences.core.Preferences
 import androidx.datastore.preferences.core.stringPreferencesKey
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
-import com.songguomusic.app.data.model.LyricDocument
 import com.songguomusic.app.data.model.MusicSource
 import com.songguomusic.app.data.model.Song
 import com.songguomusic.app.data.prefs.SettingsRepository
@@ -34,6 +33,9 @@ import com.songguomusic.app.visual.emily.EmilyPausedVisualSnapshot
 import com.songguomusic.app.visual.emily.confirmedEmilyPausedVisualSnapshot
 import com.songguomusic.app.ui.screens.player.loadLyricsWithSingleRetry
 import com.songguomusic.app.ui.screens.player.distinctPlaybackLyricsRequests
+import com.songguomusic.app.ui.screens.player.PlayingLyricsState
+import com.songguomusic.app.visual.emily.EmilyStageLayout
+import com.songguomusic.app.visual.emily.StageHandoff
 import com.songguomusic.app.ui.screens.mine.mergePlaylistOrder
 import com.songguomusic.app.ui.screens.mine.readableLocalPlaylistCounts
 import dagger.hilt.android.lifecycle.HiltViewModel
@@ -153,6 +155,21 @@ class ImmersiveViewModel @Inject constructor(
     // Read-only adapters: the Emily presentation never creates or controls a player.
     internal val emilyPlayer get() = player.player
     internal val emilySpectrum get() = player.spectrumProcessor
+    private val duet = StageDuet(viewModelScope) { other ->
+        lyricsRepository.peekCachedLyrics(other, preserveEmptyCues = true, includeWordTimings = true, preferNativeWordLines = true)
+            ?: lyricsRepository.loadLyrics(other, preserveEmptyCues = true, includeWordTimings = true, preferNativeWordLines = true)
+    }
+
+    internal fun visualHandoff(geometry: EmilyStageLayout.Geometry): StageHandoff? {
+        val mix = player.visualHandoff()
+        val key = song.value?.stableKey
+        val options = emilySettings.value
+        val showDuet = duet.sample(mix?.takeIf { options.particleLyrics && active.value && foreground.value },
+            queue.value, player.recentAccountRevision.value, key, lyrics.value.takeIf { it.songKey == key }?.document,
+            lyricOffset.value, translation.value && options.lyricTranslationMode != "off")
+        return mix?.let { StageHandoff(it, if (showDuet) duet.payload(geometry, options.lyricDisplayMode) else null) }
+    }
+    internal fun emilyStageBridge() = player.audibleStageBridge()
     private fun neteaseAnalysisStamp(prefs: Preferences): String? =
         prefs[stringPreferencesKey("cookie_ciphertext")]?.takeIf(String::isNotBlank)?.let { encrypted ->
             analysisScopeDigest(encrypted, prefs[stringPreferencesKey("profile_json")])
@@ -179,17 +196,40 @@ class ImmersiveViewModel @Inject constructor(
     private fun platformAnalysisScope(source: MusicSource) = fencedAnalysisScopes(source.name,
         context.platformAccountStore.data.map { platformAnalysisStamp(it, source) }, { platforms.session(source) },
         { platformAnalysisStamp(context.platformAccountStore.data.first(), source) }) { session, stamp ->
+        val loggedIn = session?.loggedIn == true && session.source == source
+        val rightsKnown = (session?.vipKnown == true && session.vipType >= 0) ||
+            (loggedIn && source in setOf(MusicSource.KUGOU, MusicSource.BODIAN))
         analysisSourceScope(source.name, stamp, session?.userId,
-            loggedIn = session?.loggedIn == true && session.source == source,
-            rightsKnown = session?.vipKnown == true && session.vipType >= 0,
+            loggedIn = loggedIn,
+            rightsKnown = rightsKnown,
             rightsTag = "${session?.vipKnown}:${session?.vipType}:${session?.writeReady}")
     }
+    private val pluginAnalysisScope: Flow<EmilyAnalysisSourceScope> = plugins.analysisScopeFingerprint
+        .map { fingerprint ->
+            val enabled = fingerprint.isNotBlank()
+            analysisSourceScope(
+                source = MusicSource.PLUGIN.name,
+                credentialStamp = if (enabled) analysisScopeDigest(fingerprint) else null,
+                accountId = if (enabled) "plugins" else null,
+                loggedIn = enabled,
+                rightsKnown = enabled,
+                rightsTag = if (enabled) "enabled" else "none",
+            )
+        }
+        .distinctUntilChanged()
     // Optional analysis identity only. Store/session failures cannot alter the original player/catalog.
     private val analysisAuthorityTracker = EmilyAnalysisAuthorityTracker()
-    internal val emilyAnalysisAuthority = combine(neteaseAnalysisScope,
-        platformAnalysisScope(MusicSource.KUGOU), platformAnalysisScope(MusicSource.QQ),
-        platformAnalysisScope(MusicSource.QISHUI), platformAnalysisScope(MusicSource.BODIAN)) { n, k, q, s, b ->
-        analysisAuthorityTracker.update(listOf(n, k, q, s, b))
+    internal val emilyAnalysisAuthority = combine(
+        combine(
+            neteaseAnalysisScope,
+            platformAnalysisScope(MusicSource.KUGOU),
+            platformAnalysisScope(MusicSource.QQ),
+            platformAnalysisScope(MusicSource.QISHUI),
+            platformAnalysisScope(MusicSource.BODIAN),
+        ) { n, k, q, s, b -> listOf(n, k, q, s, b) },
+        pluginAnalysisScope,
+    ) { builtins, plugin ->
+        analysisAuthorityTracker.update(builtins + plugin)
     }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000L),
         com.songguomusic.app.visual.emily.EmilyAnalysisAuthority(
             com.songguomusic.app.visual.emily.EmilyAnalysisAuthority.nextEpoch(), emptySet()))
@@ -204,39 +244,41 @@ class ImmersiveViewModel @Inject constructor(
             controllerPlayIntent = player.isPlaying.value,
         )
     }
-    val emilySettings = settings.emilyVisualSettings.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000L),
+    val emilySettings = settings.emilyEditor.displayed.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000L),
         com.songguomusic.app.data.prefs.EmilyVisualSettings())
     private val active = MutableStateFlow(false)
     private val foreground = MutableStateFlow(false)
     private val stageVisited = MutableStateFlow(false)
     private val shelf = MutableStateFlow(false)
-    val lyricsLoading = MutableStateFlow(true)
-    val lyrics = active
+    // A transport callback may change tracks before Compose observes the corresponding document.
+    // Keep the request owner, loading flag and result together all the way to the stage.
+    internal val lyrics = active
         .flatMapLatest { enabled ->
-            if (!enabled) {
-                lyricsLoading.value = false
-                flowOf(null)
-            } else {
-                song.distinctPlaybackLyricsRequests().flatMapLatest { current ->
-                    flow<LyricDocument?> {
-                        emit(null)
-                        lyricsLoading.value = current != null
-                        try {
-                            if (current != null) emit(loadLyricsWithSingleRetry(current.source) {
-                                lyricsRepository.loadLyrics(
-                                    current,
-                                    preserveEmptyCues = true,
-                                    includeWordTimings = true,
-                                    preferNativeWordLines = true,
-                                )
-                            })
-                        } catch (e: CancellationException) { throw e }
-                        catch (_: Exception) { emit(null) }
-                        finally { lyricsLoading.value = false }
+            if (!enabled) return@flatMapLatest flowOf(PlayingLyricsState())
+            song.distinctPlaybackLyricsRequests().flatMapLatest request@{ current ->
+                if (current == null) return@request flowOf(PlayingLyricsState())
+                val key = current.stableKey
+                flow {
+                    val cached = lyricsRepository.peekCachedLyrics(
+                        current, preserveEmptyCues = true, includeWordTimings = true, preferNativeWordLines = true,
+                    )
+                    if (cached != null) {
+                        emit(PlayingLyricsState(key, cached))
+                        return@flow
                     }
+                    emit(PlayingLyricsState(key, loading = true))
+                    val document = loadLyricsWithSingleRetry(current.source) {
+                        lyricsRepository.loadLyrics(
+                            current, preserveEmptyCues = true, includeWordTimings = true, preferNativeWordLines = true,
+                        )
+                    }
+                    emit(PlayingLyricsState(key, document))
+                }.catch { error ->
+                    if (error is CancellationException || error !is Exception) throw error
+                    emit(PlayingLyricsState(key))
                 }
             }
-        }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000L), null)
+        }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000L), PlayingLyricsState())
     val translation = settings.showLyricsTranslation.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000L), true)
     val lyricOffset = settings.lyricsOffsetMs.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000L), 0L)
     private val accounts = combine(netease.session, platforms.session(MusicSource.KUGOU),
@@ -497,12 +539,14 @@ class ImmersiveViewModel @Inject constructor(
     }
 
     fun setActive(value: Boolean) {
+        if (!value) duet.clear()
         active.value = value
         if (value) stageVisited.value = true
         updateAnalysis()
         if (!value) closeDetail()
     }
     fun setForeground(value: Boolean) {
+        if (!value) duet.clear()
         foreground.value = value
         updateAnalysis()
     }

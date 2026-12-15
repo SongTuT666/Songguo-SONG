@@ -18,10 +18,18 @@ internal class VerifiedAnalysisMediaGateway(
         data class Binary(val input: InputStream, val mime: String, val bytes: Long?, val status: Int, val policy: String) : Result
         data class Proof(val value: VerifiedAnalysisMediaStore.Proof) : Result
     }
-    fun read(url: String, key: String?, owner: Long, forceFull: Boolean, current: () -> Boolean): Result {
+    fun read(
+        url: String,
+        key: String?,
+        owner: Long,
+        forceFull: Boolean,
+        current: () -> Boolean,
+        headers: Map<String, String> = emptyMap(),
+    ): Result {
         if (!current()) throw IOException("Stale visual resource")
         val candidate = if (!forceFull && key != null) store.candidate(key) else null
         val request = Request.Builder().url(url).get().apply {
+            headers.forEach { (name, value) -> header(name, value) }
             candidate?.let { header("If-None-Match", it.etag) }
         }.build()
         val call = client.newCall(request)
@@ -46,7 +54,7 @@ internal class VerifiedAnalysisMediaGateway(
                 if (proof != null && current()) return Result.Proof(proof)
                 if (key != null) store.discard(key)
                 // Missing/expired/pinned files or a malformed 304 cannot impersonate an audio body.
-                if (candidate != null && !forceFull && current()) return read(url, key, owner, true, current)
+                if (candidate != null && !forceFull && current()) return read(url, key, owner, true, current, headers)
                 throw IOException("Unverified visual response")
             }
             val body = reply.body

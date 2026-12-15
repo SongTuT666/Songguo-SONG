@@ -505,15 +505,24 @@ internal fun ImmersivePlaybackCard(
     } // The same fixed-foreground playback material as Home.
 
     if (showEmilySettingsSheet) {
-        val emilySettings by viewModel.emilyVisualSettings.collectAsStateWithLifecycle()
-        val showTranslation by viewModel.showLyricsTranslation.collectAsStateWithLifecycle()
-        val lyricOffset by viewModel.lyricsOffsetMs.collectAsStateWithLifecycle()
-        EmilySettingsSheet(settings = emilySettings, showTranslation = showTranslation,
-            lyricsOffsetMs = lyricOffset, glassColor = playerGlassColor,
-            onSettingsChange = viewModel::setEmilyVisualSettings,
-            onShowTranslationChange = viewModel::setShowLyricsTranslation,
-            onLyricsOffsetChange = viewModel::setLyricsOffsetMs,
-            onDismiss = { showEmilySettingsSheet = false })
+        val panel by viewModel.emilyPanel.collectAsStateWithLifecycle(initialValue = null)
+        val stage = com.songguomusic.app.visual.emily.LocalRetainedEmilyScene.current?.currentLease?.view
+        val media = stage?.tuningMedia?.collectAsStateWithLifecycle()?.value?.takeIf { it.key == song?.stableKey }
+        val phase = stage?.stagePhase?.collectAsStateWithLifecycle()?.value
+        val playing by viewModel.isPlaying.collectAsStateWithLifecycle()
+        panel?.let { (visual, translation, offset) ->
+            EmilySettingsSheet(
+                settings = visual, showTranslation = translation, lyricsOffsetMs = offset,
+                glassColor = playerGlassColor, playing = playing, stagePhase = phase,
+                hasCover = media?.cover, hasLyrics = media?.lyrics, hasTranslation = media?.translation,
+                onPreview = { stage?.previewTuning(it) },
+                onCompare = viewModel::compareEmilyVisualSettings,
+                onSettingsChange = viewModel::setEmilyVisualSettings,
+                onShowTranslationChange = viewModel::setShowLyricsTranslation,
+                onLyricsOffsetChange = viewModel::setLyricsOffsetMs,
+                onDismiss = { showEmilySettingsSheet = false },
+            )
+        }
     }
 
     // Existing timer, comment and playlist dialogs are wired below.

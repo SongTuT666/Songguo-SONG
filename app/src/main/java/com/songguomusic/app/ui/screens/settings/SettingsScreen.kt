@@ -116,6 +116,7 @@ import com.songguomusic.app.update.UpdateViewModel
 import com.songguomusic.app.data.listening.ListeningRecordRepository
 import com.songguomusic.app.data.model.MusicSource
 import com.songguomusic.app.data.plugins.MusicPluginRepository
+import com.songguomusic.app.data.prefs.EmilyVisualSettings
 import com.songguomusic.app.data.prefs.SettingsRepository
 import com.songguomusic.app.data.prefs.AnimationSpeed
 import com.songguomusic.app.data.prefs.AudioDecoderPreference
@@ -164,7 +165,7 @@ internal data class ListeningCalendarSourceSettings(
 class SettingsViewModel @Inject constructor(
     private val settingsRepository: SettingsRepository,
     private val privateAccounts: PrivatePlaybackAccounts,
-    playerController: PlayerController,
+    private val playerController: PlayerController,
     records: ListeningRecordRepository,
     plugins: MusicPluginRepository,
 ) : ViewModel() {
@@ -174,6 +175,12 @@ class SettingsViewModel @Inject constructor(
 
     fun setAnimationSpeed(speed: AnimationSpeed) {
         viewModelScope.launch { settingsRepository.setAnimationSpeed(speed) }
+    }
+
+    internal val stageVisuals = settingsRepository.emilyVisualSettings
+
+    internal fun updateStageVisuals(value: EmilyVisualSettings) {
+        settingsRepository.emilyEditor.edit(viewModelScope, value)
     }
 
     internal val displayRefreshRatePreference: StateFlow<DisplayRefreshRatePreference?> =
@@ -243,6 +250,8 @@ class SettingsViewModel @Inject constructor(
     internal val fusionCacheLimitMb = settingsRepository.fusionCacheLimitMb
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000L), DEFAULT_FUSION_CACHE_LIMIT_MB)
 
+    internal suspend fun clearFusionCache(): Long? = playerController.clearFusionCache()
+
     fun setFusionCacheLimitMb(limitMb: Int) {
         viewModelScope.launch { settingsRepository.setFusionCacheLimitMb(limitMb) }
     }
@@ -261,11 +270,11 @@ class SettingsViewModel @Inject constructor(
         viewModelScope.launch { settingsRepository.setAutoAdaptQualityByNetwork(enabled) }
     }
 
-    val autoSkipVipSongs: StateFlow<Boolean> = settingsRepository.autoSkipVipSongs
+    val autoSkipUnavailableSongs: StateFlow<Boolean> = settingsRepository.autoSkipUnavailableSongs
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000L), true)
 
-    fun setAutoSkipVipSongs(enabled: Boolean) {
-        viewModelScope.launch { settingsRepository.setAutoSkipVipSongs(enabled) }
+    fun setAutoSkipUnavailableSongs(enabled: Boolean) {
+        viewModelScope.launch { settingsRepository.setAutoSkipUnavailableSongs(enabled) }
     }
 
     val onlyLoggedInSearchSources: StateFlow<Boolean> = settingsRepository.onlyLoggedInSearchSources
@@ -537,6 +546,13 @@ internal fun SettingsScreen(
                 settingsSection(selectedCategory, "animation-speed", 12.dp) {
                     animationSpeedContent()
                 }
+                settingsSection(selectedCategory, "ai-stage", 12.dp) {
+                    val stage by viewModel.stageVisuals.collectAsStateWithLifecycle(initialValue = null)
+                    StageSettingSwitch(
+                        stage, palette, rootCardInteractive && expansion.isDetailInteractive && readyCategory == category,
+                        viewModel::updateStageVisuals,
+                    )
+                }
             }
             if (selectedCategory == SettingsCategory.PLAYBACK) {
                 val playbackSettings by viewModel.playbackInterruptionSettings.collectAsStateWithLifecycle()
@@ -545,11 +561,6 @@ internal fun SettingsScreen(
                 settingsSection(selectedCategory, "audio-fade", 12.dp) {
                     val transitionMode by viewModel.audioTransitionMode.collectAsStateWithLifecycle()
                     val selectedTransition = transitionMode ?: AudioTransitionMode.CROSSFADE
-                    val transitionDescription = when (selectedTransition) {
-                        AudioTransitionMode.OFF -> null
-                        AudioTransitionMode.CROSSFADE -> "切歌重叠，暂停与播放渐强渐弱"
-                        AudioTransitionMode.SMART -> "本地和网易云开播后提前准备下一首的混音，其他情况沿用交叉"
-                    }
                     PlaybackChoiceSetting(
                         title = "音乐过渡",
                         tag = "settings_audio_transition_mode",
@@ -557,7 +568,6 @@ internal fun SettingsScreen(
                         options = AudioTransitionMode.entries,
                         label = { it.label },
                         optionId = { it.storedValue },
-                        description = transitionDescription,
                         enabled = transitionMode != null && detailEnabled,
                         onSelect = viewModel::setAudioTransitionMode,
                     )
@@ -578,6 +588,9 @@ internal fun SettingsScreen(
                         )
                     }
                 } else if (currentTransition == AudioTransitionMode.SMART) {
+                    settingsSection(selectedCategory, "ai-stems", 12.dp) {
+                        StemSettings(palette, detailEnabled)
+                    }
                     settingsSection(selectedCategory, "fusion-cache-limit", 12.dp) {
                         val limitMb by viewModel.fusionCacheLimitMb.collectAsStateWithLifecycle()
                         PlaybackChoiceSetting(
@@ -587,11 +600,13 @@ internal fun SettingsScreen(
                             options = FUSION_CACHE_LIMITS_MB,
                             label = { if (it == 0) "关闭" else "$it MB" },
                             optionId = Int::toString,
-                            description = "只缓存交接片段。关闭后清除缓存，仍可智能混音",
                             enabled = detailEnabled,
                             menuWidthDp = 136.dp,
                             onSelect = viewModel::setFusionCacheLimitMb,
                         )
+                    }
+                    settingsSection(selectedCategory, "fusion-cache-clear", 12.dp) {
+                        ClearMixCacheRow(detailEnabled, viewModel::clearFusionCache)
                     }
                 }
                 settingsSection(selectedCategory, "audio-decoder", 12.dp) {
@@ -665,14 +680,14 @@ internal fun SettingsScreen(
                         enabled = detailEnabled,
                     )
                 }
-                settingsSection(selectedCategory, "auto-skip-vip-songs", 12.dp) {
-                    val autoSkipVipSongs by viewModel.autoSkipVipSongs.collectAsStateWithLifecycle()
+                settingsSection(selectedCategory, "auto-skip-unavailable-songs", 12.dp) {
+                    val autoSkipUnavailableSongs by viewModel.autoSkipUnavailableSongs.collectAsStateWithLifecycle()
                     PlaybackSettingSwitch(
-                        title = "没有 VIP 权限时自动跳过 VIP 歌曲",
-                        checked = autoSkipVipSongs,
-                        tag = "settings_auto_skip_vip_songs",
+                        title = "自动跳过无法播放的歌曲",
+                        checked = autoSkipUnavailableSongs,
+                        tag = "settings_auto_skip_unavailable_songs",
                         palette = palette,
-                        onChange = viewModel::setAutoSkipVipSongs,
+                        onChange = viewModel::setAutoSkipUnavailableSongs,
                     )
                 }
                 settingsSection(selectedCategory, "logged-in-sources", 12.dp) {
@@ -1044,6 +1059,25 @@ private fun ListeningCalendarSourceSection(
             )
         }
     }
+}
+
+/** Shares the visual preference with the immersive sheet, never the audio stem switch. */
+@Composable
+internal fun StageSettingSwitch(
+    value: EmilyVisualSettings?, palette: ListeningCardPalette, enabled: Boolean,
+    onChange: (EmilyVisualSettings) -> Unit,
+) {
+    PlaybackSettingSwitch(
+        title = "AI 舞台", checked = value?.stageEnabled == true, tag = "settings_ai_stage",
+        description = when (value?.stageMode) {
+            "parts" -> "沉浸画面跟随声部"
+            "sections" -> "沉浸画面跟随歌曲段落"
+            "arrange" -> "沉浸画面跟随声部和段落"
+            else -> "可在沉浸页选择跟随方式"
+        },
+        enabled = enabled && value != null, palette = palette,
+        onChange = { enabledNow -> value?.let { onChange(it.withStageEnabled(enabledNow)) } },
+    )
 }
 
 @Composable

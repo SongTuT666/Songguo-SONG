@@ -17,8 +17,70 @@ class AdaptiveMixTest {
         return signal
     }
 
+    @Test fun stopOverRoomSoundIsStableAndDoesNotEraseAnEncore() {
+        fun release(move: Int, room: Double, replay: Boolean = false): Pair<Int,Int>? {
+            val pcm = stereo(12) { i ->
+                val j = i - move
+                val amp = when {
+                    j < 6*rate || replay && j in 8*rate..9*rate -> .3
+                    j < 10*rate -> room
+                    else -> .0
+                }
+                amp*sin(2*PI*300*j/rate)
+            }
+            val edge = AdaptiveMix.Edge(pcm)
+            assertTrue(edge.analyze())
+            return AdaptiveMix.roomRelease(edge)
+        }
+        val original = requireNotNull(release(0,.043))
+        val moved = requireNotNull(release(96,.043))
+        assertTrue(abs(original.first-600) < 8)
+        assertTrue(abs(original.first-moved.first) <= 2)
+        assertNull(release(0,.0))
+        assertNull(release(0,.30))
+        assertNull(release(0,.043,true))
+    }
+
+    @Test fun longFadeReusesTheEarlyClockWithBothSeekAndTailProtection() {
+        fun track(finalLevel: Double = .0, hidden: Boolean = false) = stereo(24,true) { i ->
+            val t = i.toDouble()/rate
+            val gain = when {
+                hidden && t in 21.0..21.9 -> .035
+                t < 9.0 -> .36
+                else -> max(finalLevel,.36*exp(-(t-9.0)*1.4))
+            }
+            gain*sin(.024*i)
+        }
+        val a = track()
+        val b = stereo(14) { i -> .25*sin(.037*i) }
+        fun quiet(x: FloatArray): Boolean {
+            val edge=AdaptiveMix.Edge(x)
+            assertTrue(edge.analyze())
+            return AdaptiveMix.hasQuietTail(edge)
+        }
+        assertTrue(quiet(a))
+        assertFalse(quiet(track(.003)))
+        assertFalse(quiet(track(hidden=true)))
+        val found = AdaptiveMix.prepare(TrackClip(a,100.0,124.0,44100,false),
+            TrackClip(b,.0,126.0,44100,false),124_000_000,PairHarmony(a,b),false,"none",true)
+        val offer = requireNotNull(found.firstNotNullOfOrNull { it.render() })
+        val time = offer.time
+        assertTrue(time.native && time.early && time.valid)
+        assertTrue(time.durationUs-time.exitUs > 10_000_000)
+        assertTrue(time.canEnter(time.startUs))
+        assertFalse(time.canEnter(time.exitUs-610_000))
+        assertEquals(time.startUs+time.transferUs,time.writtenUs(time.durationUs))
+        assertEquals(time.durationUs+time.resumeUs,time.mediaUs(time.startUs+time.lengthUs))
+        val first = (time.startUs-100_000_000)*48/1000
+        val last = time.resumeUs*48/1000
+        assertEquals(a[2*first.toInt()],offer.samples.first(),.0001f)
+        assertEquals(b[2*last.toInt()-1],offer.samples.last(),.0001f)
+    }
+
     private fun checkBridge(a: FloatArray, b: FloatArray): AdaptiveBridge {
         val r = requireNotNull(AdaptiveMix.render(a, b))
+        assertTrue(r.choice.startsWith("native/"))
+        assertTrue(r.choice.split('/')[1].toInt() > 1)
         val first = (rate * r.startSecA).roundToInt()
         val next = (rate * r.endSecB).roundToInt()
         val length = r.samples.size * 1_000_000L / (rate * 2)

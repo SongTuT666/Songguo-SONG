@@ -203,14 +203,21 @@ class NeteasePlaylistViewModel @Inject constructor(
                 if (currentSession?.profile?.userId?.toString() != owner?.id || currentSession?.cookie != session?.cookie ||
                     !isCurrent() || resolution.externalStarted) return@launch
                 val playable = resolution.song
+                val currentPlaylist = playlist.value
+                val sourceLabel = currentPlaylist?.name ?: "网易云歌单"
                 if (playable == null) {
-                    notice.value = resolution.message ?: "这首歌暂时无法播放"
+                    if (playerController.playAfterUnavailable(
+                            snapshot, index, resolution, sourceLabel, playlistKey = playback.key,
+                            playlistArtworkUrl = currentPlaylist?.coverUrl, shuffle = shuffle,
+                        )) {
+                        notice.value = null
+                        onStarted()
+                    } else notice.value = resolution.message ?: "这首歌暂时无法播放"
                     return@launch
                 }
-                val currentPlaylist = playlist.value
                 val started = playerController.playOnlineQueue(
                     songs = snapshot, startIndex = index, playableCurrent = playable,
-                    source = currentPlaylist?.name ?: "网易云歌单", playlistKey = playback.key,
+                    source = sourceLabel, playlistKey = playback.key,
                     playlistArtworkUrl = currentPlaylist?.coverUrl, shuffle = shuffle,
                 )
                 if (started) {

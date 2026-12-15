@@ -517,7 +517,26 @@ internal fun canRecordRecentQueueSelection(song: Song, conflictingQishuiSource: 
     queuePlaybackUnavailableReason(song, conflictingQishuiSource) == null && (song.source != MusicSource.QQ ||
         song.remoteStreamUrl?.toHttpUrlOrNull() != null && mediaId == song.stableKey && mediaRow == song.platformRowKey())
 
-/** Only new queues filter catalog-only neighbors. A restored queue retains every saved occurrence and index. */
+/** The lazy resolver must see unavailable occurrences so its live skip setting can decide.
+ * Never admit a foreign source under the authority of a Qishui playlist. */
+internal fun lazyQueueSelection(
+    songs: List<Song>, index: Int, playlistKey: String?, restoringSavedQueue: Boolean,
+    skipUnavailable: Boolean, onUnavailable: (String) -> Unit,
+): Pair<List<Song>, Int>? {
+    val selected = songs.getOrNull(index) ?: return null
+    if (songs.any { it.conflictsWithQishuiPlaylist(playlistKey) }) {
+        return inAppQueueSelection(songs, index, playlistKey, restoringSavedQueue, onUnavailable)
+    }
+    if (!skipUnavailable || songs.size < 2 || restoringSavedQueue) {
+        queuePlaybackUnavailableReason(selected)?.let {
+            onUnavailable(it)
+            return null
+        }
+    }
+    return songs to index
+}
+
+/** Strict admission for a source-conflicted list. Restores retain every saved occurrence. */
 internal fun inAppQueueSelection(
     songs: List<Song>, index: Int, playlistKey: String? = null, restoringSavedQueue: Boolean = false, onUnavailable: (String) -> Unit,
 ): Pair<List<Song>, Int>? {
@@ -786,28 +805,6 @@ internal class SongLoadErrorHandlingPolicy : DefaultLoadErrorHandlingPolicy(3) {
     override fun getMinimumLoadableRetryCount(dataType: Int): Int = 3
 }
 
-/**
- * Distinguishes transient network/vkey outages during background playback from authoritative
- * terminal rejections (VIP/rights denial, expired login, rate limit, unavailable/copyright track).
- */
-internal fun shouldRetryOnlinePlaybackResolution(
-    resolution: PlaybackResolution,
-    source: MusicSource,
-): Boolean {
-    if (source == MusicSource.LOCAL || source == MusicSource.SPOTIFY) return false
-    if (resolution.song != null || resolution.externalStarted || resolution.vipRequired) return false
-    if (resolution.observedSong != null) return false
-    val message = resolution.message.orEmpty()
-    if (message.isBlank()) return true
-    val terminalMarkers = listOf(
-        "会员", "绿钻", "VIP", "vip", "登录", "版权", "下架", "试听", "无权",
-        "频率受限", "429", "401", "403", "暂未提供", "暂未向", "未提供", "已停用",
-        "需要另行适配", "插件未返回", "缺少有效", "缺少歌曲标识", "未提供这首歌的音频",
-        "不符", "不可播放", "账号或播放设置正在变化",
-    )
-    return terminalMarkers.none { it in message }
-}
-
 /** The same visible occurrence must still own this request when its account-scoped resolver returns. */
 internal class PendingQueueSelection(private val request: Long, private val itemUid: String, private val qqAccountRevision: Long?) {
     fun index(liveRequest: Long, liveQqAccount: Long, uids: List<String>, currentIndex: Int?): Int? {
@@ -864,9 +861,12 @@ internal class QqPlaybackAccountReads {
     }
 }
 
-/** One playback action owns its notice, three-second grace and any subsequent denied queue entries. */
-internal class QqVipQueueAdvance(allowAdvance: Boolean = true) {
+/** One selection owns all its failed occurrence IDs, including duplicates of the same recording. */
+internal class UnavailableQueueAdvance(allowAdvance: Boolean = true, private val automatic: Boolean = false) {
     private val denied = mutableSetOf<String>()
+    val failureCount get() = denied.size
+    val hasFailures get() = denied.isNotEmpty()
+    fun exhausted(uids: List<String>) = denied.size >= uids.size && uids.all { it in denied }
     private var job: Job? = null
     private var cancelled = !allowAdvance
     val canAdvance: Boolean get() = !cancelled
@@ -892,10 +892,31 @@ internal class QqVipQueueAdvance(allowAdvance: Boolean = true) {
         val first = denied.isEmpty()
         if (!denied.add(itemUid)) return null
         if (first) postNotice()
-        if (cancelled || denied.size >= itemUids.size || denied.size >= MAX_CONSECUTIVE_AUTO_SKIPS || !enabled()) return null
-        if (first) wait(3_000L) else yield()
+        if (cancelled || denied.size >= itemUids.size || !enabled()) return null
+        if (first && !automatic) wait(3_000L) else yield()
         if (!enabled() || cancelled) return null
-        var index = selectedIndex() ?: return null
+        return nextCandidate(itemUids, selectedIndex() ?: return null, mode, navigator)
+    }
+
+    fun nextAfterMediaFailure(
+        itemUid: String, itemUids: List<String>, index: Int, mode: PlayMode, navigator: ShuffleQueueNavigator,
+        nativeNext: ((Int) -> Int)? = null,
+    ): Int? {
+        if (cancelled || itemUids.getOrNull(index) != itemUid || !denied.add(itemUid) || exhausted(itemUids)) return null
+        if (nativeNext == null) return nextCandidate(itemUids, index, mode, navigator)
+        var cursor = index
+        repeat(itemUids.size) {
+            cursor = nativeNext(cursor)
+            if (cursor !in itemUids.indices) return null
+            if (itemUids[cursor] !in denied) return cursor
+        }
+        return null
+    }
+
+    private fun nextCandidate(
+        itemUids: List<String>, current: Int, mode: PlayMode, navigator: ShuffleQueueNavigator,
+    ): Int? {
+        var index = current
         // A denied item cannot repeat. Like explicit Next, leave Repeat One active for the next playable item.
         val shuffle = navigator.takeIf { mode == PlayMode.SHUFFLE }
         fun advance(): Boolean {
@@ -911,9 +932,6 @@ internal class QqVipQueueAdvance(allowAdvance: Boolean = true) {
         return null
     }
 
-    companion object {
-        internal const val MAX_CONSECUTIVE_AUTO_SKIPS = 10
-    }
 }
 
 /** Identity comes from the released player's actual MediaItem, never early UI metadata. */
