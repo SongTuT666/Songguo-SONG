@@ -101,6 +101,7 @@ enum class SoftLiquidGlyph {
     CLOUD_DOWNLOAD,
     NETEASE_ROAM,
     NETEASE_HEARTBEAT,
+    BODIAN_AI_DJ,
 }
 
 /**
@@ -313,5 +314,6 @@ internal fun softLiquidDrawableFor(glyph: SoftLiquidGlyph): Int = when (glyph) {
     SoftLiquidGlyph.CLOUD_DOWNLOAD -> R.drawable.soft_liquid_cloud_download
     SoftLiquidGlyph.NETEASE_ROAM -> R.drawable.soft_liquid_roam
     SoftLiquidGlyph.NETEASE_HEARTBEAT -> R.drawable.soft_liquid_heartbeat
+    SoftLiquidGlyph.BODIAN_AI_DJ -> R.drawable.soft_liquid_ai_dj
 }
 

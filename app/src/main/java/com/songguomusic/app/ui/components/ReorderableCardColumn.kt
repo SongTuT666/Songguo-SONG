@@ -87,6 +87,125 @@ private class CardColumnCoordinates {
 
 internal data class CardColumnDropPreview<K : Any>(val key: K, val index: Int, val heightPx: Int)
 
+internal data class CardSlot2D(
+    val left: Float,
+    val top: Float,
+    val width: Float,
+    val height: Float,
+    val isCompact: Boolean = false,
+) {
+    val right: Float get() = left + width
+    val bottom: Float get() = top + height
+    val centerX: Float get() = left + width * 0.5f
+    val centerY: Float get() = top + height * 0.5f
+}
+
+/**
+ * Packs mixed full-width and half-width compact cards into rows:
+ * - Two consecutive compact cards share a row side-by-side (`left` and `right`).
+ * - A lone compact card before a full-width card (or at the end) stays half-width on the left,
+ *   leaving the right half of that row empty.
+ */
+internal fun <K> compactCardSlots(
+    keys: List<K>,
+    isCompact: (K) -> Boolean,
+    heights: Map<K, Int>,
+    fullWidthPx: Float,
+    spacingPx: Float,
+    compactPadPx: Float,
+    compactGapPx: Float,
+): Map<K, CardSlot2D> {
+    val safeFull = fullWidthPx.coerceAtLeast(0f)
+    val halfWidth = ((safeFull - compactPadPx * 2f - compactGapPx) * 0.5f).coerceAtLeast(0f)
+    val leftX = compactPadPx
+    val rightX = compactPadPx + halfWidth + compactGapPx
+    val slots = LinkedHashMap<K, CardSlot2D>(keys.size)
+    var y = 0f
+    var pendingLeftHeight: Float? = null
+    for (key in keys) {
+        val h = (heights[key] ?: 0).toFloat().coerceAtLeast(0f)
+        if (!isCompact(key)) {
+            if (pendingLeftHeight != null) {
+                y += pendingLeftHeight + spacingPx
+                pendingLeftHeight = null
+            }
+            slots[key] = CardSlot2D(0f, y, safeFull, h, isCompact = false)
+            y += h + spacingPx
+        } else if (pendingLeftHeight == null) {
+            slots[key] = CardSlot2D(leftX, y, halfWidth, h, isCompact = true)
+            pendingLeftHeight = h
+        } else {
+            slots[key] = CardSlot2D(rightX, y, halfWidth, h, isCompact = true)
+            y += maxOf(pendingLeftHeight, h) + spacingPx
+            pendingLeftHeight = null
+        }
+    }
+    return slots
+}
+
+internal fun compactSlotsTotalHeight(slots: Collection<CardSlot2D>): Float =
+    slots.maxOfOrNull { it.bottom } ?: 0f
+
+internal fun <K> cardDropIndex2D(
+    original: List<K>,
+    from: Int,
+    currentTarget: Int,
+    draggedCenterX: Float,
+    draggedCenterY: Float,
+    isCompact: (K) -> Boolean,
+    heights: Map<K, Int>,
+    fullWidthPx: Float,
+    spacingPx: Float,
+    compactPadPx: Float,
+    compactGapPx: Float,
+): Int {
+    if (from !in original.indices || fullWidthPx <= 0f) return currentTarget
+    val dragKey = original[from]
+    val dragCompact = isCompact(dragKey)
+    fun slotFor(candidateIndex: Int): Pair<List<K>, CardSlot2D>? {
+        val order = movedCard(original, from, candidateIndex)
+        val slot = compactCardSlots(order, isCompact, heights, fullWidthPx, spacingPx, compactPadPx, compactGapPx)[dragKey]
+            ?: return null
+        return order to slot
+    }
+    val currentPair = slotFor(currentTarget) ?: return currentTarget
+    val currentSlot = currentPair.second
+
+    fun score(order: List<K>, slot: CardSlot2D, candidateIndex: Int): Float {
+        val dx = if (dragCompact) draggedCenterX - slot.centerX else 0f
+        val dy = draggedCenterY - slot.centerY
+        var dist = kotlin.math.hypot(dx, dy)
+        if (!dragCompact && candidateIndex in 1 until order.lastIndex) {
+            if (isCompact(order[candidateIndex - 1]) && isCompact(order[candidateIndex + 1])) {
+                var run = 0
+                var i = candidateIndex - 1
+                while (i >= 0 && isCompact(order[i])) {
+                    run++
+                    i--
+                }
+                if (run % 2 == 1) dist += maxOf(slot.height * 0.45f, 48f)
+            }
+        }
+        return dist
+    }
+
+    val currentScore = score(currentPair.first, currentSlot, currentTarget)
+    val hysteresis = minOf(currentSlot.width, currentSlot.height).coerceAtLeast(36f) * 0.10f
+    var bestIndex = currentTarget
+    var bestScore = currentScore - hysteresis
+
+    for (cand in original.indices) {
+        if (cand == currentTarget) continue
+        val (candOrder, candSlot) = slotFor(cand) ?: continue
+        val candScore = score(candOrder, candSlot, cand)
+        if (candScore < bestScore) {
+            bestScore = candScore
+            bestIndex = cand
+        }
+    }
+    return bestIndex
+}
+
 internal fun cardColumnDropOffset(index: Int, movingIndex: Float, extent: Float): Float =
     (index + 1f - movingIndex).coerceIn(0f, 1f) * extent
 
@@ -142,6 +261,9 @@ internal fun <T, K : Any> ReorderableCardColumn(
     onCardDrop: (T, Rect) -> Boolean = { _, _ -> false },
     externalDropPreview: CardColumnDropPreview<K>? = null,
     externalDropPreviewContent: @Composable (K) -> Unit = {},
+    isCompactKey: ((K) -> Boolean)? = null,
+    compactHorizontalPadding: Dp = Dp(0f),
+    compactGap: Dp = Dp(0f),
     content: @Composable (item: T, index: Int, handle: Modifier, lifted: Boolean) -> Unit,
 ) {
     val keys = items.map(itemKey)
@@ -152,10 +274,16 @@ internal fun <T, K : Any> ReorderableCardColumn(
     val columnCoordinates = remember { CardColumnCoordinates() }
     val motion = LocalSongMotion.current
     val freeDrag = onCardDragStarted != null
-    val spacingPx = with(LocalDensity.current) {
+    val density = LocalDensity.current
+    val spacingPx = with(density) {
         // Arrangement.spacedBy places measured children on integer-pixel slots.
         if (freeDrag) spacing.roundToPx().toFloat() else spacing.toPx()
     }
+    val compactPadPx = with(density) { compactHorizontalPadding.roundToPx().toFloat() }
+    val compactGapPx = with(density) { compactGap.roundToPx().toFloat() }
+    val use2DLayout = isCompactKey != null
+    val compactCheck: (K) -> Boolean = isCompactKey ?: { false }
+    var layoutWidthPx by remember { mutableStateOf(0f) }
     val haptics = LocalHapticFeedback.current
     val latestMove by rememberUpdatedState(onMove)
     val latestDragPosition by rememberUpdatedState(onDragPositionInWindow)
@@ -172,26 +300,78 @@ internal fun <T, K : Any> ReorderableCardColumn(
     val dropPreview = requestedPreview ?: departingPreview
     val installedPreview = dropPreview?.takeIf { it.key in keys }
     val measuredHeights = cardColumnMeasuredHeights(heights, installedPreview)
-    val ready = keys.all { (measuredHeights[it] ?: 0) > 0 }
-    val baseSlots = if (installedPreview == null) cardSlots(keys, measuredHeights, spacingPx)
+    val ready = keys.all { (measuredHeights[it] ?: 0) > 0 } && (!use2DLayout || layoutWidthPx > 0f)
+
+    val baseSlots2D: Map<K, CardSlot2D> = if (use2DLayout) {
+        compactCardSlots(keys, compactCheck, measuredHeights, layoutWidthPx, spacingPx, compactPadPx, compactGapPx)
+    } else {
+        val linear = if (installedPreview == null) cardSlots(keys, measuredHeights, spacingPx)
         else cardColumnDropSlots(keys, heights, spacingPx, installedPreview)
+        linear.mapValues { (_, slot) -> CardSlot2D(0f, slot.top, layoutWidthPx, slot.height, isCompact = false) }
+    }
     val previewKeys = drag?.let { movedCard(it.original, it.from, it.target) } ?: keys
-    val previewSlots = cardSlots(previewKeys, measuredHeights, spacingPx)
+    val dropPreviewOrder2D: List<K>? = if (use2DLayout && requestedPreview != null && installedPreview == null && drag == null && ready) {
+        keys.toMutableList().apply { add(requestedPreview.index.coerceIn(0, size), requestedPreview.key) }
+    } else null
+    val dropPreviewSlots2D: Map<K, CardSlot2D>? = if (dropPreviewOrder2D != null && requestedPreview != null) {
+        compactCardSlots(
+            dropPreviewOrder2D,
+            compactCheck,
+            measuredHeights + (requestedPreview.key to requestedPreview.heightPx),
+            layoutWidthPx,
+            spacingPx,
+            compactPadPx,
+            compactGapPx,
+        )
+    } else null
+    val previewSlots2D: Map<K, CardSlot2D> = when {
+        dropPreviewSlots2D != null -> dropPreviewSlots2D
+        use2DLayout -> compactCardSlots(previewKeys, compactCheck, measuredHeights, layoutWidthPx, spacingPx, compactPadPx, compactGapPx)
+        else -> cardSlots(previewKeys, measuredHeights, spacingPx).mapValues { (_, slot) ->
+            CardSlot2D(0f, slot.top, layoutWidthPx, slot.height, isCompact = false)
+        }
+    }
+    val previewSlot2D = if (use2DLayout && dropPreview != null && installedPreview == null) {
+        dropPreviewSlots2D?.get(dropPreview.key)
+            ?: compactCardSlots(
+                keys.toMutableList().apply { add(dropPreview.index.coerceIn(0, size), dropPreview.key) },
+                compactCheck,
+                measuredHeights + (dropPreview.key to dropPreview.heightPx),
+                layoutWidthPx,
+                spacingPx,
+                compactPadPx,
+                compactGapPx,
+            )[dropPreview.key]
+    } else null
     val previewIndex = when {
         installedPreview != null -> keys.indexOf(installedPreview.key)
         dropPreview != null -> dropPreview.index.coerceIn(0, keys.size)
         else -> 0
     }
-    val movingIndex = if (dropPreview != null) animateFloatAsState(previewIndex.toFloat(), motion.surface(.5f),
+    val movingIndex = if (!use2DLayout && dropPreview != null) animateFloatAsState(previewIndex.toFloat(), motion.surface(.5f),
         label = "externalCardDropIndex") else null
-    val fullPreviewExtent = dropPreview?.let {
-        val height = if (installedPreview != null) measuredHeights.getValue(it.key) else it.heightPx
-        height.toFloat() + if (keys.isEmpty() || installedPreview != null && keys.size == 1) 0f else spacingPx
-    } ?: 0f
+    val fullPreviewExtent = if (use2DLayout) {
+        val baseTotal = compactSlotsTotalHeight(baseSlots2D.values)
+        val withDropTotal = dropPreviewSlots2D?.let { compactSlotsTotalHeight(it.values) } ?: baseTotal
+        (withDropTotal - baseTotal).coerceAtLeast(0f)
+    } else {
+        dropPreview?.let {
+            val height = if (installedPreview != null) measuredHeights.getValue(it.key) else it.heightPx
+            height.toFloat() + if (keys.isEmpty() || installedPreview != null && keys.size == 1) 0f else spacingPx
+        } ?: 0f
+    }
     val extentTarget = if (ready && (requestedPreview != null || installedPreview != null)) fullPreviewExtent else 0f
     val movingExtent = animateFloatAsState(extentTarget, motion.surface(.5f), label = "externalCardDropExtent", finishedListener = {
         if (it == 0f && requestedPreview == null && installedPreview == null) departingPreview = null
     })
+    val previewAlpha2D = animateFloatAsState(
+        targetValue = if (use2DLayout && ready && requestedPreview != null && installedPreview == null) 1f else 0f,
+        animationSpec = motion.optical(160),
+        label = "externalCardDropAlpha2D",
+        finishedListener = {
+            if (it == 0f && requestedPreview == null && installedPreview == null) departingPreview = null
+        },
+    )
     // Keep the previous slot long enough to animate a cancel or seed the just-added card's first measurement.
     SideEffect {
         if (requestedPreview != null) departingPreview = requestedPreview
@@ -201,7 +381,7 @@ internal fun <T, K : Any> ReorderableCardColumn(
         else movingExtent.value.coerceIn(0f, fullPreviewExtent)
     fun visualIndex() = if (motion.spatialMotionEnabled) (movingIndex?.value ?: previewIndex.toFloat())
         .coerceIn(0f, (keys.size - if (installedPreview == null) 0 else 1).toFloat()) else previewIndex.toFloat()
-    val slotList = baseSlots.values.toList()
+    val slotList = baseSlots2D.values.map { CardSlot(it.top, it.height) }
     fun visibleGap() = cardColumnVisibleGap(slotList, spacingPx, visualIndex(), previewExtent())
 
     fun leftOf(session: CardDrag<K>) = session.startLeft + session.pointer.x - session.startPointer.x
@@ -209,14 +389,14 @@ internal fun <T, K : Any> ReorderableCardColumn(
     fun topOf(session: CardDrag<K>, clampToSlots: Boolean = !freeDrag): Float {
         val top = session.startTop + session.pointer.y - session.startPointer.y + latestScroll() - session.startScroll
         if (!clampToSlots) return top
-        val totalHeight = baseSlots.values.maxOfOrNull { it.top + it.height } ?: 0f
+        val totalHeight = compactSlotsTotalHeight(baseSlots2D.values)
         val maxTop = (totalHeight - (heights[session.key] ?: 0)).coerceAtLeast(0f)
         return top.coerceIn(0f, maxTop)
     }
 
     fun windowBounds(session: CardDrag<K>): Rect? {
         val layout = columnCoordinates.layout?.takeIf { it.isAttached } ?: return null
-        val width = layout.size.width.toFloat()
+        val width = baseSlots2D[session.key]?.width?.takeIf { it > 0f } ?: layout.size.width.toFloat()
         val height = (heights[session.key] ?: 0).toFloat()
         if (width <= 0f || height <= 0f) return null
 
@@ -248,14 +428,32 @@ internal fun <T, K : Any> ReorderableCardColumn(
     }
 
     fun updateTarget(session: CardDrag<K>): CardDrag<K> {
-        val target = cardDropIndex(
-            original = session.original,
-            from = session.from,
-            currentTarget = session.target,
-            draggedCenter = topOf(session, clampToSlots = true) + (heights[session.key] ?: 0) / 2f,
-            heights = heights,
-            spacing = spacingPx,
-        )
+        val target = if (use2DLayout) {
+            val cardWidth = baseSlots2D[session.key]?.width ?: layoutWidthPx
+            val cardHeight = (heights[session.key] ?: 0).toFloat()
+            cardDropIndex2D(
+                original = session.original,
+                from = session.from,
+                currentTarget = session.target,
+                draggedCenterX = leftOf(session) + cardWidth * 0.5f,
+                draggedCenterY = topOf(session, clampToSlots = true) + cardHeight * 0.5f,
+                isCompact = compactCheck,
+                heights = heights,
+                fullWidthPx = layoutWidthPx,
+                spacingPx = spacingPx,
+                compactPadPx = compactPadPx,
+                compactGapPx = compactGapPx,
+            )
+        } else {
+            cardDropIndex(
+                original = session.original,
+                from = session.from,
+                currentTarget = session.target,
+                draggedCenter = topOf(session, clampToSlots = true) + (heights[session.key] ?: 0) / 2f,
+                heights = heights,
+                spacing = spacingPx,
+            )
+        }
         return session.copy(target = target)
     }
 
@@ -310,18 +508,37 @@ internal fun <T, K : Any> ReorderableCardColumn(
         }
     }
 
+    val packedDragExtra = if (use2DLayout && drag != null && ready) {
+        (compactSlotsTotalHeight(previewSlots2D.values) - compactSlotsTotalHeight(baseSlots2D.values)).coerceAtLeast(0f)
+    } else 0f
+
     CardColumnLayout(
-        modifier = modifier.then(if (freeDrag) Modifier.onGloballyPositioned { columnCoordinates.layout = it } else Modifier),
+        modifier = modifier
+            .onSizeChanged { if (it.width > 0 && layoutWidthPx != it.width.toFloat()) layoutWidthPx = it.width.toFloat() }
+            .then(if (freeDrag) Modifier.onGloballyPositioned { columnCoordinates.layout = it } else Modifier),
         spacing = spacing,
-        extraExtent = { if (installedPreview == null) previewExtent() else 0f },
+        use2DLayout = use2DLayout,
+        itemIsCompact = keys.map(compactCheck),
+        compactHorizontalPadding = compactHorizontalPadding,
+        compactGap = compactGap,
+        extraExtent = {
+            if (use2DLayout) maxOf(if (installedPreview == null) previewExtent() else 0f, packedDragExtra)
+            else if (installedPreview == null) previewExtent() else 0f
+        },
         previewHeight = dropPreview?.heightPx?.takeIf { installedPreview == null } ?: 0,
-        previewTop = { visibleGap().top },
-        previewClipHeight = { visibleGap().height },
+        previewWidth = if (use2DLayout) previewSlot2D?.width?.roundToInt() ?: 0 else 0,
+        previewLeft = { if (use2DLayout) previewSlot2D?.left ?: 0f else 0f },
+        previewTop = { if (use2DLayout) previewSlot2D?.top ?: 0f else visibleGap().top },
+        previewClipHeight = { if (use2DLayout) previewSlot2D?.height ?: 0f else visibleGap().height },
         previewAlpha = {
-            val gap = visibleGap()
-            // At the halfway point both gaps are small. Fade the single outline across the handoff.
-            if (fullPreviewExtent > 0f) (previewExtent() / fullPreviewExtent) *
-                ((gap.share - .5f) * 2f).coerceIn(0f, 1f) else 0f
+            if (use2DLayout) {
+                if (motion.spatialMotionEnabled) previewAlpha2D.value else if (requestedPreview != null && installedPreview == null) 1f else 0f
+            } else {
+                val gap = visibleGap()
+                // At the halfway point both gaps are small. Fade the single outline across the handoff.
+                if (fullPreviewExtent > 0f) (previewExtent() / fullPreviewExtent) *
+                    ((gap.share - .5f) * 2f).coerceIn(0f, 1f) else 0f
+            }
         },
         preview = { dropPreview?.let { externalDropPreviewContent(it.key) } },
     ) {
@@ -329,16 +546,18 @@ internal fun <T, K : Any> ReorderableCardColumn(
             val id = itemKey(item)
             key(id) {
                 val session = drag?.takeIf { it.key == id }
-                val previewOffset: (() -> Float)? = if (dropPreview != null && dropPreview.key != id && drag == null && ready) {
+                val baseSlot = baseSlots2D.getValue(id)
+                val targetSlot = previewSlots2D[id] ?: baseSlot
+                val previewOffset: (() -> Float)? = if (!use2DLayout && dropPreview != null && dropPreview.key != id && drag == null && ready) {
                     val afterInserted = installedPreview != null && index > previewIndex
                     val originalIndex = if (afterInserted) index - 1 else index
                     val installedOffset = if (afterInserted) fullPreviewExtent else 0f
                     val previewDisplacement = { cardColumnDropOffset(originalIndex, visualIndex(), previewExtent()) - installedOffset }
                     previewDisplacement
                 } else null
-                val position = remember(ready) { Animatable(baseSlots.getValue(id).top) }
+                val position = remember(ready) { Animatable(baseSlot.top) }
                 val releaseStarted = remember(session?.epoch, session?.releaseTop) { mutableStateOf(false) }
-                val horizontal = if (freeDrag) remember { Animatable(0f) } else null
+                val horizontal = if (freeDrag || use2DLayout) remember(ready) { Animatable(baseSlot.left) } else null
                 val releaseLeft = session?.releaseLeft?.takeIf { session.releaseTop != null }
                 val horizontalStarted = remember(session?.epoch, releaseLeft) { mutableStateOf(false) }
                 val activeLift = session != null && session.releaseTop == null
@@ -353,13 +572,13 @@ internal fun <T, K : Any> ReorderableCardColumn(
                         reorderCatchIndex(movedCard(it.original, it.from, it.target), latestKeys, id)
                     }
                     val top = session?.releaseTop?.takeIf { !releaseStarted.value } ?: position.value
-                    val maxTop = (baseSlots.values.maxOfOrNull { it.top + it.height } ?: 0f) - (heights[id] ?: 0)
+                    val maxTop = compactSlotsTotalHeight(baseSlots2D.values) - (heights[id] ?: 0)
                     val canStart = reorderEnabled && ready && (freeDrag || keys.size > 1) && point.x.isFinite() &&
                         point.y.isFinite() && top.isFinite() && (freeDrag || top in 0f..maxTop.coerceAtLeast(0f)) &&
                         (if (catching) caughtIndex != null else previous == null)
                     if (canStart) {
                         val from = caughtIndex ?: index
-                        val left = if (!horizontalStarted.value && releaseLeft != null) releaseLeft else horizontal?.value ?: 0f
+                        val left = if (!horizontalStarted.value && releaseLeft != null) releaseLeft else horizontal?.value ?: baseSlot.left
                         val currentScroll = latestScroll()
                         drag = CardDrag(sessionOwner.begin(), id, latestKeys, from, from, top, left, point, point, currentScroll,
                             lift.takeIf { freeDrag })
@@ -453,11 +672,13 @@ internal fun <T, K : Any> ReorderableCardColumn(
                     releaseStarted = releaseStarted,
                     horizontal = horizontal,
                     horizontalStarted = horizontalStarted,
-                    baseTop = baseSlots.getValue(id).top,
-                    targetTop = previewSlots[id]?.top ?: baseSlots.getValue(id).top,
+                    baseTop = baseSlot.top,
+                    targetTop = targetSlot.top,
+                    baseLeft = baseSlot.left,
+                    targetLeft = targetSlot.left,
                     ready = ready,
                     draggingTop = session?.takeIf { it.releaseTop == null }?.let { topOf(it) },
-                    draggingLeft = session?.takeIf { freeDrag && it.releaseTop == null }?.let(::leftOf),
+                    draggingLeft = session?.takeIf { (freeDrag || use2DLayout) && it.releaseTop == null }?.let(::leftOf),
                     releaseTop = session?.releaseTop,
                     releaseLeft = releaseLeft,
                     releaseVelocity = session?.releaseVelocity ?: 0f,
@@ -491,29 +712,85 @@ internal fun <T, K : Any> ReorderableCardColumn(
 private fun CardColumnLayout(
     modifier: Modifier,
     spacing: Dp,
+    use2DLayout: Boolean,
+    itemIsCompact: List<Boolean>,
+    compactHorizontalPadding: Dp,
+    compactGap: Dp,
     extraExtent: () -> Float,
     previewHeight: Int,
+    previewWidth: Int,
+    previewLeft: () -> Float,
     previewTop: () -> Float,
     previewClipHeight: () -> Float,
     previewAlpha: () -> Float,
     preview: @Composable () -> Unit,
     content: @Composable () -> Unit,
 ) {
-    Layout(content = {
-        Column(verticalArrangement = Arrangement.spacedBy(spacing)) { content() }
-        if (previewHeight > 0) Box(Modifier.graphicsLayer { alpha = previewAlpha() }.drawWithContent {
-            clipRect(bottom = previewClipHeight().coerceIn(0f, size.height)) { this@drawWithContent.drawContent() }
-        }) { preview() }
-    }, modifier = modifier) { measurables, constraints ->
-        // Keep the cards' native column slots and reserve the extra measured extent only once.
-        val cardConstraints = if (previewHeight > 0 && constraints.hasBoundedWidth) constraints.copy(minWidth = constraints.maxWidth)
-            else constraints
-        val cards = measurables[0].measure(cardConstraints)
-        val placeholder = measurables.getOrNull(1)?.measure(Constraints.fixed(cards.width, previewHeight))
-        val height = constraints.constrainHeight(cards.height + extraExtent().roundToInt())
-        layout(cards.width, height) {
-            placeholder?.place(0, previewTop().roundToInt(), zIndex = -1f)
-            cards.place(0, 0)
+    if (!use2DLayout) {
+        Layout(content = {
+            Column(verticalArrangement = Arrangement.spacedBy(spacing)) { content() }
+            if (previewHeight > 0) Box(Modifier.graphicsLayer { alpha = previewAlpha() }.drawWithContent {
+                clipRect(bottom = previewClipHeight().coerceIn(0f, size.height)) { this@drawWithContent.drawContent() }
+            }) { preview() }
+        }, modifier = modifier) { measurables, constraints ->
+            // Keep the cards' native column slots and reserve the extra measured extent only once.
+            val cardConstraints = if (previewHeight > 0 && constraints.hasBoundedWidth) constraints.copy(minWidth = constraints.maxWidth)
+                else constraints
+            val cards = measurables[0].measure(cardConstraints)
+            val placeholder = measurables.getOrNull(1)?.measure(Constraints.fixed(cards.width, previewHeight))
+            val height = constraints.constrainHeight(cards.height + extraExtent().roundToInt())
+            layout(cards.width, height) {
+                placeholder?.place(0, previewTop().roundToInt(), zIndex = -1f)
+                cards.place(0, 0)
+            }
+        }
+        return
+    }
+
+    Layout(
+        content = {
+            content()
+            if (previewHeight > 0 && previewWidth > 0) {
+                Box(Modifier.graphicsLayer { alpha = previewAlpha() }) { preview() }
+            }
+        },
+        modifier = modifier,
+    ) { measurables, constraints ->
+        val fullWidth = if (constraints.hasBoundedWidth) constraints.maxWidth else 0
+        val spacingPx = spacing.roundToPx()
+        val padPx = compactHorizontalPadding.roundToPx()
+        val gapPx = compactGap.roundToPx()
+        val halfWidth = ((fullWidth - padPx * 2 - gapPx) / 2).coerceAtLeast(1)
+        val hasPreview = previewHeight > 0 && previewWidth > 0 && measurables.size > itemIsCompact.size
+        val itemCount = itemIsCompact.size.coerceAtMost(measurables.size)
+        val placeables = ArrayList<androidx.compose.ui.layout.Placeable>(itemCount)
+        val itemHeights = HashMap<Int, Int>(itemCount)
+        for (i in 0 until itemCount) {
+            val w = if (itemIsCompact[i]) halfWidth else fullWidth
+            val p = measurables[i].measure(Constraints(minWidth = w, maxWidth = w, minHeight = 0, maxHeight = Constraints.Infinity))
+            placeables.add(p)
+            itemHeights[i] = p.height
+        }
+        val slots = compactCardSlots(
+            keys = (0 until itemCount).toList(),
+            isCompact = { itemIsCompact[it] },
+            heights = itemHeights,
+            fullWidthPx = fullWidth.toFloat(),
+            spacingPx = spacingPx.toFloat(),
+            compactPadPx = padPx.toFloat(),
+            compactGapPx = gapPx.toFloat(),
+        )
+        val placeholder = if (hasPreview) {
+            measurables[itemCount].measure(Constraints.fixed(previewWidth.coerceAtLeast(1), previewHeight.coerceAtLeast(1)))
+        } else null
+        val baseHeight = compactSlotsTotalHeight(slots.values).roundToInt()
+        val height = constraints.constrainHeight(baseHeight + extraExtent().roundToInt())
+        layout(fullWidth, height) {
+            placeholder?.place(previewLeft().roundToInt(), previewTop().roundToInt(), zIndex = -1f)
+            for (i in 0 until itemCount) {
+                val slot = slots[i] ?: continue
+                placeables[i].place(slot.left.roundToInt(), slot.top.roundToInt())
+            }
         }
     }
 }
@@ -527,6 +804,8 @@ private fun ReorderableCardFrame(
     horizontalStarted: MutableState<Boolean>,
     baseTop: Float,
     targetTop: Float,
+    baseLeft: Float,
+    targetLeft: Float,
     ready: Boolean,
     draggingTop: Float?,
     draggingLeft: Float?,
@@ -566,7 +845,8 @@ private fun ReorderableCardFrame(
         }
     }
     if (horizontal != null) {
-        LaunchedEffect(epoch, draggingLeft != null, releaseLeft, motion) {
+        LaunchedEffect(epoch, targetLeft, draggingLeft != null, releaseLeft, ready, motion) {
+            if (!ready) return@LaunchedEffect
             if (draggingLeft != null) {
                 horizontal.stop()
             } else {
@@ -574,15 +854,21 @@ private fun ReorderableCardFrame(
                     horizontal.snapTo(releaseLeft)
                     horizontalStarted.value = true
                 }
-                if (motion.spatialMotionEnabled) horizontal.animateTo(0f, motion.surface(.5f))
-                else horizontal.snapTo(0f)
+                if (motion.spatialMotionEnabled) horizontal.animateTo(targetLeft, motion.surface(.5f))
+                else horizontal.snapTo(targetLeft)
+                if (releaseTop != null && !position.isRunning && position.value == targetTop) {
+                    latestSettled.value(epoch)
+                }
             }
         }
     }
     // Repository acknowledgement may follow the completed settling animation.
-    LaunchedEffect(baseTop, epoch) {
-        if (releaseTop != null && releaseStarted.value && !position.isRunning && position.value == targetTop)
+    LaunchedEffect(baseTop, baseLeft, epoch) {
+        if (releaseTop != null && releaseStarted.value && !position.isRunning && position.value == targetTop &&
+            (horizontal == null || (!horizontal.isRunning && horizontal.value == targetLeft))
+        ) {
             latestSettled.value(epoch)
+        }
     }
     Box(
         modifier.zIndex(if (draggingTop != null || releaseTop != null) 2f else 0f)
@@ -590,8 +876,9 @@ private fun ReorderableCardFrame(
                 translationY = if (!ready) 0f else if (previewOffset != null && installedPreview) previewOffset()
                     else (draggingTop ?: if (releaseTop != null && !releaseStarted.value) releaseTop else position.value) -
                         baseTop + (previewOffset?.invoke() ?: 0f)
-                translationX = draggingLeft ?: if (releaseLeft != null && !horizontalStarted.value) releaseLeft
-                    else horizontal?.value ?: 0f
+                translationX = if (!ready) 0f else (draggingLeft
+                    ?: if (releaseLeft != null && !horizontalStarted.value) releaseLeft
+                    else horizontal?.value ?: baseLeft) - baseLeft
                 if (droppedOutside) alpha = 0f else alpha = 1f
                 scaleX = cardLiftScale(lift.value)
                 scaleY = scaleX

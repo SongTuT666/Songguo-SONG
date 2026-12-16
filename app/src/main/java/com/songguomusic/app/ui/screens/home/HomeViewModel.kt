@@ -18,9 +18,21 @@ import com.songguomusic.app.data.prefs.RecentSession
 import com.songguomusic.app.data.prefs.recentQueueSourceKey
 import com.songguomusic.app.data.prefs.RecommendationLayoutRepository
 import com.songguomusic.app.data.prefs.RecommendationProvider
+import com.songguomusic.app.data.remote.BodianDiscoveryMode
+import com.songguomusic.app.data.remote.BODIAN_MODE_PLAYLIST_PREFIX
+import com.songguomusic.app.data.remote.KugouBrushMode
+import com.songguomusic.app.data.remote.KugouBrushScene
+import com.songguomusic.app.data.remote.KugouBrushSelection
+import com.songguomusic.app.data.remote.KUGOU_BRUSH_PLAYLIST_PREFIX
+import com.songguomusic.app.data.remote.KUGOU_GUESS_LIKE_PLAYLIST_KEY
 import com.songguomusic.app.data.remote.NeteaseAccountRepository
 import com.songguomusic.app.data.remote.NeteaseRecommendedPlaylist
 import com.songguomusic.app.data.remote.PlatformAccountRepository
+import com.songguomusic.app.data.remote.PlatformDiscoveryRepository
+import com.songguomusic.app.data.remote.QqBrushOption
+import com.songguomusic.app.data.remote.QqBrushSelection
+import com.songguomusic.app.data.remote.QQ_BRUSH_PLAYLIST_PREFIX
+import com.songguomusic.app.data.remote.QQ_GUESS_LIKE_PLAYLIST_KEY
 import com.songguomusic.app.data.remote.RemoteMusicRepository
 import com.songguomusic.app.data.remote.DailyRecommendationRefresh
 import com.songguomusic.app.data.remote.NeteaseRecommendationRefresh
@@ -187,6 +199,7 @@ class HomeViewModel @Inject constructor(
     private val dailyHeartRepository: DailyHeartRepository,
     private val neteaseAccountRepository: NeteaseAccountRepository,
     private val platformAccountRepository: PlatformAccountRepository,
+    private val platformDiscoveryRepository: PlatformDiscoveryRepository,
     private val remoteMusicRepository: RemoteMusicRepository,
     private val recommendationLayoutRepository: RecommendationLayoutRepository,
     private val pluginAppRepository: PluginAppRepository,
@@ -211,12 +224,11 @@ class HomeViewModel @Inject constructor(
     val neteaseLoggedIn = MutableStateFlow(false)
     val neteaseDailyCount = MutableStateFlow<Int?>(null)
     val neteaseDailySongs = MutableStateFlow<List<Song>>(emptyList())
-    val neteaseRadarCount = MutableStateFlow<Int?>(null)
-    val neteaseRadarSongs = MutableStateFlow<List<Song>>(emptyList())
-    val neteaseRadarArtwork = MutableStateFlow<Uri?>(null)
-    internal val neteaseRadarMosaicSnapshot = MutableStateFlow<RecommendationMosaicSnapshot?>(null)
+    val neteaseRadarPlaylists: StateFlow<List<NeteaseRecommendedPlaylist>> =
+        neteaseAccountRepository.radarPlaylists
     val neteaseRecommendedPlaylists: StateFlow<List<NeteaseRecommendedPlaylist>> =
         neteaseAccountRepository.recommendedPlaylists
+    val neteaseExclusiveRefreshing = MutableStateFlow(false)
     val neteaseRoamBusy = MutableStateFlow(false)
     val neteaseHeartbeatBusy = MutableStateFlow(false)
     val activeNeteaseMode: StateFlow<String?> = playerController.queuePlaylistKey
@@ -263,6 +275,60 @@ class HomeViewModel @Inject constructor(
         }
     }.distinctUntilChanged().stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000L), null)
     val playerIsPlaying: StateFlow<Boolean> = playerController.isPlaying
+    val kugouRecommendedPlaylists: StateFlow<List<NeteaseRecommendedPlaylist>> =
+        platformDiscoveryRepository.kugouRecommendedPlaylists
+    val qqRecommendedPlaylists: StateFlow<List<NeteaseRecommendedPlaylist>> =
+        platformDiscoveryRepository.qqRecommendedPlaylists
+    val kugouRecommendedRefreshing = MutableStateFlow(false)
+    val qqRecommendedRefreshing = MutableStateFlow(false)
+    val kugouBrushScenes: StateFlow<List<KugouBrushScene>> = platformDiscoveryRepository.kugouBrushScenes
+    val kugouBrushSelection: StateFlow<KugouBrushSelection> = platformDiscoveryRepository.kugouBrushSelection
+    val qqBrushOptions: StateFlow<List<QqBrushOption>> = platformDiscoveryRepository.qqBrushOptions
+    val qqBrushSelection: StateFlow<QqBrushSelection> = platformDiscoveryRepository.qqBrushSelection
+    val discoveryPreviewCovers: StateFlow<Map<String, String>> = platformDiscoveryRepository.previewCovers
+    val kugouBrushBusy = MutableStateFlow(false)
+    val kugouGuessBusy = MutableStateFlow(false)
+    val qqGuessBusy = MutableStateFlow(false)
+    val qqBrushBusy = MutableStateFlow(false)
+    val bodianBusyMode = MutableStateFlow<BodianDiscoveryMode?>(null)
+    val activeDiscoveryModeKey: StateFlow<String?> = combine(
+        playerController.queuePlaylistKey,
+        kugouBrushSelection,
+        qqBrushSelection,
+    ) { key, kugouSel, qqSel ->
+        when {
+            key == null -> null
+            key == kugouSel.playlistKey -> "KUGOU_BRUSH"
+            key == KUGOU_GUESS_LIKE_PLAYLIST_KEY -> "KUGOU_GUESS"
+            key == QQ_GUESS_LIKE_PLAYLIST_KEY -> "QQ_GUESS"
+            key == qqSel.playlistKey -> "QQ_BRUSH"
+            key.startsWith(BODIAN_MODE_PLAYLIST_PREFIX) -> key
+            else -> null
+        }
+    }
+        .distinctUntilChanged()
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000L), null)
+    val activeDiscoveryCoverUrls: StateFlow<Map<String, String>> = combine(
+        activeDiscoveryModeKey,
+        playerController.currentSong,
+        discoveryPreviewCovers,
+    ) { modeKey, current, cached ->
+        val art = current?.remoteArtworkUrl?.takeIf(String::isNotBlank)
+        if (art == null || modeKey == null) {
+            cached
+        } else {
+            val slot = when {
+                modeKey == "KUGOU_BRUSH" -> "kugou_brush"
+                modeKey == "KUGOU_GUESS" -> "kugou_guess"
+                modeKey == "QQ_GUESS" -> "qq_guess"
+                modeKey == "QQ_BRUSH" -> "qq_brush"
+                modeKey.startsWith(BODIAN_MODE_PLAYLIST_PREFIX) ->
+                    "bodian_${modeKey.removePrefix(BODIAN_MODE_PLAYLIST_PREFIX)}"
+                else -> null
+            }
+            if (slot != null) cached + (slot to art) else cached
+        }
+    }.distinctUntilChanged().stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000L), emptyMap())
     val qqLoggedIn = MutableStateFlow(false)
     val qqDailyCount = MutableStateFlow<Int?>(null)
     val qqDailySongs = MutableStateFlow<List<Song>>(emptyList())
@@ -594,6 +660,7 @@ class HomeViewModel @Inject constructor(
         }
         observeNeteaseRadar()
         observeNeteaseRecommendedPlaylists()
+        observePlatformDiscovery()
         observePlatformDaily(MusicSource.QQ, qqLoggedIn, qqDailyCount, qqDailySongs)
         observePlatformDaily(MusicSource.KUGOU, kugouLoggedIn, kugouDailyCount, kugouDailySongs)
         observePlatformDaily(MusicSource.QISHUI, qishuiLoggedIn, qishuiDailyCount, qishuiDailySongs)
@@ -769,84 +836,274 @@ class HomeViewModel @Inject constructor(
                 .distinctUntilChanged()
                 .collectLatest { (accountId, _) ->
                     if (accountId.isBlank()) {
-                        neteaseRadarCount.value = null
-                        neteaseRadarSongs.value = emptyList()
-                        neteaseRadarArtwork.value = null
-                        neteaseRadarMosaicSnapshot.value = null
                         currentAccountId = ""
+                        runCatching { neteaseAccountRepository.restoreRadarPlaylistsDiskCache() }
                         contentLoaded(HomeContentPart.NETEASE_RADAR)
                         return@collectLatest
                     }
                     if (currentAccountId != accountId) {
                         contentPending(HomeContentPart.NETEASE_RADAR)
-                        neteaseRadarCount.value = null
-                        neteaseRadarSongs.value = emptyList()
-                        neteaseRadarArtwork.value = null
-                        neteaseRadarMosaicSnapshot.value = null
                         currentAccountId = accountId
                     }
-                    coroutineScope {
-                        var previewPublished = false
-                        // Restore cached radar from disk immediately (same DataStore as daily songs)
-                        // so cold start paints the radar mosaic on frame 0 alongside Daily Recommendation.
-                        val diskPreview = neteaseAccountRepository.restorePrivateRadarDiskCache(accountId)
-                        currentCoroutineContext().ensureActive()
-                        if (diskPreview != null) {
-                            previewPublished = true
-                            publishRadarPreview(diskPreview)
-                        }
-                        contentLoaded(HomeContentPart.NETEASE_RADAR)
-                        launch(start = CoroutineStart.UNDISPATCHED) {
-                            neteaseAccountRepository.privateRadarPreview.collect { preview ->
-                                if (preview?.accountId == accountId) {
-                                    currentCoroutineContext().ensureActive()
-                                    previewPublished = true
-                                    publishRadarPreview(preview)
-                                }
-                            }
-                        }
-                        try {
-                            val (playlist, tracks) = neteaseAccountRepository.loadPrivateRadar()
-                            currentCoroutineContext().ensureActive()
-                            val active = neteaseAccountRepository.session.first()?.profile?.userId?.toString()
-                            currentCoroutineContext().ensureActive()
-                            // A concurrently refreshed payload wins over this load's
-                            // older return value. Its verified preview owns the identity.
-                            if (active == accountId && !previewPublished) {
-                                if (playlist != null || tracks.isNotEmpty()) {
-                                    neteaseRadarSongs.value = tracks
-                                    neteaseRadarCount.value = tracks.size
-                                    neteaseRadarArtwork.value = playlist?.coverUrl?.takeIf(String::isNotBlank)?.toUri()
-                                        ?: tracks.firstOrNull()?.albumArtUri
-                                } else if (neteaseRadarSongs.value.isEmpty()) {
-                                    // null/empty is the repository's unavailable result, not
-                                    // proof that a successful radar playlist has zero songs.
-                                    neteaseRadarCount.value = -1
-                                }
-                            }
-                        } catch (cancelled: CancellationException) {
-                            throw cancelled
-                        } catch (_: Exception) {
-                            if (!previewPublished && neteaseRadarSongs.value.isEmpty()) neteaseRadarCount.value = -1
-                        }
-                        // The preview child keeps this account/window scope alive for
-                        // refreshes made by the real radar page; collectLatest cancels it.
+                    runCatching { neteaseAccountRepository.restoreRadarPlaylistsDiskCache() }
+                    currentCoroutineContext().ensureActive()
+                    contentLoaded(HomeContentPart.NETEASE_RADAR)
+                    try {
+                        neteaseAccountRepository.loadRadarPlaylists(forceRefresh = false)
+                    } catch (cancelled: CancellationException) {
+                        throw cancelled
+                    } catch (_: Exception) {
+                        // Keep cached radar playlists if network is temporarily unavailable.
                     }
                 }
         }
     }
 
-    private fun publishRadarPreview(preview: PrivateRadarPreview) {
-        neteaseRadarSongs.value = preview.songs
-        neteaseRadarCount.value = preview.songs.size
-        neteaseRadarArtwork.value = preview.playlist?.coverUrl?.takeIf(String::isNotBlank)?.toUri()
-            ?: preview.songs.firstOrNull()?.albumArtUri
-        val currentWindow = NeteaseRecommendationRefresh.dailyWindowDate()
-        val windowReusable = preview.windowDate == currentWindow || preview.windowDate == currentWindow.minusDays(1)
-        neteaseRadarMosaicSnapshot.value = if (windowReusable && preview.songs.isNotEmpty()) {
-            RecommendationMosaicSnapshot(
-                RecommendationMosaicIdentity("NETEASE_RADAR", preview.accountId, preview.windowDate), preview.songs)
-        } else null
+    fun refreshNeteaseExclusivePlaylists() {
+        if (neteaseExclusiveRefreshing.value) return
+        neteaseExclusiveRefreshing.value = true
+        viewModelScope.launch {
+            val startedAt = android.os.SystemClock.elapsedRealtime()
+            try {
+                neteaseAccountRepository.loadRecommendedPlaylists(forceRefresh = true)
+                val elapsed = android.os.SystemClock.elapsedRealtime() - startedAt
+                if (elapsed < 300L) delay(300L - elapsed)
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (error: Exception) {
+                AppNoticeCenter.post(error.message ?: "专属歌单刷新失败，请稍后重试", failure = true)
+            } finally {
+                neteaseExclusiveRefreshing.value = false
+            }
+        }
+    }
+
+    private fun observePlatformDiscovery() {
+        viewModelScope.launch {
+            runCatching { platformDiscoveryRepository.restoreDiskCaches() }
+            browsingSource
+                .map { it?.key }
+                .distinctUntilChanged()
+                .collectLatest { sourceKey ->
+                    when (sourceKey) {
+                        "builtin:KUGOU" -> coroutineScope {
+                            launch { runCatching { platformDiscoveryRepository.loadKugouRecommendedPlaylists(forceRefresh = false) } }
+                            launch { runCatching { platformDiscoveryRepository.ensureKugouScenesLoaded() } }
+                            launch { runCatching { platformDiscoveryRepository.warmKugouModeCovers() } }
+                        }
+                        "builtin:QQ" -> coroutineScope {
+                            launch { runCatching { platformDiscoveryRepository.loadQqRecommendedPlaylists(forceRefresh = false) } }
+                            launch { runCatching { platformDiscoveryRepository.warmQqModeCovers() } }
+                        }
+                        "builtin:BODIAN" -> {
+                            runCatching { platformDiscoveryRepository.warmBodianModeCovers() }
+                        }
+                    }
+                }
+        }
+    }
+
+    fun refreshKugouRecommendedPlaylists() {
+        if (kugouRecommendedRefreshing.value) return
+        kugouRecommendedRefreshing.value = true
+        viewModelScope.launch {
+            val startedAt = android.os.SystemClock.elapsedRealtime()
+            try {
+                platformDiscoveryRepository.loadKugouRecommendedPlaylists(forceRefresh = true)
+                val elapsed = android.os.SystemClock.elapsedRealtime() - startedAt
+                if (elapsed < 300L) delay(300L - elapsed)
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (error: Exception) {
+                AppNoticeCenter.post(error.message ?: "推荐歌单刷新失败，请稍后重试", failure = true)
+            } finally {
+                kugouRecommendedRefreshing.value = false
+            }
+        }
+    }
+
+    fun refreshQqRecommendedPlaylists() {
+        if (qqRecommendedRefreshing.value) return
+        qqRecommendedRefreshing.value = true
+        viewModelScope.launch {
+            val startedAt = android.os.SystemClock.elapsedRealtime()
+            try {
+                platformDiscoveryRepository.loadQqRecommendedPlaylists(forceRefresh = true)
+                val elapsed = android.os.SystemClock.elapsedRealtime() - startedAt
+                if (elapsed < 300L) delay(300L - elapsed)
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (error: Exception) {
+                AppNoticeCenter.post(error.message ?: "推荐歌单刷新失败，请稍后重试", failure = true)
+            } finally {
+                qqRecommendedRefreshing.value = false
+            }
+        }
+    }
+
+    fun ensureKugouScenes() {
+        viewModelScope.launch {
+            runCatching { platformDiscoveryRepository.ensureKugouScenesLoaded() }
+        }
+    }
+
+    fun selectKugouBrushMode(mode: KugouBrushMode) {
+        val next = KugouBrushSelection(modeId = mode.id)
+        viewModelScope.launch {
+            platformDiscoveryRepository.selectKugouBrush(next)
+        }
+    }
+
+    fun selectKugouBrushScene(scene: KugouBrushScene) {
+        val next = KugouBrushSelection(
+            modeId = kugouBrushSelection.value.modeId,
+            sceneId = scene.id,
+            sceneName = scene.name,
+            sceneTagId = scene.tagId,
+        )
+        viewModelScope.launch {
+            platformDiscoveryRepository.selectKugouBrush(next)
+        }
+    }
+
+    internal suspend fun playKugouBrush(requestCurrent: () -> Boolean): Boolean =
+        startKugouBrush(kugouBrushSelection.value, forceRestart = false, requestCurrent = requestCurrent)
+
+    private suspend fun startKugouBrush(
+        selection: KugouBrushSelection,
+        forceRestart: Boolean,
+        requestCurrent: () -> Boolean,
+    ): Boolean {
+        if (!forceRestart && playerController.queuePlaylistKey.value == selection.playlistKey) {
+            playerController.togglePlay()
+            return true
+        }
+        if (kugouBrushBusy.value || kugouGuessBusy.value) return false
+        val guard = playerController.captureHistoryPlaybackGuard()
+        kugouBrushBusy.value = true
+        try {
+            val songs = platformDiscoveryRepository.loadKugouBrushSongs(selection)
+            currentCoroutineContext().ensureActive()
+            if (!requestCurrent() || !playerController.isHistoryPlaybackGuardCurrent(guard)) return false
+            return startNeteaseModeQueue(
+                songs = songs,
+                label = "酷狗刷歌 · ${selection.displayLabel}",
+                playlistKey = selection.playlistKey,
+                guardCurrent = { playerController.isHistoryPlaybackGuardCurrent(guard) },
+                requestCurrent = requestCurrent,
+            )
+        } finally {
+            kugouBrushBusy.value = false
+        }
+    }
+
+    internal suspend fun playKugouGuessLike(requestCurrent: () -> Boolean): Boolean {
+        if (playerController.queuePlaylistKey.value == KUGOU_GUESS_LIKE_PLAYLIST_KEY) {
+            playerController.togglePlay()
+            return true
+        }
+        if (kugouBrushBusy.value || kugouGuessBusy.value) return false
+        val guard = playerController.captureHistoryPlaybackGuard()
+        kugouGuessBusy.value = true
+        try {
+            val songs = platformDiscoveryRepository.loadKugouGuessLikeSongs()
+            currentCoroutineContext().ensureActive()
+            if (!requestCurrent() || !playerController.isHistoryPlaybackGuardCurrent(guard)) return false
+            return startNeteaseModeQueue(
+                songs = songs,
+                label = "猜你喜欢",
+                playlistKey = KUGOU_GUESS_LIKE_PLAYLIST_KEY,
+                guardCurrent = { playerController.isHistoryPlaybackGuardCurrent(guard) },
+                requestCurrent = requestCurrent,
+            )
+        } finally {
+            kugouGuessBusy.value = false
+        }
+    }
+
+    internal suspend fun playQqGuessLike(requestCurrent: () -> Boolean): Boolean {
+        if (playerController.queuePlaylistKey.value == QQ_GUESS_LIKE_PLAYLIST_KEY) {
+            playerController.togglePlay()
+            return true
+        }
+        if (qqGuessBusy.value || qqBrushBusy.value) return false
+        val guard = playerController.captureHistoryPlaybackGuard()
+        qqGuessBusy.value = true
+        try {
+            val songs = platformDiscoveryRepository.loadQqGuessLikeSongs(firstPlay = true)
+            currentCoroutineContext().ensureActive()
+            if (!requestCurrent() || !playerController.isHistoryPlaybackGuardCurrent(guard)) return false
+            return startNeteaseModeQueue(
+                songs = songs,
+                label = "猜你喜欢",
+                playlistKey = QQ_GUESS_LIKE_PLAYLIST_KEY,
+                guardCurrent = { playerController.isHistoryPlaybackGuardCurrent(guard) },
+                requestCurrent = requestCurrent,
+            )
+        } finally {
+            qqGuessBusy.value = false
+        }
+    }
+
+    fun selectQqBrushOption(option: QqBrushOption) {
+        viewModelScope.launch {
+            platformDiscoveryRepository.selectQqBrush(option)
+        }
+    }
+
+    internal suspend fun playQqBrush(requestCurrent: () -> Boolean): Boolean =
+        startQqBrush(qqBrushSelection.value, forceRestart = false, requestCurrent = requestCurrent)
+
+    private suspend fun startQqBrush(
+        selection: QqBrushSelection,
+        forceRestart: Boolean,
+        requestCurrent: () -> Boolean,
+    ): Boolean {
+        if (!forceRestart && playerController.queuePlaylistKey.value == selection.playlistKey) {
+            playerController.togglePlay()
+            return true
+        }
+        if (qqGuessBusy.value || qqBrushBusy.value) return false
+        val guard = playerController.captureHistoryPlaybackGuard()
+        qqBrushBusy.value = true
+        try {
+            val songs = platformDiscoveryRepository.loadQqBrushSongs(selection, firstPlay = true)
+            currentCoroutineContext().ensureActive()
+            if (!requestCurrent() || !playerController.isHistoryPlaybackGuardCurrent(guard)) return false
+            return startNeteaseModeQueue(
+                songs = songs,
+                label = "QQ 刷歌 · ${selection.label}",
+                playlistKey = selection.playlistKey,
+                guardCurrent = { playerController.isHistoryPlaybackGuardCurrent(guard) },
+                requestCurrent = requestCurrent,
+            )
+        } finally {
+            qqBrushBusy.value = false
+        }
+    }
+
+    internal suspend fun playBodianMode(mode: BodianDiscoveryMode, requestCurrent: () -> Boolean): Boolean {
+        if (playerController.queuePlaylistKey.value == mode.playlistKey) {
+            playerController.togglePlay()
+            return true
+        }
+        if (bodianBusyMode.value != null) return false
+        val guard = playerController.captureHistoryPlaybackGuard()
+        bodianBusyMode.value = mode
+        try {
+            val songs = platformDiscoveryRepository.loadBodianModeSongs(mode, nextPage = false)
+            currentCoroutineContext().ensureActive()
+            if (!requestCurrent() || !playerController.isHistoryPlaybackGuardCurrent(guard)) return false
+            return startNeteaseModeQueue(
+                songs = songs,
+                label = mode.title,
+                playlistKey = mode.playlistKey,
+                guardCurrent = { playerController.isHistoryPlaybackGuardCurrent(guard) },
+                requestCurrent = requestCurrent,
+            )
+        } finally {
+            if (bodianBusyMode.value == mode) bodianBusyMode.value = null
+        }
     }
 
     private fun observePlatformDaily(

@@ -47,6 +47,13 @@ internal data class VisualHandoff(
         )
     }
 
+    /** Ordinary lyrics only. Negative means no independent evidence, zero is measured silence. */
+    fun lyricVoice(deck: Int): Float {
+        if (!progress.isFinite() || progress !in 0f..1f || fromPositionMs < 0 || toPositionMs < 0)
+            return -1f
+        return lyrics?.level(progress.toDouble() * lengthMs, deck) ?: -1f
+    }
+
     fun includes(key: String): Boolean =
         lengthMs > 0L && from.isNotBlank() && to.isNotBlank() && from != to && (key == from || key == to)
 }
@@ -65,6 +72,30 @@ internal class BridgeLyricClock(offer: FusionOffer) {
         trace?.let { it.firstMs + it.data.size / 8 * 20L } ?: (pivot + if (time.splitBeat == 4) 352L else 600L)
     private val attack = ((lastMs - firstMs) / 4f).coerceIn(1f, 280f)
     fun edge(ms: Long): Float = (ms / attack).coerceIn(0f, 1f)
+
+    /** Read the actual 20 ms A/B meter. The existing gate still owns the audible window.
+     * A legacy combined trace cannot establish which singer is present. */
+    fun level(ms: Double, deck: Int): Float {
+        val meter = trace ?: return -1f
+        val voices = meter.vocalLevels ?: return -1f
+        val count = meter.data.size / 8
+        if (deck !in 0..1 || meter.data.size % 8 != 0 || voices.size != count * 2) return -1f
+        val local = ms - meter.firstMs
+        if (!local.isFinite() || local < 0.0 || local >= count * 20.0) return -1f
+        val cursor = (local / 20.0 - .5).coerceIn(0.0, (count - 1).toDouble())
+        val frame = cursor.toInt()
+        fun strength(at: Int): Float {
+            var sum = 0
+            for (i in -3..3) {
+                val index = (at + i).coerceIn(0, count - 1) * 2 + deck
+                sum += (voices[index].toInt() and 255) * (4 - kotlin.math.abs(i))
+            }
+            val v = ((sum / 16f - 90f) / 124f).coerceIn(0f, 1f)
+            return v * v * (3f - 2f * v)
+        }
+        val start = strength(frame)
+        return start + (strength(frame + 1) - start) * (cursor - frame).toFloat()
+    }
 
     // Older AI traces only have combined post-gain voice energy. They can reject an
     // instrumental break, but the lyric documents still have to match their own clocks.

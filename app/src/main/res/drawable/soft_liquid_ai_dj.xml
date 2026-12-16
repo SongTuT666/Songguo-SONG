@@ -1,0 +1,83 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:aapt="http://schemas.android.com/aapt"
+    android:width="24dp"
+    android:height="24dp"
+    android:viewportWidth="24"
+    android:viewportHeight="24">
+    <!--
+      Soft Liquid AI DJ 图标：圆润珍珠质感 DJ 头戴耳机 + 声场中央双星 AI 光芒，
+      与 soft_liquid_roam / soft_liquid_heartbeat 保持统一珍珠材质与柔光层次。
+    -->
+    <!-- DJ Headband arch -->
+    <path
+        android:pathData="M5.1,13.3C5.1,8.3 8.15,4.8 12.0,4.8C15.85,4.8 18.9,8.3 18.9,13.3"
+        android:fillColor="#00000000"
+        android:strokeWidth="2.15"
+        android:strokeLineCap="round">
+        <aapt:attr name="android:strokeColor">
+            <gradient
+                android:startX="5"
+                android:startY="5"
+                android:endX="19"
+                android:endY="13"
+                android:startColor="#FFFFFFFF"
+                android:centerColor="#FFF6F1E6"
+                android:endColor="#FFC4B6A8" />
+        </aapt:attr>
+    </path>
+    <!-- Left and right plump DJ earcups -->
+    <path android:pathData="M5.1,12.1C6.2,12.1 7.1,13.0 7.1,14.1V17.1C7.1,18.2 6.2,19.1 5.1,19.1C4.0,19.1 3.1,18.2 3.1,17.1V14.1C3.1,13.0 4.0,12.1 5.1,12.1ZM18.9,12.1C20.0,12.1 20.9,13.0 20.9,14.1V17.1C20.9,18.2 20.0,19.1 18.9,19.1C17.8,19.1 16.9,18.2 16.9,17.1V14.1C16.9,13.0 17.8,12.1 18.9,12.1Z">
+        <aapt:attr name="android:fillColor">
+            <gradient
+                android:startX="4"
+                android:startY="12"
+                android:endX="20"
+                android:endY="19.5"
+                android:startColor="#FFFFFFFF"
+                android:centerColor="#FFF6F1E6"
+                android:endColor="#FFB9A99B" />
+        </aapt:attr>
+    </path>
+    <!-- Central four-point AI spark inside the headphone stage -->
+    <path android:pathData="M11.6,10.5Q11.95,13.75 15.2,14.6Q11.95,15.45 11.6,18.7Q11.25,15.45 8.0,14.6Q11.25,13.75 11.6,10.5Z">
+        <aapt:attr name="android:fillColor">
+            <gradient
+                android:startX="8"
+                android:startY="10.5"
+                android:endX="15.2"
+                android:endY="18.7"
+                android:startColor="#FFFFFFFF"
+                android:centerColor="#FFF6F1E6"
+                android:endColor="#FFCEBFB1" />
+        </aapt:attr>
+    </path>
+    <!-- Companion AI micro-spark -->
+    <path android:pathData="M14.85,8.7Q15.05,9.95 16.3,10.25Q15.05,10.55 14.85,11.8Q14.65,10.55 13.4,10.25Q14.65,9.95 14.85,8.7Z">
+        <aapt:attr name="android:fillColor">
+            <gradient
+                android:startX="13.4"
+                android:startY="8.7"
+                android:endX="16.3"
+                android:endY="11.8"
+                android:startColor="#FFFFFFFF"
+                android:endColor="#FFD7CABC" />
+        </aapt:attr>
+    </path>
+    <!-- Subtle top-left pearl specular highlight on headband -->
+    <path
+        android:pathData="M6.4,9.1C7.4,6.8 9.5,5.5 11.8,5.4"
+        android:fillColor="#00000000"
+        android:strokeWidth="0.65"
+        android:strokeLineCap="round">
+        <aapt:attr name="android:strokeColor">
+            <gradient
+                android:startX="6.4"
+                android:startY="6"
+                android:endX="11.8"
+                android:endY="8.5"
+                android:startColor="#E0FFFFFF"
+                android:endColor="#00FFFFFF" />
+        </aapt:attr>
+    </path>
+</vector>

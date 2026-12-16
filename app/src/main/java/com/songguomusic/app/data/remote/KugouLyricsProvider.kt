@@ -15,6 +15,7 @@ import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.intOrNull
 import kotlinx.serialization.json.jsonPrimitive
@@ -219,36 +220,33 @@ internal fun parseKugouKrcText(krcText: String, json: Json): PlatformLyricsPaylo
         timedLines.forEach { line -> appendLine("${lrcTimestamp(line.timeMs)}${line.text}") }
     }.trimEnd()
 
-    val translations = languagePayload?.let { parseKugouTranslations(it, json) }
-    val translationLrc = if (translations?.size == timedLines.size) {
-        buildString {
-            timedLines.zip(translations).forEach { (line, translation) ->
-                translation.takeIf { it.isNotBlank() && it != "//" && line.text.isNotBlank() }?.let {
+    val languages = languagePayload?.let { parseKugouLanguages(it, json) }
+    fun auxiliary(type: Int): String? {
+        val track = languages?.firstOrNull { (it["type"] as? JsonPrimitive)?.intOrNull == type } ?: return null
+        val rows = track["lyricContent"] as? JsonArray ?: return null
+        // The pronunciation track may omit silent rows. Never zip misaligned rows by truncating.
+        val selected = if (type == 0 && rows.size != timedLines.size) timedLines.filter { it.text.isNotBlank() } else timedLines
+        if (rows.size != selected.size) return null
+        return buildString {
+            selected.forEachIndexed { index, line ->
+                val parts = rows[index] as? JsonArray ?: return@forEachIndexed
+                val value = parts.joinToString("") { (it as? JsonPrimitive)?.contentOrNull.orEmpty() }.trim()
+                value.takeIf { it.isNotBlank() && it != "//" && line.text.isNotBlank() }?.let {
                     appendLine("${lrcTimestamp(line.timeMs)}$it")
                 }
             }
         }.trim().takeIf(String::isNotBlank)
-    } else {
-        null
     }
     val format = LyricWordTimingFormat.KRC
     val words = krcText.takeIf { WordTimedLyricsParser.containsWordTimings(it, format) }
-    return PlatformLyricsPayload(originalLrc, translationLrc, words, format.takeIf { words != null })
+    return PlatformLyricsPayload(originalLrc, auxiliary(1), words, format.takeIf { words != null }, auxiliary(0))
 }
 
-private fun parseKugouTranslations(encoded: String, json: Json): List<String>? = runCatching {
+private fun parseKugouLanguages(encoded: String, json: Json): List<JsonObject>? = runCatching {
     val decoded = String(Base64.getDecoder().decode(encoded), Charsets.UTF_8)
     val root = json.parseToJsonElement(decoded) as? JsonObject ?: return@runCatching null
     val content = root["content"] as? JsonArray ?: return@runCatching null
-    val translation = content.mapNotNull { it as? JsonObject }
-        .firstOrNull { it["type"]?.jsonPrimitive?.intOrNull == 1 }
-        ?: return@runCatching null
-    val rows = translation["lyricContent"] as? JsonArray ?: return@runCatching null
-    rows.map { row ->
-        (row as? JsonArray).orEmpty().joinToString("") { part ->
-            part.jsonPrimitive.contentOrNull.orEmpty()
-        }.trim()
-    }
+    content.mapNotNull { it as? JsonObject }
 }.getOrNull()
 
 private fun lrcTimestamp(timeMs: Long): String {

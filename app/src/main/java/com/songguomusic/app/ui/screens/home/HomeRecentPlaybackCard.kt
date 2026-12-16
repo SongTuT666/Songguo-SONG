@@ -4,7 +4,9 @@ import android.net.Uri
 import android.view.HapticFeedbackConstants
 import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.Animatable
+import androidx.compose.animation.core.LinearEasing
 import androidx.compose.animation.core.animateDpAsState
+import androidx.compose.animation.core.tween
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.layout.Arrangement
@@ -23,6 +25,7 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.KeyboardArrowRight
+import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
@@ -67,7 +70,6 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Velocity
 import androidx.compose.ui.unit.dp
-import com.songguomusic.app.data.prefs.RecentSession
 import com.songguomusic.app.data.remote.NeteaseRecommendedPlaylist
 import com.songguomusic.app.ui.components.ArtworkImage
 import com.songguomusic.app.ui.components.ClearGlassInk
@@ -78,16 +80,22 @@ import com.songguomusic.app.ui.components.songMetadataMarquee
 import com.songguomusic.app.ui.glass.GlassRenderRole
 import com.songguomusic.app.ui.motion.LocalDecorativeMotionAllowed
 import com.songguomusic.app.ui.motion.LocalSongMotion
-import com.songguomusic.app.ui.motion.rememberPlayerLaunchWithoutSongOrigin
 import com.songguomusic.app.ui.motion.rootPagerAwareClickable
 import com.songguomusic.app.ui.motion.surfaceReturnTarget
-import com.songguomusic.app.ui.screens.mine.PlaylistPlaceholderArtwork
 import com.songguomusic.app.ui.theme.SongText as Text
 import kotlinx.coroutines.flow.distinctUntilChanged
-import kotlinx.coroutines.flow.drop
 
 private val CoverShape = RoundedCornerShape(14.dp)
 internal const val MoreRecommendationsCardSourceKey = "home_more_recommendations_card"
+internal const val RadarPlaylistsCardSourceKey = "home_radar_playlists_card"
+
+internal data class HomePlaylistShelfMeta(
+    val title: String = "专属歌单",
+    val defaultSubtitle: String = "网易云推荐",
+    val cardTestTag: String = "home_more_recommendations_card",
+    val titleTestTag: String = "home_more_recommendations_title",
+    val shelfTestTag: String = "home_more_recommendations_shelf",
+)
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -95,18 +103,27 @@ internal fun HomeMoreRecommendationsCard(
     playlists: List<NeteaseRecommendedPlaylist>,
     modifier: Modifier = Modifier,
     marqueeAllowed: Boolean,
+    meta: HomePlaylistShelfMeta = HomePlaylistShelfMeta(),
     sourceKey: String? = null,
+    refreshing: Boolean = false,
+    onRefresh: (() -> Unit)? = null,
     onArtworkSettled: (Uri?) -> Unit,
     onOpenPlaylistAt: (Int) -> Unit,
 ) {
     if (playlists.isEmpty()) return
-    val motion = LocalSongMotion.current
     val haptics = LocalHapticFeedback.current
     val view = LocalView.current
     val glassShape = RoundedCornerShape(24.dp)
     val carousel = rememberCarouselState { playlists.size }
+    val batchKey = remember(playlists) { playlists.joinToString(",") { it.id.toString() } }
     var activeIndex by remember(playlists.size) { mutableIntStateOf(0) }
-    val pulseScale = remember { Animatable(1f) }
+
+    LaunchedEffect(batchKey) {
+        if (activeIndex != 0) activeIndex = 0
+        if (playlists.size > 1 && carousel.currentItem != 0) {
+            runCatching { carousel.scrollToItem(0) }
+        }
+    }
 
     LaunchedEffect(carousel, playlists.size) {
         snapshotFlow { carousel.currentItem.coerceIn(0, (playlists.size - 1).coerceAtLeast(0)) }
@@ -118,13 +135,6 @@ internal fun HomeMoreRecommendationsCard(
                     if (!view.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)) {
                         haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
                     }
-                    if (motion.spatialMotionEnabled) {
-                        pulseScale.snapTo(0.976f)
-                        pulseScale.animateTo(
-                            1f,
-                            motion.spatialSpring(dampingRatio = 0.52f, stiffness = 520f),
-                        )
-                    }
                 }
             }
     }
@@ -134,65 +144,32 @@ internal fun HomeMoreRecommendationsCard(
             .fillMaxWidth()
             .padding(horizontal = PageCardMetrics.HorizontalPadding)
             .then(sourceKey?.let { Modifier.surfaceReturnTarget(it, cornerRadius = 24.dp) } ?: Modifier)
-            .testTag("home_more_recommendations_card")
+            .testTag(meta.cardTestTag)
             .clearLiquidGlass(glassShape, role = GlassRenderRole.CONTENT)
             .clip(glassShape)
             .padding(12.dp),
         verticalArrangement = Arrangement.spacedBy(10.dp),
     ) {
-        Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .clip(RoundedCornerShape(14.dp))
-                .rootPagerAwareClickable(role = Role.Button) {
-                    onOpenPlaylistAt(activeIndex.coerceIn(0, playlists.lastIndex))
-                }
-                .padding(horizontal = 4.dp, vertical = 2.dp),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.SpaceBetween,
-        ) {
-            Text(
-                "推荐歌单",
-                modifier = Modifier
-                    .testTag("home_more_recommendations_title")
-                    .semantics { heading() },
-                style = MaterialTheme.typography.titleMedium,
-                fontWeight = FontWeight.SemiBold,
-                color = ClearGlassInk,
-            )
-            Row(
-                modifier = Modifier
-                    .clip(CircleShape)
-                    .background(Color.White.copy(alpha = 0.14f))
-                    .border(0.6.dp, Color.White.copy(alpha = 0.24f), CircleShape)
-                    .padding(start = 10.dp, end = 6.dp, top = 3.dp, bottom = 3.dp),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(2.dp),
-            ) {
-                Text(
-                    "${activeIndex + 1}/${playlists.size}",
-                    style = MaterialTheme.typography.labelSmall,
-                    color = ClearGlassSecondaryInk,
-                )
-                Icon(
-                    imageVector = Icons.AutoMirrored.Rounded.KeyboardArrowRight,
-                    contentDescription = "查看全部推荐歌单",
-                    tint = ClearGlassSecondaryInk,
-                    modifier = Modifier.size(16.dp),
-                )
-            }
-        }
+        HomePlaylistShelfHeader(
+            meta = meta,
+            activeIndex = activeIndex,
+            totalCount = playlists.size,
+            refreshing = refreshing,
+            onRefresh = onRefresh,
+            onOpenCurrent = { onOpenPlaylistAt(activeIndex.coerceIn(0, playlists.lastIndex)) },
+        )
 
         BoxWithConstraints(
             Modifier
                 .fillMaxWidth()
                 .clipToBounds()
-                .testTag("home_more_recommendations_shelf"),
+                .testTag(meta.shelfTestTag),
         ) {
             val preferredCoverWidth = maxWidth * .55f
             if (playlists.size == 1) {
                 RecommendedPlaylistCover(
                     playlist = playlists.first(),
+                    defaultSubtitle = meta.defaultSubtitle,
                     index = 0,
                     modifier = Modifier
                         .width(preferredCoverWidth)
@@ -200,7 +177,6 @@ internal fun HomeMoreRecommendationsCard(
                         .clip(CoverShape),
                     expanded = { true },
                     visibleFraction = { 1f },
-                    activePulse = { 1f },
                     marqueeAllowed = marqueeAllowed,
                     onArtworkSettled = onArtworkSettled,
                     onOpen = { onOpenPlaylistAt(0) },
@@ -232,16 +208,15 @@ internal fun HomeMoreRecommendationsCard(
                                 !carousel.isScrollInProgress && drawInfo.size >= drawInfo.maxSize - 1f
                             }
                         }
-                        val isCurrent = index == activeIndex
                         RecommendedPlaylistCover(
                             playlist = playlist,
+                            defaultSubtitle = meta.defaultSubtitle,
                             index = index,
                             modifier = Modifier
                                 .aspectRatio(1f)
                                 .maskClip(CoverShape),
                             expanded = { expanded },
                             visibleFraction = { drawInfo.size / drawInfo.maxSize.coerceAtLeast(1f) },
-                            activePulse = { if (isCurrent) pulseScale.value else 1f },
                             marqueeAllowed = marqueeAllowed,
                             onArtworkSettled = onArtworkSettled,
                             onOpen = { onOpenPlaylistAt(index) },
@@ -252,42 +227,176 @@ internal fun HomeMoreRecommendationsCard(
         }
 
         if (playlists.size > 1) {
-            val maxDots = playlists.size.coerceAtMost(8)
-            val windowStart = when {
-                playlists.size <= maxDots -> 0
-                activeIndex <= maxDots / 2 -> 0
-                activeIndex >= playlists.size - (maxDots - maxDots / 2) -> playlists.size - maxDots
-                else -> activeIndex - maxDots / 2
+            HomePlaylistShelfDots(
+                activeIndex = activeIndex,
+                totalCount = playlists.size,
+            )
+        }
+    }
+}
+
+@Composable
+private fun HomePlaylistShelfHeader(
+    meta: HomePlaylistShelfMeta,
+    activeIndex: Int,
+    totalCount: Int,
+    refreshing: Boolean,
+    onRefresh: (() -> Unit)?,
+    onOpenCurrent: () -> Unit,
+) {
+    val motion = LocalSongMotion.current
+    val haptics = LocalHapticFeedback.current
+    val view = LocalView.current
+    val refreshSpin = remember { Animatable(0f) }
+
+    LaunchedEffect(refreshing, motion.animationsEnabled) {
+        if (!motion.animationsEnabled) {
+            refreshSpin.snapTo(0f)
+            return@LaunchedEffect
+        }
+        if (refreshing) {
+            while (true) {
+                refreshSpin.animateTo(
+                    targetValue = refreshSpin.value + 360f,
+                    animationSpec = tween(
+                        durationMillis = motion.durationMillis(760).coerceAtLeast(1),
+                        easing = LinearEasing,
+                    ),
+                )
             }
-            Row(
+        } else {
+            val current = refreshSpin.value % 360f
+            if (current > 0.5f) {
+                refreshSpin.snapTo(current)
+                refreshSpin.animateTo(
+                    targetValue = 360f,
+                    animationSpec = motion.spatialSpring(dampingRatio = 0.78f, stiffness = 360f),
+                )
+            }
+            refreshSpin.snapTo(0f)
+        }
+    }
+
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(horizontal = 4.dp, vertical = 2.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.SpaceBetween,
+    ) {
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
+            modifier = Modifier.weight(1f),
+        ) {
+            Text(
+                meta.title,
                 modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(top = 2.dp),
-                horizontalArrangement = Arrangement.spacedBy(5.dp, Alignment.CenterHorizontally),
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                for (slot in 0 until maxDots) {
-                    val itemIdx = windowStart + slot
-                    val selected = itemIdx == activeIndex
-                    val dotWidth by animateDpAsState(
-                        targetValue = if (selected) 18.dp else 5.dp,
-                        animationSpec = motion.spatialSpring(dampingRatio = 0.65f, stiffness = 520f),
-                        label = "moreRecDotWidth",
-                    )
-                    val dotColor by animateColorAsState(
-                        targetValue = if (selected) ClearGlassInk.copy(alpha = 0.88f) else ClearGlassInk.copy(alpha = 0.28f),
-                        animationSpec = motion.color(),
-                        label = "moreRecDotColor",
-                    )
-                    Box(
-                        Modifier
-                            .width(dotWidth)
-                            .height(4.dp)
-                            .clip(CircleShape)
-                            .background(dotColor),
+                    .clip(RoundedCornerShape(10.dp))
+                    .rootPagerAwareClickable(role = Role.Button, onClick = onOpenCurrent)
+                    .testTag(meta.titleTestTag)
+                    .semantics { heading() },
+                style = MaterialTheme.typography.titleMedium,
+                fontWeight = FontWeight.SemiBold,
+                color = ClearGlassInk,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+            if (onRefresh != null) {
+                Box(
+                    modifier = Modifier
+                        .size(22.dp)
+                        .clip(CircleShape)
+                        .background(Color.White.copy(alpha = 0.14f))
+                        .border(0.6.dp, Color.White.copy(alpha = 0.24f), CircleShape)
+                        .testTag("${meta.cardTestTag}_refresh")
+                        .rootPagerAwareClickable(role = Role.Button) {
+                            if (!refreshing) {
+                                if (!view.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)) {
+                                    haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                }
+                                onRefresh()
+                            }
+                        },
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.Refresh,
+                        contentDescription = "刷新${meta.title}",
+                        tint = ClearGlassInk.copy(alpha = 0.88f),
+                        modifier = Modifier
+                            .size(13.dp)
+                            .graphicsLayer { rotationZ = refreshSpin.value },
                     )
                 }
             }
+        }
+        Row(
+            modifier = Modifier
+                .height(22.dp)
+                .clip(CircleShape)
+                .background(Color.White.copy(alpha = 0.14f))
+                .border(0.6.dp, Color.White.copy(alpha = 0.24f), CircleShape)
+                .rootPagerAwareClickable(role = Role.Button, onClick = onOpenCurrent)
+                .padding(start = 9.dp, end = 5.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(2.dp),
+        ) {
+            Text(
+                "${activeIndex + 1}/$totalCount",
+                style = MaterialTheme.typography.labelSmall,
+                color = ClearGlassSecondaryInk,
+            )
+            Icon(
+                imageVector = Icons.AutoMirrored.Rounded.KeyboardArrowRight,
+                contentDescription = "查看全部${meta.title}",
+                tint = ClearGlassSecondaryInk,
+                modifier = Modifier.size(15.dp),
+            )
+        }
+    }
+}
+
+@Composable
+private fun HomePlaylistShelfDots(
+    activeIndex: Int,
+    totalCount: Int,
+) {
+    val motion = LocalSongMotion.current
+    val maxDots = totalCount.coerceAtMost(8)
+    val windowStart = when {
+        totalCount <= maxDots -> 0
+        activeIndex <= maxDots / 2 -> 0
+        activeIndex >= totalCount - (maxDots - maxDots / 2) -> totalCount - maxDots
+        else -> activeIndex - maxDots / 2
+    }
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(top = 2.dp),
+        horizontalArrangement = Arrangement.spacedBy(5.dp, Alignment.CenterHorizontally),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        for (slot in 0 until maxDots) {
+            val itemIdx = windowStart + slot
+            val selected = itemIdx == activeIndex
+            val dotWidth by animateDpAsState(
+                targetValue = if (selected) 18.dp else 5.dp,
+                animationSpec = motion.spatialSpring(dampingRatio = 0.65f, stiffness = 520f),
+                label = "moreRecDotWidth",
+            )
+            val dotColor by animateColorAsState(
+                targetValue = if (selected) ClearGlassInk.copy(alpha = 0.88f) else ClearGlassInk.copy(alpha = 0.28f),
+                animationSpec = motion.color(),
+                label = "moreRecDotColor",
+            )
+            Box(
+                Modifier
+                    .width(dotWidth)
+                    .height(4.dp)
+                    .clip(CircleShape)
+                    .background(dotColor),
+            )
         }
     }
 }
@@ -295,11 +404,11 @@ internal fun HomeMoreRecommendationsCard(
 @Composable
 private fun RecommendedPlaylistCover(
     playlist: NeteaseRecommendedPlaylist,
+    defaultSubtitle: String,
     index: Int,
     modifier: Modifier,
     expanded: () -> Boolean,
     visibleFraction: () -> Float,
-    activePulse: () -> Float,
     marqueeAllowed: Boolean,
     onArtworkSettled: (Uri?) -> Unit,
     onOpen: () -> Unit,
@@ -307,11 +416,11 @@ private fun RecommendedPlaylistCover(
     val coverUri = remember(playlist.coverUrl) {
         playlist.coverUrl.takeIf(String::isNotBlank)?.let(Uri::parse)
     }
-    val subtitle = remember(playlist.playCount, playlist.trackCount, playlist.copywriter) {
+    val subtitle = remember(playlist.playCount, playlist.trackCount, playlist.copywriter, defaultSubtitle) {
         buildList {
             if (playlist.playCount > 0L) add(formatRecommendedPlayCount(playlist.playCount))
             if (playlist.trackCount > 0) add("${playlist.trackCount} 首")
-        }.joinToString(" · ").ifBlank { playlist.copywriter.ifBlank { "网易云推荐" } }
+        }.joinToString(" · ").ifBlank { playlist.copywriter.ifBlank { defaultSubtitle } }
     }
     val captionShade = remember {
         Brush.verticalGradient(
@@ -322,11 +431,6 @@ private fun RecommendedPlaylistCover(
     }
     Box(
         modifier
-            .graphicsLayer {
-                val p = activePulse()
-                scaleX = p
-                scaleY = p
-            }
             .testTag("home_more_rec_cover_$index")
             .semantics {
                 contentDescription = "${playlist.name}，$subtitle"
@@ -334,19 +438,40 @@ private fun RecommendedPlaylistCover(
             }
             .rootPagerAwareClickable(role = Role.Button, onClick = onOpen),
     ) {
+        // Continuous scroll-driven optical parallax & subtle focus brightness — zero abrupt snap/bounce.
         ArtworkImage(
             uri = coverUri,
-            modifier = Modifier.fillMaxSize(),
+            modifier = Modifier
+                .fillMaxSize()
+                .graphicsLayer {
+                    val focus = ((visibleFraction() - 0.35f) / 0.65f).coerceIn(0f, 1f)
+                    val s = 1.04f - 0.04f * focus
+                    scaleX = s
+                    scaleY = s
+                },
             cornerRadius = 0.dp,
-            fallbackSeed = "netease_rec:${playlist.id}",
+            fallbackSeed = "rec_playlist:${playlist.id}",
             onLoadSettled = { onArtworkSettled(coverUri) },
+        )
+        Box(
+            Modifier
+                .fillMaxSize()
+                .graphicsLayer {
+                    val focus = ((visibleFraction() - 0.45f) / 0.55f).coerceIn(0f, 1f)
+                    alpha = (1f - focus) * 0.18f
+                }
+                .background(Color.Black),
         )
         Column(
             Modifier
                 .align(Alignment.BottomStart)
                 .fillMaxWidth()
                 .clearAndSetSemantics { }
-                .graphicsLayer { alpha = ((visibleFraction() - .76f) / .24f).coerceIn(0f, 1f) }
+                .graphicsLayer {
+                    val reveal = ((visibleFraction() - .72f) / .28f).coerceIn(0f, 1f)
+                    alpha = reveal
+                    translationY = (1f - reveal) * 8.dp.toPx()
+                }
                 .background(captionShade)
                 .padding(start = 11.dp, end = 11.dp, top = 22.dp, bottom = 10.dp),
             verticalArrangement = Arrangement.spacedBy(2.dp),
@@ -378,139 +503,6 @@ internal fun formatRecommendedPlayCount(count: Long): String = when {
     else -> ""
 }
 
-@OptIn(ExperimentalMaterial3Api::class)
-@Composable
-internal fun HomeRecentPlaybackCard(
-    entries: List<HomeRecentPlayback>,
-    modifier: Modifier = Modifier,
-    marqueeAllowed: Boolean,
-    onArtworkSettled: (Uri?) -> Unit,
-    onPlay: (RecentSession) -> Unit,
-) {
-    if (entries.isEmpty()) return
-    val glassShape = RoundedCornerShape(24.dp)
-    Column(
-        modifier.fillMaxWidth().padding(horizontal = PageCardMetrics.HorizontalPadding)
-            .testTag("home_recent_card")
-            .clearLiquidGlass(glassShape, role = GlassRenderRole.CONTENT)
-            .clip(glassShape)
-            .padding(12.dp),
-        verticalArrangement = Arrangement.spacedBy(10.dp),
-    ) {
-        Text(
-            "最近播放",
-            modifier = Modifier.padding(start = 4.dp, top = 2.dp)
-                .testTag("home_recent_title").semantics { heading() },
-            style = MaterialTheme.typography.titleMedium,
-            fontWeight = FontWeight.SemiBold,
-            color = ClearGlassInk,
-        )
-        BoxWithConstraints(Modifier.fillMaxWidth().clipToBounds().testTag("home_recent_shelf")) {
-            val preferredCoverWidth = maxWidth * .55f
-            if (entries.size == 1) {
-                RecentCover(entries.first(), 0, Modifier.width(preferredCoverWidth)
-                    .aspectRatio(1f).clip(CoverShape), { true }, { 1f }, marqueeAllowed, onArtworkSettled, onPlay)
-            } else {
-                val carousel = rememberCarouselState { entries.size }
-                // Keep horizontal drag/fling at the shelf edges inside Home. The vertical
-                // scroll still goes through to the page, even when starting on a cover.
-                val containHorizontal = remember {
-                    object : NestedScrollConnection {
-                        override fun onPostScroll(consumed: Offset, available: Offset, source: NestedScrollSource) =
-                            Offset(available.x, 0f)
-
-                        override suspend fun onPostFling(consumed: Velocity, available: Velocity) =
-                            Velocity(available.x, 0f)
-                    }
-                }
-                HorizontalMultiBrowseCarousel(
-                    state = carousel,
-                    preferredItemWidth = preferredCoverWidth,
-                    itemSpacing = 4.dp,
-                    flingBehavior = CarouselDefaults.singleAdvanceFlingBehavior(carousel),
-                    modifier = Modifier.fillMaxWidth().nestedScroll(containHorizontal),
-                ) { index ->
-                    val recent = entries[index]
-                    key(recent.session.displayKey) {
-                        val drawInfo = carouselItemDrawInfo
-                        val expanded by remember(carousel, drawInfo) {
-                            derivedStateOf {
-                                !carousel.isScrollInProgress && drawInfo.size >= drawInfo.maxSize - 1f
-                            }
-                        }
-                        // The unmasked tile remains square; the native carousel only changes its crop.
-                        RecentCover(
-                            recent, index, Modifier.aspectRatio(1f).maskClip(CoverShape),
-                            { expanded }, { drawInfo.size / drawInfo.maxSize.coerceAtLeast(1f) },
-                            marqueeAllowed, onArtworkSettled, onPlay,
-                        )
-                    }
-                }
-            }
-        }
-    }
-}
-
-@Composable
-private fun RecentCover(
-    recent: HomeRecentPlayback,
-    index: Int,
-    modifier: Modifier,
-    expanded: () -> Boolean,
-    visibleFraction: () -> Float,
-    marqueeAllowed: Boolean,
-    onArtworkSettled: (Uri?) -> Unit,
-    onPlay: (RecentSession) -> Unit,
-) {
-    val session = recent.session
-    val title = session.source.ifBlank { "播放队列" }
-    val details = "${session.songIds.size} 首 · ${recentRelativeTime(session.playedAt)}"
-    val launch = rememberPlayerLaunchWithoutSongOrigin { onPlay(session) }
-    val captionShade = remember {
-        Brush.verticalGradient(0f to Color.Transparent, .48f to Color.Black.copy(alpha = .50f),
-            1f to Color.Black.copy(alpha = .78f))
-    }
-    Box(
-        modifier.testTag("home_recent_cover_$index")
-            .semantics {
-                contentDescription = "$title，$details"
-                stateDescription = if (expanded()) "已展开" else "预览"
-            }
-            .rootPagerAwareClickable(role = Role.Button, onClick = launch),
-    ) {
-        val playlistKey = session.playlistKey
-        if (recent.artworkUri == null && playlistKey != null) {
-            PlaylistPlaceholderArtwork(playlistKey, Modifier.fillMaxSize(), cornerRadius = 0.dp)
-        } else {
-            ArtworkImage(
-                uri = recent.artworkUri,
-                modifier = Modifier.fillMaxSize(),
-                cornerRadius = 0.dp,
-                fallbackSeed = recent.fallbackSeed,
-                onLoadSettled = { onArtworkSettled(recent.artworkUri) },
-            )
-        }
-        Column(
-            Modifier.align(Alignment.BottomStart).fillMaxWidth().clearAndSetSemantics { }
-                .graphicsLayer { alpha = ((visibleFraction() - .78f) / .22f).coerceIn(0f, 1f) }
-                .background(captionShade).padding(start = 11.dp, end = 11.dp, top = 22.dp, bottom = 10.dp),
-            verticalArrangement = Arrangement.spacedBy(2.dp),
-        ) {
-            Text(
-                title,
-                modifier = Modifier.recentTitleMarquee(enabled = marqueeAllowed && expanded()),
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
-                color = Color.White,
-                style = MaterialTheme.typography.titleSmall,
-                fontWeight = FontWeight.SemiBold,
-            )
-            Text(details, maxLines = 1, overflow = TextOverflow.Ellipsis, color = Color.White.copy(alpha = .84f),
-                style = MaterialTheme.typography.bodySmall)
-        }
-    }
-}
-
 @Composable
 private fun Modifier.recentTitleMarquee(enabled: Boolean): Modifier {
     if (!enabled || !LocalSongMotion.current.spatialMotionEnabled || !LocalDecorativeMotionAllowed.current) return this
@@ -523,15 +515,4 @@ private fun Modifier.recentTitleMarquee(enabled: Boolean): Modifier {
         }
     }
     return onGloballyPositioned(updateVisibility).songMetadataMarquee(enabled = visible)
-}
-
-private fun recentRelativeTime(playedAt: Long): String {
-    if (playedAt <= 0L) return "上次播放"
-    val minutes = (System.currentTimeMillis() - playedAt) / 60_000L
-    return when {
-        minutes < 1 -> "刚刚"
-        minutes < 60 -> "${minutes}分钟前"
-        minutes < 24 * 60 -> "${minutes / 60}小时前"
-        else -> "${minutes / (24 * 60)}天前"
-    }
 }

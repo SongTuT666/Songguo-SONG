@@ -92,6 +92,59 @@ class LibraryHistoryRepository @Inject constructor(
     }
     suspend fun recordAlbum(album: CatalogAlbum) = record(album.stableKey, album.source, album = album)
     suspend fun recordArtist(artist: CatalogArtist) = record(artist.stableKey, artist.source, artist = artist)
+
+    /** Updates stored artist metadata (e.g. resolved avatar URL) in-place without changing recent visit order. */
+    suspend fun updateArtistMetadata(artist: CatalogArtist) {
+        if (artist.artworkUrl.isNullOrBlank()) return
+        val account = accountId(artist.source) ?: return
+        context.libraryHistoryStore.edit { prefs ->
+            val current = decode(prefs[visitsKey])
+            var changed = false
+            val updated = current.map { visit ->
+                if (visit.key == artist.stableKey && visit.source == artist.source && visit.accountId == account) {
+                    val existing = visit.artist
+                    if (existing == null || existing.artworkUrl != artist.artworkUrl ||
+                        existing.albumCount != artist.albumCount || existing.songCount != artist.songCount
+                    ) {
+                        changed = true
+                        visit.copy(
+                            artist = artist.copy(
+                                secondaryId = artist.secondaryId?.takeIf(String::isNotBlank) ?: existing?.secondaryId,
+                                songCount = artist.songCount ?: existing?.songCount,
+                                albumCount = artist.albumCount ?: existing?.albumCount,
+                            ),
+                        )
+                    } else visit
+                } else visit
+            }
+            if (changed) prefs[visitsKey] = codec.encodeToString(updated)
+        }
+    }
+
+    /** Updates stored album metadata (e.g. resolved cover URL) in-place without changing recent visit order. */
+    suspend fun updateAlbumMetadata(album: CatalogAlbum) {
+        if (album.artworkUrl.isNullOrBlank()) return
+        val account = accountId(album.source) ?: return
+        context.libraryHistoryStore.edit { prefs ->
+            val current = decode(prefs[visitsKey])
+            var changed = false
+            val updated = current.map { visit ->
+                if (visit.key == album.stableKey && visit.source == album.source && visit.accountId == account) {
+                    val existing = visit.album
+                    if (existing == null || existing.artworkUrl != album.artworkUrl || existing.songCount != album.songCount) {
+                        changed = true
+                        visit.copy(
+                            album = album.copy(
+                                secondaryId = album.secondaryId?.takeIf(String::isNotBlank) ?: existing?.secondaryId,
+                                songCount = album.songCount ?: existing?.songCount,
+                            ),
+                        )
+                    } else visit
+                } else visit
+            }
+            if (changed) prefs[visitsKey] = codec.encodeToString(updated)
+        }
+    }
     private suspend fun record(key: String, source: MusicSource, album: CatalogAlbum? = null, artist: CatalogArtist? = null) {
         // Qishui playlists record their entry-scoped account in recordPlaylist; real albums and artists record here.
         if (source == MusicSource.QISHUI && album == null && artist == null) return

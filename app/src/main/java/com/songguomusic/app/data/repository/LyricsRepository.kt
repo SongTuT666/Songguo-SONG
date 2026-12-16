@@ -8,7 +8,6 @@ import com.songguomusic.app.data.model.Song
 import com.songguomusic.app.data.plugins.MusicPluginRepository
 import com.songguomusic.app.data.plugins.InstalledMusicPlugin
 import com.songguomusic.app.data.plugins.parsePluginLyrics
-import com.songguomusic.app.util.ZhConv
 import com.songguomusic.app.data.prefs.SettingsRepository
 import com.songguomusic.app.data.remote.BodianLyricsProvider
 import com.songguomusic.app.data.remote.KugouLyricsProvider
@@ -26,7 +25,6 @@ import com.songguomusic.app.data.remote.convertWordTimedLyricsToLrc
 import com.songguomusic.app.data.remote.decodeQqWordTimedLyrics
 import com.songguomusic.app.data.remote.isUsableTimedLyrics
 import com.songguomusic.app.data.remote.qishuiWordTimingFormat
-import com.songguomusic.app.lyrics.withEstimatedWordTimings
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
@@ -138,6 +136,7 @@ class LyricsRepository @Inject constructor(
         forceRefresh: Boolean = false,
         preferNativeWordLines: Boolean = false,
         recordReadFailure: Boolean = true,
+        preferTtml: Boolean = false,
     ): LyricDocument? {
         val simplify = settingsRepository.simplifyLyrics.first().also { lastSimplifyLyrics = it }
         val onlineEnabled = settingsRepository.onlineLyricsEnabled.first().also { lastOnlineLyricsEnabled = it }
@@ -145,11 +144,10 @@ class LyricsRepository @Inject constructor(
 
         // The current sidecar always wins, including after it was edited or added while offline.
         if (song.source == MusicSource.LOCAL) {
-            val localLrc = readLocalLrc(song)
-            if (localLrc != null) {
-                return parseLyrics(cacheKey, PlatformLyricsPayload(localLrc), simplify, preserveEmptyCues,
+            localSidecar(song, preferTtml) { localText ->
+                parseLyrics(cacheKey, PlatformLyricsPayload(localText), simplify, preserveEmptyCues,
                     includeWordTimings, trackDurationMs = song.durationMs)
-            }
+            }?.let { return it }
         }
         if (!onlineEnabled) return null
 
@@ -173,17 +171,7 @@ class LyricsRepository @Inject constructor(
                 payload.pluginLyrics?.let { value ->
                     withContext(Dispatchers.Default) {
                         val document = parsePluginLyrics(song.pluginId.orEmpty(), value) ?: return@withContext null
-                        val selected = document.copy(lines = document.lines.mapNotNull { line ->
-                            if (!preserveEmptyCues && line.text.isBlank()) return@mapNotNull null
-                            line.copy(
-                                text = if (simplify) ZhConv.toSimple(line.text) else line.text,
-                                translation = line.translation?.let { if (simplify) ZhConv.toSimple(it) else it },
-                                words = if (!includeWordTimings) emptyList() else line.words.map { word ->
-                                    word.copy(text = if (simplify) ZhConv.toSimple(word.text) else word.text)
-                                },
-                            )
-                        })
-                        if (includeWordTimings) selected.withEstimatedWordTimings(song.durationMs) else selected
+                        document.displayLyrics(simplify, preserveEmptyCues, includeWordTimings, song.durationMs)
                     }
                 }
             } else {
@@ -283,7 +271,8 @@ class LyricsRepository @Inject constructor(
 
     private fun remember(key: String, payload: LyricsCachePayload, storedAtMs: Long) {
         val bytes = 256L + 2L * (payload.originalLrc.orEmpty().length.toLong() + payload.translationLrc.orEmpty().length +
-            payload.wordTimedLyrics.orEmpty().length + (payload.pluginLyrics?.toString()?.length ?: 0))
+            payload.wordTimedLyrics.orEmpty().length + payload.romanizationLrc.orEmpty().length +
+            (payload.pluginLyrics?.toString()?.length ?: 0))
         if (bytes > MAX_MEMORY_BYTES) return
         synchronized(cache) {
             cache.put(key, CacheEntry(payload, storedAtMs, bytes))?.let { memoryBytes -= it.estimatedBytes }
@@ -450,28 +439,40 @@ class LyricsRepository @Inject constructor(
         return parsedDocuments.getOrParse(key) { parseLyricPayload(key) }
     }
 
-    private suspend fun readLocalLrc(song: Song): String? =
-        withContext(Dispatchers.IO) {
-            try {
-                val audioFile = song.path?.let { File(it) } ?: return@withContext null
-                val dir = audioFile.parentFile ?: return@withContext null
-                val base = audioFile.nameWithoutExtension
-                val candidates = listOf(
-                    File(dir, "$base.lrc"),
-                    File(dir, "${song.title} - ${song.artist}.lrc"),
-                    File(dir, "${song.artist} - ${song.title}.lrc"),
-                )
-                candidates
-                    .firstOrNull { it.isFile && it.length() in 1..(512 * 1024) }
-                    ?.readText()
-            } catch (_: Exception) {
-                // 分区存储 / 权限限制下无法读取，回退到在线歌词
-                null
-            }
-        }
 }
 
-private val nativeWordTimingSources = setOf(MusicSource.NETEASE, MusicSource.KUGOU, MusicSource.QQ, MusicSource.QISHUI)
+/** 仅尝试当前录音同目录中可读的配套文件。缺少权限或坏 XML 时继续尝试原 LRC。 */
+internal suspend fun localSidecar(
+    song: Song,
+    preferTtml: Boolean,
+    parse: suspend (String) -> LyricDocument?,
+): LyricDocument? = withContext(Dispatchers.IO) {
+    val audio = song.path?.let { File(it) } ?: return@withContext null
+    val dir = audio.parentFile ?: return@withContext null
+    val extensions = if (preferTtml) listOf("ttml", "lrc") else listOf("lrc", "ttml")
+    val names = linkedSetOf(audio.nameWithoutExtension, "${song.title} - ${song.artist}", "${song.artist} - ${song.title}")
+    for (name in names) {
+        if (name.isBlank() || '/' in name || '\\' in name) continue
+        for (extension in extensions) {
+            currentCoroutineContext().ensureActive()
+            val file = File(dir, "$name.$extension")
+            val text = try {
+                val limit = if (extension == "ttml") 1024L * 1024 else 512L * 1024
+                if (!file.isFile || file.length() !in 1..limit || file.canonicalFile.parentFile != dir.canonicalFile) continue
+                file.readText().removePrefix("\uFEFF").trim()
+            } catch (_: java.io.IOException) {
+                continue
+            } catch (_: SecurityException) {
+                continue
+            }
+            if (extension == "ttml" && !text.startsWith('<')) continue
+            parse(text)?.let { return@withContext it }
+        }
+    }
+    null
+}
+
+private val nativeWordTimingSources = setOf(MusicSource.NETEASE, MusicSource.KUGOU, MusicSource.QQ, MusicSource.QISHUI, MusicSource.BODIAN)
 
 internal fun PlatformLyricsPayload.restoreLegacyWordTiming(source: MusicSource): PlatformLyricsPayload {
     val raw = wordTimedLyrics ?: return this

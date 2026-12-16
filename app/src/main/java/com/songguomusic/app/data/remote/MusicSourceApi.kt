@@ -181,6 +181,7 @@ data class NeteaseLyricResponse(
     val yrc: NeteaseLrc? = null,
     val ytlrc: NeteaseLrc? = null,
     val romalrc: NeteaseLrc? = null,
+    val yromalrc: NeteaseLrc? = null,
 )
 
 @Serializable

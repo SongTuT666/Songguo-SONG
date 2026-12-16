@@ -23,6 +23,7 @@ import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.interaction.collectIsPressedAsState
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -31,7 +32,10 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.KeyboardArrowDown
 import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
@@ -111,7 +115,7 @@ internal fun HomeNeteaseModesRow(
             .testTag("home_netease_modes_row"),
         horizontalArrangement = Arrangement.spacedBy(6.dp),
     ) {
-        NeteaseModeGlassCard(
+        PlatformModeGlassCard(
             title = "私人漫游",
             coverUrl = roamCoverUrl,
             glyph = SoftLiquidGlyph.NETEASE_ROAM,
@@ -126,7 +130,7 @@ internal fun HomeNeteaseModesRow(
                 .weight(1f)
                 .testTag("home_netease_roam_card"),
         )
-        NeteaseModeGlassCard(
+        PlatformModeGlassCard(
             title = "心动模式",
             coverUrl = heartbeatCoverUrl,
             glyph = SoftLiquidGlyph.NETEASE_HEARTBEAT,
@@ -145,7 +149,7 @@ internal fun HomeNeteaseModesRow(
 }
 
 @Composable
-private fun NeteaseModeGlassCard(
+internal fun PlatformModeGlassCard(
     title: String,
     coverUrl: String?,
     glyph: SoftLiquidGlyph,
@@ -157,6 +161,8 @@ private fun NeteaseModeGlassCard(
     enabled: Boolean,
     onClick: () -> Unit,
     modifier: Modifier = Modifier,
+    modeChipLabel: String? = null,
+    onOpenModePicker: (() -> Unit)? = null,
 ) {
     val context = LocalContext.current
     val density = LocalDensity.current
@@ -377,26 +383,104 @@ private fun NeteaseModeGlassCard(
                     }
                 }
             }
-            Text(
-                text = title,
-                style = MaterialTheme.typography.titleMedium.copy(
-                    fontSize = 18.sp,
-                    lineHeight = 24.sp,
-                    shadow = if (coverRequest != null) {
-                        Shadow(
-                            color = Color.Black.copy(alpha = 0.34f),
-                            offset = Offset(0f, 1.5f),
-                            blurRadius = 6f,
-                        )
-                    } else null,
-                ),
-                fontWeight = FontWeight.SemiBold,
-                color = if (coverRequest != null) Color.White else ClearGlassInk,
-                maxLines = 1,
-                softWrap = false,
-                overflow = TextOverflow.Ellipsis,
+            Column(
                 modifier = Modifier.weight(1f),
-            )
+                verticalArrangement = Arrangement.spacedBy(5.dp),
+            ) {
+                Text(
+                    text = title,
+                    style = MaterialTheme.typography.titleMedium.copy(
+                        fontSize = 18.sp,
+                        lineHeight = 22.sp,
+                        shadow = if (coverRequest != null) {
+                            Shadow(
+                                color = Color.Black.copy(alpha = 0.34f),
+                                offset = Offset(0f, 1.5f),
+                                blurRadius = 6f,
+                            )
+                        } else null,
+                    ),
+                    fontWeight = FontWeight.SemiBold,
+                    color = if (coverRequest != null) Color.White else ClearGlassInk,
+                    maxLines = 1,
+                    softWrap = false,
+                    overflow = TextOverflow.Ellipsis,
+                )
+                if (!modeChipLabel.isNullOrBlank() && onOpenModePicker != null) {
+                    val chipInteraction = remember { MutableInteractionSource() }
+                    val chipPressed by chipInteraction.collectIsPressedAsState()
+                    val chipScale by animateFloatAsState(
+                        targetValue = if (chipPressed) 0.93f else 1f,
+                        animationSpec = motion.spatialSpring(dampingRatio = 0.56f, stiffness = 580f),
+                        label = "modeChipPressScale",
+                    )
+                    Row(
+                        modifier = Modifier
+                            .graphicsLayer {
+                                scaleX = chipScale
+                                scaleY = chipScale
+                            }
+                            .clip(CircleShape)
+                            .background(
+                                Brush.horizontalGradient(
+                                    listOf(
+                                        Color.White.copy(alpha = 0.24f),
+                                        Color.White.copy(alpha = 0.13f),
+                                    ),
+                                ),
+                            )
+                            .border(
+                                width = 0.65.dp,
+                                brush = Brush.verticalGradient(
+                                    listOf(
+                                        Color.White.copy(alpha = 0.48f),
+                                        Color.White.copy(alpha = 0.18f),
+                                    ),
+                                ),
+                                shape = CircleShape,
+                            )
+                            .testTag("${title}_mode_picker_chip")
+                            .rootPagerAwareClickable(
+                                interactionSource = chipInteraction,
+                                indication = null,
+                                enabled = enabled,
+                                role = Role.Button,
+                                onClick = {
+                                    if (!view.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)) {
+                                        haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                    }
+                                    onOpenModePicker()
+                                },
+                            )
+                            .padding(start = 8.dp, end = 5.dp, top = 2.5.dp, bottom = 2.5.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(2.dp),
+                    ) {
+                        Text(
+                            text = modeChipLabel,
+                            style = MaterialTheme.typography.labelSmall.copy(
+                                fontSize = 11.sp,
+                                fontWeight = FontWeight.Medium,
+                                shadow = Shadow(
+                                    color = Color.Black.copy(alpha = 0.26f),
+                                    offset = Offset(0f, 1f),
+                                    blurRadius = 3f,
+                                ),
+                            ),
+                            color = Color.White.copy(alpha = 0.95f),
+                            maxLines = 1,
+                            softWrap = false,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                        Icon(
+                            imageVector = Icons.Rounded.KeyboardArrowDown,
+                            contentDescription = "切换${title}模式与场景",
+                            tint = Color.White.copy(alpha = 0.88f),
+                            modifier = Modifier.size(13.dp),
+                        )
+                    }
+                }
+            }
         }
     }
 }

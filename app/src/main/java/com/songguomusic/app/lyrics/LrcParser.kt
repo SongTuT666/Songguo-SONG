@@ -2,6 +2,7 @@ package com.songguomusic.app.lyrics
 
 import com.songguomusic.app.data.model.LyricDocument
 import com.songguomusic.app.data.model.LyricLine
+import java.util.TreeMap
 import kotlin.math.abs
 
 /**
@@ -24,6 +25,7 @@ object LrcParser {
         translationLrc: String? = null,
         preserveEmptyCues: Boolean = false,
         applyDeclaredOffset: Boolean = true,
+        romanizationLrc: String? = null,
     ): LyricDocument? {
         val metadata = mutableMapOf<String, String>()
         var offsetMs = 0L
@@ -57,36 +59,15 @@ object LrcParser {
             }
         }
 
-        val translatedLines = mutableListOf<Pair<Long, String>>()
-        if (!translationLrc.isNullOrBlank()) {
-            for (raw in translationLrc.lineSequence()) {
-                val line = raw.trim()
-                if (line.isEmpty()) continue
-                val times = timeTagRegex.findAll(line).toList()
-                if (times.isEmpty()) continue
-                val text = line.substring(times.last().range.last + 1).trim()
-                if (text.isEmpty() || isLyricCreditLine(text)) continue
-                times.forEach { match ->
-                    timestampMs(match)?.let { translatedLines += it to text }
-                }
-            }
-        }
-
         if (mainLines.none { it.text.isNotBlank() }) return null
 
         val sorted = mainLines.sortedBy { it.timeMs }
-        val availableTranslations = translatedLines.sortedBy(Pair<Long, String>::first).toMutableList()
-        val merged = sorted.map { line ->
-            // An explicit blank cue never consumes a nearby sentence's translation.
-            if (line.text.isBlank() || isLyricCreditLine(line.text)) return@map line
-            val matchIndex = availableTranslations.indices.minByOrNull { index ->
-                abs(availableTranslations[index].first - line.timeMs)
-            }
-            val translation = matchIndex
-                ?.takeIf { abs(availableTranslations[it].first - line.timeMs) <= TRANSLATION_MATCH_TOLERANCE_MS }
-                ?.let { availableTranslations.removeAt(it).second }
-                ?.takeIf { it != line.text }
-            if (translation != null) line.copy(translation = translation) else line
+        val translations = matchTrack(sorted, translationLrc)
+        val romanizations = matchTrack(sorted, romanizationLrc)
+        val merged = sorted.mapIndexed { index, line ->
+            val translation = translations[index]?.takeUnless { it == line.text }
+            val pronunciation = romanizations[index]?.takeUnless { it == line.text || it == translation }
+            line.copy(translation = translation, romanization = pronunciation)
         }
 
         val adjusted = merged.map { line -> line.copy(timeMs = (line.timeMs + offsetMs).coerceAtLeast(0)) }
@@ -103,6 +84,43 @@ object LrcParser {
             lines = displayLines,
             metadata = metadata,
         )
+    }
+
+    /** 同刻多声部按原顺序一一对应。先保留所有精确匹配，防止快句抢走下一行的副词。 */
+    private fun matchTrack(lines: List<LyricLine>, lrc: String?): Map<Int, String> {
+        if (lrc.isNullOrBlank()) return emptyMap()
+        val available = TreeMap<Long, ArrayDeque<String>>()
+        for (raw in lrc.lineSequence()) {
+            val times = timeTagRegex.findAll(raw).toList()
+            if (times.isEmpty()) continue
+            val text = raw.substring(times.last().range.last + 1).trim()
+            if (text.isEmpty() || text == "//" || isLyricCreditLine(text)) continue
+            for (tag in times) {
+                val time = timestampMs(tag) ?: continue
+                available.getOrPut(time, ::ArrayDeque).addLast(text)
+            }
+        }
+        val result = mutableMapOf<Int, String>()
+        for (tolerance in listOf(0L, TRANSLATION_MATCH_TOLERANCE_MS)) {
+            for ((index, line) in lines.withIndex()) {
+                if (available.isEmpty()) return result
+                if (index in result || line.text.isBlank() || isLyricCreditLine(line.text)) continue
+                val time = line.timeMs
+                val before = available.floorKey(time)
+                val after = available.ceilingKey(time)
+                val nearest = when {
+                    after == null -> before ?: continue
+                    before == null -> after
+                    time - before <= after - time -> before
+                    else -> after
+                }
+                if (abs(nearest - time) > tolerance) continue
+                val options = available.getValue(nearest)
+                result[index] = options.removeFirst()
+                if (options.isEmpty()) available.remove(nearest)
+            }
+        }
+        return result
     }
 
     /** Credits are display rows, not translatable lyric sentences. */

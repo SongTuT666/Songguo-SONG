@@ -152,6 +152,9 @@ data class Artist(
     val songCount: Int,
 )
 
+/** A TTML phrase can override its parent singer without changing the original line. */
+data class LyricSinger(val agent: String, val isDuet: Boolean = false)
+
 /** A syllable or word cue using Kotlin/JavaScript UTF-16 character indices. */
 data class LyricWord(
     val text: String,
@@ -159,10 +162,14 @@ data class LyricWord(
     val durationMs: Long,
     val startChar: Int,
     val endChar: Int,
+    val singer: LyricSinger? = null,
 )
 
 /** The provider's actual word-timed format, never inferred from evenly divided characters. */
 enum class LyricWordTimingFormat { YRC, QRC, KRC }
+
+/** 演唱时间的证据来源。估算字词只留作旧版显示兼容，不能作为真实人声数据。 */
+enum class LyricTimingSource { NATIVE_WORD, AI_ALIGNED, VOCAL_GUIDED, ESTIMATED, LINE_ONLY }
 
 /** 单行歌词，估算的逐字时间由 [wordTimingsEstimated] 标记。 */
 data class LyricLine(
@@ -172,13 +179,34 @@ data class LyricLine(
     val durationMs: Long? = null,
     val words: List<LyricWord> = emptyList(),
     val wordTimingsEstimated: Boolean = false,
-)
+    val romanization: String? = null,
+    val agent: String? = null,
+    val isBackground: Boolean = false,
+    /** 有明确的演唱者数据时，第二位独唱者使用右侧位置。 */
+    val isDuet: Boolean = false,
+    val wordTimingsAligned: Boolean = false,
+    /** 由本曲 50 Hz 真实人声能量曲线 + 韵律停顿引导生成的逐字兜底时间。 */
+    val wordTimingsVocalGuided: Boolean = false,
+) {
+    // copy(words = ...) 也会重新判断来源，避免行级歌词或估算时间被误认作原生逐字。
+    val timingSource = when {
+        words.isEmpty() -> LyricTimingSource.LINE_ONLY
+        wordTimingsEstimated -> LyricTimingSource.ESTIMATED
+        wordTimingsAligned -> LyricTimingSource.AI_ALIGNED
+        wordTimingsVocalGuided -> LyricTimingSource.VOCAL_GUIDED
+        else -> LyricTimingSource.NATIVE_WORD
+    }
+    val sungStartMs: Long = if (wordTimingsEstimated || wordTimingsVocalGuided) timeMs
+        else words.minOfOrNull(LyricWord::timeMs) ?: timeMs
+}
 
 /** 完整歌词文档 */
 data class LyricDocument(
     val lines: List<LyricLine>,
     val metadata: Map<String, String> = emptyMap(),
 ) {
+    val hasRomanization: Boolean = lines.any { !it.romanization.isNullOrBlank() }
+
     /** 返回当前时刻所在的行下标；未开始返回 -1 */
     fun indexAt(ms: Long): Int {
         if (lines.isEmpty() || ms < lines[0].timeMs) return -1

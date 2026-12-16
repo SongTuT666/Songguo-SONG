@@ -1,10 +1,7 @@
 package com.songguomusic.app.ui.screens.immersive
 
 import android.graphics.Bitmap
-import android.content.Context
 import android.os.SystemClock
-import androidx.datastore.preferences.core.Preferences
-import androidx.datastore.preferences.core.stringPreferencesKey
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import com.songguomusic.app.data.model.MusicSource
@@ -15,6 +12,7 @@ import com.songguomusic.app.data.prefs.browsingBuiltinSource
 import com.songguomusic.app.data.prefs.browsingPluginId
 import com.songguomusic.app.data.plugins.PluginAppRepository
 import com.songguomusic.app.data.plugins.PluginAppSource
+import com.songguomusic.app.data.remote.CrossSourceLyricsEnricher
 import com.songguomusic.app.data.remote.NeteaseAccountRepository
 import com.songguomusic.app.data.remote.PlatformAccountRepository
 import com.songguomusic.app.data.remote.PlatformPlaylist
@@ -22,13 +20,14 @@ import com.songguomusic.app.data.remote.QISHUI_DIRECTORY_GENERATION
 import com.songguomusic.app.data.remote.belongsToQishuiLibrary
 import com.songguomusic.app.data.remote.qishuiTrackListNote
 import com.songguomusic.app.ui.screens.playlist.qishuiDetailCountLabel
-import com.songguomusic.app.data.remote.neteaseAuthStore
-import com.songguomusic.app.data.remote.platformAccountStore
 import com.songguomusic.app.data.repository.FAVORITES_PLAYLIST_ID
 import com.songguomusic.app.data.repository.LyricsRepository
 import com.songguomusic.app.data.repository.MusicRepository
 import com.songguomusic.app.data.repository.PlaylistRepository
+import com.songguomusic.app.lyrics.CrossSourceWordTimingAligner
+import com.songguomusic.app.lyrics.VocalGuidedWordTiming
 import com.songguomusic.app.player.PlayerController
+import com.songguomusic.app.visual.emily.SongVocalCurveService
 import com.songguomusic.app.visual.emily.EmilyPausedVisualSnapshot
 import com.songguomusic.app.visual.emily.confirmedEmilyPausedVisualSnapshot
 import com.songguomusic.app.ui.screens.player.loadLyricsWithSingleRetry
@@ -39,7 +38,6 @@ import com.songguomusic.app.visual.emily.StageHandoff
 import com.songguomusic.app.ui.screens.mine.mergePlaylistOrder
 import com.songguomusic.app.ui.screens.mine.readableLocalPlaylistCounts
 import dagger.hilt.android.lifecycle.HiltViewModel
-import dagger.hilt.android.qualifiers.ApplicationContext
 import javax.inject.Inject
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
@@ -121,6 +119,8 @@ data class StagePlaylistDetail(
 class ImmersiveViewModel @Inject constructor(
     private val player: PlayerController,
     private val lyricsRepository: LyricsRepository,
+    private val crossSourceLyricsEnricher: CrossSourceLyricsEnricher,
+    private val vocalCurveService: SongVocalCurveService,
     private val local: PlaylistRepository,
     private val music: MusicRepository,
     private val netease: NeteaseAccountRepository,
@@ -129,7 +129,7 @@ class ImmersiveViewModel @Inject constructor(
     mineLayout: MineLayoutRepository,
     private val settings: SettingsRepository,
     internal val emilyHttpClient: okhttp3.OkHttpClient,
-    @ApplicationContext private val context: Context,
+    analysisAccess: SongAnalysisAccess,
 ) : ViewModel() {
     private val _shelfPreference = MutableStateFlow<Boolean?>(null)
     val shelfPreference = _shelfPreference.asStateFlow()
@@ -155,9 +155,32 @@ class ImmersiveViewModel @Inject constructor(
     // Read-only adapters: the Emily presentation never creates or controls a player.
     internal val emilyPlayer get() = player.player
     internal val emilySpectrum get() = player.spectrumProcessor
+    private fun withImmersiveVocalGuidedFallback(
+        targetSong: Song,
+        document: com.songguomusic.app.data.model.LyricDocument?,
+    ): com.songguomusic.app.data.model.LyricDocument? {
+        if (document == null) return null
+        val curve = runCatching { vocalCurveService.currentCurveFor(targetSong) }.getOrNull()
+        val duration = targetSong.durationMs.takeIf { it > 0L } ?: player.durationMs.value
+        return VocalGuidedWordTiming.buildOverlay(
+            original = document,
+            baseDisplay = document,
+            curve = curve,
+            trackDurationMs = duration,
+        )?.display ?: document
+    }
+
     private val duet = StageDuet(viewModelScope) { other ->
-        lyricsRepository.peekCachedLyrics(other, preserveEmptyCues = true, includeWordTimings = true, preferNativeWordLines = true)
+        val loaded = lyricsRepository.peekCachedLyrics(other, preserveEmptyCues = true, includeWordTimings = true, preferNativeWordLines = true)
             ?: lyricsRepository.loadLyrics(other, preserveEmptyCues = true, includeWordTimings = true, preferNativeWordLines = true)
+        val afterCross = if (loaded != null && CrossSourceWordTimingAligner.needsCrossSourceEnrichment(loaded)) {
+            crossSourceLyricsEnricher.peekCached(other, loaded)
+                ?: crossSourceLyricsEnricher.enrich(other, loaded)
+                ?: loaded
+        } else {
+            crossSourceLyricsEnricher.peekCached(other, loaded) ?: loaded
+        }
+        withImmersiveVocalGuidedFallback(other, afterCross)
     }
 
     internal fun visualHandoff(geometry: EmilyStageLayout.Geometry): StageHandoff? {
@@ -170,69 +193,7 @@ class ImmersiveViewModel @Inject constructor(
         return mix?.let { StageHandoff(it, if (showDuet) duet.payload(geometry, options.lyricDisplayMode) else null) }
     }
     internal fun emilyStageBridge() = player.audibleStageBridge()
-    private fun neteaseAnalysisStamp(prefs: Preferences): String? =
-        prefs[stringPreferencesKey("cookie_ciphertext")]?.takeIf(String::isNotBlank)?.let { encrypted ->
-            analysisScopeDigest(encrypted, prefs[stringPreferencesKey("profile_json")])
-        }
-    private fun platformAnalysisKey(source: MusicSource) = stringPreferencesKey(when (source) {
-        MusicSource.QQ -> "qq_cookie_encrypted"
-        MusicSource.KUGOU -> "kugou_cookie_encrypted"
-        MusicSource.QISHUI -> "qishui_cookie_encrypted"
-        MusicSource.BODIAN -> "bodian_cookie_encrypted"
-        else -> error("Unsupported analysis source")
-    })
-    private fun platformAnalysisStamp(prefs: Preferences, source: MusicSource): String? =
-        prefs[platformAnalysisKey(source)]?.takeIf(String::isNotBlank)?.let { analysisScopeDigest(it) }
-    private val neteaseAnalysisScope = fencedAnalysisScopes("NETEASE",
-        context.neteaseAuthStore.data.map(::neteaseAnalysisStamp), { netease.session },
-        { neteaseAnalysisStamp(context.neteaseAuthStore.data.first()) }) { session, stamp ->
-        val profile = session?.profile
-        val deadline = if (profile?.svipActive == true) profile.svipExpireTime.takeIf { it > 0 } ?: 0L else Long.MAX_VALUE
-        analysisSourceScope("NETEASE", stamp, profile?.userId?.takeIf { it > 0 }?.toString(),
-            loggedIn = !session?.cookie.isNullOrBlank(), rightsKnown = profile?.svipKnown == true && profile.vipType >= 0,
-            rightsTag = "${profile?.vipType}:${profile?.svipKnown}:${profile?.svipActive}:${profile?.svipExpireTime}",
-            rightsDeadlineMs = deadline)
-    }
-    private fun platformAnalysisScope(source: MusicSource) = fencedAnalysisScopes(source.name,
-        context.platformAccountStore.data.map { platformAnalysisStamp(it, source) }, { platforms.session(source) },
-        { platformAnalysisStamp(context.platformAccountStore.data.first(), source) }) { session, stamp ->
-        val loggedIn = session?.loggedIn == true && session.source == source
-        val rightsKnown = (session?.vipKnown == true && session.vipType >= 0) ||
-            (loggedIn && source in setOf(MusicSource.KUGOU, MusicSource.BODIAN))
-        analysisSourceScope(source.name, stamp, session?.userId,
-            loggedIn = loggedIn,
-            rightsKnown = rightsKnown,
-            rightsTag = "${session?.vipKnown}:${session?.vipType}:${session?.writeReady}")
-    }
-    private val pluginAnalysisScope: Flow<EmilyAnalysisSourceScope> = plugins.analysisScopeFingerprint
-        .map { fingerprint ->
-            val enabled = fingerprint.isNotBlank()
-            analysisSourceScope(
-                source = MusicSource.PLUGIN.name,
-                credentialStamp = if (enabled) analysisScopeDigest(fingerprint) else null,
-                accountId = if (enabled) "plugins" else null,
-                loggedIn = enabled,
-                rightsKnown = enabled,
-                rightsTag = if (enabled) "enabled" else "none",
-            )
-        }
-        .distinctUntilChanged()
-    // Optional analysis identity only. Store/session failures cannot alter the original player/catalog.
-    private val analysisAuthorityTracker = EmilyAnalysisAuthorityTracker()
-    internal val emilyAnalysisAuthority = combine(
-        combine(
-            neteaseAnalysisScope,
-            platformAnalysisScope(MusicSource.KUGOU),
-            platformAnalysisScope(MusicSource.QQ),
-            platformAnalysisScope(MusicSource.QISHUI),
-            platformAnalysisScope(MusicSource.BODIAN),
-        ) { n, k, q, s, b -> listOf(n, k, q, s, b) },
-        pluginAnalysisScope,
-    ) { builtins, plugin ->
-        analysisAuthorityTracker.update(builtins + plugin)
-    }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000L),
-        com.songguomusic.app.visual.emily.EmilyAnalysisAuthority(
-            com.songguomusic.app.visual.emily.EmilyAnalysisAuthority.nextEpoch(), emptySet()))
+    internal val emilyAnalysisAuthority = analysisAccess.emilyAnalysisAuthority
     /** A confirmed song/clock can outlive the timeline and remain valid while its URL is resolving. */
     internal fun emilyPausedVisualSnapshot(expectedSongKey: String): EmilyPausedVisualSnapshot? {
         val current = player.currentSong.value
@@ -252,7 +213,7 @@ class ImmersiveViewModel @Inject constructor(
     private val shelf = MutableStateFlow(false)
     // A transport callback may change tracks before Compose observes the corresponding document.
     // Keep the request owner, loading flag and result together all the way to the stage.
-    internal val lyrics = active
+    internal val lyrics = combine(active, crossSourceLyricsEnricher.overrideRevision) { enabled, _ -> enabled }
         .flatMapLatest { enabled ->
             if (!enabled) return@flatMapLatest flowOf(PlayingLyricsState())
             song.distinctPlaybackLyricsRequests().flatMapLatest request@{ current ->
@@ -262,17 +223,35 @@ class ImmersiveViewModel @Inject constructor(
                     val cached = lyricsRepository.peekCachedLyrics(
                         current, preserveEmptyCues = true, includeWordTimings = true, preferNativeWordLines = true,
                     )
-                    if (cached != null) {
-                        emit(PlayingLyricsState(key, cached))
-                        return@flow
+                    val loaded = if (cached != null) {
+                        val quickEnriched = crossSourceLyricsEnricher.peekCached(current, cached)
+                        emit(PlayingLyricsState(key, quickEnriched ?: cached))
+                        quickEnriched ?: cached
+                    } else {
+                        emit(PlayingLyricsState(key, loading = true))
+                        val fetched = loadLyricsWithSingleRetry(current.source) {
+                            lyricsRepository.loadLyrics(
+                                current, preserveEmptyCues = true, includeWordTimings = true, preferNativeWordLines = true,
+                            )
+                        }
+                        val quickEnriched = crossSourceLyricsEnricher.peekCached(current, fetched)
+                        emit(PlayingLyricsState(key, quickEnriched ?: fetched))
+                        quickEnriched ?: fetched
                     }
-                    emit(PlayingLyricsState(key, loading = true))
-                    val document = loadLyricsWithSingleRetry(current.source) {
-                        lyricsRepository.loadLyrics(
-                            current, preserveEmptyCues = true, includeWordTimings = true, preferNativeWordLines = true,
-                        )
+                    val afterTier2 = if (loaded != null &&
+                        !crossSourceLyricsEnricher.isOriginalOnlyOverride(current) &&
+                        CrossSourceWordTimingAligner.needsCrossSourceEnrichment(loaded)
+                    ) {
+                        crossSourceLyricsEnricher.enrich(current, loaded) ?: loaded
+                    } else {
+                        loaded
                     }
-                    emit(PlayingLyricsState(key, document))
+                    // Tier-3 fallback for Immersive Stage: upgrade any remaining line-only / estimated
+                    // lines using 50Hz vocal curve / prosodic model so particle lyrics sing word-by-word too.
+                    val finalDoc = withImmersiveVocalGuidedFallback(current, afterTier2)
+                    if (finalDoc != null && finalDoc !== loaded) {
+                        emit(PlayingLyricsState(key, finalDoc))
+                    }
                 }.catch { error ->
                     if (error is CancellationException || error !is Exception) throw error
                     emit(PlayingLyricsState(key))

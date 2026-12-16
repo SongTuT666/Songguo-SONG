@@ -1,9 +1,7 @@
 package com.songguomusic.app.ui.components.chrome
 
-import android.graphics.RenderNode
 import android.graphics.RuntimeShader
 import android.os.Build
-import android.view.View
 import androidx.annotation.RequiresApi
 import androidx.compose.foundation.layout.Box
 import androidx.compose.runtime.Composable
@@ -18,35 +16,27 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.draw.drawWithCache
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Brush
-import androidx.compose.ui.graphics.Canvas
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.ShaderBrush
-import androidx.compose.ui.graphics.drawscope.CanvasDrawScope
 import androidx.compose.ui.graphics.drawscope.DrawScope
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.drawscope.rotate
 import androidx.compose.ui.graphics.drawscope.translate
 import androidx.compose.ui.graphics.graphicsLayer
-import androidx.compose.ui.graphics.nativeCanvas
 import androidx.compose.ui.layout.layout
-import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.platform.LocalWindowInfo
 import androidx.compose.ui.platform.testTag
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.currentStateAsState
 import androidx.compose.ui.unit.Constraints
-import androidx.compose.ui.unit.Density
-import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.dp
 import kotlinx.coroutines.delay
 import kotlin.math.ceil
-import kotlin.math.roundToInt
 import com.songguomusic.app.ui.motion.LocalDecorativeMotionAllowed
 import com.songguomusic.app.ui.motion.LocalSongMotion
 
@@ -98,25 +88,38 @@ private const val ACCOUNT_HALO_FRAME_INTERVAL_MS = 33L
 internal fun AccountButtonHalo(
     modifier: Modifier,
     phase: AccountHaloPhase,
-    bounded: Boolean,
+    @Suppress("UNUSED_PARAMETER") bounded: Boolean,
     opacity: () -> Float,
 ) {
-    val view = LocalView.current
-    // Keep the same draw slot and shader when the dock starts moving or a card takes over.
-    // Only the right to update its small native display list changes at rest.
-    val layer = if (Build.VERSION.SDK_INT >= 33 &&
-        view.isAttachedToWindow && view.isHardwareAccelerated
-    ) {
-        remember(view) { runCatching { BoundedAccountHaloLayer(view) }.getOrNull() }
-    } else null
+    // Always draw inside an isolated Compose graphicsLayer() with the 8dp bleed layout instead of
+    // maintaining a raw android.graphics.RenderNode bypass. Nested Compose GraphicsLayer wrappers
+    // (paintOnlyRetiringScene, captureGlassBackdrop, search overlays, Activity surface rebuilds)
+    // can drop a parent display list without discarding a raw RenderNode, causing the bypass to
+    // suppress phase invalidation permanently and make the rainbow ring disappear intermittently.
+    val latestOpacity by rememberUpdatedState(opacity)
     val anchor = modifier.testTag("chrome_account_halo")
-    if (Build.VERSION.SDK_INT >= 33 && layer != null) {
-        BoundedAccountButtonHalo(anchor, phase, opacity, layer, direct = bounded)
-    } else {
-        Box(anchor.accountHaloPaint(phase) {
-            val alpha = opacity()
-            if (alpha <= .001f) null else AccountHaloPaint(center, size.minDimension * .5f, alpha)
-        })
+    Box(anchor) {
+        Box(
+            Modifier
+                .matchParentSize()
+                .layout { measurable, constraints ->
+                    val width = constraints.maxWidth
+                    val height = constraints.maxHeight
+                    val bleed = ceil(AccountHaloOutset.toPx()).toInt() + 1
+                    val paint = measurable.measure(Constraints.fixed(width + 2 * bleed, height + 2 * bleed))
+                    layout(width, height) { paint.place(-bleed, -bleed) }
+                }
+                .accountHaloPaint(phase) {
+                    val alpha = latestOpacity()
+                    if (alpha <= .001f) {
+                        null
+                    } else {
+                        val bleed = ceil(AccountHaloOutset.toPx()).toInt() + 1
+                        val radius = ((size.minDimension - 2 * bleed) * .5f).coerceAtLeast(0f)
+                        AccountHaloPaint(center, radius, alpha)
+                    }
+                },
+        )
     }
 }
 
@@ -125,31 +128,12 @@ private val AccountHaloOutset = 8.dp
 @Stable
 internal class AccountHaloPhase : FloatState {
     private val current = mutableFloatStateOf(.07f)
-    private var liveValue = .07f
     override val floatValue: Float get() = current.floatValue
     override val value: Float get() = floatValue
-    private var drawFrame: ((Float) -> Boolean)? = null
 
     fun advance(elapsedNanos: Long, period: Double) {
-        val phase = ((liveValue + elapsedNanos / period) % 1.0).toFloat()
-        liveValue = phase
-        // Registering a listener is not a draw acknowledgement. A hidden, detached or
-        // discarded node must let the observed Compose layer (including the carrier) redraw.
-        if (drawFrame?.invoke(phase) != true) {
-            current.floatValue = phase
-        }
-    }
-
-    fun attach(draw: (Float) -> Boolean) {
-        drawFrame = draw
-        if (!draw(liveValue)) current.floatValue = liveValue
-    }
-
-    fun detach(draw: (Float) -> Boolean) {
-        if (drawFrame === draw) {
-            drawFrame = null
-            current.floatValue = liveValue
-        }
+        val phase = ((current.floatValue + elapsedNanos / period) % 1.0).toFloat()
+        current.floatValue = phase
     }
 }
 
@@ -196,136 +180,6 @@ internal fun Modifier.accountHaloPaint(phase: FloatState, geometry: DrawScope.()
                     }
                 }
             }
-        }
-    }
-}
-
-@Composable
-@RequiresApi(33)
-private fun BoundedAccountButtonHalo(
-    modifier: Modifier,
-    phase: AccountHaloPhase,
-    opacity: () -> Float,
-    layer: BoundedAccountHaloLayer,
-    direct: Boolean,
-) {
-    DisposableEffect(layer) { onDispose { layer.release() } }
-    if (direct) {
-        DisposableEffect(phase, layer) {
-            val drawFrame = layer::onPhase
-            phase.attach(drawFrame)
-            onDispose {
-                phase.detach(drawFrame)
-                layer.hide()
-            }
-        }
-    }
-    val latestOpacity by rememberUpdatedState(opacity)
-    // The account button and its recorded glass anchor keep their original size.
-    Box(modifier) {
-        Box(Modifier.matchParentSize().layout { measurable, constraints ->
-            val width = constraints.maxWidth
-            val height = constraints.maxHeight
-            val bleed = ceil(AccountHaloOutset.toPx()).toInt() + 1
-            val paint = measurable.measure(Constraints.fixed(width + 2 * bleed, height + 2 * bleed))
-            layout(width, height) { paint.place(-bleed, -bleed) }
-        }.graphicsLayer().drawBehind {
-            // Keep observing the clock until a visible native frame takes over.
-            val paintPhase = phase.floatValue
-            val alpha = latestOpacity()
-            if (alpha > .001f) {
-                val bleed = ceil(AccountHaloOutset.toPx()).toInt() + 1
-                val radius = (size.minDimension - 2 * bleed) * .5f
-                layer.draw(this, center, radius, alpha, paintPhase, direct)
-            } else {
-                layer.hide()
-            }
-        })
-    }
-}
-
-/** Only the dock halo's drawing commands live in this node. */
-@RequiresApi(33)
-private class BoundedAccountHaloLayer(private val owner: View) {
-    private val node = RenderNode("SongAccountHalo").apply {
-        setClipToOutline(false)
-        setClipToBounds(true)
-    }
-    private val optics = AccountHaloOptics()
-    private val scope = CanvasDrawScope()
-    private var hasGeometry = false
-    private var cachedWidth = 0
-    private var cachedHeight = 0
-    private var cachedDensity = Float.NaN
-    private var cachedFontScale = Float.NaN
-    private var cachedDirection = LayoutDirection.Ltr
-    private var cachedCenter = Offset.Zero
-    private var cachedRadius = Float.NaN
-    private var cachedOpacity = Float.NaN
-    private var cachedDensityObj: Density = Density(1f, 1f)
-    private var phase = .07f
-
-    fun onPhase(value: Float): Boolean {
-        phase = value
-        if (!hasGeometry || !node.hasDisplayList() || !owner.isAttachedToWindow ||
-            !owner.isHardwareAccelerated) return false
-        val parent = owner.parent ?: return false
-        record()
-        // Schedule the same ViewRoot while the parent display list keeps its node reference.
-        parent.onDescendantInvalidated(owner, owner)
-        return true
-    }
-
-    fun draw(target: DrawScope, center: Offset, radius: Float, opacity: Float, livePhase: Float, direct: Boolean) {
-        val canvas = target.drawContext.canvas.nativeCanvas
-        if (!direct || !canvas.isHardwareAccelerated) {
-            hide()
-            with(target) { drawAccountHaloOptics(optics, livePhase, center, radius, opacity) }
-            return
-        }
-        val w = target.size.width.roundToInt()
-        val h = target.size.height.roundToInt()
-        val changed = !hasGeometry || cachedWidth != w || cachedHeight != h ||
-            cachedDensity != target.density || cachedFontScale != target.fontScale ||
-            cachedDirection != target.layoutDirection || cachedCenter != center ||
-            cachedRadius != radius || cachedOpacity != opacity
-        if (changed || !node.hasDisplayList()) {
-            if (cachedDensity != target.density || cachedFontScale != target.fontScale) {
-                cachedDensityObj = Density(target.density, target.fontScale)
-            }
-            hasGeometry = true
-            cachedWidth = w
-            cachedHeight = h
-            cachedDensity = target.density
-            cachedFontScale = target.fontScale
-            cachedDirection = target.layoutDirection
-            cachedCenter = center
-            cachedRadius = radius
-            cachedOpacity = opacity
-            node.setPosition(0, 0, w, h)
-            record()
-        }
-        canvas.drawRenderNode(node)
-    }
-
-    fun hide() {
-        hasGeometry = false
-    }
-
-    fun release() {
-        hide()
-        node.discardDisplayList()
-    }
-
-    private fun record() {
-        val canvas = node.beginRecording(cachedWidth, cachedHeight)
-        try {
-            scope.draw(cachedDensityObj, cachedDirection, Canvas(canvas),
-                Size(cachedWidth.toFloat(), cachedHeight.toFloat())) {
-                drawAccountHaloOptics(optics, phase, cachedCenter, cachedRadius, cachedOpacity)
-            }
-        } finally {
-            node.endRecording()
         }
     }
 }

@@ -168,10 +168,16 @@ internal fun qqLoginDataCookies(data: JsonObject, loginType: String): Map<String
     value("encryptUin", "encrypt_uin", "encryptuin").takeIf(String::isNotBlank)?.let { put("euin", it) }
     value("expired_at", "expiredAt").takeIf(String::isNotBlank)?.let { put("psrf_access_token_expiresAt", it) }
     value("musickeyCreateTime", "musicKeyCreateTime").takeIf(String::isNotBlank)?.let { put("psrf_musickey_createtime", it) }
-    value("loginType", "tmeLoginType").takeIf(String::isNotBlank)?.let {
-        put("loginType", it)
-        put("tmeLoginType", it)
+    val rawMusicKey = value("musickey", "music_key", "qqmusic_key", "qm_keyst", "strMusicKey", "str_music_key")
+    val explicitTmeType = value("tmeLoginType")
+    val resolvedTmeType = when {
+        rawMusicKey.startsWith("W_X", ignoreCase = true) -> "1"
+        rawMusicKey.startsWith("Q_H_L_", ignoreCase = true) -> "2"
+        explicitTmeType in setOf("1", "2") -> explicitTmeType
+        loginType == "2" -> "1"
+        else -> "2"
     }
+    put("tmeLoginType", resolvedTmeType)
     put("login_type", loginType)
 }
 

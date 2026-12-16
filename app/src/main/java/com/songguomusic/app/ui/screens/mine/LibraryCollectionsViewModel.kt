@@ -9,6 +9,7 @@ import com.songguomusic.app.data.remote.PlatformAccountRepository
 import com.songguomusic.app.data.remote.PlatformPlaylist
 import com.songguomusic.app.data.remote.catalog.AlbumCollectionRepository
 import com.songguomusic.app.data.remote.catalog.ArtistCollectionRepository
+import com.songguomusic.app.data.remote.catalog.MusicCatalogRepository
 import dagger.hilt.android.lifecycle.HiltViewModel
 import javax.inject.Inject
 import kotlinx.coroutines.*
@@ -59,6 +60,7 @@ class LibraryCollectionsViewModel @Inject constructor(
     private val platforms: PlatformAccountRepository,
     private val albumCollections: AlbumCollectionRepository,
     private val artistCollections: ArtistCollectionRepository,
+    private val catalogRepository: MusicCatalogRepository,
 ) : ViewModel() {
     val category = history.category.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000L), LibraryCategory.RECENT)
     val visits = history.visits.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000L), emptyList())
@@ -74,6 +76,51 @@ class LibraryCollectionsViewModel @Inject constructor(
     private var lastCategory = LibraryCategory.RECENT
     private var albumRevisionAtLoad = -1L
     private var artistRevisionAtLoad = -1L
+    private val artistArtworkBackfillAttempted = mutableSetOf<String>()
+    private var artistBackfillJob: Job? = null
+
+    /** Backfills real artist avatars for legacy Recent visits that were stored from song stubs without artworkUrl. */
+    internal fun backfillMissingRecentArtistArtworks(visits: List<LibraryVisit>, accounts: Map<MusicSource, String>) {
+        val pending = visits.asSequence()
+            .filter { visit ->
+                visit.accountId.isNotBlank() &&
+                    accounts[visit.source] == visit.accountId &&
+                    visit.source != MusicSource.LOCAL &&
+                    visit.artist != null &&
+                    visit.artist.artworkUrl.isNullOrBlank() &&
+                    "${visit.source.name}:${visit.accountId}:${visit.key}" !in artistArtworkBackfillAttempted
+            }
+            .sortedByDescending { it.visitedAt }
+            .take(12)
+            .toList()
+        if (pending.isEmpty()) return
+        pending.forEach { visit ->
+            artistArtworkBackfillAttempted += "${visit.source.name}:${visit.accountId}:${visit.key}"
+        }
+        val previous = artistBackfillJob
+        artistBackfillJob = viewModelScope.launch(Dispatchers.IO) {
+            previous?.join()
+            for (visit in pending) {
+                val artist = visit.artist ?: continue
+                val cachedMatch = runCatching {
+                    history.cachedCollection(visit.source, visit.accountId, artists = true)
+                        .firstNotNullOfOrNull { row ->
+                            row.artist?.takeIf {
+                                it.stableKey == artist.stableKey && !it.artworkUrl.isNullOrBlank()
+                            }
+                        }
+                }.getOrNull()
+                if (cachedMatch != null) {
+                    runCatching { history.updateArtistMetadata(cachedMatch) }
+                    continue
+                }
+                val resolved = runCatching { catalogRepository.getArtist(artist, force = false).artist }.getOrNull()
+                if (resolved != null && !resolved.artworkUrl.isNullOrBlank()) {
+                    runCatching { history.updateArtistMetadata(resolved) }
+                }
+            }
+        }
+    }
     init {
         viewModelScope.launch {
             var seen = collectionRevision.value

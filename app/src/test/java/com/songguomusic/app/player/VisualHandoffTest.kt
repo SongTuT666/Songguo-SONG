@@ -63,6 +63,27 @@ class VisualHandoffTest {
         assertEquals(12_000L, frame.atAudibleTime(18_000).toPositionMs)
     }
 
+    @Test fun ordinaryLyricsRequireBothMeterColumnsAndIgnoreTheCombinedBeat() {
+        val time = FusionTimeline(100_000_000, 112_000_000, 8_000_000, 10_000_000,
+            96.0, 96.0, splitBeat = 8)
+        val data = ByteArray(100 * 8) { 255.toByte() }
+        val voice = ByteArray(200) { if (it % 2 == 0) 190.toByte() else 0 }
+        fun tick(levels: ByteArray?, ms: Long) = mix.withBridge(FusionOffer(time, FloatArray(0),
+            FusionLayers(3_000, 7_000, 3_000), trace = StageTrace(4_000, data, levels))).atAudibleTime(ms)
+        assertEquals(-1f, tick(null, 5_000).lyricVoice(0), 0f)
+        assertEquals(-1f, tick(ByteArray(199), 5_000).lyricVoice(1), 0f)
+        assertEquals(-1f, tick(voice, 3_940).lyricVoice(0), 0f)
+        assertEquals(-1f, tick(voice, 6_040).lyricVoice(1), 0f)
+        assertTrue(tick(voice, 5_010).lyricVoice(0) > .8f)
+        assertEquals(0f, tick(voice, 5_010).lyricVoice(1), 0f)
+        val varied = ByteArray(200) { if (it < 100) 110 else 205.toByte() }
+        val begin = tick(varied, 4_990).lyricVoice(1)
+        val mid = tick(varied, 5_000).lyricVoice(1)
+        val end = tick(varied, 5_010).lyricVoice(1)
+        assertTrue(begin < mid && mid < end)
+        assertEquals((begin + end) / 2, mid, .0001f)
+    }
+
     @Test fun instrumentalAiFramesDoNotProduceTwoSungLines() {
         val time = FusionTimeline(100_000_000, 112_000_000, 8_000_000, 10_000_000,
             96.0, 96.0, splitBeat = 8)

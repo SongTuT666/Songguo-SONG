@@ -277,6 +277,13 @@ class SettingsViewModel @Inject constructor(
         viewModelScope.launch { settingsRepository.setAutoSkipUnavailableSongs(enabled) }
     }
 
+    val systemLiveLyricsEnabled: StateFlow<Boolean> = settingsRepository.systemLiveLyricsEnabled
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000L), true)
+
+    fun setSystemLiveLyricsEnabled(enabled: Boolean) {
+        viewModelScope.launch { settingsRepository.setSystemLiveLyricsEnabled(enabled) }
+    }
+
     val onlyLoggedInSearchSources: StateFlow<Boolean> = settingsRepository.onlyLoggedInSearchSources
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000L), false)
 
@@ -688,6 +695,17 @@ internal fun SettingsScreen(
                         tag = "settings_auto_skip_unavailable_songs",
                         palette = palette,
                         onChange = viewModel::setAutoSkipUnavailableSongs,
+                    )
+                }
+                settingsSection(selectedCategory, "system-live-lyrics", 12.dp) {
+                    val systemLiveLyricsEnabled by viewModel.systemLiveLyricsEnabled.collectAsStateWithLifecycle()
+                    PlaybackSettingSwitch(
+                        title = "流体云与灵动岛歌词",
+                        description = "向 ColorOS 流体云、HyperOS、原子岛、Flyme 及车机同步实时歌词与控制",
+                        checked = systemLiveLyricsEnabled,
+                        tag = "settings_system_live_lyrics",
+                        palette = palette,
+                        onChange = viewModel::setSystemLiveLyricsEnabled,
                     )
                 }
                 settingsSection(selectedCategory, "logged-in-sources", 12.dp) {

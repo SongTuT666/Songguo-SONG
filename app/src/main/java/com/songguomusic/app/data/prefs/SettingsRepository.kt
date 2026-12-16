@@ -123,6 +123,7 @@ class SettingsRepository internal constructor(
         val NEIGHBOR_PREFETCH_COUNT = intPreferencesKey("neighbor_prefetch_count_v1")
         val IMMERSIVE_SHELF_OPEN = booleanPreferencesKey("immersive_shelf_open")
         val SHOW_LYRICS_TRANSLATION = booleanPreferencesKey("show_lyrics_translation")
+        val SYSTEM_LIVE_LYRICS_ENABLED = booleanPreferencesKey("system_live_lyrics_enabled_v1")
         val LYRICS_OFFSET_MS = longPreferencesKey("lyrics_offset_ms")
         val LYRICS_FONT_SIZE_SP = floatPreferencesKey("lyrics_font_size_sp")
         val PLAY_MODE = stringPreferencesKey("play_mode")
@@ -502,7 +503,34 @@ class SettingsRepository internal constructor(
         .map { it.asMap()[Keys.SHOW_LYRICS_TRANSLATION] as? Boolean ?: true }
         .distinctUntilChanged()
 
+    /** 是否向 ColorOS 流体云、HyperOS、vivo 原子岛、Flyme 状态栏及车机同步实时歌词与控制能力。 */
+    val systemLiveLyricsEnabled: Flow<Boolean> = store.data
+        .map { it.asMap()[Keys.SYSTEM_LIVE_LYRICS_ENABLED] as? Boolean ?: true }
+        .distinctUntilChanged()
+
     /** 只影响歌词时间轴，不改变音频播放位置。 */
+    // Stable keys include the provider (and plugin id). Never persist a media URL or lyric text.
+    internal fun trackLyricOffset(key: String): Flow<Long> {
+        val field = trackTimingKey(key)
+        return store.data.map { prefs ->
+            (prefs[field] ?: 0L).coerceIn(-LYRICS_OFFSET_LIMIT_MS, LYRICS_OFFSET_LIMIT_MS)
+        }.distinctUntilChanged()
+    }
+
+    private fun trackTimingKey(key: String) = longPreferencesKey(
+        "player_lyric_v1_" + java.util.UUID.nameUUIDFromBytes(key.toByteArray(Charsets.UTF_8))
+    )
+
+    internal suspend fun adjustPlayerTiming(key: String?, delta: Long?) {
+        val field = key?.let(::trackTimingKey) ?: Keys.LYRICS_OFFSET_MS
+        store.edit { prefs ->
+            val previous = (prefs[field] ?: 0L).coerceIn(-LYRICS_OFFSET_LIMIT_MS, LYRICS_OFFSET_LIMIT_MS)
+            val updated = delta?.let { previous + it.coerceIn(-500L, 500L) } ?: 0L
+            if (updated == 0L) prefs.remove(field)
+            else prefs[field] = updated.coerceIn(-LYRICS_OFFSET_LIMIT_MS, LYRICS_OFFSET_LIMIT_MS)
+        }
+    }
+
     val lyricsOffsetMs: Flow<Long> = store.data
         .map {
             (it.asMap()[Keys.LYRICS_OFFSET_MS] as? Long ?: 0L)
@@ -557,6 +585,10 @@ class SettingsRepository internal constructor(
 
     suspend fun setShowLyricsTranslation(enabled: Boolean) {
         store.edit { it[Keys.SHOW_LYRICS_TRANSLATION] = enabled }
+    }
+
+    suspend fun setSystemLiveLyricsEnabled(enabled: Boolean) {
+        store.edit { it[Keys.SYSTEM_LIVE_LYRICS_ENABLED] = enabled }
     }
 
     suspend fun setOnlyLoggedInSearchSources(enabled: Boolean) {

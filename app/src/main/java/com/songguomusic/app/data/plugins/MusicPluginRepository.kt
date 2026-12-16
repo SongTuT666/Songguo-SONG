@@ -2,10 +2,13 @@ package com.songguomusic.app.data.plugins
 
 import com.songguomusic.app.data.model.*
 import com.songguomusic.app.lyrics.LrcParser
+import com.songguomusic.app.lyrics.TtmlLyricsParser
 import java.security.MessageDigest
 import javax.inject.Inject
 import javax.inject.Singleton
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
@@ -279,13 +282,17 @@ class MusicPluginRepository @Inject constructor(
     }
 
     suspend fun lyrics(song: Song): LyricDocument? =
-        lyricsPayload(song)?.let { parsePluginLyrics(song.pluginId.orEmpty(), it) }
+        lyricsPayload(song)?.let { withContext(Dispatchers.Default) { parsePluginLyrics(song.pluginId.orEmpty(), it) } }
 
     /** The lyric-only response is retained before display transforms for offline reuse. */
     suspend fun lyricsPayload(song: Song): JsonObject? {
         val id = song.pluginId ?: return null
         if ("lyrics" !in capabilities(id)) return null
-        return call(id, "lyrics", buildJsonObject { put("id", song.remoteId.orEmpty()) }) as? JsonObject
+        val result = call(id, "lyrics", buildJsonObject { put("id", song.remoteId.orEmpty()) })
+        if (result is JsonPrimitive && result.isString && TtmlLyricsParser.looksLikeXml(result.content)) {
+            return buildJsonObject { put("ttml", result) }
+        }
+        return result as? JsonObject
     }
 }
 
@@ -302,6 +309,8 @@ internal fun verifiedPluginMetadataCacheOwner(
 
 /** Shared by live plugin reads and the same plugin's persisted lyric-only payload. */
 internal fun parsePluginLyrics(id: String, value: JsonObject): LyricDocument? {
+    pluginTtml(value)?.let { return it }
+    val ttml = value.text("format") == "ttml"
     val parsed = (value["lines"] as? JsonArray).orEmpty().mapNotNull { element ->
         val line = element as? JsonObject ?: return@mapNotNull null
         val fragments = (line["words"] as? JsonArray).orEmpty().mapNotNull { it as? JsonObject }
@@ -311,21 +320,40 @@ internal fun parsePluginLyrics(id: String, value: JsonObject): LyricDocument? {
         val words = fragments.mapNotNull wordLoop@{ word ->
             val wordText = word.text("text").orEmpty()
             if (wordText.isEmpty()) return@wordLoop null
-            val from = text.indexOf(wordText, nextCharacter)
+            val from = word.number("startChar")?.takeIf { it in nextCharacter.toLong()..text.length.toLong() }
+                ?.toInt()?.takeIf { text.startsWith(wordText, it) } ?: text.indexOf(wordText, nextCharacter)
             if (from < 0) return@wordLoop null
             nextCharacter = from + wordText.length
             val start = word.number("start")?.takeIf { it >= 0L } ?: return@wordLoop null
             val duration = word.number("duration") ?: word.number("end")?.minus(start) ?: 0L
             if (duration < 0L || wordText.isBlank()) return@wordLoop null
-            LyricWord(wordText, start, duration, from, nextCharacter)
+            val singer = if (ttml) TtmlLyricsParser.singerId(word.text("agent"))?.let {
+                LyricSinger(it, word.text("isDuet") == "true")
+            } else null
+            LyricWord(wordText, start, duration, from, nextCharacter, singer)
         }
         val start = (line.number("start") ?: line.number("time") ?: words.minOfOrNull(LyricWord::timeMs))
             ?.takeIf { it >= 0L } ?: return@mapNotNull null
         val duration = line.number("duration") ?: line.number("end")?.let { (it - start).coerceAtLeast(0) }
-        LyricLine(start, text, line.text("translation"), duration, words)
+        LyricLine(start, text, line.text("translation"), duration, words,
+            romanization = line.text("romanization")?.takeIf(String::isNotBlank),
+            agent = if (ttml) TtmlLyricsParser.singerId(line.text("agent")) else line.text("agent")?.takeIf(String::isNotBlank),
+            isBackground = line.text("isBackground") == "true",
+            isDuet = line.text("isDuet") == "true",
+            wordTimingsEstimated = line.text("wordTimingsEstimated") == "true",
+        )
     }.sortedBy { it.timeMs }
-    return parsed.takeIf { it.isNotEmpty() }?.let { LyricDocument(it, mapOf("source" to "plugin:$id")) }
-        ?: value.text("lrc")?.let { LrcParser.parse(it, value.text("translation")) }
+    val metadata = buildMap {
+        put("source", "plugin:$id")
+        if (ttml) put("format", "ttml")
+    }
+    return parsed.takeIf { it.isNotEmpty() }?.let { LyricDocument(it, metadata) }
+        ?: value.text("lrc")?.let { LrcParser.parse(it, value.text("translation"), romanizationLrc = value.text("romanization")) }
+}
+
+internal fun pluginTtml(value: JsonObject): LyricDocument? {
+    val raw = value.text("ttml") ?: value.text("lrc")?.takeIf(TtmlLyricsParser::looksLikeXml) ?: return null
+    return TtmlLyricsParser.parse(raw)
 }
 
 private fun JsonObject.text(key: String): String? = (get(key) as? JsonPrimitive)?.contentOrNull

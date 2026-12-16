@@ -293,6 +293,11 @@ fun MineScreen(
     LaunchedEffect(browsingSourceReady, selectedPluginId, category, onlineAccounts, isPageActive, collectionRevision) {
         if (isPageActive && browsingSourceReady && selectedPluginId == null) collections.load(category, onlineAccounts)
     }
+    LaunchedEffect(browsingSourceReady, selectedPluginId, category, visits, accountIds, isPageActive) {
+        if (isPageActive && browsingSourceReady && selectedPluginId == null && category == LibraryCategory.RECENT) {
+            collections.backfillMissingRecentArtistArtworks(visits, accountIds)
+        }
+    }
     val playlistRefreshTargets = remember(effectivePlaylistSource, availableSources) {
         accountPlaylistRefreshTargets(effectivePlaylistSource, availableSources)
     }

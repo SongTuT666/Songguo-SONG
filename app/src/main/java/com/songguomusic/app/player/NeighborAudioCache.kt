@@ -10,6 +10,8 @@ import androidx.media3.datasource.DataSource
 import androidx.media3.datasource.DataSpec
 import androidx.media3.datasource.HttpDataSource
 import androidx.media3.datasource.TransferListener
+import androidx.media3.datasource.cache.Cache
+import androidx.media3.datasource.cache.CacheSpan
 import androidx.media3.datasource.cache.CacheDataSink
 import androidx.media3.datasource.cache.CacheDataSource
 import androidx.media3.datasource.cache.CacheWriter
@@ -28,6 +30,8 @@ import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicReference
 import kotlin.coroutines.resume
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
@@ -92,9 +96,65 @@ private object NeighborAudioDiskCache {
 }
 
 @UnstableApi
-private fun SimpleCache.hasWholeTrack(key: String): Boolean {
+private fun Cache.hasWholeTrack(key: String): Boolean {
     val bytes = ContentMetadata.getContentLength(getContentMetadata(key))
     return bytes in 1..MAX_TRACK_BYTES && isCached(key, 0, bytes)
+}
+
+/** No polling or upstream. A cache callback can run on the writer thread under its lock:
+ * only enqueue a hint. The existing analysis worker checks the authoritative length and
+ * continuous range, including any span that arrived while the listener was installed. */
+@UnstableApi
+internal suspend fun awaitAnalysisCoverage(cache: Cache, key: String) {
+    if (cache.hasWholeTrack(key)) return
+    val updates = Channel<Unit>(Channel.CONFLATED)
+    val listener = object : Cache.Listener {
+        override fun onSpanAdded(cache: Cache, span: CacheSpan) {
+            if (span.key == key) updates.trySend(Unit)
+        }
+        override fun onSpanRemoved(cache: Cache, span: CacheSpan) = Unit
+        override fun onSpanTouched(cache: Cache, oldSpan: CacheSpan, newSpan: CacheSpan) = Unit
+    }
+    cache.addListener(key, listener)
+    try {
+        while (!cache.hasWholeTrack(key)) {
+            updates.receive()
+            // An adjacent-track fill can commit its metadata just after the final span.
+            delay(120)
+        }
+    } finally {
+        cache.removeListener(key, listener)
+        updates.close()
+    }
+}
+
+@UnstableApi
+private fun androidx.media3.common.MediaItem.analysisCacheKey(): String? {
+    val source = localConfiguration ?: return null
+    if (source.drmConfiguration != null || source.uri.scheme !in setOf("https", "http")) return null
+    return source.customCacheKey?.takeIf(::isAudioDiskCacheKey)
+}
+
+@UnstableApi
+internal suspend fun awaitCompleteAnalysisAudio(context: Context, item: androidx.media3.common.MediaItem): Boolean {
+    val key = item.analysisCacheKey() ?: return false
+    val cache = NeighborAudioDiskCache.get(context.applicationContext) ?: return false
+    awaitAnalysisCoverage(cache, key)
+    return true
+}
+
+/** An optional offline observer of an already-authorized MediaItem. No upstream,
+ * writes, eviction, prefetch cancellation or access to a different rendition. */
+@UnstableApi
+internal fun openCompleteAnalysisAudio(context: Context, item: androidx.media3.common.MediaItem): java.io.InputStream? {
+    val source = item.localConfiguration ?: return null
+    val key = item.analysisCacheKey() ?: return null
+    val cache = NeighborAudioDiskCache.get(context.applicationContext) ?: return null
+    if (!cache.hasWholeTrack(key)) return null
+    val length = ContentMetadata.getContentLength(cache.getContentMetadata(key))
+    val request = DataSpec.Builder().setUri(source.uri).setKey(key).setLength(length).build()
+    val reader = CacheDataSource.Factory().setCache(cache).setCacheWriteDataSinkFactory(null).createDataSource()
+    return androidx.media3.datasource.DataSourceInputStream(reader, request)
 }
 
 @UnstableApi

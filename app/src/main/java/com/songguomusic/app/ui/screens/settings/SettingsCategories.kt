@@ -44,7 +44,7 @@ internal enum class SettingsCategory(
             "audio-fade", "audio-crossfade-duration", "ai-stems", "fusion-cache-limit", "fusion-cache-clear",
             "audio-decoder", "auto-adapt-quality",
             "resume-after-interruption", "concurrent-playback", "background-playback",
-            "neighbor-prefetch", "auto-skip-unavailable-songs", "logged-in-sources", "private-playback",
+            "neighbor-prefetch", "auto-skip-unavailable-songs", "system-live-lyrics", "logged-in-sources", "private-playback",
         ),
     ),
     APPEARANCE(

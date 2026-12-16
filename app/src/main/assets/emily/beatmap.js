@@ -349,7 +349,7 @@ async function analyzeAudioBeats(audioUrl, durationSec, token, options) {
       var input = options.emilyCacheContext;
       var validProof = input && proof && proof.version === 1 && proof.generation === input.generation &&
         proof.analysisEpoch === input.analysisEpoch && typeof proof.digest === 'string' && /^[0-9a-f]{64}$/.test(proof.digest) &&
-        Number.isSafeInteger(proof.bytes) && proof.bytes > 0 && proof.bytes <= 33554432 &&
+        Number.isSafeInteger(proof.bytes) && proof.bytes > 0 && proof.bytes <= 100663296 &&
         typeof proof.url === 'string' && /^https:\/\/appassets\.androidplatform\.net\/emily\/verified\/[0-9a-f-]{36}$/.test(proof.url);
       if (validProof) {
         var ProofCtx = window.AudioContext || window.webkitAudioContext;
@@ -1310,12 +1310,16 @@ function triggerScheduledBeat(beat) {
         }
       }
       // Enabling AI later may need a new authorised read if the original AudioBuffer
-      // has already been collected. The running beat map stays in place throughout.
+      // has already been collected. If the beat map itself is still idle/unavailable
+      // (e.g. entered mid-song or after a transient read failure), kick off a full load.
       if (emilyBeatStatus.phase==='ready' || emilyBeatStatus.phase==='buffering') {
         const title=window.EmilyAudio?EmilyAudio.state().title:'';
         await analyzeAudioBeats(url,audio&&audio.duration,owner,{
           background:true,stageOnly:true,song:{name:title},emilyCacheContext:emilyBeatResultCache.context(context)
         });
+      } else if (emilyBeatStatus.phase==='idle' || emilyBeatStatus.phase==='unavailable') {
+        if (job===emilyStagePending) emilyStagePending=null;
+        await load(url, generation, context);
       }
     } catch (ignored) {}
     finally {if(job===emilyStagePending)emilyStagePending=null;}

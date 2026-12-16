@@ -10,9 +10,12 @@ import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.core.content.ContextCompat
 import androidx.core.view.doOnPreDraw
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.ui.Modifier
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.songguomusic.app.data.prefs.AnimationSpeed
 import com.songguomusic.app.data.prefs.DisplayRefreshRatePreference
@@ -67,10 +70,12 @@ class MainActivity : ComponentActivity() {
                     animationSpeed = animationSpeed?.multiplier ?: 1f,
                     customFontColorArgb = fontColor?.argb,
                 ) {
-                    AppRoot(
-                        measureHomeStartup = savedInstanceState == null,
-                        motionSettingsReady = animationSpeed != null && fontColor != null,
-                    )
+                    Box(Modifier.fillMaxSize().rootRefreshRatePreference(displayRefreshRate)) {
+                        AppRoot(
+                            measureHomeStartup = savedInstanceState == null,
+                            motionSettingsReady = animationSpeed != null && fontColor != null,
+                        )
+                    }
                 }
             }
         }

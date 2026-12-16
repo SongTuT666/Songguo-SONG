@@ -58,9 +58,11 @@ internal class VerifiedAnalysisMediaGateway(
                 throw IOException("Unverified visual response")
             }
             val body = reply.body
-            if (!reply.isSuccessful || body == null || body.contentLength() > 96L * 1024 * 1024) {
+            if (!reply.isSuccessful || body.contentLength() > 256L * 1024 * 1024) {
                 if (key != null) store.discard(key)
-                reply.close(); throw IOException("Unavailable visual response")
+                val code = reply.code
+                val bytes = body.contentLength()
+                reply.close(); throw IOException("Unavailable visual response (code=$code, bytes=$bytes)")
             }
             val size = body.contentLength().takeIf { it >= 0 }
             val upstreamMime = body.contentType()?.toString()?.substringBefore(';') ?: "application/octet-stream"

@@ -1,12 +1,22 @@
 package com.songguomusic.app.lyrics
 
+import androidx.activity.compose.BackHandler
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.core.Animatable
-import androidx.compose.animation.core.animateFloat
-import androidx.compose.animation.core.updateTransition
+import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
+import androidx.compose.animation.scaleIn
+import androidx.compose.animation.scaleOut
+import androidx.compose.animation.slideInVertically
+import androidx.compose.animation.slideOutVertically
+import androidx.compose.foundation.Canvas
+import androidx.compose.foundation.ExperimentalFoundationApi
+import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.combinedClickable
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -26,30 +36,38 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
-import com.songguomusic.app.ui.components.GlassIconButton as IconButton
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.CheckCircle
+import androidx.compose.material.icons.rounded.Close
+import androidx.compose.material.icons.rounded.ContentCopy
 import androidx.compose.material.icons.rounded.MyLocation
+import androidx.compose.material.icons.rounded.PlayArrow
+import androidx.compose.material.icons.rounded.Share
 import androidx.compose.material3.Icon
-import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.LocalTextStyle
-import com.songguomusic.app.ui.theme.SongText as Text
+import androidx.compose.material3.MaterialTheme
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.MutableState
 import androidx.compose.runtime.SideEffect
-import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
+import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.rememberUpdatedState
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.snapshotFlow
+import androidx.compose.runtime.structuralEqualityPolicy
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.clipToBounds
-import androidx.compose.ui.graphics.drawscope.clipRect
 import androidx.compose.ui.draw.drawWithCache
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.BlendMode
@@ -57,29 +75,48 @@ import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.CompositingStrategy
 import androidx.compose.ui.graphics.TransformOrigin
+import androidx.compose.ui.graphics.drawscope.clipRect
 import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.input.nestedscroll.NestedScrollConnection
 import androidx.compose.ui.input.nestedscroll.NestedScrollSource
 import androidx.compose.ui.input.nestedscroll.nestedScroll
+import androidx.compose.ui.input.pointer.PointerEventPass
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalHapticFeedback
+import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.preferredFrameRate
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.selected
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.LineBreak
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import android.widget.Toast
+import com.songguomusic.app.LocalDisplayRefreshRatePreference
 import com.songguomusic.app.R
-import com.songguomusic.app.data.model.LyricDocument
 import com.songguomusic.app.data.model.Song
-import com.songguomusic.app.data.prefs.LYRICS_OFFSET_LIMIT_MS
+import com.songguomusic.app.data.prefs.DisplayRefreshRatePreference
 import com.songguomusic.app.data.prefs.MAX_LYRICS_FONT_SIZE_SP
 import com.songguomusic.app.data.prefs.MIN_LYRICS_FONT_SIZE_SP
+import com.songguomusic.app.displayMaxRefreshRateHz
+import com.songguomusic.app.lyrics.alignment.AlignedPage
+import com.songguomusic.app.player.AudioVisualFeatures
 import com.songguomusic.app.ui.components.ArtworkImage
+import com.songguomusic.app.ui.components.GlassIconButton as IconButton
 import com.songguomusic.app.ui.components.PlaybackMusicSourceMark
+import com.songguomusic.app.ui.components.ReferenceButtonCardBackground
+import com.songguomusic.app.ui.theme.SongText as Text
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.launch
 import com.songguomusic.app.ui.components.QueueListIcon
 import com.songguomusic.app.ui.components.SongVipBadge
 import com.songguomusic.app.ui.components.SoftLiquidPearlWhite
@@ -95,17 +132,28 @@ import kotlin.math.abs
 
 private val LyricsActionSlotSize = 42.dp
 private val LyricsActionGlyphSize = 25.dp
+// A lyric is a short phrase. Balance multi-line CJK without changing the text or its UTF-16 offsets.
+internal val lyricBreaks = LineBreak.Heading.copy(strictness = LineBreak.Strictness.Strict)
+
 internal val LyricsStageTopPadding = 12.dp
 internal val LyricsStageHeaderHeight = 58.dp
 
-/**
- * The list follows discrete line changes. Only the active line reads the finer playback clock.
- */
+internal data class PlayerTimingControls(
+    val globalMs: Long, val canAlign: Boolean, val adjust: (global: Boolean, delta: Long?) -> Unit,
+)
+internal data class PronunciationControls(
+    val available: Boolean, val hasTranslation: Boolean, val selected: Boolean, val select: (Boolean) -> Unit,
+)
+
+/** Only active ink and the optional resting indicator sample the high frequency clock. */
 @Composable
-fun LyricsStage(
+internal fun LyricsStage(
     song: Song?,
-    document: LyricDocument?,
-    currentIndex: Int,
+    score: PlayerLyricScore?,
+    alignment: AlignedPage?,
+    timing: PlayerTimingControls,
+    vocalGain: (Double) -> Float,
+    bridge: PlayerLyricBridge,
     modifier: Modifier = Modifier,
     loading: Boolean = false,
     settingsEnabled: Boolean = true,
@@ -114,7 +162,6 @@ fun LyricsStage(
     showTranslation: Boolean = true,
     glassColor: Color = Color(0xFF2B3540),
     onSeek: (Long) -> Unit = {},
-    onOffsetChange: (Long) -> Unit = {},
     onFontSizeChange: (Float) -> Unit = {},
     onShowTranslationChange: (Boolean) -> Unit = {},
     onOpenQueue: () -> Unit = {},
@@ -125,7 +172,20 @@ fun LyricsStage(
     bodyModifier: Modifier = Modifier,
     bodySongKey: String? = song?.stableKey,
     trackTravel: () -> Float = { 0f },
+    matchControls: LyricMatchControls? = null,
+    audioEnergyFlow: StateFlow<AudioVisualFeatures>? = null,
+    paletteColors: List<Color> = emptyList(),
 ) {
+    val document = score?.document
+    var roman by rememberSaveable(bodySongKey) { mutableStateOf(false) }
+    val hasTranslation = score?.hasTranslation == true
+    val pronunciation = PronunciationControls(document?.hasRomanization == true, hasTranslation,
+        score?.usesRomanization(roman) == true) { roman = it }
+    SideEffect {
+        if (settingsEnabled && bodySongKey == song?.stableKey) {
+            bridge.subtitleChoice(bodySongKey, roman)
+        }
+    }
     Column(
         modifier = modifier
             .fillMaxSize()
@@ -140,69 +200,107 @@ fun LyricsStage(
             glassColor = glassColor,
             settingsEnabled = settingsEnabled,
             onShowTranslationChange = onShowTranslationChange,
-            onOffsetChange = onOffsetChange,
+            timing = timing,
+            pronunciation = pronunciation,
             onFontSizeChange = onFontSizeChange,
             onOpenQueue = onOpenQueue,
             onRequestArtwork = onRequestArtwork,
+            matchControls = matchControls,
         )
 
         Spacer(Modifier.height(8.dp))
 
-        if (document == null || document.lines.isEmpty()) {
-            Box(
-                Modifier
-                    .fillMaxSize()
-                    .then(bodyModifier)
-                    .testTag("lyrics_empty_artwork_return")
-                    .clickable(
-                        interactionSource = remember { MutableInteractionSource() },
-                        indication = null,
-                        onClickLabel = "返回封面",
-                        onClick = onRequestArtwork,
-                    ),
-                contentAlignment = Alignment.CenterStart,
-            ) {
-                Column {
-                    Text(
-                        text = stringResource(if (loading) R.string.lyrics_loading else R.string.no_lyrics),
-                        color = Color.White.copy(alpha = 0.78f),
-                        fontSize = 25.sp,
-                        fontWeight = FontWeight.SemiBold,
-                    )
-                    if (!loading) {
-                        Spacer(Modifier.height(8.dp))
-                        Text(
-                            text = stringResource(R.string.no_lyrics_hint),
-                            color = Color.White.copy(alpha = 0.4f),
-                            style = MaterialTheme.typography.bodySmall,
-                        )
+        // LazyListState already restores the physical position. Restore its owner in the
+        // same song and document scope so follow cannot undo it during Activity recreation.
+        val browsing = key(bodySongKey, score?.browseKey) {
+            rememberSaveable { mutableStateOf(false) }
+        }
+        val showBridge = bridge.rows != null && bridge.includes(song?.stableKey) && !browsing.value && settingsEnabled
+        // Keep the incoming word solid as the ordinary list regains its surroundings.
+        // This state lives outside the keyed song subtree, including during the title change.
+        val motion = LocalSongMotion.current
+        val retiring = motion.spatialMotionEnabled && settingsEnabled && !browsing.value &&
+            bodySongKey != null && bridge.retiringContextFor == bodySongKey
+        val surroundings = animateFloatAsState(
+            if (showBridge || retiring) 0f else 1f,
+            motion.optical(if (showBridge) 90 else if (retiring) 210 else 295),
+            label = "lyricSurroundings",
+        )
+        LaunchedEffect(showBridge, bridge.rows) {
+            if (showBridge) bridge.rows?.let { rows ->
+                android.util.Log.i("SongLyricMix", "A=${bridge.fromMs} B=${bridge.toMs} " +
+                    "lanes=${rows.a != null}/${rows.b != null} gains=${bridge.fromLevel}/${bridge.toLevel}")
+            }
+        }
+        // Never crossfade two copies of a word. Only one surface owns the visible glyphs.
+        Box(Modifier.weight(1f).fillMaxWidth().clipToBounds()) {
+            Box(Modifier.fillMaxSize().graphicsLayer { alpha = if (showBridge) 0f else 1f }) list@{
+                if (score == null || score.document.lines.isEmpty()) {
+                    Box(
+                        Modifier
+                            .fillMaxSize()
+                            .then(bodyModifier)
+                            .testTag("lyrics_empty_artwork_return")
+                            .clickable(
+                                interactionSource = remember { MutableInteractionSource() },
+                                indication = null,
+                                onClickLabel = "返回封面",
+                                onClick = onRequestArtwork,
+                            ),
+                        contentAlignment = Alignment.CenterStart,
+                    ) {
+                        Column {
+                            Text(
+                                text = stringResource(if (loading) R.string.lyrics_loading else R.string.no_lyrics),
+                                color = Color.White.copy(alpha = 0.78f),
+                                fontSize = 25.sp,
+                                fontWeight = FontWeight.SemiBold,
+                            )
+                            if (!loading) {
+                                Spacer(Modifier.height(8.dp))
+                                Text(
+                                    text = stringResource(R.string.no_lyrics_hint),
+                                    color = Color.White.copy(alpha = 0.4f),
+                                    style = MaterialTheme.typography.bodySmall,
+                                )
+                            }
+                        }
                     }
+                    return@list
+                }
+
+                // Keep one header and one list. A new song starts from its own lyric anchor
+                // rather than inheriting the old song's scroll position or browse gesture.
+                key(bodySongKey, score.browseKey) {
+                    LyricsFlow(
+                        song = song,
+                        score = score,
+                        alignment = alignment?.takeIf { it.original === document },
+                        vocalGain = vocalGain,
+                        audioEnergyFlow = audioEnergyFlow,
+                        paletteColors = paletteColors,
+                        roman = pronunciation.selected,
+                        browsing = browsing,
+                        offsetMs = offsetMs + timing.globalMs,
+                        fontSizeSp = fontSizeSp,
+                        showTranslation = showTranslation,
+                        isPlaying = isPlaying,
+                        lyricPositionMs = lyricPositionMs,
+                        lyricPositionExactMs = lyricPositionExactMs,
+                        trackTravel = trackTravel,
+                        surroundings = { surroundings.value },
+                        onSeek = onSeek,
+                        onRequestArtwork = onRequestArtwork,
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .clipToBounds()
+                            .then(bodyModifier),
+                    )
                 }
             }
-            return@Column
-        }
-
-        // Keep one header and one list. A new song starts from its own lyric anchor
-        // rather than inheriting the old song's scroll position or browse gesture.
-        key(bodySongKey) {
-            LyricsFlow(
-                document = document,
-                currentIndex = currentIndex,
-                offsetMs = offsetMs,
-                fontSizeSp = fontSizeSp,
-                showTranslation = showTranslation,
-                isPlaying = isPlaying,
-                lyricPositionMs = lyricPositionMs,
-                lyricPositionExactMs = lyricPositionExactMs,
-                trackTravel = trackTravel,
-                onSeek = onSeek,
-                onRequestArtwork = onRequestArtwork,
-                modifier = Modifier
-                    .weight(1f)
-                    .fillMaxWidth()
-                    .clipToBounds()
-                    .then(bodyModifier),
-            )
+            if (showBridge) {
+                PlayerBridgeLanes(bridge, fontSizeSp, showTranslation)
+            }
         }
     }
 }
@@ -216,10 +314,12 @@ private fun LyricsSongHeader(
     glassColor: Color,
     settingsEnabled: Boolean,
     onShowTranslationChange: (Boolean) -> Unit,
-    onOffsetChange: (Long) -> Unit,
+    timing: PlayerTimingControls,
+    pronunciation: PronunciationControls,
     onFontSizeChange: (Float) -> Unit,
     onOpenQueue: () -> Unit,
     onRequestArtwork: () -> Unit,
+    matchControls: LyricMatchControls? = null,
 ) {
     // Keep the action slots intact; align their glyphs with the host's end gutter.
     val actionGlyphEndOffset = (LyricsActionSlotSize - LyricsActionGlyphSize) / 2
@@ -238,9 +338,11 @@ private fun LyricsSongHeader(
             fontSizeSp = fontSizeSp,
             glassColor = glassColor,
             onShowTranslationChange = onShowTranslationChange,
-            onOffsetChange = onOffsetChange,
+            timing = timing,
+            pronunciation = pronunciation,
             onFontSizeChange = onFontSizeChange,
             slotSize = LyricsActionSlotSize,
+            matchControls = matchControls,
         )
         IconButton(onClick = onOpenQueue, modifier = Modifier.size(LyricsActionSlotSize)) {
             QueueListIcon(
@@ -348,12 +450,6 @@ private fun RowScope.LyricsTrackIdentity(liveSong: Song?, onRequestArtwork: () -
 internal val LYRICS_FONT_SIZE_STEPS = listOf(18f, 22f, 26f, 30f)
 internal const val CURRENT_LYRIC_SIZE_RATIO = 1.14f
 
-internal fun previousLyricsOffset(current: Long): Long =
-    (current - 500L).coerceAtLeast(-LYRICS_OFFSET_LIMIT_MS)
-
-internal fun nextLyricsOffset(current: Long): Long =
-    (current + 500L).coerceAtMost(LYRICS_OFFSET_LIMIT_MS)
-
 internal fun previousLyricsFontSize(current: Float): Float =
     LYRICS_FONT_SIZE_STEPS.lastOrNull { it < current - 0.01f }
         ?: MIN_LYRICS_FONT_SIZE_SP
@@ -362,10 +458,17 @@ internal fun nextLyricsFontSize(current: Float): Float =
     LYRICS_FONT_SIZE_STEPS.firstOrNull { it > current + 0.01f }
         ?: MAX_LYRICS_FONT_SIZE_SP
 
+@OptIn(ExperimentalFoundationApi::class)
 @Composable
 private fun LyricsFlow(
-    document: LyricDocument,
-    currentIndex: Int,
+    song: Song?,
+    score: PlayerLyricScore,
+    alignment: AlignedPage?,
+    vocalGain: (Double) -> Float,
+    audioEnergyFlow: StateFlow<AudioVisualFeatures>?,
+    paletteColors: List<Color>,
+    roman: Boolean,
+    browsing: MutableState<Boolean>,
     offsetMs: Long,
     fontSizeSp: Float,
     showTranslation: Boolean,
@@ -373,19 +476,46 @@ private fun LyricsFlow(
     lyricPositionMs: () -> Long,
     lyricPositionExactMs: (() -> Double)?,
     trackTravel: () -> Float,
+    surroundings: () -> Float,
     onSeek: (Long) -> Unit,
     onRequestArtwork: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
     val motion = LocalSongMotion.current
-    val listState = rememberLazyListState()
-    val followMotion = remember(document) { LyricsFollowMotion() }
-    var manualBrowse by remember(document) { mutableStateOf(false) }
-    val userScrollConnection = remember(document) {
+    // Keep gesture, scroll and row identities tied to the original sheet across asynchronous updates.
+    val document = score.document
+    val timeline = alignment?.timeline ?: score.timeline
+    val rows = alignment?.display?.lines ?: document.lines
+    // Only this derivedStateOf observes the frame clock. Derive focusIndex separately so
+    // LyricsFlow itself only recomposes on focus changes, while individual rows observe their own section.
+    val intervalState = remember(timeline, lyricPositionMs) {
+        derivedStateOf(structuralEqualityPolicy()) { timeline.at(lyricPositionMs()) }
+    }
+    val currentIndex by remember(intervalState) {
+        derivedStateOf { intervalState.value.focusIndex }
+    }
+    LaunchedEffect(rows) {
+        val counts = rows.groupingBy { it.timingSource }.eachCount()
+        android.util.Log.i("SongLyricSheet", counts.toString())
+    }
+    val browseKey = score.browseKey
+    val listState = rememberLazyListState(initialFirstVisibleItemIndex = currentIndex)
+    val followMotion = remember(browseKey) { LyricsFollowMotion() }
+    var manualBrowse by browsing
+    var selectedIndices by remember(browseKey) { mutableStateOf<Set<Int>>(emptySet()) }
+    val selectionMode = selectedIndices.isNotEmpty()
+    var sharingCard by remember(browseKey) { mutableStateOf(false) }
+    val haptic = LocalHapticFeedback.current
+    val context = LocalContext.current
+    val actionScope = rememberCoroutineScope()
+    BackHandler(enabled = selectionMode) {
+        selectedIndices = emptySet()
+    }
+    val userScrollConnection = remember(browseKey) {
         object : NestedScrollConnection {
             override fun onPreScroll(available: Offset, source: NestedScrollSource): Offset {
-                if (source == NestedScrollSource.UserInput && available.y != 0f) {
-                    followMotion.reset()
+                if (source == NestedScrollSource.UserInput && available.y != 0f && !manualBrowse) {
+                    followMotion.takeOver(listState)
                     manualBrowse = true
                 }
                 return Offset.Zero
@@ -393,17 +523,20 @@ private fun LyricsFlow(
         }
     }
 
-    LaunchedEffect(currentIndex, manualBrowse, document, motion, fontSizeSp, showTranslation) {
-        if (!manualBrowse) {
+    LaunchedEffect(manualBrowse, selectionMode, browseKey, motion) {
+        if (manualBrowse || selectionMode) followMotion.closeWave(motion)
+    }
+    LaunchedEffect(currentIndex, manualBrowse, selectionMode, browseKey, motion, fontSizeSp, showTranslation, roman) {
+        if (!manualBrowse && !selectionMode) {
             val viewport = snapshotFlow { listState.layoutInfo }
                 .filter { it.viewportSize.height > 0 }
                 .first()
             val anchor = lyricViewportAnchor(viewport.viewportStartOffset, viewport.viewportEndOffset)
-            followMotion.follow(listState, currentIndex.coerceIn(document.lines.indices), -anchor, motion, isPlaying)
+            followMotion.follow(listState, currentIndex.coerceIn(rows.indices), -anchor, motion, isPlaying, timeline.interval(currentIndex))
         }
     }
-    LaunchedEffect(manualBrowse, isPlaying, document) {
-        if (!manualBrowse || !isPlaying) return@LaunchedEffect
+    LaunchedEffect(manualBrowse, selectionMode, isPlaying, browseKey) {
+        if (!manualBrowse || selectionMode || !isPlaying) return@LaunchedEffect
         snapshotFlow { lyricBrowseReturnDelayMs(manualBrowse, isPlaying, listState.isScrollInProgress) }
             .collectLatest { waitMs ->
                 if (waitMs != null) {
@@ -412,16 +545,20 @@ private fun LyricsFlow(
                 }
             }
     }
-    fun returnToLive() {
-        followMotion.reset()
-        manualBrowse = false
+    val returnToLive = remember(followMotion, browsing) {
+        {
+            followMotion.reset()
+            browsing.value = false
+        }
     }
 
     val browseFocus by remember(listState) {
         derivedStateOf {
             val info = listState.layoutInfo
             val anchor = lyricViewportAnchor(info.viewportStartOffset, info.viewportEndOffset)
-            info.visibleItemsInfo.minByOrNull { item -> abs(item.offset - anchor) }?.index
+            info.visibleItemsInfo.minByOrNull { item ->
+                abs(item.offset + followMotion.rowOffsetPx(item.index) - anchor)
+            }?.index
         }
     }
     val reservedFontSize = fontSizeSp * CURRENT_LYRIC_SIZE_RATIO
@@ -429,10 +566,35 @@ private fun LyricsFlow(
     val typeMotion = remember(motion, followIsLive) {
         if (followIsLive) lyricFocusSpring(motion) else lyricFollowSpec(motion)
     }
+    val interlude = remember(intervalState) {
+        derivedStateOf(structuralEqualityPolicy()) { intervalState.value.interludeState }
+    }
+    val interludeActive = !manualBrowse && !selectionMode && isPlaying &&
+        interlude.value != null && interlude.value?.kind != LyricRest.END
+    val interludeEnergy = remember(browseKey) { mutableFloatStateOf(0f) }
+    LaunchedEffect(audioEnergyFlow, interludeActive) {
+        if (!interludeActive || audioEnergyFlow == null) {
+            interludeEnergy.floatValue = 0f
+            return@LaunchedEffect
+        }
+        audioEnergyFlow.collect { features ->
+            interludeEnergy.floatValue = features.energy.coerceIn(0f, 1f)
+        }
+    }
     val lineStyle = LocalTextStyle.current.copy(
         color = Color.White, fontSize = reservedFontSize.sp, fontWeight = FontWeight.Bold,
         lineHeight = (reservedFontSize * 1.24f).sp, textAlign = TextAlign.Start,
+        lineBreak = lyricBreaks,
     )
+    val refreshPref = LocalDisplayRefreshRatePreference.current
+    val hostView = LocalView.current
+    val activeLyricHighHz = remember(hostView, refreshPref) {
+        if (android.os.Build.VERSION.SDK_INT >= 35 &&
+            refreshPref != DisplayRefreshRatePreference.POWER_SAVING_60
+        ) {
+            displayMaxRefreshRateHz(hostView).toFloat().takeIf { it > 60f } ?: 0f
+        } else 0f
+    }
     BoxWithConstraints(
         modifier
             .testTag("lyrics_scroll")
@@ -447,6 +609,11 @@ private fun LyricsFlow(
             state = listState,
             modifier = Modifier
                 .fillMaxSize()
+                .graphicsLayer {
+                    if (android.os.Build.VERSION.SDK_INT >= 33) {
+                        compositingStrategy = CompositingStrategy.Offscreen
+                    }
+                }
                 .drawWithCache {
                     val edge = 18.dp.toPx().coerceAtMost(size.height * .25f)
                     val topRect = androidx.compose.ui.geometry.Rect(0f, 0f, size.width, edge)
@@ -465,24 +632,38 @@ private fun LyricsFlow(
                         endY = size.height,
                     )
                     val edgePaint = androidx.compose.ui.graphics.Paint()
+                    val travelRangePx = 72.dp.toPx()
+                    val liftPadPx = 6.dp.toPx()
                     onDrawWithContent {
                         if (edge <= 0.5f || bottomTop <= edge) {
                             drawContent()
                             return@onDrawWithContent
                         }
-                        // Draw >92% central lyrics directly with zero full-viewport offscreen FBO.
-                        clipRect(
-                            left = 0f, top = edge, right = size.width, bottom = bottomTop,
-                        ) {
-                            this@onDrawWithContent.drawContent()
+                        val info = listState.layoutInfo
+                        val items = info.visibleItemsInfo
+                        var needsTopFade = false
+                        var needsBottomFade = false
+                        if (items.isNotEmpty()) {
+                            val viewportStart = info.viewportStartOffset
+                            val travelPad = travelRangePx * trackTravel().coerceIn(0f, 1f)
+                            for (i in items.indices) {
+                                val item = items[i]
+                                val rowY = (item.offset - viewportStart) + followMotion.rowOffsetPx(item.index)
+                                if (rowY - liftPadPx < edge) needsTopFade = true
+                                if (rowY + item.size + travelPad + liftPadPx > bottomTop) needsBottomFade = true
+                                if (needsTopFade && needsBottomFade) break
+                            }
                         }
-                        val canvas = drawContext.canvas
-                        canvas.saveLayer(topRect, edgePaint)
-                        try {
-                            clipRect(
-                                left = 0f, top = 0f, right = size.width, bottom = edge,
-                            ) {
-                                this@onDrawWithContent.drawContent()
+                        // Skip edge masks completely whenever no visible row enters the 18 dp fade strips.
+                        if (!needsTopFade && !needsBottomFade) {
+                            drawContent()
+                            return@onDrawWithContent
+                        }
+                        // On API 33+, render the LazyColumn ONCE into its Offscreen layer and apply
+                        // only the active 18 dp DstIn edge strips (eliminates 2x-3x drawContent + saveLayer).
+                        if (android.os.Build.VERSION.SDK_INT >= 33) {
+                            drawContent()
+                            if (needsTopFade) {
                                 drawRect(
                                     brush = topMask,
                                     topLeft = androidx.compose.ui.geometry.Offset.Zero,
@@ -490,15 +671,7 @@ private fun LyricsFlow(
                                     blendMode = BlendMode.DstIn,
                                 )
                             }
-                        } finally {
-                            canvas.restore()
-                        }
-                        canvas.saveLayer(bottomRect, edgePaint)
-                        try {
-                            clipRect(
-                                left = 0f, top = bottomTop, right = size.width, bottom = size.height,
-                            ) {
-                                this@onDrawWithContent.drawContent()
+                            if (needsBottomFade) {
                                 drawRect(
                                     brush = bottomMask,
                                     topLeft = bottomRect.topLeft,
@@ -506,9 +679,58 @@ private fun LyricsFlow(
                                     blendMode = BlendMode.DstIn,
                                 )
                             }
-                        } finally {
-                            canvas.restore()
+                            return@onDrawWithContent
                         }
+                        val middleTop = if (needsTopFade) edge else 0f
+                        val middleBottom = if (needsBottomFade) bottomTop else size.height
+                        clipRect(
+                            left = 0f, top = middleTop, right = size.width, bottom = middleBottom,
+                        ) {
+                            this@onDrawWithContent.drawContent()
+                        }
+                        val canvas = drawContext.canvas
+                        if (needsTopFade) {
+                            canvas.saveLayer(topRect, edgePaint)
+                            try {
+                                clipRect(
+                                    left = 0f, top = 0f, right = size.width, bottom = edge,
+                                ) {
+                                    this@onDrawWithContent.drawContent()
+                                    drawRect(
+                                        brush = topMask,
+                                        topLeft = androidx.compose.ui.geometry.Offset.Zero,
+                                        size = topRect.size,
+                                        blendMode = BlendMode.DstIn,
+                                    )
+                                }
+                            } finally {
+                                canvas.restore()
+                            }
+                        }
+                        if (needsBottomFade) {
+                            canvas.saveLayer(bottomRect, edgePaint)
+                            try {
+                                clipRect(
+                                    left = 0f, top = bottomTop, right = size.width, bottom = size.height,
+                                ) {
+                                    this@onDrawWithContent.drawContent()
+                                    drawRect(
+                                        brush = bottomMask,
+                                        topLeft = bottomRect.topLeft,
+                                        size = bottomRect.size,
+                                        blendMode = BlendMode.DstIn,
+                                    )
+                                }
+                            } finally {
+                                canvas.restore()
+                            }
+                        }
+                    }
+                }
+                .pointerInput(followMotion) {
+                    awaitEachGesture {
+                        val down = awaitFirstDown(requireUnconsumed = false, pass = PointerEventPass.Initial)
+                        followMotion.contact(down.position.y)
                     }
                 }
                 .nestedScroll(userScrollConnection),
@@ -519,16 +741,24 @@ private fun LyricsFlow(
             verticalArrangement = Arrangement.spacedBy(2.dp),
         ) {
             itemsIndexed(
-                items = document.lines,
+                items = rows,
                 key = { index, line -> "${line.timeMs}:$index" },
                 contentType = { _, _ -> "lyric_line" },
             ) { index, line ->
-                val visualIndex = if (manualBrowse) browseFocus ?: currentIndex else currentIndex
+                val section by remember(intervalState, index) {
+                    derivedStateOf(structuralEqualityPolicy()) { intervalState.value.row(index) }
+                }
+                val rowAnchor = section.focusIndex
+                val visualIndex = if (manualBrowse) browseFocus ?: rowAnchor else rowAnchor
                 val relativeIndex = if (visualIndex >= 0) index - visualIndex else Int.MAX_VALUE
-                val playingLine = index == currentIndex
+                val playingLine = section.active
+                val window = timeline.window(index)
+                val credit = timeline.credit(index) && section.creditPolicy == CreditPolicy.DIM
+                val dim = !manualBrowse && (credit || section.rest)
+                val align = if (line.isDuet) TextAlign.End else TextAlign.Start
                 val tapAction = resolveLyricLineTap(manualBrowse, index, visualIndex)
                 val seekPosition = if (tapAction == LyricLineTapAction.SEEK_TO_HIGHLIGHTED && line.text.isNotBlank()) {
-                    lyricSeekPosition(line.timeMs, offsetMs)
+                    lyricSeekPosition(line.sungStartMs, offsetMs)
                 } else {
                     null
                 }
@@ -536,76 +766,153 @@ private fun LyricsFlow(
                 // so line wrapping, browsing anchors and the playback controls cannot jump.
                 // Clamp distance outside -2..2 so off-focus rows never restart transitions on every tick.
                 val focusDistance = if (relativeIndex == Int.MAX_VALUE) 3 else relativeIndex.coerceIn(-3, 3)
-                val focus = LyricRowFocus(focusDistance, manualBrowse, followIsLive)
-                val emphasis = updateTransition(focus, label = "lyricEmphasis")
-                val lyricScale = emphasis.animateFloat(
-                    transitionSpec = { typeMotion }, label = "currentLyricSize",
-                ) { if (it.distance == 0) 1f else 1f / CURRENT_LYRIC_SIZE_RATIO }
-                val lyricAlpha = emphasis.animateFloat(
-                    transitionSpec = { motion.optical(180) }, label = "currentLyricLight",
-                ) { lyricLineAlpha(it.distance) }
-                val lyricLift = emphasis.animateFloat(
-                    transitionSpec = { typeMotion }, label = "currentLyricLift",
-                ) {
+                val singing = playingLine && !manualBrowse
+                val focused = focusDistance == 0 && !dim
+                val lyricScale = animateFloatAsState(
                     when {
-                        it.distance != 0 || it.browsing || !motion.spatialMotionEnabled -> 0f
-                        it.live -> -4f
+                        focused -> 1f
+                        singing -> .946f
+                        else -> 1f / CURRENT_LYRIC_SIZE_RATIO
+                    }, typeMotion, visibilityThreshold = .002f, label = "currentLyricSize",
+                )
+                val lyricAlpha = animateFloatAsState(
+                    when {
+                        selectionMode -> if (index in selectedIndices) 1f else .34f
+                        manualBrowse -> lyricLineAlpha(focusDistance)
+                        credit -> .34f
+                        singing -> if (line.isBackground) .85f else 1f
+                        dim -> if (focusDistance == 0) {
+                            // Gently warm upcoming row right before vocal entry so eyes lock onto the first word.
+                            val restEnd = interlude.value?.endMs ?: 0L
+                            val preEntry = restEnd > 0L && (restEnd - lyricPositionMs()) in 0L..1_550L
+                            if (preEntry) .74f else .55f
+                        } else .39f
+                        focusDistance == 0 -> .74f
+                        else -> lyricLineAlpha(focusDistance)
+                    }, motion.optical(180), label = "currentLyricLight",
+                )
+                val lyricLift = animateFloatAsState(
+                    when {
+                        !focused || manualBrowse || selectionMode || !motion.spatialMotionEnabled -> 0f
+                        followIsLive -> -4f
                         else -> -2.5f
-                    }
-                }
-                Column(
+                    }, typeMotion, visibilityThreshold = .002f, label = "currentLyricLift",
+                )
+                val rowSelected = index in selectedIndices
+                Box(
                     modifier = Modifier
                         .fillMaxWidth()
                         .graphicsLayer {
                             // A short stagger belongs to the incoming sentence and
                             // its translation together. Normal following stays intact.
                             val entry = trackTravel().coerceIn(0f, 1f)
-                            val lag = (index - currentIndex.coerceAtLeast(0)).coerceIn(0, 4) * .055f
+                            val lag = (index - rowAnchor.coerceAtLeast(0)).coerceIn(0, 4) * .055f
                             val local = (entry / (1f - lag)).coerceAtMost(1f)
                             val extra = local - entry
                             translationY = followMotion.rowOffsetPx(index) + 72.dp.toPx() * extra
-                            alpha = if (entry == 0f || lag == 0f) 1f else
+                            val arrival = if (entry == 0f || lag == 0f) 1f else
                                 ((1f - local * local) / (1f - entry * entry).coerceAtLeast(.001f)).coerceIn(0f, 1f)
+                            alpha = if (manualBrowse || selectionMode || playingLine || index == rowAnchor) arrival
+                                else arrival * surroundings().coerceIn(0f, 1f)
                         }
                         .testTag(if (seekPosition == null) "lyrics_line_$index" else "lyrics_browse_seek_row_$index")
-                        .semantics { selected = playingLine }
+                        .semantics { selected = playingLine || rowSelected }
                         .clip(LyricLineClipShape)
-                        .clickable(onClickLabel = if (seekPosition == null) "返回封面" else "跳到这句歌词") {
-                            if (seekPosition == null) {
-                                onRequestArtwork()
-                            } else {
-                                onSeek(seekPosition)
-                                returnToLive()
-                            }
-                        }
-                        // The player already provides the same 24 dp gutters as its controls.
+                        .combinedClickable(
+                            interactionSource = remember { MutableInteractionSource() },
+                            indication = null,
+                            onClickLabel = when {
+                                selectionMode -> if (rowSelected) "取消选中这句歌词" else "选中这句歌词"
+                                seekPosition == null -> "返回封面"
+                                else -> "跳到这句歌词"
+                            },
+                            onLongClickLabel = "多选歌词复制或分享",
+                            onLongClick = {
+                                if (line.text.isNotBlank()) {
+                                    haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                                    selectedIndices = if (index in selectedIndices) {
+                                        selectedIndices - index
+                                    } else {
+                                        selectedIndices + index
+                                    }
+                                }
+                            },
+                            onClick = {
+                                if (selectionMode) {
+                                    if (line.text.isNotBlank()) {
+                                        if (index in selectedIndices) {
+                                            selectedIndices = selectedIndices - index
+                                        } else if (selectedIndices.size < MAX_SHARE_LYRIC_LINES) {
+                                            selectedIndices = selectedIndices + index
+                                        } else {
+                                            Toast.makeText(context, "最多同时选择 $MAX_SHARE_LYRIC_LINES 句歌词", Toast.LENGTH_SHORT).show()
+                                        }
+                                    }
+                                } else if (seekPosition == null) {
+                                    onRequestArtwork()
+                                } else {
+                                    onSeek(seekPosition)
+                                    returnToLive()
+                                }
+                            },
+                        )
+                        // Keep exact 0 dp horizontal padding at all times so selection never indents or shifts lyrics.
                         .padding(vertical = 12.dp),
-                    horizontalAlignment = Alignment.Start,
                 ) {
+                    Column(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalAlignment = Alignment.Start,
+                    ) {
                     WordTimedLyricText(
                         line = line,
                         active = playingLine,
+                        singStartMs = window?.start ?: line.timeMs,
+                        singEndMs = window?.end,
+                        vocalGain = vocalGain,
+                        enhanced = !manualBrowse,
+                        preparation = if (followIsLive) section.preparation else null,
                         lyricPositionMs = lyricPositionMs,
                         lyricPositionExactMs = lyricPositionExactMs,
-                        style = lineStyle,
-                        modifier = Modifier.fillMaxWidth().graphicsLayer {
+                        style = lineStyle.copy(
+                            textAlign = align,
+                            fontSize = if (line.isBackground) (fontSizeSp * .86f).sp else lineStyle.fontSize,
+                            lineHeight = if (line.isBackground) (fontSizeSp * 1.08f).sp else lineStyle.lineHeight,
+                        ),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .then(
+                                if (playingLine && isPlaying && activeLyricHighHz > 60f) {
+                                    Modifier.preferredFrameRate(activeLyricHighHz)
+                                } else Modifier
+                            )
+                            .graphicsLayer {
                             scaleX = lyricScale.value.coerceAtMost(1f)
                             scaleY = lyricScale.value.coerceAtMost(1.04f)
                             alpha = lyricAlpha.value
                             translationY = lyricLift.value.dp.toPx()
-                            compositingStrategy = CompositingStrategy.ModulateAlpha
-                            transformOrigin = TransformOrigin(0f, 0.5f)
+                            // Multi-pass Canvas fallback on API 26-32 brightens when ModulateAlpha
+                            // pushes partial opacity into two SrcOver passes; isolate only then.
+                            compositingStrategy = if (playingLine &&
+                                android.os.Build.VERSION.SDK_INT < 33 &&
+                                lyricAlpha.value < 0.999f
+                            ) {
+                                CompositingStrategy.Offscreen
+                            } else {
+                                CompositingStrategy.ModulateAlpha
+                            }
+                            transformOrigin = TransformOrigin(if (line.isDuet) 1f else 0f, 0.5f)
                         },
                     )
                     if (showTranslation) {
-                        line.translation?.takeIf(String::isNotBlank)?.let { translation ->
+                        line.playerSubtitle(roman)?.let { translation ->
                             Text(
                                 text = translation,
+                                style = LocalTextStyle.current.copy(lineBreak = lyricBreaks),
                                 color = Color.White,
                                 fontSize = (fontSizeSp * 0.62f).coerceAtLeast(14f).sp,
                                 fontWeight = FontWeight.Normal,
                                 lineHeight = (fontSizeSp * 0.82f).sp,
-                                textAlign = TextAlign.Start,
+                                textAlign = align,
                                 softWrap = true,
                                 modifier = Modifier
                                     .fillMaxWidth()
@@ -618,11 +925,209 @@ private fun LyricsFlow(
                             )
                         }
                     }
+                    }
+                    // Clean right-edge checkmark overlay without shadow box or text indentation.
+                    AnimatedVisibility(
+                        visible = rowSelected,
+                        modifier = Modifier.align(Alignment.CenterEnd),
+                        enter = fadeIn(motion.optical(140)) + scaleIn(motion.optical(160), initialScale = 0.72f),
+                        exit = fadeOut(motion.optical(110)) + scaleOut(motion.optical(110), targetScale = 0.72f),
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.CheckCircle,
+                            contentDescription = "已选中",
+                            tint = SoftLiquidPearlWhite.copy(alpha = 0.92f),
+                            modifier = Modifier.size(20.dp),
+                        )
+                    }
+                }
+            }
+        }
+        val rest = interlude.value
+        if (!manualBrowse && !selectionMode && rest != null && rest.kind != LyricRest.END) {
+            val animate = motion.animationsEnabled
+            val dots = remember(rest, lyricPositionMs, animate) {
+                derivedStateOf(structuralEqualityPolicy()) {
+                    rest.indicatorAlphas(if (animate) lyricPositionMs() else 0L, animate)
+                }
+            }
+            val smoothedEnergy = remember(rest) { floatArrayOf(0f) }
+            Canvas(Modifier.align(Alignment.TopEnd).size(44.dp, 28.dp).graphicsLayer {}.semantics {
+                contentDescription = if (rest.kind == LyricRest.INTRO) "前奏" else "间奏"
+            }) {
+                val packed = dots.value
+                val rawEnergy = if (animate) interludeEnergy.floatValue else 0f
+                smoothedEnergy[0] += (rawEnergy - smoothedEnergy[0]) * 0.18f
+                val pulse = smoothedEnergy[0].coerceIn(0f, 1f)
+                val nowMs = if (animate) lyricPositionMs() else 0L
+                val remainingBeforePrepare = (rest.endMs - 900L) - nowMs
+                // Smoothly coalesce outer dots inward during final 600ms before upcoming line enters focus.
+                val coalesce = if (animate && remainingBeforePrepare in 0L..600L) {
+                    (remainingBeforePrepare / 600f).coerceIn(0f, 1f)
+                } else 1f
+                val spacing = 10.dp.toPx() * (0.68f + 0.32f * coalesce)
+                for (i in 0..2) {
+                    val alphaInt = (packed ushr (8 * i)) and 255
+                    val alphaF = alphaInt / 255f
+                    if (alphaF <= 0.004f) continue
+                    val dotCenter = center + Offset((i - 1) * spacing, 0f)
+                    val radius = (2.35f + 0.85f * alphaF * pulse).dp.toPx()
+                    if (pulse > 0.06f) {
+                        drawCircle(
+                            Color.White.copy(alpha = (alphaF * pulse * 0.24f).coerceIn(0f, 0.32f)),
+                            radius * 1.85f,
+                            dotCenter,
+                        )
+                    }
+                    drawCircle(Color.White.copy(alpha = alphaF), radius, dotCenter)
+                }
+            }
+        }
+        // Feature 1: Standalone transparent liquid-glass browse time capsule at the reading focus line.
+        val focusedBrowseLine = if (manualBrowse && !selectionMode) rows.getOrNull(browseFocus ?: -1) else null
+        val focusedBrowseSeekMs = focusedBrowseLine
+            ?.takeIf { it.text.isNotBlank() }
+            ?.let { lyricSeekPosition(it.sungStartMs, offsetMs) }
+        AnimatedVisibility(
+            visible = manualBrowse && !selectionMode && focusedBrowseSeekMs != null,
+            modifier = Modifier
+                .align(Alignment.TopEnd)
+                .offset(y = (maxHeight * LYRICS_ANCHOR_FRACTION - 16.dp).coerceAtLeast(52.dp)),
+            enter = fadeIn(motion.optical(140)) + scaleIn(motion.optical(160), initialScale = 0.92f),
+            exit = fadeOut(motion.optical(110)) + scaleOut(motion.optical(120), targetScale = 0.94f),
+        ) {
+            val targetMs = focusedBrowseSeekMs ?: 0L
+            Box(
+                modifier = Modifier
+                    .testTag("lyrics_browse_time_pill")
+                    .clip(CircleShape)
+                    .clickable(
+                        role = Role.Button,
+                        onClickLabel = "跳转到当前预览歌词时间",
+                    ) {
+                        haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                        onSeek(targetMs)
+                        returnToLive()
+                    },
+                contentAlignment = Alignment.Center,
+            ) {
+                ReferenceButtonCardBackground(CircleShape, Modifier.matchParentSize())
+                Row(
+                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 7.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(3.dp),
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.PlayArrow,
+                        contentDescription = null,
+                        tint = SoftLiquidPearlWhite.copy(alpha = 0.94f),
+                        modifier = Modifier.size(15.dp),
+                    )
+                    Text(
+                        text = formatLyricBrowseTime(targetMs),
+                        color = SoftLiquidPearlWhite.copy(alpha = 0.96f),
+                        style = MaterialTheme.typography.labelMedium.copy(fontFeatureSettings = "tnum"),
+                        fontWeight = FontWeight.SemiBold,
+                        maxLines = 1,
+                    )
+                }
+            }
+        }
+        // Feature 5: Minimal icon-only transparent liquid-glass multi-select bar (Copy / Share / Close).
+        AnimatedVisibility(
+            visible = selectionMode,
+            modifier = Modifier
+                .align(Alignment.BottomCenter)
+                .padding(bottom = 12.dp),
+            enter = fadeIn(motion.optical(160)) + slideInVertically(motion.optical(180)) { it / 2 },
+            exit = fadeOut(motion.optical(130)) + slideOutVertically(motion.optical(140)) { it / 2 },
+        ) {
+            val orderedSelected = remember(selectedIndices, rows) {
+                selectedIndices.sorted().mapNotNull { rows.getOrNull(it) }
+            }
+            Box(
+                modifier = Modifier
+                    .testTag("lyrics_selection_bar")
+                    .clip(CircleShape),
+                contentAlignment = Alignment.Center,
+            ) {
+                ReferenceButtonCardBackground(CircleShape, Modifier.matchParentSize())
+                Row(
+                    modifier = Modifier.padding(horizontal = 6.dp, vertical = 4.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(4.dp),
+                ) {
+                    IconButton(
+                        onClick = {
+                            if (copyLyricsToClipboard(context, song, orderedSelected, showTranslation, roman)) {
+                                haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                Toast.makeText(context, "已复制 ${orderedSelected.size} 句歌词", Toast.LENGTH_SHORT).show()
+                                selectedIndices = emptySet()
+                            }
+                        },
+                        enabled = orderedSelected.isNotEmpty(),
+                        trackSource = false,
+                        elasticTap = true,
+                        modifier = Modifier.size(44.dp).testTag("lyrics_selection_copy"),
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.ContentCopy,
+                            contentDescription = "复制歌词",
+                            tint = SoftLiquidPearlWhite,
+                            modifier = Modifier.size(20.dp),
+                        )
+                    }
+                    IconButton(
+                        onClick = {
+                            if (orderedSelected.isEmpty() || sharingCard) return@IconButton
+                            sharingCard = true
+                            actionScope.launch {
+                                val ok = shareLyricsCard(
+                                    context = context,
+                                    song = song,
+                                    lines = orderedSelected,
+                                    includeSubtitle = showTranslation,
+                                    roman = roman,
+                                    paletteColors = paletteColors,
+                                )
+                                sharingCard = false
+                                if (ok) {
+                                    selectedIndices = emptySet()
+                                } else {
+                                    Toast.makeText(context, "歌词卡片生成失败", Toast.LENGTH_SHORT).show()
+                                }
+                            }
+                        },
+                        enabled = orderedSelected.isNotEmpty() && !sharingCard,
+                        trackSource = false,
+                        elasticTap = true,
+                        modifier = Modifier.size(44.dp).testTag("lyrics_selection_share"),
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.Share,
+                            contentDescription = "分享歌词卡片",
+                            tint = SoftLiquidPearlWhite.copy(alpha = if (sharingCard) 0.45f else 1f),
+                            modifier = Modifier.size(20.dp),
+                        )
+                    }
+                    IconButton(
+                        onClick = { selectedIndices = emptySet() },
+                        trackSource = false,
+                        elasticTap = true,
+                        modifier = Modifier.size(44.dp).testTag("lyrics_selection_close"),
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.Close,
+                            contentDescription = "取消选择",
+                            tint = SoftLiquidPearlWhite.copy(alpha = 0.88f),
+                            modifier = Modifier.size(20.dp),
+                        )
+                    }
                 }
             }
         }
         AnimatedVisibility(
-            visible = manualBrowse,
+            visible = manualBrowse && !selectionMode,
             modifier = Modifier.align(Alignment.TopEnd),
             enter = fadeIn(motion.optical(140)),
             exit = fadeOut(motion.optical(110)),
@@ -636,7 +1141,7 @@ private fun LyricsFlow(
                         interactionSource = remember { MutableInteractionSource() },
                         indication = null,
                         role = Role.Button,
-                        onClick = ::returnToLive,
+                        onClick = returnToLive,
                     ),
                 contentAlignment = Alignment.TopEnd,
             ) {
@@ -657,9 +1162,15 @@ private fun LyricsFlow(
     }
 }
 
-private data class LyricRowFocus(val distance: Int, val browsing: Boolean, val live: Boolean)
-
 private val LyricLineClipShape = RoundedCornerShape(10.dp)
+private const val MAX_SHARE_LYRIC_LINES = 8
+
+internal fun formatLyricBrowseTime(ms: Long): String {
+    val totalSec = (ms / 1_000L).coerceAtLeast(0L)
+    val min = totalSec / 60L
+    val sec = totalSec % 60L
+    return "%02d:%02d".format(min, sec)
+}
 
 internal enum class LyricLineTapAction {
     RETURN_TO_ARTWORK,

@@ -144,27 +144,43 @@ private val HomeTrayGlyph = ImageVector.Builder(
 
 internal fun HomeModule.title(): String = when (this) {
     HomeModule.NETEASE_DAILY -> "网易云每日推荐"
-    HomeModule.NETEASE_RADAR -> "私人雷达"
-    HomeModule.NETEASE_MODE_PAIR -> "漫游与心动"
+    HomeModule.NETEASE_RADAR -> "雷达歌单"
+    HomeModule.NETEASE_ROAM -> "私人漫游"
+    HomeModule.NETEASE_HEARTBEAT -> "心动模式"
     HomeModule.QQ_DAILY -> "QQ $DAILY_RECOMMENDATION_TITLE"
+    HomeModule.QQ_GUESS -> "QQ 猜你喜欢"
+    HomeModule.QQ_BRUSH -> "QQ 刷歌"
     HomeModule.KUGOU_DAILY -> "酷狗每日推荐"
+    HomeModule.KUGOU_BRUSH -> "酷狗刷歌"
+    HomeModule.KUGOU_GUESS -> "酷狗猜你喜欢"
     HomeModule.QISHUI_DAILY -> "汽水每日推荐"
     HomeModule.BODIAN_DAILY -> "波点每日推荐"
+    HomeModule.BODIAN_PRIVATE -> "私人推荐"
+    HomeModule.BODIAN_FRESH -> "新鲜探索"
+    HomeModule.BODIAN_FAMILIAR -> "热歌熟悉"
+    HomeModule.BODIAN_AI_DJ -> "AI DJ"
     HomeModule.PLUGIN_RECOMMENDATIONS -> "插件推荐"
     HomeModule.WEEKLY_LISTENING -> "聆听墙"
     HomeModule.LISTENING_CURVE -> "聆听曲线"
     HomeModule.IMMERSIVE -> "沉浸 · Enjoy"
-    HomeModule.RECENT_PLAYBACK -> "推荐歌单"
+    HomeModule.RECENT_PLAYBACK -> "专属歌单"
 }
 
 @Composable
 internal fun HomeTrayDropSlot(module: HomeModule) {
     val colors = MaterialTheme.colorScheme
-    val shape = RoundedCornerShape(if (module == HomeModule.WEEKLY_LISTENING ||
-        module == HomeModule.LISTENING_CURVE) 28.dp else 22.dp)
+    val shape = RoundedCornerShape(
+        when {
+            module.isCompact -> 18.dp
+            module == HomeModule.WEEKLY_LISTENING || module == HomeModule.LISTENING_CURVE -> 28.dp
+            else -> 22.dp
+        },
+    )
     Box(
         // Leave the rim visible even when the held card sits directly over its slot.
-        Modifier.fillMaxSize().padding(horizontal = (PageCardMetrics.HorizontalPadding - 4.dp).coerceAtLeast(0.dp))
+        Modifier.fillMaxSize().padding(
+            horizontal = if (module.isCompact) 0.dp else (PageCardMetrics.HorizontalPadding - 4.dp).coerceAtLeast(0.dp),
+        )
             .drawWithCache {
                 val outline = shape.createOutline(size, layoutDirection, this)
                 val film = Brush.verticalGradient(listOf(

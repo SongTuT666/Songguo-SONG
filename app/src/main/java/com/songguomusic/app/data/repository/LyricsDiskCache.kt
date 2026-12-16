@@ -4,7 +4,9 @@ import android.content.Context
 import com.songguomusic.app.data.model.LyricWordTimingFormat
 import com.songguomusic.app.data.model.MusicSource
 import com.songguomusic.app.data.plugins.parsePluginLyrics
+import com.songguomusic.app.data.plugins.pluginTtml
 import com.songguomusic.app.data.remote.PlatformLyricsPayload
+import com.songguomusic.app.lyrics.TtmlLyricsParser
 import com.songguomusic.app.lyrics.WordTimedLyricsParser
 import dagger.hilt.android.qualifiers.ApplicationContext
 import java.io.File
@@ -29,6 +31,9 @@ import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.contentOrNull
+import kotlinx.serialization.json.put
 
 /** Only source-provided lyric fields belong here. Display options are applied after retrieval. */
 @Serializable
@@ -40,16 +45,18 @@ internal data class LyricsCachePayload(
     val pluginLyrics: JsonObject? = null,
     val wordTimingProbeVersion: Int = 0,
     val neteaseLrcSourceRevision: Int = 0,
+    val romanizationLrc: String? = null,
 ) {
     fun platformPayload(): PlatformLyricsPayload? = originalLrc?.let {
         PlatformLyricsPayload(it, translationLrc, wordTimedLyrics,
-            LyricWordTimingFormat.entries.firstOrNull { format -> format.name == wordTimingFormat })
+            LyricWordTimingFormat.entries.firstOrNull { format -> format.name == wordTimingFormat }, romanizationLrc)
     }
 
     fun isSuccessful(): Boolean {
         if (pluginLyrics == null) return originalLrc?.let(::isUsableLyricText) == true &&
             (wordTimingFormat == null || LyricWordTimingFormat.entries.any { it.name == wordTimingFormat })
-        if (originalLrc != null || translationLrc != null || wordTimedLyrics != null || wordTimingFormat != null) return false
+        if (originalLrc != null || translationLrc != null || wordTimedLyrics != null ||
+            wordTimingFormat != null || romanizationLrc != null) return false
         if (pluginLyrics != lyricOnlyPluginPayload(pluginLyrics)) return false
         val document = parsePluginLyrics("", pluginLyrics) ?: return false
         // Keep plugin line/word timings intact while applying the existing placeholder rejection.
@@ -83,6 +90,7 @@ internal data class LyricsCachePayload(
             value.originalLrc, value.translationLrc, value.wordTimedLyrics, value.wordTimingFormat?.name,
             wordTimingProbeVersion = PlatformWordTimingProbeVersion,
             neteaseLrcSourceRevision = if (source == MusicSource.NETEASE) NeteaseLrcSourceRevision else 0,
+            romanizationLrc = value.romanizationLrc,
         )
 
         fun plugin(value: JsonObject) = LyricsCachePayload(pluginLyrics = lyricOnlyPluginPayload(value))
@@ -97,15 +105,60 @@ internal fun lyricOnlyPluginPayload(value: JsonObject): JsonObject {
     fun primitives(source: JsonObject, fields: Set<String>): MutableMap<String, kotlinx.serialization.json.JsonElement> =
         source.filter { (key, item) -> key in fields && item is JsonPrimitive }.toMutableMap()
 
-    val result = primitives(value, setOf("lrc", "translation"))
+    // Never persist an arbitrary XML header (source URLs, plugin IDs, unrelated metadata).
+    // Store the same projected line/word data as JSON plugins, with explicit UTF-16 offsets.
+    pluginTtml(value)?.let { document ->
+        return buildJsonObject {
+            put("format", "ttml")
+            put("lines", JsonArray(document.lines.map { line ->
+                buildJsonObject {
+                    put("text", line.text)
+                    put("start", line.timeMs)
+                    line.durationMs?.let { put("duration", it) }
+                    line.translation?.let { put("translation", it) }
+                    line.romanization?.let { put("romanization", it) }
+                    line.agent?.let { put("agent", it) }
+                    if (line.isBackground) put("isBackground", true)
+                    if (line.isDuet) put("isDuet", true)
+                    put("words", JsonArray(line.words.map { word ->
+                        buildJsonObject {
+                            put("text", word.text)
+                            put("start", word.timeMs)
+                            put("duration", word.durationMs)
+                            put("startChar", word.startChar)
+                            word.singer?.let {
+                                put("agent", it.agent)
+                                if (it.isDuet) put("isDuet", true)
+                            }
+                        }
+                    }))
+                }
+            }))
+        }
+    }
+    val result = primitives(value, setOf("lrc", "translation", "romanization"))
+    if ((value["lrc"] as? JsonPrimitive)?.contentOrNull?.let(TtmlLyricsParser::looksLikeXml) == true) result.remove("lrc")
+    val ttml = (value["format"] as? JsonPrimitive)?.contentOrNull == "ttml"
+    if (ttml) result["format"] = JsonPrimitive("ttml")
+    fun projectSinger(source: JsonObject, fields: MutableMap<String, kotlinx.serialization.json.JsonElement>) {
+        fields.remove("agent")
+        fields.remove("isDuet")
+        val agent = TtmlLyricsParser.singerId((source["agent"] as? JsonPrimitive)?.contentOrNull) ?: return
+        fields["agent"] = JsonPrimitive(agent)
+        if ((source["isDuet"] as? JsonPrimitive)?.contentOrNull == "true") fields["isDuet"] = JsonPrimitive(true)
+    }
     (value["lines"] as? JsonArray)?.let { lines ->
         result["lines"] = JsonArray(lines.mapNotNull { element ->
             val line = element as? JsonObject ?: return@mapNotNull null
-            val fields = primitives(line, setOf("text", "translation", "start", "time", "duration", "end"))
+            val fields = primitives(line, setOf("text", "translation", "start", "time", "duration", "end",
+                "agent", "romanization", "isBackground", "isDuet", "wordTimingsEstimated"))
+            if (ttml) projectSinger(line, fields)
             (line["words"] as? JsonArray)?.let { words ->
                 fields["words"] = JsonArray(words.mapNotNull { word ->
                     (word as? JsonObject)?.let {
-                        JsonObject(primitives(it, setOf("text", "start", "duration", "end")))
+                        val cue = primitives(it, setOf("text", "start", "duration", "end", "startChar"))
+                        if (ttml) projectSinger(it, cue)
+                        JsonObject(cue)
                     }
                 })
             }

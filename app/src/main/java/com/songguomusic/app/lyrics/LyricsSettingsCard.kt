@@ -1,9 +1,24 @@
 package com.songguomusic.app.lyrics
 
+import android.app.Activity
+import android.content.Intent
 import android.os.Build
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.runtime.collectAsState
+import androidx.compose.ui.platform.LocalContext
+import com.songguomusic.app.lyrics.alignment.AlignmentResources
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.animateContentSize
 import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.spring
+import androidx.compose.animation.expandVertically
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.shrinkVertically
 import androidx.compose.foundation.Canvas
+import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.focusGroup
 import androidx.compose.foundation.focusable
 import androidx.compose.foundation.gestures.awaitEachGesture
@@ -11,6 +26,7 @@ import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -21,9 +37,14 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.BasicTextField
+import androidx.compose.foundation.text.KeyboardActions
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Close
+import androidx.compose.material.icons.rounded.Check
+import androidx.compose.material.icons.rounded.Search
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
@@ -40,10 +61,12 @@ import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.drawWithContent
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusProperties
@@ -54,6 +77,8 @@ import androidx.compose.ui.geometry.Rect
 import androidx.compose.ui.geometry.RoundRect
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.Shadow
+import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.Outline
 import androidx.compose.ui.graphics.Paint
 import androidx.compose.ui.graphics.Path
@@ -64,6 +89,7 @@ import androidx.compose.ui.graphics.drawscope.translate
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.layer.drawLayer
 import androidx.compose.ui.graphics.rememberGraphicsLayer
+import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.input.pointer.PointerEventPass
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.Layout
@@ -71,6 +97,7 @@ import androidx.compose.ui.layout.LayoutCoordinates
 import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalFocusManager
+import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.clearAndSetSemantics
@@ -78,15 +105,22 @@ import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.paneTitle
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Constraints
 import androidx.compose.ui.unit.Density
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 import androidx.compose.ui.zIndex
 import com.songguomusic.app.R
+import com.songguomusic.app.data.model.MusicSource
+import com.songguomusic.app.data.remote.LyricMatchCandidate
+import com.songguomusic.app.ui.components.MusicSourceMark
+import com.songguomusic.app.ui.components.musicSourceMarkSelection
 import com.songguomusic.app.data.prefs.LYRICS_OFFSET_LIMIT_MS
 import com.songguomusic.app.data.prefs.MAX_LYRICS_FONT_SIZE_SP
 import com.songguomusic.app.data.prefs.MIN_LYRICS_FONT_SIZE_SP
@@ -435,6 +469,14 @@ private class LyricsSettingsMorphState {
     }
 }
 
+@Stable
+internal class LyricMatchControls(
+    val modeLabel: String,
+    val activeSource: MusicSource? = null,
+    val onSearch: suspend (String?) -> List<LyricMatchCandidate>,
+    val onSelect: (String, LyricMatchCandidate?) -> Unit,
+)
+
 @Composable
 internal fun LyricsSettingsAction(
     enabled: Boolean,
@@ -443,11 +485,31 @@ internal fun LyricsSettingsAction(
     fontSizeSp: Float,
     glassColor: Color,
     onShowTranslationChange: (Boolean) -> Unit,
-    onOffsetChange: (Long) -> Unit,
+    timing: PlayerTimingControls,
+    pronunciation: PronunciationControls,
     onFontSizeChange: (Float) -> Unit,
     slotSize: Dp,
+    matchControls: LyricMatchControls? = null,
 ) {
     val title = stringResource(R.string.lyrics_settings)
+    val context = LocalContext.current.applicationContext
+    val resources = remember(context) { AlignmentResources.get(context) }
+    var pickerFailed by remember { mutableStateOf(false) }
+    val picker = rememberLauncherForActivityResult(ActivityResultContracts.StartActivityForResult()) { result ->
+        if (result.resultCode == Activity.RESULT_OK) result.data?.data?.let { resources.importDocument(it) }
+    }
+    val importModel = {
+        pickerFailed = false
+        try {
+            picker.launch(Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
+                addCategory(Intent.CATEGORY_OPENABLE)
+                putExtra(Intent.EXTRA_LOCAL_ONLY, true)
+                type = "*/*"
+            })
+        } catch (_: android.content.ActivityNotFoundException) {
+            pickerFailed = true
+        }
+    }
     val surfaceSource = LocalSurfaceSource.current
     val anchor = { surfaceSource.returnAnchor(LyricsSettingsSource) }
     val hostCandidate = if (Build.VERSION.SDK_INT >= 33) rememberGlassDialogSiblingOverlayHost() else null
@@ -492,7 +554,8 @@ internal fun LyricsSettingsAction(
     val fields: @Composable () -> Unit = {
         LyricsSettingsFields(
             showTranslation, offsetMs, fontSizeSp,
-            onShowTranslationChange, onOffsetChange, onFontSizeChange,
+            onShowTranslationChange, timing, pronunciation, onFontSizeChange,
+            resources, importModel, pickerFailed, matchControls,
         )
     }
     if (host != null && card.present) {
@@ -519,15 +582,21 @@ internal fun LyricsSettingsAction(
         }
     }
     if (fallbackOpen) {
+        // API 26–30 transmits sharp glyphs beneath the fallback dialog. Tint just its
+        // existing header and scroll surface inside the frame's rounded clip.
+        val legibility = if (Build.VERSION.SDK_INT < 31) {
+            val tint = androidx.compose.ui.graphics.lerp(Color(0xFF15191D), glassColor.copy(alpha = 1f), .28f)
+            Modifier.background(tint.copy(alpha = .84f))
+        } else Modifier
         LiquidGlassDialogFrame(
             title = title, song = null, glassColor = glassColor, onDismiss = { fallbackOpen = false },
             buttonGlassExpansion = true, motionSourceKey = LyricsSettingsSource,
             keepCardOpenerVisible = true,
             cardHorizontalPadding = PageCardMetrics.HorizontalPadding,
             reopenContentDescription = "重新展开歌词设置", reopenTestTag = LyricsSettingsReturn,
-            headerContent = { dismiss, canDismiss -> LyricsSettingsHeader(title, dismiss, canDismiss) },
+            headerContent = { dismiss, canDismiss -> LyricsSettingsHeader(title, dismiss, canDismiss, legibility) },
         ) {
-            Box(Modifier.testTag(LyricsSettingsBody).verticalScroll(rememberScrollState())) { fields() }
+            Box(legibility.testTag(LyricsSettingsBody).verticalScroll(rememberScrollState())) { fields() }
         }
     }
 }
@@ -806,11 +875,20 @@ private fun LyricsSettingsFluidOverlayHost(
                                                 bodyLayer.renderEffect = blurEffect
                                             }
                                             clipPath(aperturePath) {
-                                                val scaleFactor = pose.contentScale.coerceAtLeast(0.01f)
-                                                val topLeft = aperture.center - Offset(
-                                                    bodyLayer.size.width * scaleFactor * 0.5f,
-                                                    bodyLayer.size.height * scaleFactor * 0.5f,
-                                                )
+                                                // Pure liquid glass without dark tint wash. While open and
+                                                // dynamically resizing (e.g. expanding the match picker),
+                                                // anchor bodyLayer to aperture.topLeft at 1:1 scale so the
+                                                // upper rows stay stationary with zero jump or flash.
+                                                val settledOpen = !state.closing && abs(glass.opticalProgress - 1f) < 0.015f
+                                                val scaleFactor = if (settledOpen) 1f else pose.contentScale.coerceAtLeast(0.01f)
+                                                val topLeft = if (settledOpen) {
+                                                    aperture.topLeft
+                                                } else {
+                                                    aperture.center - Offset(
+                                                        bodyLayer.size.width * scaleFactor * 0.5f,
+                                                        bodyLayer.size.height * scaleFactor * 0.5f,
+                                                    )
+                                                }
                                                 if (alpha < 0.999f) {
                                                     contentPaint.alpha = alpha
                                                     drawContext.canvas.saveLayer(aperture, contentPaint)
@@ -866,7 +944,13 @@ private fun LyricsSettingsFluidOverlayHost(
                                 ) {
                                     Column(
                                         Modifier.fillMaxWidth()
-                                            .heightIn(max = 480.dp)
+                                            .heightIn(max = 500.dp)
+                                            .animateContentSize(
+                                                animationSpec = spring(
+                                                    dampingRatio = 0.68f,
+                                                    stiffness = 340f,
+                                                ),
+                                            )
                                             .graphicsLayer {
                                                 val live = livePose?.glassPose
                                                 val native = state.targetBounds
@@ -1056,14 +1140,33 @@ private fun LyricsSettingsFields(
     offsetMs: Long,
     fontSizeSp: Float,
     onShowTranslationChange: (Boolean) -> Unit,
-    onOffsetChange: (Long) -> Unit,
+    timing: PlayerTimingControls,
+    pronunciation: PronunciationControls,
     onFontSizeChange: (Float) -> Unit,
+    resources: AlignmentResources,
+    importModel: () -> Unit,
+    pickerFailed: Boolean,
+    matchControls: LyricMatchControls? = null,
 ) {
     Column(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 6.dp)) {
         val translationAction = stringResource(
             if (showTranslation) R.string.lyrics_translation_disable else R.string.lyrics_translation_enable,
         )
-        LyricsSettingsRow("歌词翻译") {
+        LyricsSettingsRow(if (pronunciation.available) "副行" else "歌词翻译") {
+            if (pronunciation.available) {
+                for (roman in listOf(false, true)) {
+                    if (!roman && !pronunciation.hasTranslation) continue
+                    Text(if (roman) "音译" else "翻译",
+                        Modifier.clickable {
+                            pronunciation.select(roman)
+                            if (!showTranslation) onShowTranslationChange(true)
+                        }.padding(horizontal = 8.dp, vertical = 12.dp),
+                        color = SettingsReferenceGlassInk.copy(
+                            alpha = if (roman == pronunciation.selected && showTranslation) 1f else .52f),
+                        fontWeight = if (roman == pronunciation.selected) FontWeight.Bold else FontWeight.Normal,
+                        style = MaterialTheme.typography.bodyMedium)
+                }
+            }
             GlassSwitch(
                 checked = showTranslation,
                 onCheckedChange = onShowTranslationChange,
@@ -1073,25 +1176,29 @@ private fun LyricsSettingsFields(
             )
         }
         HorizontalDivider(color = SettingsReferenceGlassInk.copy(alpha = .10f))
+        var global by remember { mutableStateOf(false) }
+        val adjustment = if (global) timing.globalMs else offsetMs
         val timingValue = when {
-            offsetMs > 0L -> stringResource(R.string.lyrics_timing_fast_compact, offsetMs / 1_000f)
-            offsetMs < 0L -> stringResource(R.string.lyrics_timing_slow_compact, -offsetMs / 1_000f)
+            adjustment > 0L -> stringResource(R.string.lyrics_timing_fast_compact, adjustment / 1_000f)
+            adjustment < 0L -> stringResource(R.string.lyrics_timing_slow_compact, -adjustment / 1_000f)
             else -> stringResource(R.string.lyrics_timing_zero_compact)
         }
-        LyricsSettingsRow(stringResource(R.string.lyrics_timing)) {
+        LyricsSettingsRow(if (global) "全局 ⇄" else "本曲 ⇄", toggle = { global = !global }) {
             LyricsControlButton(
                 stringResource(R.string.minus_symbol), stringResource(R.string.lyrics_timing_decrease),
-                "lyrics_timing_decrease", offsetMs > -LYRICS_OFFSET_LIMIT_MS,
-            ) { onOffsetChange(previousLyricsOffset(offsetMs)) }
+                "lyrics_timing_decrease", adjustment > -LYRICS_OFFSET_LIMIT_MS,
+                onHold = { timing.adjust(global, -500L) },
+            ) { timing.adjust(global, -50L) }
             LyricsSettingsValue(timingValue, "lyrics_timing_value")
             LyricsControlButton(
                 stringResource(R.string.plus_symbol), stringResource(R.string.lyrics_timing_increase),
-                "lyrics_timing_increase", offsetMs < LYRICS_OFFSET_LIMIT_MS,
-            ) { onOffsetChange(nextLyricsOffset(offsetMs)) }
+                "lyrics_timing_increase", adjustment < LYRICS_OFFSET_LIMIT_MS,
+                onHold = { timing.adjust(global, 500L) },
+            ) { timing.adjust(global, 50L) }
             LyricsControlButton(
                 stringResource(R.string.reset), stringResource(R.string.lyrics_timing_reset),
-                "lyrics_timing_reset", offsetMs != 0L, width = 44.dp,
-            ) { onOffsetChange(0L) }
+                "lyrics_timing_reset", adjustment != 0L, width = 44.dp,
+            ) { timing.adjust(global, null) }
         }
         HorizontalDivider(color = SettingsReferenceGlassInk.copy(alpha = .10f))
         LyricsSettingsRow(stringResource(R.string.lyrics_font_size)) {
@@ -1105,17 +1212,344 @@ private fun LyricsSettingsFields(
                 "lyrics_font_increase", fontSizeSp < MAX_LYRICS_FONT_SIZE_SP,
             ) { onFontSizeChange(nextLyricsFontSize(fontSizeSp)) }
         }
+        LyricMatchField(matchControls)
+        LyricAlignmentField(timing.canAlign, resources, importModel, pickerFailed)
     }
 }
 
 @Composable
-private fun LyricsSettingsRow(label: String, controls: @Composable () -> Unit) {
+private fun LyricMatchField(matchControls: LyricMatchControls?) {
+    if (matchControls == null) return
+    val scope = rememberCoroutineScope()
+    val haptic = LocalHapticFeedback.current
+    var expanded by remember { mutableStateOf(false) }
+    var searching by remember { mutableStateOf(false) }
+    var searchedOnce by remember { mutableStateOf(false) }
+    var query by remember { mutableStateOf("") }
+    var candidates by remember { mutableStateOf<List<LyricMatchCandidate>>(emptyList()) }
+    var activeId by remember { mutableStateOf<String?>(null) }
+
+    fun triggerSearch(custom: String?) {
+        scope.launch {
+            searching = true
+            searchedOnce = true
+            candidates = runCatching { matchControls.onSearch(custom?.trim()?.takeIf(String::isNotBlank)) }
+                .getOrDefault(emptyList())
+            searching = false
+        }
+    }
+
+    val motion = LocalSongMotion.current
+    HorizontalDivider(color = SettingsReferenceGlassInk.copy(alpha = .10f))
+    LyricsSettingsRow("歌词匹配") {
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(5.dp),
+            modifier = Modifier.padding(end = 6.dp),
+        ) {
+            matchControls.activeSource?.let { source ->
+                MusicSourceMark(
+                    selection = musicSourceMarkSelection(source),
+                    modifier = Modifier.size(16.dp),
+                    transparentBackground = true,
+                )
+            }
+            if (matchControls.modeLabel != "已指定") {
+                Text(
+                    matchControls.modeLabel,
+                    color = SettingsReferenceGlassInk.copy(alpha = .72f),
+                    style = MaterialTheme.typography.labelMedium,
+                    maxLines = 1,
+                )
+            }
+        }
+        Text(
+            if (expanded) "收起 ▴" else "切换 ▾",
+            modifier = Modifier
+                .testTag("lyrics_match_toggle")
+                .clip(RoundedCornerShape(10.dp))
+                .clickable {
+                    haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                    val next = !expanded
+                    expanded = next
+                    if (next && !searchedOnce) triggerSearch(null)
+                }
+                .padding(horizontal = 8.dp, vertical = 10.dp),
+            color = SettingsReferenceGlassInk,
+            fontWeight = FontWeight.Medium,
+            style = MaterialTheme.typography.bodyMedium,
+        )
+    }
+
+    AnimatedVisibility(
+        visible = expanded,
+        enter = fadeIn(motion.optical(180)) + expandVertically(
+            animationSpec = spring(dampingRatio = 0.68f, stiffness = 340f),
+            expandFrom = Alignment.Top,
+        ),
+        exit = fadeOut(motion.optical(110)) + shrinkVertically(
+            animationSpec = spring(dampingRatio = 0.80f, stiffness = 400f),
+            shrinkTowards = Alignment.Top,
+        ),
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .animateContentSize(animationSpec = spring(dampingRatio = 0.72f, stiffness = 360f))
+                .padding(bottom = 10.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                LyricMatchQuickChip(
+                    label = "自动匹配",
+                    selected = matchControls.modeLabel == "自动",
+                    tag = "lyrics_match_auto",
+                ) {
+                    haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                    activeId = LyricMatchCandidate.ID_AUTO
+                    matchControls.onSelect(LyricMatchCandidate.ID_AUTO, null)
+                }
+                LyricMatchQuickChip(
+                    label = "仅用原源",
+                    selected = matchControls.modeLabel == "原源",
+                    tag = "lyrics_match_original",
+                ) {
+                    haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                    activeId = LyricMatchCandidate.ID_ORIGINAL
+                    matchControls.onSelect(LyricMatchCandidate.ID_ORIGINAL, null)
+                }
+                Spacer(Modifier.weight(1f))
+                Text(
+                    if (searching) "检索中…" else "重新检索",
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(8.dp))
+                        .clickable(enabled = !searching) { triggerSearch(query) }
+                        .padding(horizontal = 6.dp, vertical = 6.dp),
+                    color = SettingsReferenceGlassInk.copy(alpha = if (searching) .42f else .82f),
+                    style = MaterialTheme.typography.labelMedium,
+                )
+            }
+
+            // Custom search box for Live / DJ / Cover / renamed tracks.
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(14.dp))
+                    .background(SettingsReferenceGlassInk.copy(alpha = .09f))
+                    .padding(horizontal = 10.dp, vertical = 8.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
+                Icon(
+                    Icons.Rounded.Search,
+                    contentDescription = null,
+                    tint = SettingsReferenceGlassInk.copy(alpha = .58f),
+                    modifier = Modifier.size(16.dp),
+                )
+                Box(Modifier.weight(1f)) {
+                    if (query.isEmpty()) {
+                        Text(
+                            "输入歌名或歌手手动搜索…",
+                            color = SettingsReferenceGlassInk.copy(alpha = .44f),
+                            style = MaterialTheme.typography.bodySmall,
+                            maxLines = 1,
+                        )
+                    }
+                    BasicTextField(
+                        value = query,
+                        onValueChange = { query = it },
+                        singleLine = true,
+                        textStyle = MaterialTheme.typography.bodySmall.copy(color = SettingsReferenceGlassInk),
+                        cursorBrush = SolidColor(SettingsReferenceGlassInk),
+                        keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search),
+                        keyboardActions = KeyboardActions(onSearch = { triggerSearch(query) }),
+                        modifier = Modifier.fillMaxWidth().testTag("lyrics_match_search_input"),
+                    )
+                }
+                Text(
+                    "搜索",
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(8.dp))
+                        .clickable(enabled = !searching) { triggerSearch(query) }
+                        .padding(horizontal = 6.dp, vertical = 2.dp),
+                    color = SettingsReferenceGlassInk.copy(alpha = if (searching) .4f else .92f),
+                    fontWeight = FontWeight.SemiBold,
+                    style = MaterialTheme.typography.labelMedium,
+                )
+            }
+
+            when {
+                searching -> {
+                    Text(
+                        "正在检索逐字歌词候选…",
+                        color = SettingsReferenceGlassInk.copy(alpha = .66f),
+                        style = MaterialTheme.typography.bodySmall,
+                        modifier = Modifier.padding(vertical = 4.dp),
+                    )
+                }
+                candidates.isEmpty() -> {
+                    Text(
+                        "暂未找到可切换候选，可缩短歌名后重试。",
+                        color = SettingsReferenceGlassInk.copy(alpha = .60f),
+                        style = MaterialTheme.typography.bodySmall,
+                        modifier = Modifier.padding(vertical = 4.dp),
+                    )
+                }
+                else -> {
+                    candidates.take(6).forEach { cand ->
+                        val picked = activeId == cand.id
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clip(RoundedCornerShape(12.dp))
+                                .background(SettingsReferenceGlassInk.copy(alpha = if (picked) .16f else .06f))
+                                .clickable {
+                                    haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                    activeId = cand.id
+                                    matchControls.onSelect(cand.id, cand)
+                                }
+                                .padding(horizontal = 10.dp, vertical = 8.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(10.dp),
+                        ) {
+                            cand.platformSource?.let { platform ->
+                                MusicSourceMark(
+                                    selection = musicSourceMarkSelection(platform),
+                                    modifier = Modifier.size(20.dp),
+                                    transparentBackground = true,
+                                )
+                            }
+                            Column(Modifier.weight(1f)) {
+                                Text(
+                                    text = if (cand.artist.isNotBlank()) "${cand.title} · ${cand.artist}" else cand.title,
+                                    color = SettingsReferenceGlassInk,
+                                    style = MaterialTheme.typography.bodySmall,
+                                    fontWeight = FontWeight.Medium,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                                val badges = buildList {
+                                    if (cand.durationMs > 0L) add(formatLyricDurationCompact(cand.durationMs))
+                                    if (cand.hasWords) add("逐字")
+                                    if (cand.hasTranslation) add("译")
+                                    if (cand.hasRomanization) add("音")
+                                }.joinToString(" · ")
+                                Text(
+                                    text = badges,
+                                    color = SettingsReferenceGlassInk.copy(alpha = .62f),
+                                    fontSize = 11.sp,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                            }
+                            if (picked) {
+                                Icon(
+                                    Icons.Rounded.Check,
+                                    contentDescription = "已选中",
+                                    tint = SettingsReferenceGlassInk,
+                                    modifier = Modifier.size(16.dp),
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun LyricMatchQuickChip(
+    label: String,
+    selected: Boolean,
+    tag: String,
+    onClick: () -> Unit,
+) {
+    Text(
+        text = label,
+        modifier = Modifier
+            .testTag(tag)
+            .clip(RoundedCornerShape(10.dp))
+            .background(SettingsReferenceGlassInk.copy(alpha = if (selected) .20f else .08f))
+            .clickable(onClick = onClick)
+            .padding(horizontal = 10.dp, vertical = 6.dp),
+        color = SettingsReferenceGlassInk.copy(alpha = if (selected) 1f else .76f),
+        fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
+        style = MaterialTheme.typography.labelMedium,
+    )
+}
+
+private fun formatLyricDurationCompact(ms: Long): String {
+    val totalSec = (ms / 1_000L).coerceAtLeast(0L)
+    val min = totalSec / 60L
+    val sec = totalSec % 60L
+    return "%02d:%02d".format(min, sec)
+}
+
+@Composable
+private fun LyricAlignmentField(
+    eligible: Boolean, resources: AlignmentResources, importModel: () -> Unit, pickerFailed: Boolean,
+) {
+    val state by resources.state.collectAsState()
+    val ready = state == AlignmentResources.State.READY || state == AlignmentResources.State.ACTIVE
+    if (state == AlignmentResources.State.UNSUPPORTED || (!eligible && !ready &&
+        state != AlignmentResources.State.FAILED)) return
+    var confirm by remember(state) { mutableStateOf(false) }
+    HorizontalDivider(color = SettingsReferenceGlassInk.copy(alpha = .10f))
+    LyricsSettingsRow("普通话逐字实验") {
+        when (state) {
+            AlignmentResources.State.CHECKING, AlignmentResources.State.COPYING ->
+                Text("校验中", color = SettingsReferenceGlassInk, style = MaterialTheme.typography.bodySmall)
+            AlignmentResources.State.ABSENT, AlignmentResources.State.FAILED -> {
+                if (resources.downloadable) {
+                    Text("下载", Modifier.clickable { resources.download() }.padding(8.dp),
+                        color = SettingsReferenceGlassInk, style = MaterialTheme.typography.bodyMedium)
+                }
+                Text("导入 .sgal", Modifier.clickable(onClick = importModel)
+                    .padding(horizontal = 8.dp, vertical = 12.dp).testTag("lyrics_alignment_import"),
+                    color = SettingsReferenceGlassInk, style = MaterialTheme.typography.bodyMedium)
+            }
+            AlignmentResources.State.ACTIVE, AlignmentResources.State.READY -> {
+                if (state == AlignmentResources.State.READY) {
+                    Text(if (confirm) "确认移除" else "移除", Modifier.clickable {
+                        if (confirm) resources.remove() else confirm = true
+                    }.padding(horizontal = 8.dp, vertical = 12.dp),
+                        color = SettingsReferenceGlassInk, style = MaterialTheme.typography.bodySmall)
+                }
+                GlassSwitch(checked = state == AlignmentResources.State.ACTIVE, settingsStyle = true,
+                    onCheckedChange = resources::enable, modifier = Modifier.testTag("lyrics_alignment_enable")
+                        .semantics { contentDescription = "启用本地普通话逐字实验" })
+            }
+            AlignmentResources.State.UNSUPPORTED -> Unit
+        }
+    }
+    val explanation = when {
+        pickerFailed -> "未找到系统文件选择器"
+        state == AlignmentResources.State.FAILED -> "模型校验失败，请选择完整的松果中文模型包"
+        !eligible -> "本曲保留音源原有歌词"
+        ready -> "仅在本机分析可用音频。把握不足时保留整行歌词。"
+        else -> "需单独导入松果中文模型。导入后由你开启。"
+    }
+    val shadowPx = with(LocalDensity.current) { 2.dp.toPx() }
+    Text(explanation, Modifier.padding(bottom = 10.dp), style = MaterialTheme.typography.bodySmall.copy(
+        shadow = Shadow(Color.Black.copy(alpha = .58f), Offset(0f, shadowPx * .24f), shadowPx)),
+        color = SettingsReferenceGlassInk.copy(alpha = .88f))
+}
+
+@Composable
+private fun LyricsSettingsRow(label: String, toggle: (() -> Unit)? = null, controls: @Composable () -> Unit) {
     Row(
         Modifier.fillMaxWidth().heightIn(min = 52.dp),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(3.dp),
     ) {
-        Text(label, Modifier.weight(1f), color = SettingsReferenceGlassInk, style = MaterialTheme.typography.bodyMedium)
+        Text(label, Modifier.weight(1f).then(if (toggle == null) Modifier else Modifier
+            .clickable(onClickLabel = "切换本曲或全局补偿", onClick = toggle).padding(vertical = 12.dp)),
+            color = SettingsReferenceGlassInk, style = MaterialTheme.typography.bodyMedium)
         controls()
     }
 }
@@ -1139,13 +1573,33 @@ private fun LyricsControlButton(
     tag: String,
     enabled: Boolean,
     width: Dp = 36.dp,
+    onHold: (() -> Unit)? = null,
     onClick: () -> Unit,
 ) {
+    // Observe duration without consuming a down, drag or cancel owned by the glass button.
+    val held = remember { booleanArrayOf(false) }
+    val timingGesture = if (onHold == null) Modifier else Modifier.pointerInput(enabled) {
+        awaitEachGesture {
+            val down = awaitFirstDown(false, PointerEventPass.Initial)
+            held[0] = false
+            while (true) {
+                val change = awaitPointerEvent(PointerEventPass.Initial).changes.firstOrNull { it.id == down.id } ?: break
+                if (!change.pressed) {
+                    held[0] = change.uptimeMillis - down.uptimeMillis >= viewConfiguration.longPressTimeoutMillis
+                    break
+                }
+            }
+        }
+    }
     GlassIconButton(
-        onClick = onClick,
+        onClick = {
+            val action = if (held[0]) onHold ?: onClick else onClick
+            held[0] = false
+            action()
+        },
         enabled = enabled,
         trackSource = false,
-        modifier = Modifier.size(width, 44.dp).testTag(tag).semantics { contentDescription = description },
+        modifier = timingGesture.size(width, 44.dp).testTag(tag).semantics { contentDescription = description },
     ) {
         Text(
             text,

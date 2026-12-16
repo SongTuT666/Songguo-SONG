@@ -32,6 +32,11 @@
         android:theme="@style/Theme.SongguoMusic"
         tools:targetApi="31">
 
+        <!-- ColorOS 17 (OPlus) Fluid Cloud / lockscreen live lyrics compatibility flag (safe no-op on other ROMs). -->
+        <meta-data
+            android:name="io.github.andrealtb.lockscreenlyrics.OPLUS_MEDIA_HISTORY"
+            android:value="true" />
+
         <activity
             android:name=".MainActivity"
             android:exported="true"
@@ -74,6 +79,8 @@
             android:foregroundServiceType="mediaPlayback">
             <intent-filter>
                 <action android:name="androidx.media3.session.MediaSessionService" />
+                <action android:name="android.media.browse.MediaBrowserService" />
+                <action android:name="com.vivo.musicwidgetmix.support.service" />
                 <action android:name="android.intent.action.MEDIA_BUTTON" />
             </intent-filter>
         </service>

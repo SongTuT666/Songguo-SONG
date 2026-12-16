@@ -22,8 +22,32 @@ data class AccountCollectionPage(
     val nextOffset: Int? = null,
 )
 
-/** Deduplicate by identity, not title; one record per account and entity. */
-internal fun mergeLibraryVisit(previous: List<LibraryVisit>, visit: LibraryVisit): List<LibraryVisit> =
-    (listOf(visit) + previous.filterNot {
+/** Deduplicate by identity, not title; one record per account and entity, preserving already-resolved artwork. */
+internal fun mergeLibraryVisit(previous: List<LibraryVisit>, visit: LibraryVisit): List<LibraryVisit> {
+    val existing = previous.firstOrNull {
+        it.key == visit.key && it.source == visit.source && it.accountId == visit.accountId
+    }
+    val mergedArtist = when {
+        visit.artist == null -> existing?.artist
+        existing?.artist == null -> visit.artist
+        else -> visit.artist.copy(
+            artworkUrl = visit.artist.artworkUrl?.takeIf(String::isNotBlank) ?: existing.artist.artworkUrl,
+            secondaryId = visit.artist.secondaryId?.takeIf(String::isNotBlank) ?: existing.artist.secondaryId,
+            songCount = visit.artist.songCount ?: existing.artist.songCount,
+            albumCount = visit.artist.albumCount ?: existing.artist.albumCount,
+        )
+    }
+    val mergedAlbum = when {
+        visit.album == null -> existing?.album
+        existing?.album == null -> visit.album
+        else -> visit.album.copy(
+            artworkUrl = visit.album.artworkUrl?.takeIf(String::isNotBlank) ?: existing.album.artworkUrl,
+            secondaryId = visit.album.secondaryId?.takeIf(String::isNotBlank) ?: existing.album.secondaryId,
+            songCount = visit.album.songCount ?: existing.album.songCount,
+        )
+    }
+    val mergedVisit = visit.copy(album = mergedAlbum, artist = mergedArtist)
+    return (listOf(mergedVisit) + previous.filterNot {
         it.key == visit.key && it.source == visit.source && it.accountId == visit.accountId
     }).sortedByDescending { it.visitedAt }.take(300)
+}

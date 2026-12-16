@@ -1,5 +1,6 @@
 package com.songguomusic.app.player
 
+import android.os.Bundle
 import androidx.media3.common.AudioAttributes
 import androidx.media3.common.DeviceInfo
 import androidx.media3.common.ForwardingPlayer
@@ -23,15 +24,16 @@ import androidx.media3.common.util.UnstableApi
 @UnstableApi
 open class SystemFavoritePlayer(player: Player) : ForwardingPlayer(player) {
     private var favorite = SystemFavoriteState.Empty
+    private var liveMetadata = SystemLiveMetadataState.Empty
     private val listeners = linkedMapOf<Player.Listener, Player.Listener>()
 
     /** Subclasses that augment available commands (e.g. online queue navigation) transform listener events too. */
     protected open fun transformAvailableCommands(commands: Player.Commands): Player.Commands = commands
 
-    override fun getCurrentMediaItem(): MediaItem? = super.getCurrentMediaItem()?.withFavoriteRating()
+    override fun getCurrentMediaItem(): MediaItem? = super.getCurrentMediaItem()?.withSystemOverlays()
 
     override fun getMediaMetadata(): MediaMetadata =
-        super.getMediaMetadata().withFavoriteRating(super.getCurrentMediaItem())
+        super.getMediaMetadata().withSystemOverlays(super.getCurrentMediaItem())
 
     internal fun updateFavoriteState(state: SystemFavoriteState) {
         if (favorite == state) return
@@ -39,7 +41,16 @@ open class SystemFavoritePlayer(player: Player) : ForwardingPlayer(player) {
         favorite = state
         val updatedMetadata = mediaMetadata
         if (previousMetadata == updatedMetadata) return
+        notifyMetadataChanged(updatedMetadata)
+    }
 
+    internal fun updateLiveMetadata(state: SystemLiveMetadataState) {
+        if (liveMetadata == state) return
+        liveMetadata = state
+        notifyMetadataChanged(mediaMetadata)
+    }
+
+    private fun notifyMetadataChanged(updatedMetadata: MediaMetadata) {
         val recipients = listeners.toList()
         recipients.forEach { (listener, bridge) ->
             if (listeners[listener] === bridge) listener.onMediaMetadataChanged(updatedMetadata)
@@ -60,14 +71,14 @@ open class SystemFavoritePlayer(player: Player) : ForwardingPlayer(player) {
                 listener.onTimelineChanged(timeline, reason)
 
             override fun onMediaItemTransition(mediaItem: MediaItem?, reason: Int) {
-                listener.onMediaItemTransition(mediaItem?.withFavoriteRating(), reason)
+                listener.onMediaItemTransition(mediaItem?.withSystemOverlays(), reason)
             }
 
             override fun onTracksChanged(tracks: Tracks) = listener.onTracksChanged(tracks)
 
             override fun onMediaMetadataChanged(mediaMetadata: MediaMetadata) {
                 listener.onMediaMetadataChanged(
-                    mediaMetadata.withFavoriteRating(this@SystemFavoritePlayer.currentMediaItem)
+                    mediaMetadata.withSystemOverlays(this@SystemFavoritePlayer.currentMediaItem)
                 )
             }
 
@@ -165,15 +176,83 @@ open class SystemFavoritePlayer(player: Player) : ForwardingPlayer(player) {
         listeners.remove(listener)?.let { super.removeListener(it) }
     }
 
-    private fun MediaItem.withFavoriteRating(): MediaItem =
-        buildUpon().setMediaMetadata(mediaMetadata.withFavoriteRating(this)).build()
+    private fun MediaItem.withSystemOverlays(): MediaItem =
+        buildUpon().setMediaMetadata(mediaMetadata.withSystemOverlays(this)).build()
 
-    private fun MediaMetadata.withFavoriteRating(item: MediaItem?): MediaMetadata {
+    private fun MediaMetadata.withSystemOverlays(item: MediaItem?): MediaMetadata {
         val target = favorite.target
         val liked = favorite.liked?.takeIf {
             target != null && item?.mediaId == target.songKey &&
                 item.mediaMetadata.extras?.getString(SYSTEM_FAVORITE_ROW_KEY) == target.rowKey
         }
-        return buildUpon().setUserRating(liked?.let(::HeartRating) ?: HeartRating()).build()
+        val live = liveMetadata
+        val matchesLiveSong = live.songKey != null && item?.mediaId == live.songKey
+        val nextExtras = extras?.let(::Bundle) ?: Bundle()
+        var extrasTouched = false
+
+        if (matchesLiveSong && !live.lyricInfoJson.isNullOrBlank()) {
+            nextExtras.putString(SESSION_LYRIC_INFO_KEY, live.lyricInfoJson)
+            extrasTouched = true
+        } else if (nextExtras.containsKey(SESSION_LYRIC_INFO_KEY)) {
+            nextExtras.remove(SESSION_LYRIC_INFO_KEY)
+            extrasTouched = true
+        }
+
+        if (matchesLiveSong && !live.wholeLrc.isNullOrBlank()) {
+            nextExtras.putString(UCAR_LYRICS_WHOLE_KEY, live.wholeLrc)
+            nextExtras.putLong(UCAR_LYRICS_STATUS_KEY, 0L)
+            nextExtras.putString(FRAMEWORK_LYRICS_KEY, live.wholeLrc)
+            extrasTouched = true
+        } else {
+            if (nextExtras.containsKey(UCAR_LYRICS_WHOLE_KEY)) {
+                nextExtras.remove(UCAR_LYRICS_WHOLE_KEY)
+                extrasTouched = true
+            }
+            if (nextExtras.containsKey(UCAR_LYRICS_STATUS_KEY)) {
+                nextExtras.remove(UCAR_LYRICS_STATUS_KEY)
+                extrasTouched = true
+            }
+            if (nextExtras.containsKey(FRAMEWORK_LYRICS_KEY)) {
+                nextExtras.remove(FRAMEWORK_LYRICS_KEY)
+                extrasTouched = true
+            }
+        }
+
+        if (matchesLiveSong && live.includeCarLine) {
+            nextExtras.putString(UCAR_LYRICS_LINE_KEY, live.currentLine.orEmpty())
+            extrasTouched = true
+        } else if (nextExtras.containsKey(UCAR_LYRICS_LINE_KEY)) {
+            nextExtras.remove(UCAR_LYRICS_LINE_KEY)
+            extrasTouched = true
+        }
+
+        if (live.vivoDevice) {
+            nextExtras.putLong(VIVO_SUPPORT_EVENT_KEY, 31L)
+            nextExtras.putLong(VIVO_LOOP_MODE_KEY, live.vivoLoopMode)
+            extrasTouched = true
+        }
+
+        val heartRating = liked?.let(::HeartRating) ?: HeartRating()
+        val builder = buildUpon()
+            .setUserRating(heartRating)
+            .setOverallRating(heartRating)
+        if (extrasTouched || extras != null) {
+            builder.setExtras(nextExtras)
+        }
+        // Media3 1.11 MediaMetadata.equals() ignores Bundle extras contents, which would cause
+        // MediaSessionLegacyStub.updateMetadataIfChanged() to swallow async lyricInfo updates.
+        // Setting `station` (compared by equals(), ignored by LegacyConversions) guarantees the
+        // framework MediaSession receives every lyric/OEM metadata update without altering visible fields.
+        if (live.revision > 0L) {
+            builder.setStation("sg:${live.revision}")
+        }
+        val built = builder.build()
+        // ColorOS 17 guard: preserve artworkData explicitly if buildUpon() ever drops it.
+        if (artworkData != null && built.artworkData == null) {
+            return built.buildUpon()
+                .setArtworkData(artworkData, artworkDataType ?: MediaMetadata.PICTURE_TYPE_FRONT_COVER)
+                .build()
+        }
+        return built
     }
 }

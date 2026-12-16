@@ -17,6 +17,8 @@ import com.songguomusic.app.data.repository.lyricsCacheKey
 import com.songguomusic.app.data.repository.PlaylistRepository
 import com.songguomusic.app.data.prefs.SettingsRepository
 import com.songguomusic.app.data.prefs.EmilyVisualSettings
+import com.songguomusic.app.data.remote.CrossSourceLyricsEnricher
+import com.songguomusic.app.data.remote.LyricMatchCandidate
 import com.songguomusic.app.data.remote.NeteaseAccountRepository
 import com.songguomusic.app.data.remote.NeteaseCommentPage
 import com.songguomusic.app.data.remote.NeteaseCommentReply
@@ -26,6 +28,11 @@ import com.songguomusic.app.data.remote.RemotePlaylist
 import com.songguomusic.app.data.remote.PlatformAccountRepository
 import com.songguomusic.app.data.remote.PlatformPlaylist
 import com.songguomusic.app.player.PlayerController
+import com.songguomusic.app.lyrics.BridgeSong
+import com.songguomusic.app.lyrics.CrossSourceWordTimingAligner
+import com.songguomusic.app.lyrics.PlayerLyricScores
+import com.songguomusic.app.lyrics.PlayerLyricScore
+import com.songguomusic.app.lyrics.PlayerLyricBridge
 import com.songguomusic.app.ui.components.AppNoticeCenter
 import com.songguomusic.app.ui.QueueFavoriteFrame
 import com.songguomusic.app.ui.QueueSongFavorite
@@ -106,6 +113,7 @@ data class NeteaseCommentRepliesUiState(
 class NowPlayingViewModel @Inject constructor(
     private val playerController: PlayerController,
     private val lyricsRepository: LyricsRepository,
+    private val crossSourceLyricsEnricher: CrossSourceLyricsEnricher,
     private val playlistRepository: PlaylistRepository,
     private val neteaseAccountRepository: NeteaseAccountRepository,
     private val platformAccountRepository: PlatformAccountRepository,
@@ -170,6 +178,17 @@ class NowPlayingViewModel @Inject constructor(
 
     val lyricsOffsetMs: StateFlow<Long> = settingsRepository.lyricsOffsetMs
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000L), 0L)
+    internal val playerTiming = currentSong.map { it?.stableKey }.distinctUntilChanged()
+        .flatMapLatest { key ->
+            if (key == null) flowOf(null to 0L)
+            else settingsRepository.trackLyricOffset(key).map { key to it }
+        }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000L), null to 0L)
+
+    internal fun adjustPlayerTiming(key: String?, delta: Long?) {
+        if (key != null && currentSong.value?.stableKey != key) return
+        viewModelScope.launch { settingsRepository.adjustPlayerTiming(key, delta) }
+    }
+
     val lyricsFontSizeSp: StateFlow<Float> = settingsRepository.lyricsFontSizeSp
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000L), 26f)
 
@@ -228,41 +247,115 @@ class NowPlayingViewModel @Inject constructor(
         }
     }
 
-    internal val lyricsState: StateFlow<PlayingLyricsState> = combine(
+    private val playerScores = PlayerLyricScores()
+    val audioEnergyFeatures = playerController.spectrumProcessor.energyFeatures
+
+    internal val lyricsState: StateFlow<PlayerScoreState> = combine(
         currentSong.distinctPlaybackLyricsRequests(),
         settingsRepository.onlineLyricsEnabled,
-    ) { song, _ -> song }
+        crossSourceLyricsEnricher.overrideRevision,
+    ) { song, _, _ -> song }
         .flatMapLatest { song ->
             flow {
                 if (song == null) {
-                    emit(PlayingLyricsState())
+                    emit(PlayerScoreState())
                 } else {
                     val instant = lyricsRepository.peekCachedLyrics(
                         song,
                         includeWordTimings = true,
                         preferNativeWordLines = true,
                     )
-                    if (instant != null) {
-                        emit(PlayingLyricsState(song.stableKey, instant))
+                    val document = if (instant != null) {
+                        instant
+                    } else {
+                        emit(PlayerScoreState(song.stableKey, loading = true))
+                        var attempt = 0
+                        loadLyricsWithSingleRetry(song.source) {
+                            val forceRefresh = attempt > 0
+                            attempt++
+                            lyricsRepository.loadLyrics(
+                                song,
+                                includeWordTimings = true,
+                                forceRefresh = forceRefresh,
+                                preferNativeWordLines = true,
+                                preferTtml = true,
+                            )
+                        }
+                    }
+                    val cachedEnriched = crossSourceLyricsEnricher.peekCached(song, document)
+                    if (cachedEnriched != null) {
+                        emit(PlayerScoreState(song.stableKey, playerScores.prepare(cachedEnriched)))
                         return@flow
                     }
-                    emit(PlayingLyricsState(song.stableKey, loading = true))
-                    var attempt = 0
-                    val document = loadLyricsWithSingleRetry(song.source) {
-                        val forceRefresh = attempt > 0
-                        attempt++
-                        lyricsRepository.loadLyrics(
-                            song,
-                            includeWordTimings = true,
-                            forceRefresh = forceRefresh,
-                            preferNativeWordLines = true,
-                        )
+                    if (document == null) {
+                        emit(PlayerScoreState(song.stableKey, null))
+                        return@flow
                     }
-                    emit(PlayingLyricsState(song.stableKey, document))
+                    if (crossSourceLyricsEnricher.isOriginalOnlyOverride(song)) {
+                        emit(PlayerScoreState(song.stableKey, playerScores.prepare(document)))
+                        return@flow
+                    }
+                    val needsWordEnrichment = CrossSourceWordTimingAligner.needsWordTimingEnrichment(document)
+                    val needsEnrichment = needsWordEnrichment || CrossSourceWordTimingAligner.needsAuxiliaryEnrichment(document)
+                    val baseScore = playerScores.prepare(document)
+                    emit(PlayerScoreState(song.stableKey, baseScore, enrichmentPending = needsWordEnrichment))
+                    if (needsEnrichment) {
+                        val enriched = crossSourceLyricsEnricher.enrich(song, document)
+                        if (enriched != null) {
+                            emit(PlayerScoreState(song.stableKey, playerScores.prepare(enriched), enrichmentPending = false))
+                        } else {
+                            emit(PlayerScoreState(song.stableKey, baseScore, enrichmentPending = false))
+                        }
+                    }
                 }
             }
         }
-        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000L), PlayingLyricsState())
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000L), PlayerScoreState())
+
+    internal val lyricMatchModeLabel: StateFlow<String> = combine(
+        currentSong,
+        crossSourceLyricsEnricher.overrideRevision,
+        lyricsState,
+    ) { song, _, _ ->
+        if (song == null) return@combine "自动"
+        when {
+            crossSourceLyricsEnricher.isOriginalOnlyOverride(song) -> "原源"
+            crossSourceLyricsEnricher.manualModeLabel(song) != null -> "已指定"
+            else -> "自动"
+        }
+    }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000L), "自动")
+
+    internal val lyricMatchActiveSource: StateFlow<MusicSource?> = combine(
+        currentSong,
+        crossSourceLyricsEnricher.overrideRevision,
+        lyricsState,
+    ) { song, _, state ->
+        if (song == null) return@combine null
+        if (crossSourceLyricsEnricher.isOriginalOnlyOverride(song)) return@combine song.source
+        crossSourceLyricsEnricher.manualModeSource(song)?.let { return@combine it }
+        when (state.score?.source?.metadata?.get("word_timing_source")) {
+            "cross_source_krc", "cross_source_krc_manual" -> MusicSource.KUGOU
+            "cross_source_qrc", "cross_source_qrc_manual" -> MusicSource.QQ
+            else -> song.source
+        }
+    }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000L), null)
+
+    internal suspend fun searchLyricMatchCandidates(customQuery: String? = null): List<LyricMatchCandidate> {
+        val song = currentSong.value ?: return emptyList()
+        val primary = lyricsRepository.peekCachedLyrics(
+            song,
+            includeWordTimings = true,
+            preferNativeWordLines = true,
+        )
+        return crossSourceLyricsEnricher.searchMatchCandidates(song, primary, customQuery)
+    }
+
+    internal fun selectLyricMatchCandidate(candidateId: String, candidate: LyricMatchCandidate? = null) {
+        val song = currentSong.value ?: return
+        viewModelScope.launch {
+            crossSourceLyricsEnricher.applyManualSelection(song, candidateId, candidate)
+        }
+    }
 
     /** 专辑封面主色调，用于粒子与歌词舞台着色 */
     private val lastArtworkTint = LastArtworkTint(context)
@@ -296,6 +389,26 @@ class NowPlayingViewModel @Inject constructor(
         playerController.currentLyricPlaybackPositionMs(songKey)
     internal fun currentLyricPlaybackClockSample(songKey: String): com.songguomusic.app.player.LyricPlaybackClockSample? =
         playerController.currentLyricPlaybackClockSample(songKey)
+    internal fun readLyricPlaybackClockSample(
+        songKey: String,
+        out: com.songguomusic.app.player.MutableLyricPlaybackClockSample,
+    ): Boolean = playerController.readLyricPlaybackClockSample(songKey, out)
+    internal fun hasActiveVisualHandoff(): Boolean = playerController.hasActiveVisualHandoff()
+    internal fun shouldSampleBridge(bridge: PlayerLyricBridge): Boolean =
+        playerController.shouldSampleLyricBridge(bridge, queue.value)
+    internal fun sampleBridge(bridge: PlayerLyricBridge, key: String, current: BridgeSong?, offset: Long, playing: Boolean) {
+        bridge.sample(playerController.visualHandoff(), queue.value, playerController.recentAccountRevision.value,
+            key, current, offset, playing)
+    }
+
+    internal suspend fun loadBridgeSong(other: Song): BridgeSong? = withContext(Dispatchers.IO) {
+        val doc = lyricsRepository.peekCachedLyrics(other, includeWordTimings = true, preferNativeWordLines = true)
+            ?: lyricsRepository.loadLyrics(other, includeWordTimings = true, preferNativeWordLines = true,
+                preferTtml = true) ?: return@withContext null
+        val enriched = crossSourceLyricsEnricher.peekCached(other, doc) ?: doc
+        BridgeSong(playerScores.prepare(enriched), settingsRepository.trackLyricOffset(other.stableKey).first())
+    }
+
     internal fun acquireWordTimedLyricsClock() = playerController.acquireWordTimedLyricsClock()
     internal fun releaseWordTimedLyricsClock() = playerController.releaseWordTimedLyricsClock()
 
@@ -884,6 +997,13 @@ class NowPlayingViewModel @Inject constructor(
     }
 
 }
+
+internal data class PlayerScoreState(
+    val songKey: String? = null,
+    val score: PlayerLyricScore? = null,
+    val loading: Boolean = false,
+    val enrichmentPending: Boolean = false,
+)
 
 internal data class PlayingLyricsState(
     val songKey: String? = null,

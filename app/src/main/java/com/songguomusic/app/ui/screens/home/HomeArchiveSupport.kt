@@ -249,6 +249,63 @@ internal fun homeTrayInsertionIndex(pointerY: Float, listTop: Float, heights: Li
     return heights.size
 }
 
+/** 2D tray insertion classification supporting paired half-width compact cards and empty right halves. */
+internal fun homeTrayInsertionIndex2D(
+    pointerX: Float,
+    pointerY: Float,
+    listLeft: Float,
+    listTop: Float,
+    visibleModules: List<HomeModule>,
+    draggingModule: HomeModule,
+    heights: Map<HomeModule, Int>,
+    dragHeightPx: Int,
+    fullWidthPx: Float,
+    spacingPx: Float,
+    compactPadPx: Float,
+    compactGapPx: Float,
+): Int? {
+    if (!pointerX.isFinite() || !pointerY.isFinite()) return null
+    if (visibleModules.isEmpty()) return 0
+    if (!listLeft.isFinite() || !listTop.isFinite() || fullWidthPx <= 0f) return null
+    if (visibleModules.any { (heights[it] ?: 0) <= 0 }) return null
+    val localX = pointerX - listLeft
+    val localY = pointerY - listTop
+    val withDragHeights = heights + (draggingModule to dragHeightPx.coerceAtLeast(1))
+    var bestIndex = visibleModules.size
+    var bestDist = Float.POSITIVE_INFINITY
+    for (index in 0..visibleModules.size) {
+        val candidateOrder = visibleModules.toMutableList().apply { add(index, draggingModule) }
+        val slot = com.songguomusic.app.ui.components.compactCardSlots(
+            keys = candidateOrder,
+            isCompact = HomeModule::isCompact,
+            heights = withDragHeights,
+            fullWidthPx = fullWidthPx,
+            spacingPx = spacingPx,
+            compactPadPx = compactPadPx,
+            compactGapPx = compactGapPx,
+        )[draggingModule] ?: continue
+        val dx = if (draggingModule.isCompact) localX - slot.centerX else 0f
+        val dy = localY - slot.centerY
+        var dist = kotlin.math.hypot(dx, dy)
+        if (!draggingModule.isCompact && index in 1 until visibleModules.size) {
+            if (visibleModules[index - 1].isCompact && visibleModules[index].isCompact) {
+                var run = 0
+                var i = index - 1
+                while (i >= 0 && visibleModules[i].isCompact) {
+                    run++
+                    i--
+                }
+                if (run % 2 == 1) dist += maxOf(slot.height * 0.45f, 48f)
+            }
+        }
+        if (dist < bestDist) {
+            bestDist = dist
+            bestIndex = index
+        }
+    }
+    return bestIndex
+}
+
 /** The initial upward gesture arms the drag once. Later movements can approach a lower slot. */
 internal class HomeTrayDropTarget(private val pickupY: Float) {
     private var enteredHome = false

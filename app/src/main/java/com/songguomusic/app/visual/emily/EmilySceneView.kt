@@ -38,7 +38,6 @@ import com.songguomusic.app.data.prefs.DisplayRefreshRatePreference
 import com.songguomusic.app.diagnostics.RenderPipelineDiagnostics
 import com.songguomusic.app.visual.immersive.StagePipelineDiagnostics
 import com.songguomusic.app.data.model.Song
-import com.songguomusic.app.data.model.requestedPlaybackQuality
 import com.songguomusic.app.data.model.resolvedPlaybackQuality
 import com.songguomusic.app.data.remote.usesPrivatePlaybackAccount
 import com.songguomusic.app.player.EmilyPcmBridge
@@ -250,6 +249,7 @@ class EmilySceneView(
     private val calls = ConcurrentHashMap.newKeySet<Call>()
     private val streams = ConcurrentHashMap.newKeySet<InputStream>()
     private val stageCurves by lazy { StageCurveCache(java.io.File(context.cacheDir, "emily-stage-v1")) }
+    private val stageAnalysis = VocalCurveExchange.shared.Stage()
     private val pendingCurve = AtomicBoolean(false)
     private val analysisStoreDelegate = lazy {
         VerifiedAnalysisMediaStore(java.io.File(context.cacheDir, "emily-analysis-verified"))
@@ -338,7 +338,13 @@ class EmilySceneView(
         val width: Int,
         val height: Int,
     )
-    private data class MediaResource(val generation: Long, val key: String, val uri: Uri, val analysisEpoch: Long)
+    private data class MediaResource(
+        val generation: Long,
+        val key: String,
+        val uri: Uri,
+        val analysisEpoch: Long,
+        val item: MediaItem? = null,
+    )
     private data class MediaReadSnapshot(
         val generation: Long,
         val phase: String,
@@ -638,17 +644,10 @@ class EmilySceneView(
             it.source.name in authority.knownSources && it.externalPlaybackUri == null &&
             it.remoteStreamUrl == source.uri.toString() &&
             (it.source == com.songguomusic.app.data.model.MusicSource.PLUGIN || it.resolvedPlaybackQuality != null) } ?: return null
-        return VerifiedAnalysisMediaStore.hash(JSONObject().apply {
-            put("authority", authority.epoch); put("key", source.key); put("uri", source.uri.toString())
-            put("representation", input.representation)
-        }.toString())
+        return stageOnlineScope(authority, source.key, source.uri.toString(), input.representation)
     }
 
-    private fun analysisRepresentationOf(value: Song): String = JSONObject().apply {
-        put("duration", value.durationMs); put("requested", value.requestedPlaybackQuality?.name ?: "")
-        put("resolved", value.resolvedPlaybackQuality?.name ?: ""); put("trial", value.isTrial)
-        put("platform", JSONObject(value.platformData.toSortedMap()))
-    }.toString()
+    private fun analysisRepresentationOf(value: Song): String = stageRepresentation(value)
 
     private fun analysisCurrent(source: MediaResource): Boolean = active && !disposed &&
         mediaSource === source && source.analysisEpoch == analysisEpoch.get()
@@ -662,7 +661,10 @@ class EmilySceneView(
             val value = JSONObject(safe)
             value.optBoolean("motionEnabled", true) && value.optString("stageMode") in com.songguomusic.app.data.prefs.EmilyVisualSettings.AI_STAGE_MODES
         }.getOrDefault(false)
-        if (!stageRequested) deliveredStageTrace = -1L
+        if (!stageRequested) {
+            stageAnalysis.cancel()
+            deliveredStageTrace = -1L
+        }
         presentationInputChanged(preservePreparedSameTrack = true)
         dispatch("settings", safe)
     }
@@ -1307,7 +1309,7 @@ class EmilySceneView(
             cancelMediaReads()
             // Only the currently loaded native media item can become a read-only source.
             // DRM and external-player sources continue to use genuine live PCM only.
-            mediaSource = if (canAnalyze) MediaResource(generation, key, uri, analysis) else null
+            mediaSource = if (canAnalyze) MediaResource(generation, key, uri, analysis, item) else null
             mediaReadSnapshot = MediaReadSnapshot(generation, if (mediaSource == null) "unavailable" else "idle")
         }
         val currentSong = song?.takeIf { it.stableKey == key }
@@ -1458,7 +1460,7 @@ class EmilySceneView(
             if (!input.song.isLocal || source.uri.scheme !in setOf("file", "content")) return null
             "local"
         }
-        return VerifiedAnalysisMediaStore.hash("stage-v1-dbc80bc031ec\n$scope\n${source.key}\n${input.representation}\n$token")
+        return stageCurveKey(scope, source.key, input.representation, token)
     }
 
     private inner class Bridge {
@@ -1478,6 +1480,7 @@ class EmilySceneView(
             val id = epoch?.toLongOrNull() ?: return
             if (payload == null || payload.length !in 12..StageCurveCache.MAX_BYTES * 4 / 3 ||
                 token == null || stageKey(id, token) == null || !pendingCurve.compareAndSet(false, true)) return
+            val ticket = stageAnalysis.ticket(stageKey(id, VocalCurveExchange.canonical(token)))
             try {
                 analysisCleanup.execute {
                     try {
@@ -1486,9 +1489,15 @@ class EmilySceneView(
                         stageCurves.write(key, bytes) { stageKey(id, token) == key }
                     } catch (_: Exception) {
                         // Cache loss must never invalidate a live renderer.
-                    } finally { pendingCurve.set(false) }
+                    } finally {
+                        stageAnalysis.complete(ticket)
+                        pendingCurve.set(false)
+                    }
                 }
-            } catch (_: java.util.concurrent.RejectedExecutionException) { pendingCurve.set(false) }
+            } catch (_: java.util.concurrent.RejectedExecutionException) {
+                stageAnalysis.complete(ticket)
+                pendingCurve.set(false)
+            }
         }
 
         @JavascriptInterface fun benchmarkSetLayerPolicy(mode: String): Long {
@@ -1716,10 +1725,8 @@ class EmilySceneView(
                 path.startsWith("/emily/stage/") -> {
                     val epoch = uri.pathSegments.getOrNull(2)?.toLongOrNull() ?: return empty(410, "Gone")
                     val token = uri.pathSegments.getOrNull(3) ?: return empty(410, "Gone")
-                    val key = stageKey(epoch, token)
-                    val bytes = key?.let { stageCurves.read(it) }?.takeIf { stageKey(epoch, token) == key }
-                        ?: ByteArray(0)
-                    response("application/octet-stream", ByteArrayInputStream(bytes), bytes.size.toLong())
+                    val body = stageAnalysis.open(stageCurves, token) { stageKey(epoch, it) }
+                    response("application/octet-stream", body.stream, body.length)
                 }
                 path.startsWith("/emily/verified/") -> {
                     val source = mediaSource?.takeIf(::analysisCurrent) ?: return empty(410, "Gone")
@@ -1776,6 +1783,18 @@ class EmilySceneView(
             val ownerSong = song
             fun current(): Boolean = analysisCurrent(source) && analysisReadEpoch.get() == readEpoch && (key == null ||
                 currentAnalysisAuthority() == owner && song === ownerSong)
+            // Prefer already-complete local playback disk cache first so entering Immersive mid-song
+            // or after a background pause works immediately even if a short-lived signed CDN URL expired.
+            val cachedStream = source.item?.let { cachedItem ->
+                runCatching { com.songguomusic.app.player.openCompleteAnalysisAudio(context, cachedItem) }.getOrNull()
+            }
+            if (cachedStream != null) {
+                val input = tracked(cachedStream, MAX_MEDIA_BYTES, source.generation) { }
+                if (!current()) { input.close(); return empty(410, "Gone") }
+                recordMediaRead(MediaReadSnapshot(source.generation, "playback-cache-local", 200, null))
+                val mime = source.item?.localConfiguration?.mimeType ?: "application/octet-stream"
+                return response(mime, input, null)
+            }
             val safeHeaders = com.songguomusic.app.player.fusion.allowedAnalysisHeaders(
                 ownerSong?.takeIf { it.stableKey == source.key }?.remoteHeaders.orEmpty(),
             )
@@ -1857,6 +1876,7 @@ class EmilySceneView(
     }
 
     private fun cancelMediaReads() {
+        stageAnalysis.cancel()
         analysisReadEpoch.incrementAndGet()
         if (calls.isNotEmpty() || streams.isNotEmpty()) mediaSource?.let {
             recordMediaPhase(it.generation, "canceled")

@@ -430,16 +430,46 @@
     coverLatestRevision=packet.revision;coverValue=packet;applyCover();
   }
   function mixBusyForBeatAnalysis(value){
-    if(value&&(value.visualMix||value.stageMix))return true;
+    // progress == 0 is a prefetched/armed future AutoMix offer that may precede the actual transition
+    // by minutes; only treat an actively overlapping handoff (progress > 0) as busy for beat/AI stage analysis.
+    if(value&&((value.visualMix&&value.visualMix.progress>0)||(value.stageMix&&value.stageMix.progress>0)))return true;
     var hs=window.SongCoverHandoff&&SongCoverHandoff.state&&SongCoverHandoff.state();
     return !!(hs&&hs.live);
   }
+  var pendingStageEnable=null;
+  var stageRecoveryAttempts=0,lastStageRecoveryCheckMs=0;
   function flushPendingBeatLoad(){
     if(!pendingBeatLoad||!visible||document.hidden||!current)return;
     var job=pendingBeatLoad;
     if(job.url!==sourceUrl||job.generation!==current.generation){pendingBeatLoad=null;return;}
     pendingBeatLoad=null;
     EmilyBeatMap.load(job.url,job.generation,job.context);
+  }
+  function flushPendingStageEnable(){
+    if(!pendingStageEnable||!visible||document.hidden||!current||!window.SongStage)return;
+    var job=pendingStageEnable;
+    if(job.url!==sourceUrl||job.generation!==current.generation){pendingStageEnable=null;return;}
+    pendingStageEnable=null;
+    if(SongStage.needsAnalysis())EmilyBeatMap.enableStage(job.url,job.generation,job.context);
+  }
+  function recoverBeatAndStageIfNeeded(){
+    if(preparingPresentation||!visible||document.hidden||!current)return;
+    var liveUrl=current.mediaUrl||'';
+    if(!liveUrl)return;
+    if(pendingBeatLoad||mixBusyForBeatAnalysis(current))return;
+    var beatCtx={mediaKey:current.key,durationMs:current.durationMs,generation:current.generation,analysisEpoch:current.analysisEpoch};
+    if(sourceUrl!==liveUrl){
+      sourceUrl=liveUrl;
+      pendingBeatLoad=null;pendingStageEnable=null;stageRecoveryAttempts=0;
+      EmilyBeatMap.load(sourceUrl,current.generation,beatCtx);
+      return;
+    }
+    var map=EmilyBeatMap.state&&EmilyBeatMap.state();
+    if(map&&(map.phase==='idle'||map.phase==='unavailable')){
+      EmilyBeatMap.load(sourceUrl,current.generation,beatCtx);
+    }else if(window.SongStage&&SongStage.needsAnalysis()){
+      EmilyBeatMap.enableStage(sourceUrl,current.generation,beatCtx);
+    }
   }
   function transport(value){
     if(!value||disposed)return;
@@ -463,7 +493,7 @@
     SongLyricHandoff.transport(value);
     if(visible&&!document.hidden)SongDuet.transport(value);
     if(!value.key){
-      pendingBeatLoad=null;
+      pendingBeatLoad=null;pendingStageEnable=null;
       SongCoverHandoff.reset();
       cancelEntryLoading(false);
       visualEpoch++;trackVisual=null;loadedCover=null;invalidateCover();clearCover();
@@ -478,7 +508,7 @@
     }
     if(sourceChanged){
       sourceUrl=value.mediaUrl||'';
-      pendingBeatLoad=null;
+      pendingBeatLoad=null;pendingStageEnable=null;stageRecoveryAttempts=0;lastStageRecoveryCheckMs=0;
       EmilyBeatMap.reset();
       if(sourceUrl){
         var beatCtx={mediaKey:value.key,durationMs:value.durationMs,generation:value.generation,analysisEpoch:value.analysisEpoch};
@@ -487,9 +517,14 @@
       }
     }else if(pendingBeatLoad&&!mixBusyForBeatAnalysis(value)){
       flushPendingBeatLoad();
+    }else if(pendingStageEnable&&!mixBusyForBeatAnalysis(value)){
+      flushPendingStageEnable();
     }
-    if(!sourceChanged&&!pendingBeatLoad&&seed&&sourceUrl&&window.SongStage&&SongStage.needsAnalysis()&&!mixBusyForBeatAnalysis(value))
-      EmilyBeatMap.enableStage(sourceUrl,value.generation,{mediaKey:value.key,durationMs:value.durationMs,generation:value.generation,analysisEpoch:value.analysisEpoch});
+    if(!sourceChanged&&!pendingBeatLoad&&seed&&sourceUrl&&window.SongStage&&SongStage.needsAnalysis()){
+      var stageCtx={mediaKey:value.key,durationMs:value.durationMs,generation:value.generation,analysisEpoch:value.analysisEpoch};
+      if(mixBusyForBeatAnalysis(value))pendingStageEnable={url:sourceUrl,generation:value.generation,context:stageCtx};
+      else EmilyBeatMap.enableStage(sourceUrl,value.generation,stageCtx);
+    }
     if(seekChanged&&!trackChanged&&SongLyricHandoff.matches(value.key))EmilyLyrics.previewSeek(Math.max(0,value.positionMs||0)/1000,false);
     var nextIntent=!!value.playWhenReady&&!value.error&&value.state!==4;
     if(value.error){
@@ -611,7 +646,10 @@
     nativeRequested=true;
     if(wasPreparing&&visible){
       hostSeed=true;clockHostActive(true);if(ready)lyricHostActive(true);
-      if(ready&&current)transport(Object.assign({},current,{seed:true}));
+      if(ready&&current){
+        transport(Object.assign({},current,{seed:true}));
+        recoverBeatAndStageIfNeeded();
+      }
       requestFrame();return;
     }
     resumeEffective();
@@ -677,8 +715,7 @@
     }
     if(ready&&current){
       transport(Object.assign({},current,{seed:true}));
-      var map=EmilyBeatMap.state();
-      if(!preparingPresentation&&sourceUrl&&map&&(map.phase==='idle'||map.phase==='unavailable'))EmilyBeatMap.load(sourceUrl,current.generation,{mediaKey:current.key,durationMs:current.durationMs,generation:current.generation,analysisEpoch:current.analysisEpoch});
+      recoverBeatAndStageIfNeeded();
     }
     requestFrame();
   }
@@ -750,7 +787,15 @@
     if(phase==='idle'||phase==='suspended'){
       var waiting=typeof emilyStagePending!=='undefined'&&!!emilyStagePending;
       var base=typeof emilyBeatStatus!=='undefined'&&emilyBeatStatus.phase;
-      phase=!current.mediaUrl||base==='unavailable'||(base==='ready'&&!waiting)?'pcm':'waiting';
+      if(!current.mediaUrl){
+        phase='pcm';
+      }else if(base==='analyzing'||base==='buffering'||waiting){
+        phase='analyzing';
+      }else if(base==='unavailable'||(base==='ready'&&!waiting)){
+        phase='pcm';
+      }else{
+        phase='waiting';
+      }
     }
     if(phase===lastStagePhase&&lastStageGeneration===current.generation&&lastStageGrant===current.analysisEpoch)return;
     lastStageGeneration=current.generation;lastStageGrant=current.analysisEpoch;lastStagePhase=phase;
@@ -799,6 +844,19 @@
       EmilyTransitions.step(dt);
       SongCoverHandoff.step(dt);
       if(pendingBeatLoad&&current&&!mixBusyForBeatAnalysis(current))flushPendingBeatLoad();
+      if(pendingStageEnable&&current&&!mixBusyForBeatAnalysis(current))flushPendingStageEnable();
+      if(!preparingPresentation&&current&&current.mediaUrl&&window.SongStage&&SongStage.needsAnalysis()&&
+          !pendingBeatLoad&&!pendingStageEnable&&!mixBusyForBeatAnalysis(current)&&
+          now-lastStageRecoveryCheckMs>=1200){
+        lastStageRecoveryCheckMs=now;
+        var mapNow=EmilyBeatMap.state&&EmilyBeatMap.state();
+        var mapPhase=mapNow?mapNow.phase:'idle';
+        if(sourceUrl!==current.mediaUrl||(mapPhase==='idle'&&!mapNow.busy)||
+            (mapPhase==='ready'&&!emilyStagePending)||(mapPhase==='unavailable'&&stageRecoveryAttempts<2)){
+          if(mapPhase==='unavailable')stageRecoveryAttempts++;
+          recoverBeatAndStageIfNeeded();
+        }
+      }
       framePhase='camera';
       if(motion)EmilyCamera.step(dt);
       framePhase='gesture';
@@ -829,7 +887,7 @@
     }catch(error){renderFailure(error,framePhase);}
   }
   function dispose(){
-    pendingBeatLoad=null;
+    pendingBeatLoad=null;pendingStageEnable=null;
     if(window.SongStage)SongStage.clear();
     if(disposed)return;
     if(lyricOptionsTimer){clearTimeout(lyricOptionsTimer);lyricOptionsTimer=0;}
@@ -852,7 +910,7 @@
     ready=false;
   }
   function analysisInvalidated(){
-    pendingBeatLoad=null;
+    pendingBeatLoad=null;pendingStageEnable=null;stageRecoveryAttempts=0;lastStageRecoveryCheckMs=0;
     if(window.SongStage)SongStage.clear();
     EmilyBeatMap.reset();if(EmilyBeatMap.clearCache)EmilyBeatMap.clearCache();sourceUrl='';
   }

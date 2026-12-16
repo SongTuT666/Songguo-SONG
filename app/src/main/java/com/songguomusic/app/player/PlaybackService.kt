@@ -8,6 +8,7 @@ import android.content.Intent
 import android.content.Context
 import android.os.Bundle
 import android.os.Handler
+import android.os.IBinder
 import android.os.Looper
 import androidx.core.app.NotificationCompat
 import androidx.media3.common.HeartRating
@@ -60,10 +61,14 @@ class PlaybackService : MediaSessionService() {
     @Inject
     lateinit var favorites: MediaSessionFavorites
 
+    @Inject
+    lateinit var liveLyricsBridge: SystemLiveLyricsBridge
+
     private var mediaSession: MediaSession? = null
     private var sessionPlayer: MediaSessionPlayer? = null
     private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
     private var favoriteState = SystemFavoriteState.Empty
+    private var liveMetadataState = SystemLiveMetadataState.Empty
     private var favoriteChanging = false
     private var onlineTransitionGrace: Job? = null
     private var releaseOnlineTransitionGrace = false
@@ -85,19 +90,20 @@ class PlaybackService : MediaSessionService() {
             }
         })
         setMediaNotificationProvider(ArtworkNotificationProvider(
-            SongMediaNotificationProvider(this), ::refreshNotificationAfterArtwork,
+            SongMediaNotificationProvider(this), this, ::refreshNotificationAfterArtwork,
         ))
-        // Media3 1.11 defaults to a 10-minute foreground timeout; 0 ms is too aggressive because
-        // any single-frame recovery/swap/focus transition in the background demotes FGS and triggers
-        // ForegroundServiceStartNotAllowedException on resume. Use a tight 15 s grace instead.
-        setForegroundServiceTimeoutMs(15_000L)
-        // Match the former notification contract: a stopped/failed idle player is hidden.
-        setShowNotificationForIdlePlayer(SHOW_NOTIFICATION_FOR_IDLE_PLAYER_NEVER)
+        // Media3 1.11 defaults to a 10-minute foreground timeout; 15 s is still too tight when
+        // online URL resolution / retries run under Doze in the background. Use a 60 s grace.
+        setForegroundServiceTimeoutMs(60_000L)
+        // Retain the media notification across transient STATE_IDLE (e.g. stream recovery / stop
+        // before re-prepare) so MediaNotificationManager.shouldShowNotification() never calls
+        // removeNotification() -> stopForeground(true) mid-transition in the background.
+        setShowNotificationForIdlePlayer(SHOW_NOTIFICATION_FOR_IDLE_PLAYER_AFTER_STOP_OR_ERROR)
         val initialSessionPlayer = MediaSessionPlayer(playerController)
         sessionPlayer = initialSessionPlayer
         val session = MediaSession.Builder(this, initialSessionPlayer)
             .setCallback(SessionCallback())
-            .setMediaButtonPreferences(favoriteButtons())
+            .setMediaButtonPreferences(sessionControlButtons())
             .setSessionActivity(
                 PendingIntent.getActivity(
                     this,
@@ -115,8 +121,10 @@ class PlaybackService : MediaSessionService() {
             if (activeSession != null) {
                 val nextSessionPlayer = MediaSessionPlayer(playerController)
                 nextSessionPlayer.updateFavoriteState(favoriteState)
+                nextSessionPlayer.updateLiveMetadata(liveMetadataState)
                 sessionPlayer = nextSessionPlayer
                 activeSession.player = nextSessionPlayer
+                liveLyricsBridge.bindPlayer(nextSessionPlayer)
             }
         }
         // App playback starts this service directly, without a MediaController connection.
@@ -128,7 +136,28 @@ class PlaybackService : MediaSessionService() {
                 playerController.interruptionResumePending,
                 playerController.crossfadeForegroundHold,
             ) { _, _, _ -> Unit }
-                .drop(1).collect { safeTriggerNotificationUpdate() }
+                .drop(1).collect {
+                    // Defer strictly after queued MSG_PLAYER_INFO_CHANGED messages on the main Looper.
+                    // Triggering synchronously on Dispatchers.Main.immediate right as onlineTransitionPending
+                    // flips false can run before Media3's internal MediaController observes the newly installed
+                    // MediaItem/STATE_BUFFERING, causing shouldShowNotification() to read stale EMPTY/STATE_IDLE
+                    // and call removeNotification() -> stopForeground(true) in background!
+                    artworkNotificationHandler.post {
+                        val active = mediaSession ?: return@post
+                        if (!isSessionAdded(active)) return@post
+                        // When a non-empty item is already armed to play, Media3's own queued
+                        // MSG_PLAYER_INFO_CHANGED listener will update the notification atomically.
+                        val p = active.player
+                        if (p.mediaItemCount > 0 && p.playWhenReady &&
+                            (p.playbackState == Player.STATE_BUFFERING || p.playbackState == Player.STATE_READY) &&
+                            !playerController.onlineTransitionPending.value &&
+                            !playerController.crossfadeForegroundHold.value
+                        ) {
+                            return@post
+                        }
+                        safeTriggerNotificationUpdate()
+                    }
+                }
         }
         serviceScope.launch {
             favorites.observe(playerController.currentSong).collect {
@@ -137,14 +166,27 @@ class PlaybackService : MediaSessionService() {
                 // Media3 1.11.1 snapshots the current button layout into platform PlaybackState
                 // when notification commands change. Install the new icon/token first, otherwise
                 // a stationary player can keep the previous action (or none) until the next event.
-                session.setMediaButtonPreferences(favoriteButtons())
-                val commands = favoriteCommands()
+                session.setMediaButtonPreferences(sessionControlButtons())
+                val commands = sessionAvailableCommands()
                 for ((controller, connection) in favoriteConnections.toMap()) {
                     if (it.liked != null) it.target?.let(connection.history::publish)
                     session.setAvailableCommands(controller, commands, connection.playerCommands)
                 }
                 sessionPlayer?.updateFavoriteState(it)
             }
+        }
+        liveLyricsBridge.attach(serviceScope, playerController) { nextLive ->
+            val buttonsChanged = liveMetadataState.hasAnyTranslation != nextLive.hasAnyTranslation ||
+                liveMetadataState.translationEnabled != nextLive.translationEnabled
+            liveMetadataState = nextLive
+            if (buttonsChanged) {
+                session.setMediaButtonPreferences(sessionControlButtons())
+                val commands = sessionAvailableCommands()
+                for ((controller, connection) in favoriteConnections.toMap()) {
+                    session.setAvailableCommands(controller, commands, connection.playerCommands)
+                }
+            }
+            sessionPlayer?.updateLiveMetadata(nextLive)
         }
     }
 
@@ -153,7 +195,26 @@ class PlaybackService : MediaSessionService() {
      * Use the SAME media notification ID/channel/session, never a separate ordinary notice.
      * Subsequent starts must not overwrite a real media notification with a placeholder.
      */
+    override fun onBind(intent: Intent?): IBinder? {
+        // vivo / iQOO OriginOS Atomic Island (vivomusicmix) binds with its proprietary action;
+        // map it onto Media3's legacy MediaBrowserService binder so Atomic Island obtains the session token.
+        if (intent?.action == "com.vivo.musicwidgetmix.support.service") {
+            return super.onBind(Intent("android.media.browse.MediaBrowserService"))
+        }
+        return super.onBind(intent)
+    }
+
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        if (intent?.action == VIVO_ACTION_PLAY_MODE) {
+            val modeRaw = intent.extras?.get(VIVO_LOOP_MODE_KEY)
+            val loopMode = (modeRaw as? Number)?.toInt()
+            if (loopMode != null) {
+                playerController.setPlayMode(vivoLoopModeToPlayMode(loopMode))
+            } else {
+                playerController.cyclePlayMode()
+            }
+            return START_NOT_STICKY
+        }
         // A sticky restart after process death is not a user request to start playback.
         // Restore metadata on the next app open instead of promoting an idle service from
         // the background (Android 12+ rejects it, causing a second crash after native death).
@@ -200,7 +261,7 @@ class PlaybackService : MediaSessionService() {
                 crossfadeActive = crossfadeActive,
             )) {
             if (onlineTransitionGrace == null) onlineTransitionGrace = serviceScope.launch {
-                delay(30_000)
+                delay(65_000)
                 onlineTransitionGrace = null
                 // A failed/hung URL resolution must not retain the foreground indefinitely.
                 // Media3 1.11 owns notification work through its async callback. Trigger the
@@ -267,6 +328,7 @@ class PlaybackService : MediaSessionService() {
     }
 
     override fun onDestroy() {
+        liveLyricsBridge.detach()
         pendingArtworkNotificationSession = null
         artworkNotificationHandler.removeCallbacksAndMessages(null)
         playerController.onPrimaryPlayerSwapped = null
@@ -311,15 +373,31 @@ class PlaybackService : MediaSessionService() {
             .build()
     }
 
-    private fun favoriteButtons(): List<CommandButton> = listOf(
-        buildFavoriteMediaButton(
-            liked = favoriteState.liked,
-            command = favoriteCommand(favoriteState.liked != true),
-        ),
-    )
+    private fun sessionControlButtons(): List<CommandButton> = buildList {
+        add(
+            buildFavoriteMediaButton(
+                liked = favoriteState.liked,
+                command = favoriteCommand(favoriteState.liked != true),
+            ),
+        )
+        if (liveMetadataState.hasAnyTranslation) {
+            add(
+                CommandButton.Builder(CommandButton.ICON_SUBTITLES)
+                    .setSessionCommand(SessionCommand(COLOROS_ACTION_TOGGLE_TRANSLATION, Bundle.EMPTY))
+                    .setCustomIconResId(R.drawable.ic_notification_translation)
+                    .setDisplayName(if (liveMetadataState.translationEnabled) "隐藏翻译" else "显示翻译")
+                    .setSlots(FAVORITE_MEDIA_BUTTON_SLOT)
+                    .setEnabled(true)
+                    .build(),
+            )
+        }
+    }
 
-    private fun favoriteCommands() = MediaSession.ConnectionResult.DEFAULT_SESSION_COMMANDS.buildUpon().apply {
+    private fun sessionAvailableCommands() = MediaSession.ConnectionResult.DEFAULT_SESSION_COMMANDS.buildUpon().apply {
         remove(SessionCommand.COMMAND_CODE_SESSION_SET_RATING)
+        add(SessionCommand(COLOROS_ACTION_TOGGLE_TRANSLATION, Bundle.EMPTY))
+        add(SessionCommand(ACTION_CYCLE_PLAY_MODE, Bundle.EMPTY))
+        add(SessionCommand(VIVO_ACTION_PLAY_MODE, Bundle.EMPTY))
         if (favoriteState.liked != null) {
             add(favoriteCommand(true)).add(favoriteCommand(false)).add(SessionCommand.COMMAND_CODE_SESSION_SET_RATING)
         }
@@ -331,14 +409,18 @@ class PlaybackService : MediaSessionService() {
 
         override fun onConnect(session: MediaSession, controller: MediaSession.ControllerInfo): MediaSession.ConnectionResult {
             val allowed = mayChangeFavorite(session, controller)
-            val commands = if (allowed) favoriteCommands() else MediaSession.ConnectionResult.DEFAULT_SESSION_COMMANDS.buildUpon()
-                .remove(SessionCommand.COMMAND_CODE_SESSION_SET_RATING).build()
+            val commands = if (allowed) sessionAvailableCommands() else MediaSession.ConnectionResult.DEFAULT_SESSION_COMMANDS.buildUpon()
+                .remove(SessionCommand.COMMAND_CODE_SESSION_SET_RATING)
+                .add(SessionCommand(COLOROS_ACTION_TOGGLE_TRANSLATION, Bundle.EMPTY))
+                .add(SessionCommand(ACTION_CYCLE_PLAY_MODE, Bundle.EMPTY))
+                .add(SessionCommand(VIVO_ACTION_PLAY_MODE, Bundle.EMPTY))
+                .build()
             val playerCommands = MediaSession.ConnectionResult.DEFAULT_PLAYER_COMMANDS.withQueueNavigation()
             val builder = MediaSession.ConnectionResult.AcceptedResultBuilder(session)
                 .setAvailableSessionCommands(commands)
                 .setAvailablePlayerCommands(playerCommands)
             if (allowed) {
-                builder.setMediaButtonPreferences(favoriteButtons())
+                builder.setMediaButtonPreferences(sessionControlButtons())
             }
             val result = builder.build()
             if (allowed) {
@@ -357,6 +439,26 @@ class PlaybackService : MediaSessionService() {
             session: MediaSession, controller: MediaSession.ControllerInfo,
             customCommand: SessionCommand, args: Bundle,
         ): ListenableFuture<SessionResult> {
+            when (customCommand.customAction) {
+                COLOROS_ACTION_TOGGLE_TRANSLATION -> {
+                    serviceScope.launch { liveLyricsBridge.toggleTranslation() }
+                    return Futures.immediateFuture(SessionResult(SessionResult.RESULT_SUCCESS))
+                }
+                ACTION_CYCLE_PLAY_MODE -> {
+                    playerController.cyclePlayMode()
+                    return Futures.immediateFuture(SessionResult(SessionResult.RESULT_SUCCESS))
+                }
+                VIVO_ACTION_PLAY_MODE -> {
+                    val modeRaw = args.get(VIVO_LOOP_MODE_KEY)
+                    val loopMode = (modeRaw as? Number)?.toInt()
+                    if (loopMode != null) {
+                        playerController.setPlayMode(vivoLoopModeToPlayMode(loopMode))
+                    } else {
+                        playerController.cyclePlayMode()
+                    }
+                    return Futures.immediateFuture(SessionResult(SessionResult.RESULT_SUCCESS))
+                }
+            }
             if (!mayChangeFavorite(session, controller)) return Futures.immediateFuture(SessionResult(SessionError.ERROR_PERMISSION_DENIED))
             val target = when (customCommand.customAction) {
                 favoriteCommand(true).customAction -> true
@@ -449,6 +551,7 @@ internal fun requiresPlaybackForeground(
 @UnstableApi
 internal class ArtworkNotificationProvider(
     private val delegate: MediaNotification.Provider,
+    private val appContext: Context,
     private val onArtworkReady: (MediaSession) -> Unit,
 ) : MediaNotification.Provider by delegate {
     override fun createNotification(
@@ -456,8 +559,13 @@ internal class ArtworkNotificationProvider(
         mediaButtonPreferences: ImmutableList<CommandButton>,
         actionFactory: MediaNotification.ActionFactory,
         onNotificationChangedCallback: MediaNotification.Provider.Callback,
-    ): MediaNotification = delegate.createNotification(mediaSession, mediaButtonPreferences, actionFactory) {
-        onArtworkReady(mediaSession)
+    ): MediaNotification {
+        val result = delegate.createNotification(mediaSession, mediaButtonPreferences, actionFactory) { updated ->
+            FlymeLyricBridge.decorateOnly(updated.notification)
+            onArtworkReady(mediaSession)
+        }
+        FlymeLyricBridge.attach(appContext, result.notificationId, result.notification)
+        return result
     }
 }
 
@@ -481,7 +589,7 @@ internal fun buildFavoriteMediaButton(
         else R.drawable.ic_notification_favorite_outline,
     )
     .setDisplayName(if (liked == true) "取消收藏" else "收藏")
-    .setSlots(FAVORITE_MEDIA_BUTTON_SLOT)
+    .setSlots(CommandButton.SLOT_BACK_SECONDARY, FAVORITE_MEDIA_BUTTON_SLOT)
     .setEnabled(liked != null)
     .build()
 

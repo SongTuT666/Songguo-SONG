@@ -2089,11 +2089,11 @@ private fun CommentsGlassSheet(
 
 private fun commentSheetSurfaceTint(glassColor: Color, lightGlass: Boolean, isSecondary: Boolean): Color =
     if (lightGlass) {
-        androidx.compose.ui.graphics.lerp(Color(0xFFF6F7F9), glassColor, if (isSecondary) 0.12f else 0.14f)
-            .copy(alpha = if (isSecondary) 0.54f else 0.46f)
+        // Pure frosted-white translucency reduction on near-white backgrounds; zero muddy dark shadow.
+        Color.White.copy(alpha = if (isSecondary) 0.44f else 0.34f)
     } else {
-        androidx.compose.ui.graphics.lerp(Color(0xFF0C1014), glassColor, if (isSecondary) 0.20f else 0.24f)
-            .copy(alpha = if (isSecondary) 0.50f else 0.42f)
+        // Gentle translucent hue veil derived strictly from cover glassColor (no black shadow wash).
+        glassColor.copy(alpha = if (isSecondary) 0.22f else 0.14f)
     }
 
 @Composable

@@ -136,8 +136,8 @@ internal data class HomeContentReadiness(
             sourceKey == "builtin:BODIAN" -> setOf(HomeContentPart.BODIAN)
             else -> nativeRecommendations
         }
-        val required = HomeContentPart.entries.toSet() - nativeRecommendations + requiredRecommendations
+        val required = HomeContentPart.entries.toSet() - nativeRecommendations - HomeContentPart.RECENT + requiredRecommendations
         return loaded.containsAll(required) &&
-            (!(legacySessionLookup || legacyRecentLookup) || localHistoryLoaded)
+            (!legacySessionLookup || localHistoryLoaded)
     }
 }

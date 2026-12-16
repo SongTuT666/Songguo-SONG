@@ -208,18 +208,124 @@ class Update8FeatureTest {
             legacyProviders = emptyList(),
         )
         val radarIdx = migrated.visible.indexOf(HomeModule.NETEASE_RADAR)
-        val modesIdx = migrated.visible.indexOf(HomeModule.NETEASE_MODE_PAIR)
+        val roamIdx = migrated.visible.indexOf(HomeModule.NETEASE_ROAM)
+        val heartbeatIdx = migrated.visible.indexOf(HomeModule.NETEASE_HEARTBEAT)
         assertTrue(radarIdx >= 0)
-        assertEquals(radarIdx + 1, modesIdx)
+        assertEquals(radarIdx + 1, roamIdx)
+        assertEquals(radarIdx + 2, heartbeatIdx)
     }
 
     @Test fun homeModuleTitlesAndPlayCountFormattingMatchDesign() {
-        assertEquals("漫游与心动", HomeModule.NETEASE_MODE_PAIR.title())
-        assertEquals("推荐歌单", HomeModule.RECENT_PLAYBACK.title())
+        assertEquals("雷达歌单", HomeModule.NETEASE_RADAR.title())
+        assertEquals("私人漫游", HomeModule.NETEASE_ROAM.title())
+        assertEquals("心动模式", HomeModule.NETEASE_HEARTBEAT.title())
+        assertEquals("专属歌单", HomeModule.RECENT_PLAYBACK.title())
         assertEquals("1.2亿播放", formatRecommendedPlayCount(120_000_000L))
         assertEquals("6788万播放", formatRecommendedPlayCount(67_880_448L))
         assertEquals("520次播放", formatRecommendedPlayCount(520L))
         assertEquals("", formatRecommendedPlayCount(0L))
+    }
+
+    @Test fun parsesNeteaseHomepageRadarAndExclusiveSixPlaylists() {
+        val homepageRoot = json.parseToJsonElement(
+            """
+            {
+              "code": 200,
+              "data": {
+                "hasMore": false,
+                "blocks": [
+                  {
+                    "blockCode": "HOMEPAGE_BLOCK_PLAYLIST_RCMD",
+                    "creatives": [
+                      {
+                        "creativeId": "3136952023",
+                        "resources": [
+                          {
+                            "resourceId": "3136952023",
+                            "uiElement": {
+                              "mainTitle": { "title": "今天从《Maybe Tomorrow》听起|私人雷达" },
+                              "image": { "imageUrl": "http://p1.music.126.net/private_radar.jpg" }
+                            },
+                            "resourceExtInfo": { "playCount": 25640000000 }
+                          }
+                        ]
+                      }
+                    ]
+                  },
+                  {
+                    "blockCode": "HOMEPAGE_BLOCK_MGC_PLAYLIST",
+                    "uiElement": { "subTitle": { "title": "SingASong___的雷达歌单" } },
+                    "creatives": [
+                      {
+                        "creativeId": "8402996200",
+                        "resources": [
+                          {
+                            "resourceId": "8402996200",
+                            "uiElement": {
+                              "mainTitle": { "title": "黑胶专属从《Where Is My Mind?》开始|会员雷达" },
+                              "image": { "imageUrl": "http://p2.music.126.net/vip_radar.jpg" }
+                            },
+                            "resourceExtInfo": { "playCount": 780000000 }
+                          }
+                        ]
+                      },
+                      {
+                        "creativeId": "5362359247",
+                        "resources": [
+                          {
+                            "resourceId": "5362359247",
+                            "uiElement": {
+                              "mainTitle": { "title": "宝藏雷达" },
+                              "image": { "imageUrl": "https://p2.music.126.net/treasure.jpg" }
+                            },
+                            "resourceExtInfo": { "playCount": 898083328 }
+                          }
+                        ]
+                      }
+                    ]
+                  }
+                ]
+              }
+            }
+            """.trimIndent(),
+        ) as JsonObject
+        val mgc = com.songguomusic.app.data.remote.parseNeteaseRadarPlaylists(homepageRoot)
+        assertEquals(2, mgc.size)
+        assertEquals(8402996200L, mgc[0].id)
+        assertEquals("会员雷达", mgc[0].name)
+        assertEquals("黑胶专属从《Where Is My Mind?》开始", mgc[0].copywriter)
+        assertEquals("https://p2.music.126.net/vip_radar.jpg", mgc[0].coverUrl)
+        assertEquals(780_000_000L, mgc[0].playCount)
+        assertEquals("宝藏雷达", mgc[1].name)
+
+        val fallbackPrivate = com.songguomusic.app.data.remote.parseNeteasePrivateRadarFromHomepage(homepageRoot)
+        assertNotNull(fallbackPrivate)
+        assertEquals(3136952023L, fallbackPrivate!!.id)
+        assertEquals("私人雷达", fallbackPrivate.name)
+        assertEquals("今天从《Maybe Tomorrow》听起", fallbackPrivate.copywriter)
+        assertEquals("https://p1.music.126.net/private_radar.jpg", fallbackPrivate.coverUrl)
+
+        val exclusiveRoot = json.parseToJsonElement(
+            """
+            {
+              "code": 200,
+              "data": [
+                { "id": 101, "name": "粤语歌评论排行榜 Top100", "picUrl": "http://p1.music.126.net/1.jpg", "reason": "根据你常听的粤语推荐", "playCount": 11210000 },
+                { "id": 102, "name": "英式摇滚 | 本初子午线边的躁动", "picUrl": "http://p1.music.126.net/2.jpg", "reason": "猜你喜欢", "playCount": 1270000 },
+                { "id": 103, "name": "金色梦乡", "picUrl": "https://p1.music.126.net/3.jpg", "playCount": 800000 },
+                { "id": 104, "name": "林肯公园现场全记录", "picUrl": "http://p1.music.126.net/4.jpg", "playCount": 58193 },
+                { "id": 105, "name": "怀念神仙打架的年代", "picUrl": "http://p1.music.126.net/5.jpg", "playCount": 4750000 },
+                { "id": 106, "name": "经典老歌", "picUrl": "http://p1.music.126.net/6.jpg", "playCount": 1030000 }
+              ]
+            }
+            """.trimIndent(),
+        ) as JsonObject
+        val exclusive = com.songguomusic.app.data.remote.parseNeteaseExclusiveRecommendedPlaylists(exclusiveRoot)
+        assertEquals(6, exclusive.size)
+        assertEquals("粤语歌评论排行榜 Top100", exclusive[0].name)
+        assertEquals("https://p1.music.126.net/1.jpg", exclusive[0].coverUrl)
+        assertEquals("根据你常听的粤语推荐", exclusive[0].copywriter)
+        assertEquals(11_210_000L, exclusive[0].playCount)
     }
 
     private fun fmSong(id: Long) = Song(

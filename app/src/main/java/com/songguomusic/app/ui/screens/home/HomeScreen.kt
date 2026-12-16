@@ -161,7 +161,7 @@ fun HomeScreen(
     onAccountVisibilityChanged: (Boolean) -> Unit = {},
     onScrollAtTopChanged: (Boolean) -> Unit = {},
     onOpenPluginPlaylist: (PlatformPlaylist) -> Unit = {},
-    onOpenRecommendedPlaylists: (MusicSource, Int) -> Unit = { _, _ -> },
+    onOpenRecommendedPlaylists: (MusicSource, Int, String) -> Unit = { _, _, _ -> },
     onTrayVisibilityChanged: (Boolean) -> Unit = {},
     browseBottomPadding: (() -> Dp)? = null,
 ) {
@@ -181,28 +181,35 @@ fun HomeScreen(
         if (neteaseHomeActive) viewModel.recheckNeteaseRecommendations()
         onPauseOrDispose { }
     }
-    val allRecentPlayback by viewModel.recentPlayback.collectAsStateWithLifecycle()
-    val recentPlayback = remember(allRecentPlayback, browsingSource) {
-        val source = browsingSource
-        when {
-            source == null -> emptyList()
-            source.key == null -> allRecentPlayback
-            else -> allRecentPlayback.filter { it.sourceKey == source.key }
-        }
-    }
     val neteaseLoggedIn by viewModel.neteaseLoggedIn.collectAsStateWithLifecycle()
     val neteaseDailyCount by viewModel.neteaseDailyCount.collectAsStateWithLifecycle()
     val neteaseDailySongs by viewModel.neteaseDailySongs.collectAsStateWithLifecycle()
-    val neteaseRadarCount by viewModel.neteaseRadarCount.collectAsStateWithLifecycle()
-    val neteaseRadarSongs by viewModel.neteaseRadarSongs.collectAsStateWithLifecycle()
-    val neteaseRadarMosaic by viewModel.neteaseRadarMosaicSnapshot.collectAsStateWithLifecycle()
+    val neteaseRadarPlaylists by viewModel.neteaseRadarPlaylists.collectAsStateWithLifecycle()
     val neteaseRecommendedPlaylists by viewModel.neteaseRecommendedPlaylists.collectAsStateWithLifecycle()
+    val neteaseExclusiveRefreshing by viewModel.neteaseExclusiveRefreshing.collectAsStateWithLifecycle()
     val neteaseRoamCoverUrl by viewModel.neteaseRoamCoverUrl.collectAsStateWithLifecycle()
     val neteaseHeartbeatCoverUrl by viewModel.neteaseHeartbeatCoverUrl.collectAsStateWithLifecycle()
     val neteaseRoamBusy by viewModel.neteaseRoamBusy.collectAsStateWithLifecycle()
     val neteaseHeartbeatBusy by viewModel.neteaseHeartbeatBusy.collectAsStateWithLifecycle()
     val activeNeteaseMode by viewModel.activeNeteaseMode.collectAsStateWithLifecycle()
     val playerIsPlaying by viewModel.playerIsPlaying.collectAsStateWithLifecycle()
+    val kugouRecommendedPlaylists by viewModel.kugouRecommendedPlaylists.collectAsStateWithLifecycle()
+    val qqRecommendedPlaylists by viewModel.qqRecommendedPlaylists.collectAsStateWithLifecycle()
+    val kugouRecommendedRefreshing by viewModel.kugouRecommendedRefreshing.collectAsStateWithLifecycle()
+    val qqRecommendedRefreshing by viewModel.qqRecommendedRefreshing.collectAsStateWithLifecycle()
+    val kugouBrushScenes by viewModel.kugouBrushScenes.collectAsStateWithLifecycle()
+    val kugouBrushSelection by viewModel.kugouBrushSelection.collectAsStateWithLifecycle()
+    val qqBrushOptions by viewModel.qqBrushOptions.collectAsStateWithLifecycle()
+    val qqBrushSelection by viewModel.qqBrushSelection.collectAsStateWithLifecycle()
+    val discoveryCoverUrls by viewModel.activeDiscoveryCoverUrls.collectAsStateWithLifecycle()
+    val kugouBrushBusy by viewModel.kugouBrushBusy.collectAsStateWithLifecycle()
+    val kugouGuessBusy by viewModel.kugouGuessBusy.collectAsStateWithLifecycle()
+    val qqGuessBusy by viewModel.qqGuessBusy.collectAsStateWithLifecycle()
+    val qqBrushBusy by viewModel.qqBrushBusy.collectAsStateWithLifecycle()
+    val bodianBusyMode by viewModel.bodianBusyMode.collectAsStateWithLifecycle()
+    val activeDiscoveryModeKey by viewModel.activeDiscoveryModeKey.collectAsStateWithLifecycle()
+    var showKugouBrushPicker by remember { mutableStateOf(false) }
+    var showQqBrushPicker by remember { mutableStateOf(false) }
     val qqLoggedIn by viewModel.qqLoggedIn.collectAsStateWithLifecycle()
     val qqDailyCount by viewModel.qqDailyCount.collectAsStateWithLifecycle()
     val qqDailySongs by viewModel.qqDailySongs.collectAsStateWithLifecycle()
@@ -230,7 +237,7 @@ fun HomeScreen(
             (!pluginHomeState.loading || pluginHomeState.cards.isNotEmpty() || pluginHomeState.error != null))
     val dataReady = readiness.canPresentHomeSource(browsingSource, pluginReady)
     val allRecommendationCards = remember(
-        neteaseLoggedIn, neteaseDailyCount, neteaseDailySongs, neteaseRadarCount, neteaseRadarSongs, neteaseRadarMosaic,
+        neteaseLoggedIn, neteaseDailyCount, neteaseDailySongs,
         qqLoggedIn, qqDailyCount, kugouLoggedIn, kugouDailyCount, kugouDailySongs,
         qishuiLoggedIn, qishuiDailyCount, qishuiDailySongs,
         bodianLoggedIn, bodianDailyCount, bodianDailySongs, mosaicSnapshots,
@@ -241,11 +248,6 @@ fun HomeScreen(
                 if (neteaseLoggedIn) dailyStatus(neteaseDailyCount) else "登录后显示",
                 if (neteaseLoggedIn) mosaicSnapshots[MusicSource.NETEASE]?.songs ?: neteaseDailySongs else emptyList(),
                 mosaicSnapshots[MusicSource.NETEASE]?.identity.takeIf { neteaseLoggedIn }),
-            RecommendationProvider.NETEASE_RADAR to RecommendationVisual(RecommendationProvider.NETEASE_RADAR,
-                Color(0xFFE60026), Color(0xFFB3001B), "网易云音乐",
-                if (neteaseLoggedIn) dailyStatus(neteaseRadarCount) else "登录后显示",
-                if (neteaseLoggedIn) neteaseRadarMosaic?.songs ?: neteaseRadarSongs else emptyList(),
-                neteaseRadarMosaic?.identity.takeIf { neteaseLoggedIn }, title = "私人雷达"),
             RecommendationProvider.QQ to RecommendationVisual(RecommendationProvider.QQ,
                 Color(0xFF31C27C), Color(0xFF1E8A55), "QQ音乐",
                 if (qqLoggedIn) dailyStatus(mosaicSnapshots[MusicSource.QQ]?.songs?.size ?: qqDailyCount?.takeIf { it < 0 }) else "登录后显示",
@@ -283,19 +285,52 @@ fun HomeScreen(
             loggedIn && (selectedBuiltin == null || selectedBuiltin == card.musicSource.name)
         }
     }
-    val visibleRecommendedPlaylists = remember(neteaseRecommendedPlaylists, pluginSelected, selectedBuiltin) {
-        if (!pluginSelected && (selectedBuiltin == null || selectedBuiltin == MusicSource.NETEASE.name)) {
-            neteaseRecommendedPlaylists
+    val visibleRadarPlaylists = remember(neteaseRadarPlaylists, neteaseLoggedIn, pluginSelected, selectedBuiltin) {
+        if (!pluginSelected && neteaseLoggedIn &&
+            (selectedBuiltin == null || selectedBuiltin == MusicSource.NETEASE.name)
+        ) {
+            neteaseRadarPlaylists
         } else emptyList()
     }
-    val showNeteaseModePair = !pluginSelected && neteaseLoggedIn &&
-        (selectedBuiltin == null || selectedBuiltin == MusicSource.NETEASE.name)
+    val activeRecommendedSource = remember(pluginSelected, selectedBuiltin) {
+        when {
+            pluginSelected -> null
+            selectedBuiltin == MusicSource.KUGOU.name -> MusicSource.KUGOU
+            selectedBuiltin == MusicSource.QQ.name -> MusicSource.QQ
+            selectedBuiltin == null || selectedBuiltin == MusicSource.NETEASE.name -> MusicSource.NETEASE
+            else -> null
+        }
+    }
+    val visibleRecommendedPlaylists = remember(
+        activeRecommendedSource,
+        neteaseRecommendedPlaylists,
+        kugouRecommendedPlaylists,
+        qqRecommendedPlaylists,
+    ) {
+        when (activeRecommendedSource) {
+            MusicSource.NETEASE -> neteaseRecommendedPlaylists
+            MusicSource.KUGOU -> kugouRecommendedPlaylists
+            MusicSource.QQ -> qqRecommendedPlaylists
+            else -> emptyList()
+        }
+    }
+    val activeDiscoveryModesSource = remember(pluginSelected, selectedBuiltin, neteaseLoggedIn) {
+        when {
+            pluginSelected -> null
+            selectedBuiltin == MusicSource.KUGOU.name -> MusicSource.KUGOU
+            selectedBuiltin == MusicSource.QQ.name -> MusicSource.QQ
+            selectedBuiltin == MusicSource.BODIAN.name -> MusicSource.BODIAN
+            (selectedBuiltin == null || selectedBuiltin == MusicSource.NETEASE.name) && neteaseLoggedIn -> MusicSource.NETEASE
+            else -> null
+        }
+    }
     val requestedContent = HomeSourcePresentation(
         source = browsingSource,
         recommendations = recommendations,
-        recents = recentPlayback,
+        radarPlaylists = visibleRadarPlaylists,
         recommendedPlaylists = visibleRecommendedPlaylists,
-        showNeteaseModes = showNeteaseModePair,
+        recommendedPlaylistsSource = activeRecommendedSource,
+        discoveryModesSource = activeDiscoveryModesSource,
         plugin = selectedPlugin,
         pluginState = pluginHomeState,
         pluginResolved = resolvedPluginSelection != null,
@@ -309,10 +344,10 @@ fun HomeScreen(
     }
     val settledArtwork = remember { mutableStateMapOf<android.net.Uri, Boolean>() }
     val initialArtwork = remember(
-        neteaseLoggedIn, neteaseDailySongs, neteaseRadarSongs, qqLoggedIn, qqDailySongs,
+        neteaseLoggedIn, neteaseDailySongs, visibleRadarPlaylists, qqLoggedIn, qqDailySongs,
         kugouLoggedIn, kugouDailySongs, qishuiLoggedIn, qishuiDailySongs,
         bodianLoggedIn, bodianDailySongs,
-        visibleRecommendedPlaylists, recentPlayback, pluginSelected, selectedBuiltin, homeModuleOrder,
+        visibleRecommendedPlaylists, pluginSelected, selectedBuiltin, homeModuleOrder,
     ) {
         val visibleModules = homeModuleOrder.orEmpty()
         buildSet {
@@ -320,9 +355,10 @@ fun HomeScreen(
                 if (HomeModule.NETEASE_DAILY in visibleModules && neteaseLoggedIn &&
                     (selectedBuiltin == null || selectedBuiltin == MusicSource.NETEASE.name))
                     neteaseDailySongs.mapNotNullTo(this) { it.albumArtUri }
-                if (HomeModule.NETEASE_RADAR in visibleModules && neteaseLoggedIn &&
-                    (selectedBuiltin == null || selectedBuiltin == MusicSource.NETEASE.name))
-                    neteaseRadarSongs.mapNotNullTo(this) { it.albumArtUri }
+                if (HomeModule.NETEASE_RADAR in visibleModules && visibleRadarPlaylists.isNotEmpty()) {
+                    visibleRadarPlaylists.take(2)
+                        .mapNotNullTo(this) { it.coverUrl.takeIf(String::isNotBlank)?.let(android.net.Uri::parse) }
+                }
                 if (HomeModule.QQ_DAILY in visibleModules && qqLoggedIn &&
                     (selectedBuiltin == null || selectedBuiltin == MusicSource.QQ.name))
                     qqDailySongs.mapNotNullTo(this) { it.albumArtUri }
@@ -337,13 +373,9 @@ fun HomeScreen(
                     bodianDailySongs.mapNotNullTo(this) { it.albumArtUri }
             }
             // The tray has no Home artwork callback. Wait for the lead and first preview only when shown.
-            if (HomeModule.RECENT_PLAYBACK in visibleModules) {
-                if (visibleRecommendedPlaylists.isNotEmpty()) {
-                    visibleRecommendedPlaylists.take(2)
-                        .mapNotNullTo(this) { it.coverUrl.takeIf(String::isNotBlank)?.let(android.net.Uri::parse) }
-                } else {
-                    recentPlayback.take(2).mapNotNullTo(this, HomeRecentPlayback::artworkUri)
-                }
+            if (HomeModule.RECENT_PLAYBACK in visibleModules && visibleRecommendedPlaylists.isNotEmpty()) {
+                visibleRecommendedPlaylists.take(2)
+                    .mapNotNullTo(this) { it.coverUrl.takeIf(String::isNotBlank)?.let(android.net.Uri::parse) }
             }
         }
     }
@@ -452,20 +484,40 @@ fun HomeScreen(
     val homeInWindowRef = remember { arrayOf(Rect.Zero) }
     val availableModules = displayedContent.availableModules()
     val hiddenModules = homeModuleOrder?.let { order ->
-        displayedContent.source.configurableHomeModules().filterNot(order::contains)
+        displayedContent.source.configurableHomeModules()
+            .filterNot(order::contains)
+            .filter { module ->
+                module.compactSource == null ||
+                    module.compactSource == displayedContent.discoveryModesSource ||
+                    displayedContent.source?.key == null
+            }
     }.orEmpty()
     val visibleModules = homeModuleOrder.orEmpty().filter { it in availableModules }
     val moduleHeights = remember(displayedContent.source) { mutableStateMapOf<HomeModule, Int>() }
     var unscrolledModuleTop by remember(displayedContent.source) { mutableFloatStateOf(Float.NaN) }
+    var unscrolledModuleLeft by remember(displayedContent.source) { mutableFloatStateOf(Float.NaN) }
+    var unscrolledModuleWidth by remember(displayedContent.source) { mutableFloatStateOf(0f) }
     val moduleSpacing = with(density) { recommendationCardSpacing.roundToPx() }
+    val compactModuleGapPx = with(density) { 6.dp.roundToPx().toFloat() }
     val liveTrayDrop by remember(displayedContent.source, visibleModules, availableModules, moduleSpacing, isPageActive) {
         derivedStateOf(structuralEqualityPolicy()) {
             val drag = trayDrag?.takeIf { it.canDrop && it.module in availableModules }
             if (!trayOpen || !editingCards || !isPageActive || drag == null) return@derivedStateOf null
-            val heights = visibleModules.map { moduleHeights[it] ?: 0 }
-            val index = homeTrayInsertionIndex(drag.pointerInWindow.y,
-                unscrolledModuleTop - homeScrollState.value, heights, moduleSpacing) ?: return@derivedStateOf null
             val height = drag.cardBounds.height.roundToInt().takeIf { it > 0 } ?: return@derivedStateOf null
+            val index = homeTrayInsertionIndex2D(
+                pointerX = drag.pointerInWindow.x,
+                pointerY = drag.pointerInWindow.y,
+                listLeft = unscrolledModuleLeft,
+                listTop = unscrolledModuleTop - homeScrollState.value,
+                visibleModules = visibleModules,
+                draggingModule = drag.module,
+                heights = moduleHeights,
+                dragHeightPx = height,
+                fullWidthPx = unscrolledModuleWidth,
+                spacingPx = moduleSpacing.toFloat(),
+                compactPadPx = homeCardSidePadding,
+                compactGapPx = compactModuleGapPx,
+            ) ?: return@derivedStateOf null
             CardColumnDropPreview(drag.module.id, index, height)
         }
     }
@@ -479,7 +531,9 @@ fun HomeScreen(
     }
     fun isOverTray(card: Rect): Boolean {
         val target = trayCoordinates?.takeIf { it.isAttached }?.boundsInWindow() ?: return false
-        val cardBody = Rect(card.left + homeCardSidePadding, card.top, card.right - homeCardSidePadding, card.bottom)
+        val fullWidthThreshold = homeInWindowRef[0].width * 0.72f
+        val sideInset = if (fullWidthThreshold > 0f && card.width >= fullWidthThreshold) homeCardSidePadding else 0f
+        val cardBody = Rect(card.left + sideInset, card.top, card.right - sideInset, card.bottom)
         return homeCardOverlapsTray(cardBody, target.inflate(-traySurfaceInset), trayOverlapWidthLimit)
     }
     fun updateTrayTarget(card: Rect?) {
@@ -493,26 +547,42 @@ fun HomeScreen(
             trayOpen = true
         }
     }
-    fun restoreModule(module: HomeModule, origin: Rect?, dropY: Float?): Boolean {
+    fun restoreModule(module: HomeModule, origin: Rect?, dropPoint: Offset?): Boolean {
         if (!isPageActive || !editingCards || !trayOpen || module !in hiddenModules ||
             displayedContent.source != viewModel.browsingSource.value ||
             returningCard != null || committingDrop != null) return false
-        val preview = liveTrayDrop?.takeIf { dropY != null && it.key == module.id }
-        val index = preview?.index ?: dropY?.let {
-            homeTrayInsertionIndex(it, unscrolledModuleTop - homeScrollState.value,
-                visibleModules.map { candidate -> moduleHeights[candidate] ?: 0 }, moduleSpacing)
+        val preview = liveTrayDrop?.takeIf { dropPoint != null && it.key == module.id }
+        val dropHeight = origin?.height?.roundToInt()?.takeIf { it > 0 } ?: with(density) { 100.dp.roundToPx() }
+        val index = preview?.index ?: dropPoint?.let { pt ->
+            homeTrayInsertionIndex2D(
+                pointerX = pt.x,
+                pointerY = pt.y,
+                listLeft = unscrolledModuleLeft,
+                listTop = unscrolledModuleTop - homeScrollState.value,
+                visibleModules = visibleModules,
+                draggingModule = module,
+                heights = moduleHeights,
+                dragHeightPx = dropHeight,
+                fullWidthPx = unscrolledModuleWidth,
+                spacingPx = moduleSpacing.toFloat(),
+                compactPadPx = homeCardSidePadding,
+                compactGapPx = compactModuleGapPx,
+            )
         }
         val before = index?.let(visibleModules::getOrNull)
         committingDrop = preview
         if (editMotion.spatialMotionEnabled && origin != null && module in availableModules) {
-            returningCard = HomeModuleReturn(module, origin, fromDrag = dropY != null)
+            returningCard = HomeModuleReturn(module, origin, fromDrag = dropPoint != null)
         }
-        val placementMessage = if (module in availableModules) null else when (module) {
-            HomeModule.NETEASE_MODE_PAIR -> "已加入主页，登录网易云音乐账号后显示"
-            HomeModule.PLUGIN_RECOMMENDATIONS -> "已加入主页，切换到有推荐内容的插件音源后显示"
-            HomeModule.RECENT_PLAYBACK -> "已加入主页，有推荐歌单或当前音源的播放记录后显示"
+        val placementMessage = if (module in availableModules) null else when {
+            module == HomeModule.NETEASE_RADAR -> "已加入主页，登录网易云音乐账号后显示"
+            module.isCompact -> "已加入主页，切换到对应音源后显示"
+            module == HomeModule.PLUGIN_RECOMMENDATIONS -> "已加入主页，切换到有推荐内容的插件音源后显示"
+            module == HomeModule.RECENT_PLAYBACK -> "已加入主页，在网易云、酷狗或 QQ 音乐音源下显示推荐歌单"
             else -> module.recommendationProvider?.let { provider ->
-                "已加入主页，使用已登录的${allRecommendationCards.getValue(provider).name}时显示"
+                allRecommendationCards[provider]?.let { card ->
+                    "已加入主页，使用已登录的${card.name}时显示"
+                }
             }
         }
         viewModel.addHomeModule(module, before, placementMessage)
@@ -554,7 +624,6 @@ fun HomeScreen(
     val homeLifecycleState by homeLifecycle.currentStateAsState()
     val acceptsHomePlayback = isPageActive && !editingCards && !searchVisible && homeLifecycleState == Lifecycle.State.RESUMED
     var playbackRequest by remember(acceptsHomePlayback, browsingSource) { mutableStateOf<HomePlaybackRequest?>(null) }
-    val openRecentPlayer by rememberUpdatedState(onOpenPlayer)
     LaunchedEffect(playbackRequest, acceptsHomePlayback, browsingSource) {
         val request = playbackRequest ?: return@LaunchedEffect
         if (!acceptsHomePlayback) return@LaunchedEffect
@@ -562,26 +631,27 @@ fun HomeScreen(
             !editingCards && !searchVisible
         try {
             when (request) {
-                is HomePlaybackRequest.Recent -> {
-                    if (!viewModel.playSession(request.session, ::isCurrent) || !isCurrent()) return@LaunchedEffect
-                    openRecentPlayer()
-                }
                 is HomePlaybackRequest.PluginRecommendation -> viewModel.playPluginRecommendation(request.card, ::isCurrent)
-                HomePlaybackRequest.NeteaseRoam -> {
-                    viewModel.playNeteasePersonalFm(::isCurrent)
-                }
-                HomePlaybackRequest.NeteaseHeartbeat -> {
-                    viewModel.playNeteaseHeartbeat(::isCurrent)
-                }
+                HomePlaybackRequest.NeteaseRoam -> viewModel.playNeteasePersonalFm(::isCurrent)
+                HomePlaybackRequest.NeteaseHeartbeat -> viewModel.playNeteaseHeartbeat(::isCurrent)
+                HomePlaybackRequest.KugouBrush -> viewModel.playKugouBrush(::isCurrent)
+                HomePlaybackRequest.KugouGuessLike -> viewModel.playKugouGuessLike(::isCurrent)
+                HomePlaybackRequest.QqGuessLike -> viewModel.playQqGuessLike(::isCurrent)
+                HomePlaybackRequest.QqBrush -> viewModel.playQqBrush(::isCurrent)
+                is HomePlaybackRequest.BodianMode -> viewModel.playBodianMode(request.mode, ::isCurrent)
             }
         } catch (cancelled: CancellationException) {
             throw cancelled
         } catch (error: Exception) {
             if (isCurrent()) {
                 val reason = when (request) {
-                    is HomePlaybackRequest.Recent -> "最近播放暂时无法恢复"
                     HomePlaybackRequest.NeteaseRoam -> "私人漫游暂时无法开启"
                     HomePlaybackRequest.NeteaseHeartbeat -> "心动模式暂时无法开启"
+                    HomePlaybackRequest.KugouBrush -> "酷狗刷歌暂时无法开启"
+                    HomePlaybackRequest.KugouGuessLike -> "酷狗猜你喜欢暂时无法开启"
+                    HomePlaybackRequest.QqGuessLike -> "QQ 猜你喜欢暂时无法开启"
+                    HomePlaybackRequest.QqBrush -> "QQ 刷歌暂时无法开启"
+                    is HomePlaybackRequest.BodianMode -> "${request.mode.title}暂时无法开启"
                     is HomePlaybackRequest.PluginRecommendation -> "此推荐暂时无法播放"
                 }
                 AppNoticeCenter.post(error.message ?: reason, failure = true)
@@ -590,15 +660,6 @@ fun HomeScreen(
             if (playbackRequest === request) playbackRequest = null
         }
     }
-    val radarArtworkPreparation = rememberHomeRadarArtworkPreparation(
-        snapshot = neteaseRadarMosaic,
-        accountSession = accountViewModel.neteaseSession,
-        scrollState = homeScrollState,
-        enabled = isPageActive && contentReady && !searchVisible && !pluginSelected && neteaseLoggedIn &&
-            (selectedBuiltin == null || selectedBuiltin == MusicSource.NETEASE.name) &&
-            homeModuleOrder?.contains(HomeModule.NETEASE_RADAR) == true &&
-            com.songguomusic.app.ui.motion.LocalDecorativeMotionAllowed.current,
-    )
     val renderModule: @Composable (HomeModule, HomeSourcePresentation, Boolean, Boolean) -> Unit =
         { module, content, onHome, lifted ->
             val retiring = content.source != browsingSource || content.source != displayedContent.source
@@ -606,14 +667,43 @@ fun HomeScreen(
                 content.source == viewModel.browsingSource.value
             val provider = module.recommendationProvider
             when {
+                module == HomeModule.NETEASE_RADAR -> {
+                    val radarList = content.radarPlaylists
+                        .ifEmpty { if (onHome) emptyList() else neteaseRadarPlaylists }
+                    if (radarList.isNotEmpty()) {
+                        HomeMoreRecommendationsCard(
+                            playlists = radarList,
+                            modifier = Modifier.progressivePageItem(),
+                            marqueeAllowed = onHome && isPageActive && !retiring && !lifted && !editingCards,
+                            meta = HomePlaylistShelfMeta(
+                                title = "雷达歌单",
+                                cardTestTag = "home_radar_playlists_card",
+                                titleTestTag = "home_radar_playlists_title",
+                                shelfTestTag = "home_radar_playlists_shelf",
+                            ),
+                            sourceKey = RadarPlaylistsCardSourceKey.takeIf { onHome && !retiring },
+                            onArtworkSettled = if (onHome) onArtworkSettled else { _ -> },
+                            onOpenPlaylistAt = { index ->
+                                if (canOpen()) {
+                                    onOpenRecommendedPlaylists(
+                                        MusicSource.NETEASE,
+                                        index,
+                                        RECOMMENDED_KIND_RADAR,
+                                    )
+                                }
+                            },
+                        )
+                    } else if (!onHome) {
+                        Box(Modifier.fillMaxWidth().padding(horizontal = PageCardMetrics.HorizontalPadding)) {
+                            HomeRecommendationMessage("雷达歌单")
+                        }
+                    }
+                }
                 provider != null -> {
-                    val liveRadar = onHome && provider == RecommendationProvider.NETEASE_RADAR && !retiring
-                    if (liveRadar) SideEffect { radarArtworkPreparation.updateCardLifted(lifted) }
                     val visual = content.recommendations.getValue(provider)
                     RecommendationStrip(
                         modifier = Modifier.fillMaxWidth().padding(horizontal = PageCardMetrics.HorizontalPadding)
-                            .progressivePageItem().testTag("home_motion_recommendation_${provider.name}")
-                            .then(if (liveRadar) Modifier.onGloballyPositioned(radarArtworkPreparation::placeCard) else Modifier),
+                            .progressivePageItem().testTag("home_motion_recommendation_${provider.name}"),
                         visual = visual,
                         clickEnabled = onHome && !lifted && !retiring && !editingCards,
                         onArtworkSettled = if (onHome) onArtworkSettled else { _ -> },
@@ -626,25 +716,116 @@ fun HomeScreen(
                         },
                     )
                 }
-                module == HomeModule.NETEASE_MODE_PAIR -> {
-                    if (content.showNeteaseModes || !onHome) {
-                        HomeNeteaseModesRow(
-                            roamCoverUrl = neteaseRoamCoverUrl.takeIf { onHome && !retiring },
-                            heartbeatCoverUrl = neteaseHeartbeatCoverUrl.takeIf { onHome && !retiring },
-                            roamBusy = neteaseRoamBusy && onHome && !retiring,
-                            heartbeatBusy = neteaseHeartbeatBusy && onHome && !retiring,
-                            activeMode = activeNeteaseMode.takeIf { onHome && !retiring },
-                            isPlaying = playerIsPlaying,
-                            clickEnabled = onHome && !lifted && !retiring && !editingCards && content.showNeteaseModes,
-                            onStartRoam = {
-                                if (canOpen() && acceptsHomePlayback) playbackRequest = HomePlaybackRequest.NeteaseRoam
-                            },
-                            onStartHeartbeat = {
-                                if (canOpen() && acceptsHomePlayback) playbackRequest = HomePlaybackRequest.NeteaseHeartbeat
-                            },
-                            modifier = Modifier.progressivePageItem().testTag("home_motion_netease_modes"),
-                        )
+                module == HomeModule.NETEASE_ROAM -> {
+                    val live = onHome && !retiring
+                    HomeNeteaseRoamCard(
+                        coverUrl = neteaseRoamCoverUrl.takeIf { live },
+                        busy = neteaseRoamBusy && live,
+                        active = activeNeteaseMode == "FM" && live,
+                        playing = activeNeteaseMode == "FM" && playerIsPlaying && live,
+                        enabled = live && !lifted && !editingCards && !neteaseRoamBusy && !neteaseHeartbeatBusy &&
+                            content.discoveryModesSource == MusicSource.NETEASE,
+                        onClick = { if (canOpen() && acceptsHomePlayback) playbackRequest = HomePlaybackRequest.NeteaseRoam },
+                        modifier = Modifier.progressivePageItem(),
+                    )
+                }
+                module == HomeModule.NETEASE_HEARTBEAT -> {
+                    val live = onHome && !retiring
+                    HomeNeteaseHeartbeatCard(
+                        coverUrl = neteaseHeartbeatCoverUrl.takeIf { live },
+                        busy = neteaseHeartbeatBusy && live,
+                        active = activeNeteaseMode == "HEARTBEAT" && live,
+                        playing = activeNeteaseMode == "HEARTBEAT" && playerIsPlaying && live,
+                        enabled = live && !lifted && !editingCards && !neteaseRoamBusy && !neteaseHeartbeatBusy &&
+                            content.discoveryModesSource == MusicSource.NETEASE,
+                        onClick = { if (canOpen() && acceptsHomePlayback) playbackRequest = HomePlaybackRequest.NeteaseHeartbeat },
+                        modifier = Modifier.progressivePageItem(),
+                    )
+                }
+                module == HomeModule.KUGOU_BRUSH -> {
+                    val live = onHome && !retiring
+                    HomeKugouBrushCard(
+                        coverUrl = discoveryCoverUrls["kugou_brush"].takeIf { live },
+                        brushSelection = kugouBrushSelection,
+                        busy = kugouBrushBusy && live,
+                        active = activeDiscoveryModeKey == "KUGOU_BRUSH" && live,
+                        playing = activeDiscoveryModeKey == "KUGOU_BRUSH" && playerIsPlaying && live,
+                        enabled = live && !lifted && !editingCards && !kugouBrushBusy && !kugouGuessBusy,
+                        onStartBrush = { if (canOpen() && acceptsHomePlayback) playbackRequest = HomePlaybackRequest.KugouBrush },
+                        onOpenBrushPicker = {
+                            if (canOpen() && acceptsHomePlayback) {
+                                viewModel.ensureKugouScenes()
+                                showKugouBrushPicker = true
+                            }
+                        },
+                        modifier = Modifier.progressivePageItem(),
+                    )
+                }
+                module == HomeModule.KUGOU_GUESS -> {
+                    val live = onHome && !retiring
+                    HomeKugouGuessCard(
+                        coverUrl = discoveryCoverUrls["kugou_guess"].takeIf { live },
+                        busy = kugouGuessBusy && live,
+                        active = activeDiscoveryModeKey == "KUGOU_GUESS" && live,
+                        playing = activeDiscoveryModeKey == "KUGOU_GUESS" && playerIsPlaying && live,
+                        enabled = live && !lifted && !editingCards && !kugouBrushBusy && !kugouGuessBusy,
+                        onClick = { if (canOpen() && acceptsHomePlayback) playbackRequest = HomePlaybackRequest.KugouGuessLike },
+                        modifier = Modifier.progressivePageItem(),
+                    )
+                }
+                module == HomeModule.QQ_GUESS -> {
+                    val live = onHome && !retiring
+                    HomeQqGuessCard(
+                        coverUrl = discoveryCoverUrls["qq_guess"].takeIf { live },
+                        busy = qqGuessBusy && live,
+                        active = activeDiscoveryModeKey == "QQ_GUESS" && live,
+                        playing = activeDiscoveryModeKey == "QQ_GUESS" && playerIsPlaying && live,
+                        enabled = live && !lifted && !editingCards && !qqGuessBusy && !qqBrushBusy,
+                        onClick = { if (canOpen() && acceptsHomePlayback) playbackRequest = HomePlaybackRequest.QqGuessLike },
+                        modifier = Modifier.progressivePageItem(),
+                    )
+                }
+                module == HomeModule.QQ_BRUSH -> {
+                    val live = onHome && !retiring
+                    HomeQqBrushCard(
+                        coverUrl = discoveryCoverUrls["qq_brush"].takeIf { live },
+                        brushSelection = qqBrushSelection,
+                        busy = qqBrushBusy && live,
+                        active = activeDiscoveryModeKey == "QQ_BRUSH" && live,
+                        playing = activeDiscoveryModeKey == "QQ_BRUSH" && playerIsPlaying && live,
+                        enabled = live && !lifted && !editingCards && !qqGuessBusy && !qqBrushBusy,
+                        onStartBrush = { if (canOpen() && acceptsHomePlayback) playbackRequest = HomePlaybackRequest.QqBrush },
+                        onOpenBrushPicker = { if (canOpen() && acceptsHomePlayback) showQqBrushPicker = true },
+                        modifier = Modifier.progressivePageItem(),
+                    )
+                }
+                module == HomeModule.BODIAN_PRIVATE ||
+                    module == HomeModule.BODIAN_FRESH ||
+                    module == HomeModule.BODIAN_FAMILIAR ||
+                    module == HomeModule.BODIAN_AI_DJ -> {
+                    val live = onHome && !retiring
+                    val mode = when (module) {
+                        HomeModule.BODIAN_PRIVATE -> com.songguomusic.app.data.remote.BodianDiscoveryMode.PRIVATE_RECOMMEND
+                        HomeModule.BODIAN_FRESH -> com.songguomusic.app.data.remote.BodianDiscoveryMode.FRESH_EXPLORE
+                        HomeModule.BODIAN_FAMILIAR -> com.songguomusic.app.data.remote.BodianDiscoveryMode.HOT_FAMILIAR
+                        else -> com.songguomusic.app.data.remote.BodianDiscoveryMode.AI_DJ
                     }
+                    val activeBodian = com.songguomusic.app.data.remote.BodianDiscoveryMode
+                        .fromPlaylistKey(activeDiscoveryModeKey.takeIf { live })
+                    HomeBodianModeCard(
+                        mode = mode,
+                        coverUrl = discoveryCoverUrls["bodian_${mode.id}"].takeIf { live },
+                        busy = bodianBusyMode == mode && live,
+                        active = activeBodian == mode,
+                        playing = activeBodian == mode && playerIsPlaying,
+                        enabled = live && !lifted && !editingCards && bodianBusyMode == null,
+                        onClick = {
+                            if (canOpen() && acceptsHomePlayback) {
+                                playbackRequest = HomePlaybackRequest.BodianMode(mode)
+                            }
+                        },
+                        modifier = Modifier.progressivePageItem(),
+                    )
                 }
                 module == HomeModule.PLUGIN_RECOMMENDATIONS -> {
                     val plugin = content.plugin
@@ -718,32 +899,71 @@ fun HomeScreen(
                     }
                 }
                 module == HomeModule.RECENT_PLAYBACK -> {
-                    val recPlaylists = content.recommendedPlaylists
-                        .ifEmpty { if (onHome) emptyList() else neteaseRecommendedPlaylists }
-                    val recents = content.recents.ifEmpty { if (onHome) emptyList() else allRecentPlayback }
+                    val recSource = content.recommendedPlaylistsSource ?: MusicSource.NETEASE
+                    val recPlaylists = content.recommendedPlaylists.ifEmpty {
+                        if (onHome) emptyList()
+                        else when (recSource) {
+                            MusicSource.KUGOU -> kugouRecommendedPlaylists
+                            MusicSource.QQ -> qqRecommendedPlaylists
+                            else -> neteaseRecommendedPlaylists
+                        }
+                    }
+                    val shelfMeta = when (recSource) {
+                        MusicSource.KUGOU -> HomePlaylistShelfMeta(
+                            title = "推荐歌单",
+                            defaultSubtitle = "酷狗推荐",
+                        )
+                        MusicSource.QQ -> HomePlaylistShelfMeta(
+                            title = "推荐歌单",
+                            defaultSubtitle = "QQ音乐推荐",
+                        )
+                        else -> HomePlaylistShelfMeta(
+                            title = "专属歌单",
+                            defaultSubtitle = "网易云推荐",
+                        )
+                    }
+                    val shelfRefreshing = when (recSource) {
+                        MusicSource.KUGOU -> kugouRecommendedRefreshing
+                        MusicSource.QQ -> qqRecommendedRefreshing
+                        else -> neteaseExclusiveRefreshing
+                    }
+                    val shelfRefreshAction: (() -> Unit)? = if (onHome && !retiring && !editingCards) {
+                        when (recSource) {
+                            MusicSource.KUGOU -> ({ viewModel.refreshKugouRecommendedPlaylists() })
+                            MusicSource.QQ -> ({ viewModel.refreshQqRecommendedPlaylists() })
+                            else -> ({ viewModel.refreshNeteaseExclusivePlaylists() })
+                        }
+                    } else null
+                    val shelfKind = when (recSource) {
+                        MusicSource.KUGOU -> RECOMMENDED_KIND_KUGOU
+                        MusicSource.QQ -> RECOMMENDED_KIND_QQ
+                        else -> RECOMMENDED_KIND_EXCLUSIVE
+                    }
                     when {
                         recPlaylists.isNotEmpty() -> {
                             HomeMoreRecommendationsCard(
                                 playlists = recPlaylists,
                                 modifier = Modifier.progressivePageItem(),
                                 marqueeAllowed = onHome && isPageActive && !retiring && !lifted && !editingCards,
+                                meta = shelfMeta,
                                 sourceKey = MoreRecommendationsCardSourceKey.takeIf { onHome && !retiring },
+                                refreshing = shelfRefreshing && onHome && !retiring,
+                                onRefresh = shelfRefreshAction,
                                 onArtworkSettled = if (onHome) onArtworkSettled else { _ -> },
                                 onOpenPlaylistAt = { index ->
-                                    if (canOpen()) onOpenRecommendedPlaylists(MusicSource.NETEASE, index)
+                                    if (canOpen()) {
+                                        onOpenRecommendedPlaylists(
+                                            recSource,
+                                            index,
+                                            shelfKind,
+                                        )
+                                    }
                                 },
                             )
                         }
-                        recents.isEmpty() && !onHome -> {
+                        !onHome -> {
                             Box(Modifier.fillMaxWidth().padding(horizontal = PageCardMetrics.HorizontalPadding)) {
-                                HomeRecommendationMessage("推荐歌单")
-                            }
-                        }
-                        else -> {
-                            HomeRecentPlaybackCard(entries = recents.take(4), modifier = Modifier.progressivePageItem(),
-                                marqueeAllowed = onHome && isPageActive && !retiring && !lifted && !editingCards,
-                                onArtworkSettled = if (onHome) onArtworkSettled else { _ -> }) { session ->
-                                if (canOpen() && acceptsHomePlayback) playbackRequest = HomePlaybackRequest.Recent(session)
+                                HomeRecommendationMessage(shelfMeta.title)
                             }
                         }
                     }
@@ -778,7 +998,6 @@ fun HomeScreen(
     ) {
     CompositionLocalProvider(LocalCoverBackdrop provides searchBackdrop) {
     Box(Modifier.fillMaxSize().onGloballyPositioned { coordinates ->
-        radarArtworkPreparation.placeViewport(coordinates)
         homeInWindowRef[0] = coordinates.boundsInWindow()
     }) {
         CaptureCoverBackdrop { capture ->
@@ -825,7 +1044,9 @@ fun HomeScreen(
                 }, { homeInWindowRef[0] }, contentBottomPadding)
                 val dropPreview = if (editThisSource) committingDrop ?: liveTrayDrop else null
                 val recommendationMessage = content.source.homeRecommendationMessage(
-                    hasRecommendations = content.recommendations.isNotEmpty(),
+                    hasRecommendations = content.recommendations.isNotEmpty() ||
+                        content.discoveryModesSource != null ||
+                        content.recommendedPlaylists.isNotEmpty(),
                     pluginUnavailable = content.plugin == null && content.pluginResolved,
                 )
                 Column(
@@ -843,7 +1064,10 @@ fun HomeScreen(
                         items = visible,
                         itemKey = HomeModule::id,
                         modifier = if (editThisSource) Modifier.onGloballyPositioned {
-                            unscrolledModuleTop = it.localToWindow(Offset.Zero).y + homeScrollState.value
+                            val origin = it.localToWindow(Offset.Zero)
+                            unscrolledModuleLeft = origin.x
+                            unscrolledModuleTop = origin.y + homeScrollState.value
+                            if (it.size.width > 0) unscrolledModuleWidth = it.size.width.toFloat()
                         } else Modifier,
                         spacing = recommendationCardSpacing,
                         shape = RoundedCornerShape(22.dp),
@@ -851,6 +1075,9 @@ fun HomeScreen(
                         externalDropPreviewContent = { previewKey ->
                             HomeModule.entries.firstOrNull { it.id == previewKey }?.let { HomeTrayDropSlot(it) }
                         },
+                        isCompactKey = { id -> HomeModule.entries.firstOrNull { it.id == id }?.isCompact == true },
+                        compactHorizontalPadding = PageCardMetrics.HorizontalPadding,
+                        compactGap = 6.dp,
                         reorderEnabled = canEdit && !trayOpen,
                         editWiggle = editThisSource && !trayOpen,
                         canCatchOnDown = editThisSource && !trayOpen,
@@ -946,6 +1173,35 @@ fun HomeScreen(
             }
         }
 
+        if (showKugouBrushPicker) {
+            KugouBrushPickerDialog(
+                selection = kugouBrushSelection,
+                scenes = kugouBrushScenes,
+                accentColor = Color(0xFF2F8CFF),
+                onSelectMode = { mode ->
+                    viewModel.selectKugouBrushMode(mode)
+                    showKugouBrushPicker = false
+                },
+                onSelectScene = { scene ->
+                    viewModel.selectKugouBrushScene(scene)
+                    showKugouBrushPicker = false
+                },
+                onDismiss = { showKugouBrushPicker = false },
+            )
+        }
+        if (showQqBrushPicker) {
+            QqBrushPickerDialog(
+                selection = qqBrushSelection,
+                options = qqBrushOptions,
+                accentColor = Color(0xFF22C97D),
+                onSelectOption = { option ->
+                    viewModel.selectQqBrushOption(option)
+                    showQqBrushPicker = false
+                },
+                onDismiss = { showQqBrushPicker = false },
+            )
+        }
+
     }
     }
     }
@@ -968,25 +1224,33 @@ private val recommendationCardHeight = 92.dp
 private val recommendationCardSpacing = 12.dp
 
 private sealed interface HomePlaybackRequest {
-    data class Recent(val session: RecentSession) : HomePlaybackRequest
     data class PluginRecommendation(val card: PluginHomeCard) : HomePlaybackRequest
     data object NeteaseRoam : HomePlaybackRequest
     data object NeteaseHeartbeat : HomePlaybackRequest
+    data object KugouBrush : HomePlaybackRequest
+    data object KugouGuessLike : HomePlaybackRequest
+    data object QqGuessLike : HomePlaybackRequest
+    data object QqBrush : HomePlaybackRequest
+    data class BodianMode(val mode: com.songguomusic.app.data.remote.BodianDiscoveryMode) : HomePlaybackRequest
 }
 
 private data class HomeSourcePresentation(
     val source: HomeBrowsingSource?,
     val recommendations: Map<RecommendationProvider, RecommendationVisual>,
-    val recents: List<HomeRecentPlayback>,
+    val radarPlaylists: List<com.songguomusic.app.data.remote.NeteaseRecommendedPlaylist>,
     val recommendedPlaylists: List<com.songguomusic.app.data.remote.NeteaseRecommendedPlaylist>,
-    val showNeteaseModes: Boolean,
+    val recommendedPlaylistsSource: MusicSource?,
+    val discoveryModesSource: MusicSource?,
     val plugin: PluginAppSource?,
     val pluginState: PluginHomeState,
     val pluginResolved: Boolean,
 )
 
 private val homeModulesWithoutRecommendations = HomeModule.entries.filter {
-    it.recommendationProvider == null && it != HomeModule.PLUGIN_RECOMMENDATIONS && it != HomeModule.NETEASE_MODE_PAIR
+    it.recommendationProvider == null &&
+        !it.isCompact &&
+        it != HomeModule.PLUGIN_RECOMMENDATIONS &&
+        it != HomeModule.RECENT_PLAYBACK
 }
 
 private val HomeBrowsingSource?.supportsHomeRecommendations: Boolean
@@ -1006,13 +1270,14 @@ internal fun HomeBrowsingSource?.homeRecommendationMessage(
 }
 
 private fun HomeSourcePresentation.availableModules(): List<HomeModule> = source.configurableHomeModules().filter { module ->
-    module.recommendationProvider?.let(recommendations::containsKey) ?: when (module) {
-        HomeModule.NETEASE_MODE_PAIR -> showNeteaseModes
-        HomeModule.PLUGIN_RECOMMENDATIONS -> plugin != null
-        HomeModule.WEEKLY_LISTENING, HomeModule.LISTENING_CURVE -> true
-        HomeModule.RECENT_PLAYBACK -> recommendedPlaylists.isNotEmpty() || recents.isNotEmpty()
-        HomeModule.IMMERSIVE -> true
-        else -> false
+    when {
+        module == HomeModule.NETEASE_RADAR -> radarPlaylists.isNotEmpty()
+        module.isCompact -> module.compactSource == discoveryModesSource
+        module == HomeModule.PLUGIN_RECOMMENDATIONS -> plugin != null
+        module == HomeModule.WEEKLY_LISTENING || module == HomeModule.LISTENING_CURVE -> true
+        module == HomeModule.RECENT_PLAYBACK -> recommendedPlaylists.isNotEmpty()
+        module == HomeModule.IMMERSIVE -> true
+        else -> module.recommendationProvider?.let(recommendations::containsKey) == true
     }
 }
 
@@ -1116,7 +1381,7 @@ private fun BoxScope.HomeModuleTrayHost(
     choices: List<HomeModule>,
     glassColorState: State<Color>,
     returningCard: HomeModuleReturn?,
-    onRestore: (HomeModule, Rect?, Float?) -> Boolean,
+    onRestore: (HomeModule, Rect?, Offset?) -> Boolean,
     onDismiss: () -> Unit,
     onDragPreview: (HomeTrayDragPreview?) -> Unit,
     preview: @Composable (HomeModule) -> Unit,

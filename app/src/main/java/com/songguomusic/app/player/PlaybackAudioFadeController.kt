@@ -232,7 +232,11 @@ internal class PlaybackAudioFadeController(
     private var rampJob: Job? = null
     private var generation = 0L
     private class PendingFadeIn(
-        val player: Player, val durationMs: Long, val startGain: Float, val useResumeCurve: Boolean,
+        val player: Player,
+        val durationMs: Long,
+        val startGain: Float,
+        val useResumeCurve: Boolean,
+        val armedAtMs: Long,
     )
     private var pendingFadeIn: PendingFadeIn? = null
     private var outroAttenuated = false
@@ -280,6 +284,15 @@ internal class PlaybackAudioFadeController(
 
     /** Watchdog called by the position ticker: heals any stuck low volume when no fade owns it. */
     fun ensureAudibleWhenPlaying(player: Player) {
+        val pending = pendingFadeIn
+        if (pending != null && pending.player === player && player.isPlaying &&
+            player.volume <= 0.02f && nowMs() - pending.armedAtMs >= 1_500L
+        ) {
+            pendingFadeIn = null
+            outroAttenuated = false
+            writePrimaryVolume(player, 1f)
+            return
+        }
         if (isRampActive || isOverlapCrossfadeActive || isFadingOutToPause || pendingFadeIn != null || outroAttenuated) {
             return
         }
@@ -632,7 +645,7 @@ internal class PlaybackAudioFadeController(
                             crossfadeOnFinished = null
                             crossfadeProgress = 0f
                             if (incoming.playWhenReady) {
-                                pendingFadeIn = PendingFadeIn(incoming, inDurationMs, 0f, false)
+                                pendingFadeIn = PendingFadeIn(incoming, inDurationMs, 0f, false, armedAtMs = nowMs())
                                 if (incoming.isPlaying) {
                                     onPlaybackStarted(incoming)
                                 }
@@ -927,7 +940,7 @@ internal class PlaybackAudioFadeController(
         isFadingOutToPause = false
         outroAttenuated = false
         val safeStart = startGain.coerceIn(0f, 1f)
-        pendingFadeIn = PendingFadeIn(player, durationMs, safeStart, useResumeCurve)
+        pendingFadeIn = PendingFadeIn(player, durationMs, safeStart, useResumeCurve, armedAtMs = nowMs())
         writePrimaryVolume(player, safeStart)
     }
 

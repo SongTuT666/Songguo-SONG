@@ -23,7 +23,7 @@ import com.songguomusic.app.data.prefs.AudioDecoderPreference
 
 private const val DECODER_LOG_TAG = "SongguoAudioDecoder"
 private const val HIGH_PRECISION_CLOCK_INTERVAL_US = 10_000L
-private const val LYRICS_PRECISION_CLOCK_INTERVAL_US = 50_000L
+private const val LYRICS_PRECISION_CLOCK_INTERVAL_US = 120_000L
 
 internal enum class AudioDecoderKind(val label: String) {
     HARDWARE_OFFLOAD("硬件直通 (DSP)"),

@@ -4,6 +4,7 @@ import com.songguomusic.app.data.model.LyricDocument
 import com.songguomusic.app.data.model.LyricWordTimingFormat
 import com.songguomusic.app.data.remote.PlatformLyricsPayload
 import com.songguomusic.app.lyrics.LrcParser
+import com.songguomusic.app.lyrics.TtmlLyricsParser
 import com.songguomusic.app.lyrics.WordTimedLyricsParser
 import com.songguomusic.app.lyrics.withEstimatedWordTimings
 import com.songguomusic.app.util.ZhConv
@@ -86,11 +87,11 @@ internal class ParsedLyricsCache(
         // Conservative structural accounting rather than a claim about exact Android heap size.
         fun text(value: String?): Long = if (value == null) 0 else 40L + value.length.toLong() * 2
         var size = 256L + text(key.sourceKey) + text(key.payload.originalLrc) +
-            text(key.payload.translationLrc) + text(key.payload.wordTimedLyrics)
+            text(key.payload.translationLrc) + text(key.payload.wordTimedLyrics) + text(key.payload.romanizationLrc)
         for ((name, value) in document.metadata) size += 64 + text(name) + text(value)
         for (line in document.lines) {
-            size += 128 + text(line.text) + text(line.translation)
-            for (word in line.words) size += 96 + text(word.text)
+            size += 160 + text(line.text) + text(line.translation) + text(line.romanization) + text(line.agent)
+            for (word in line.words) size += 96 + text(word.text) + (word.singer?.let { 32L + text(it.agent) } ?: 0L)
         }
         return size
     }
@@ -99,12 +100,18 @@ internal class ParsedLyricsCache(
 /** The existing same-source LRC/word parser path, shared by cold cache fills and parser tests. */
 internal fun parseLyricPayload(key: ParsedLyricsKey): LyricDocument? {
     val payload = key.payload
+    if (TtmlLyricsParser.looksLikeXml(payload.originalLrc)) {
+        return TtmlLyricsParser.parse(payload.originalLrc)?.displayLyrics(
+            key.simplify, key.preserveEmptyCues, key.includeWordTimings, key.estimateWordTimingsForTrackDurationMs,
+        )
+    }
     val lrc = if (key.simplify) ZhConv.toSimple(payload.originalLrc) else payload.originalLrc
     val document = LrcParser.parse(
         lrc,
         payload.translationLrc?.let { if (key.simplify) ZhConv.toSimple(it) else it },
         preserveEmptyCues = key.preserveEmptyCues,
         applyDeclaredOffset = !key.neteaseLrcTimeline,
+        romanizationLrc = payload.romanizationLrc,
     ) ?: return null
     if (!key.includeWordTimings) return document
     val rawWords = payload.wordTimedLyrics
@@ -126,4 +133,31 @@ internal fun parseLyricPayload(key: ParsedLyricsKey): LyricDocument? {
         document
     }
     return key.estimateWordTimingsForTrackDurationMs?.let(withNative::withEstimatedWordTimings) ?: withNative
+}
+
+/** 插件与 TTML 都先解析原文，繁简转换仅作用于显示文本，原始 XML 属性、ID 与词下标不变。 */
+internal fun LyricDocument.displayLyrics(
+    simplify: Boolean,
+    preserveEmptyCues: Boolean,
+    includeWords: Boolean,
+    durationMs: Long?,
+): LyricDocument {
+    val selected = copy(lines = lines.mapNotNull { line ->
+        if (!preserveEmptyCues && line.text.isBlank()) return@mapNotNull null
+        val converted = if (simplify) ZhConv.toSimple(line.text) else line.text
+        val text = if (includeWords && line.words.isNotEmpty() && converted.length != line.text.length) line.text else converted
+        line.copy(
+            text = text,
+            translation = if (simplify) line.translation?.let(ZhConv::toSimple) else line.translation,
+            words = when {
+                !includeWords -> emptyList()
+                text == line.text -> line.words
+                else -> line.words.map { word ->
+                    word.copy(text = text.substring(word.startChar, word.endChar))
+                }
+            },
+        )
+    })
+    return if (durationMs != null && includeWords && metadata["format"] != "ttml")
+        selected.withEstimatedWordTimings(durationMs) else selected
 }

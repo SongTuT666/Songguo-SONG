@@ -218,14 +218,14 @@ class QqPlaylistPlaybackTest {
     }
 
     @Test fun completePlaylistRowUsesThePlaybackTypeOfTheSameRecording() = runBlocking {
-        val row = track("""{"id":42,"mid":"003TrackABC","name":"测试曲目","songtype":13,
-            "file":{"media_mid":"002AudioXYZ"},"interval":265,"pay":{"pay_play":0}}""")
-        val provider = detailProvider("""{"id":42,"mid":"003TrackABC","name":"详情","type":0,
-            "file":{"media_mid":"002AudioXYZ"},"interval":265,"pay":{"pay_play":0}}""")
+        val row = track("""{"id":275638836,"mid":"003Bc5wI1B038f","name":"不为谁而作的歌","songtype":13,
+            "file":{"media_mid":"000CuYaw2E7pIE"},"interval":265,"pay":{"pay_play":0}}""")
+        val provider = detailProvider("""{"id":275638836,"mid":"003Bc5wI1B038f","name":"详情","type":0,
+            "file":{"media_mid":"000CuYaw2E7pIE"},"interval":265,"pay":{"pay_play":0}}""")
         val resolved = provider.playbackMetadata(row)
         assertEquals(row.copy(platformData = row.platformData + ("songtype" to "0")), resolved)
         assertEquals(resolved, provider.playbackMetadata(resolved))
-        assertDetailRequests("""{"song_mid":"003TrackABC","song_type":13}""")
+        assertDetailRequests("""{"song_mid":"003Bc5wI1B038f","song_type":13}""")
     }
 
     @Test fun directoryTypeIsReplacedOnlyWhenTheDetailConfirmsTheRecordingAndType() = runBlocking {

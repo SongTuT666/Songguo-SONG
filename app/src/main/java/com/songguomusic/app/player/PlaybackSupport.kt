@@ -754,12 +754,16 @@ internal fun detectPlaybackStallAction(
     stalledElapsedMs: Long,
     hasPlayerError: Boolean = false,
     hasMediaItem: Boolean = true,
+    positionFrozenMs: Long = 0L,
 ): PlaybackStallAction {
     if (!playWhenReady || suppressed || fadingOutToPause || recoveryInFlight) return PlaybackStallAction.NONE
     if (playbackState == Player.STATE_BUFFERING && !isLocal && stalledElapsedMs >= BUFFERING_STALL_RECOVERY_MS) {
         return PlaybackStallAction.REFRESH_ONLINE_URL
     }
     if (playbackState == Player.STATE_READY && !isPlaying && stalledElapsedMs >= READY_FROZEN_RECOVERY_MS) {
+        return PlaybackStallAction.RECOVER_STALLED_READY
+    }
+    if (playbackState == Player.STATE_READY && isPlaying && positionFrozenMs >= READY_FROZEN_RECOVERY_MS) {
         return PlaybackStallAction.RECOVER_STALLED_READY
     }
     if (playbackState == Player.STATE_IDLE && !hasPlayerError && hasMediaItem &&

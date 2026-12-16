@@ -695,7 +695,12 @@ class CatalogArtistViewModel @Inject constructor(
             try {
                 val detail = catalog.getArtist(artist, force)
                 if (!owns(artist, revision)) return@launch
-                if (appliedVersion(request) == appliedBefore) _profile.value = CatalogArtistUiState(detail.artist, detail.description)
+                if (appliedVersion(request) == appliedBefore) {
+                    _profile.value = CatalogArtistUiState(detail.artist, detail.description)
+                    if (!detail.artist.artworkUrl.isNullOrBlank()) {
+                        viewModelScope.launch { libraryHistory.updateArtistMetadata(detail.artist) }
+                    }
+                }
             } catch (error: CancellationException) {
                 throw error
             } catch (error: Exception) {
@@ -830,6 +835,9 @@ class CatalogArtistViewModel @Inject constructor(
                     val detail = catalog.getArtist(artist)
                     if (owns(artist, revision)) {
                         _profile.update { it.copy(artist = detail.artist, description = detail.description, error = null) }
+                        if (!detail.artist.artworkUrl.isNullOrBlank()) {
+                            viewModelScope.launch { libraryHistory.updateArtistMetadata(detail.artist) }
+                        }
                         markApplied(request)
                     }
                 }
@@ -949,6 +957,9 @@ class CatalogAlbumViewModel @Inject constructor(
                 if (!owns(album, revision)) return@launch
                 if (appliedVersion(request) == appliedBefore) {
                     _profile.value = CatalogAlbumUiState(detail.album, detail.description)
+                    if (!detail.album.artworkUrl.isNullOrBlank()) {
+                        viewModelScope.launch { libraryHistory.updateAlbumMetadata(detail.album) }
+                    }
                     // Album responses already carry their first track page. Reuse it on initial load.
                     if (populateSongs) _songs.value = songPages.record(request, detail.songs, _songs.value)
                 }
@@ -1043,6 +1054,9 @@ class CatalogAlbumViewModel @Inject constructor(
                     val detail = catalog.getAlbum(album)
                     if (!owns(album, revision)) return
                     _profile.update { it.copy(album = detail.album, description = detail.description, error = null) }
+                    if (!detail.album.artworkUrl.isNullOrBlank()) {
+                        viewModelScope.launch { libraryHistory.updateAlbumMetadata(detail.album) }
+                    }
                     val current = _songs.value
                     _songs.value = when {
                         songPages.accepts(request) -> songPages.replace(request, detail.songs, current)

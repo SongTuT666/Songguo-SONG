@@ -137,6 +137,9 @@ import com.songguomusic.app.ui.components.deriveBarColor
 import com.songguomusic.app.ui.screens.home.HomeScreen
 import com.songguomusic.app.ui.screens.home.HomeListeningWallViewModel
 import com.songguomusic.app.ui.screens.home.MoreRecommendationsCardSourceKey
+import com.songguomusic.app.ui.screens.home.RadarPlaylistsCardSourceKey
+import com.songguomusic.app.ui.screens.home.RECOMMENDED_KIND_EXCLUSIVE
+import com.songguomusic.app.ui.screens.home.RECOMMENDED_KIND_RADAR
 import com.songguomusic.app.ui.screens.home.RecommendedPlaylistsScreen
 import com.songguomusic.app.ui.screens.immersive.ImmersiveScreen
 import com.songguomusic.app.ui.screens.home.DailyRecommendationScreen
@@ -198,7 +201,7 @@ object Routes {
     const val IMMERSIVE = "immersive"
     const val DAILY_PATTERN = "daily/{source}"
     const val DAILY_COLLECTION_PATTERN = "daily/{source}/{collection}"
-    const val RECOMMENDED_PLAYLISTS_PATTERN = "recommended_playlists/{source}/{initialIndex}"
+    const val RECOMMENDED_PLAYLISTS_PATTERN = "recommended_playlists/{source}/{initialIndex}?kind={kind}"
     const val LISTENING_HISTORY = "listening_history"
     const val PLAYLIST_PATTERN = "playlist/{playlistId}"
     const val NETEASE_PLAYLIST_PATTERN = "netease_playlist/{playlistId}"
@@ -228,8 +231,11 @@ object Routes {
     }
     fun daily(source: MusicSource) = "daily/${source.name}"
     fun recommendation(source: MusicSource, collection: String) = "daily/${source.name}/$collection"
-    fun recommendedPlaylists(source: MusicSource, initialIndex: Int) =
-        "recommended_playlists/${source.name}/${initialIndex.coerceAtLeast(0)}"
+    fun recommendedPlaylists(
+        source: MusicSource,
+        initialIndex: Int,
+        kind: String = RECOMMENDED_KIND_EXCLUSIVE,
+    ) = "recommended_playlists/${source.name}/${initialIndex.coerceAtLeast(0)}?kind=$kind"
 }
 
 private val DailyRecommendationPageRoutes = setOf(Routes.DAILY_PATTERN, Routes.DAILY_COLLECTION_PATTERN)
@@ -2304,10 +2310,15 @@ private fun AppRootContent(measureHomeStartup: Boolean, motionSettingsReady: Boo
                                         openCardPage(Routes.platformPlaylist(playlist),
                                             playlistCardSourceKey(playlist.source.name, playlist.id), bodyOwner)
                                     },
-                                    onOpenRecommendedPlaylists = { source, initialIndex ->
+                                    onOpenRecommendedPlaylists = { source, initialIndex, kind ->
+                                        val sourceKey = if (kind == RECOMMENDED_KIND_RADAR) {
+                                            RadarPlaylistsCardSourceKey
+                                        } else {
+                                            MoreRecommendationsCardSourceKey
+                                        }
                                         openCardPage(
-                                            Routes.recommendedPlaylists(source, initialIndex),
-                                            MoreRecommendationsCardSourceKey,
+                                            Routes.recommendedPlaylists(source, initialIndex, kind),
+                                            sourceKey,
                                             bodyOwner,
                                         )
                                     },
@@ -3133,11 +3144,17 @@ private fun AppRootContent(measureHomeStartup: Boolean, motionSettingsReady: Boo
                     arguments = listOf(
                         navArgument("source") { type = NavType.StringType },
                         navArgument("initialIndex") { type = NavType.IntType; defaultValue = 0 },
+                        navArgument("kind") { type = NavType.StringType; defaultValue = RECOMMENDED_KIND_EXCLUSIVE },
                     ),
                     enterTransition = { slideInVertically(sourceSurfaceSpec(motion, true)) { 0 } },
                     popExitTransition = { roundedPagePopExit(motion) },
                 ) { entry ->
-                    val opener = cardPageOpeners[entry.id] ?: CardPageOpener(MoreRecommendationsCardSourceKey, null)
+                    val defaultSourceKey = if (entry.arguments?.getString("kind") == RECOMMENDED_KIND_RADAR) {
+                        RadarPlaylistsCardSourceKey
+                    } else {
+                        MoreRecommendationsCardSourceKey
+                    }
+                    val opener = cardPageOpeners[entry.id] ?: CardPageOpener(defaultSourceKey, null)
                     val committedReturn = allEntries.none { it.id == entry.id }
                     val backGesture = LocalPageBackGesture.current
                     NavigationDestinationSurface(

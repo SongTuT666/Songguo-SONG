@@ -8,10 +8,10 @@ import org.junit.Test
 
 class HomeSourceModulesTest {
     @Test
-    fun localHomeOffersOnlyListeningImmersiveAndRecentCards() {
+    fun localHomeOffersOnlyListeningAndImmersiveCardsWithoutRecentPlayback() {
         val local = HomeBrowsingSource("builtin:LOCAL")
         assertEquals(
-            setOf(HomeModule.WEEKLY_LISTENING, HomeModule.LISTENING_CURVE, HomeModule.IMMERSIVE, HomeModule.RECENT_PLAYBACK),
+            setOf(HomeModule.WEEKLY_LISTENING, HomeModule.LISTENING_CURVE, HomeModule.IMMERSIVE),
             local.configurableHomeModules().toSet(),
         )
         assertNull(local.homeRecommendationMessage(hasRecommendations = false, pluginUnavailable = false))
@@ -23,7 +23,7 @@ class HomeSourceModulesTest {
         val savedOrder = listOf(HomeModule.IMMERSIVE, HomeModule.NETEASE_RADAR, HomeModule.WEEKLY_LISTENING)
         val local = HomeBrowsingSource("builtin:LOCAL").configurableHomeModules()
         assertEquals(listOf(HomeModule.IMMERSIVE, HomeModule.WEEKLY_LISTENING), savedOrder.filter(local::contains))
-        assertEquals(setOf(HomeModule.RECENT_PLAYBACK, HomeModule.LISTENING_CURVE), (local - savedOrder.toSet()).toSet())
+        assertEquals(setOf(HomeModule.LISTENING_CURVE), (local - savedOrder.toSet()).toSet())
 
         val online = HomeBrowsingSource("builtin:NETEASE").configurableHomeModules()
         assertEquals(savedOrder, savedOrder.filter(online::contains))

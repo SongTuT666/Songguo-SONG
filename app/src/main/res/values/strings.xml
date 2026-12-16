@@ -13,11 +13,11 @@
     <string name="lyrics_settings">歌词设置</string>
     <string name="lyrics_timing">歌词同步</string>
     <string name="lyrics_font_size">歌词字号</string>
-    <string name="lyrics_timing_fast_compact">快 %1$.1fs</string>
-    <string name="lyrics_timing_slow_compact">慢 %1$.1fs</string>
+    <string name="lyrics_timing_fast_compact">快 %1$.2fs</string>
+    <string name="lyrics_timing_slow_compact">慢 %1$.2fs</string>
     <string name="lyrics_timing_zero_compact">同步</string>
-    <string name="lyrics_timing_decrease">歌词延后 0.5 秒</string>
-    <string name="lyrics_timing_increase">歌词提前 0.5 秒</string>
+    <string name="lyrics_timing_decrease">歌词延后 50 毫秒，长按延后半秒</string>
+    <string name="lyrics_timing_increase">歌词提前 50 毫秒，长按提前半秒</string>
     <string name="lyrics_timing_reset">重置歌词同步</string>
     <string name="lyrics_font_decrease">减小歌词字号</string>
     <string name="lyrics_font_increase">增大歌词字号</string>

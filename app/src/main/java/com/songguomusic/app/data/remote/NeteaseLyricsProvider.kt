@@ -61,6 +61,7 @@ internal data class NeteaseLyricFields(
     val yrc: String? = null,
     val ytlrc: String? = null,
     val romalrc: String? = null,
+    val yromalrc: String? = null,
 ) {
     fun lineLyrics(): String? = normalizeNeteaseLrc(lrc)?.takeIf(::isUsableTimedLyrics)
     fun hasPrimaryLyrics(): Boolean = sequenceOf(normalizeNeteaseLrc(lrc), yrc)
@@ -89,8 +90,8 @@ internal suspend fun readNeteaseLyricSources(
     val lrc = referenceLrc ?: newestLrc ?: publicReply?.lineLyrics()
     val older = when {
         lrc == null || replies.none(NeteaseLyricFields::hasTranslatedLyrics) -> legacy()
-        // If text and translation are ready, a slow optional YRC lookup must not hold them up.
-        replies.none { it.wordLyrics() != null } -> withTimeoutOrNull(1_000L) { legacy() }
+        // If text and translation are ready, give legacy YRC lookup a reasonable 2s window.
+        replies.none { it.wordLyrics() != null } -> withTimeoutOrNull(2_000L) { legacy() }
         else -> null
     }
     val merged = mergeNeteaseLyrics(*replies.toTypedArray(), older)
@@ -122,11 +123,16 @@ internal fun mergeNeteaseLyrics(vararg sources: NeteaseLyricFields?): PlatformLy
     // An already fetched response for the same song may supply timings missing from the primary lyrics.
     val wordTimedLyrics = primary.first.wordLyrics()
         ?: available.firstNotNullOfOrNull(NeteaseLyricFields::wordLyrics)
+    // Prefer the original line timeline. Newer replies sometimes contain only the
+    // YRC companion, with [start,duration] instead of [minutes:seconds].
+    val pronunciation = available.firstNotNullOfOrNull { it.romalrc?.trim()?.takeIf(::isUsableTimedLyrics) }
+        ?: available.firstNotNullOfOrNull { it.yromalrc?.trim()?.takeIf(::isUsableTimedLyrics) }
     return PlatformLyricsPayload(
         primary.second,
         translation,
         wordTimedLyrics = wordTimedLyrics,
         wordTimingFormat = LyricWordTimingFormat.YRC.takeIf { wordTimedLyrics != null },
+        romanizationLrc = pronunciation?.let(::convertWordTimedLyricsToLrc),
     )
 }
 
@@ -193,6 +199,7 @@ private fun NeteaseLyricResponse.toLyricFields() = NeteaseLyricFields(
     yrc = yrc?.lyric,
     ytlrc = ytlrc?.lyric,
     romalrc = romalrc?.lyric,
+    yromalrc = yromalrc?.lyric,
 )
 
 @Singleton
@@ -305,7 +312,8 @@ class NeteaseLyricsEapiClient @Inject constructor(
         tlyric = lyric("tlyric"),
         yrc = lyric("yrc"),
         ytlrc = lyric("ytlrc"),
-        romalrc = lyric("romalrc") ?: lyric("yromalrc"),
+        romalrc = lyric("romalrc"),
+        yromalrc = lyric("yromalrc"),
     )
 
     private fun JsonObject.lyric(key: String): String? =

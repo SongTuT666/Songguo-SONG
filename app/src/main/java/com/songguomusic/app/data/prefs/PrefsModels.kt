@@ -8,6 +8,7 @@ import androidx.datastore.preferences.core.intPreferencesKey
 import androidx.datastore.preferences.core.longPreferencesKey
 import androidx.datastore.preferences.core.stringPreferencesKey
 import androidx.datastore.preferences.preferencesDataStore
+import com.songguomusic.app.data.model.MusicSource
 import com.songguomusic.app.data.model.Song
 import com.songguomusic.app.data.model.withoutResolvedPlaybackQuality
 import java.util.Locale
@@ -379,35 +380,60 @@ data class EmilyVisualSettings(
 private fun Float.finiteIn(minimum: Float, maximum: Float, fallback: Float): Float =
     if (isFinite()) coerceIn(minimum, maximum) else fallback
 
+internal const val LEGACY_NETEASE_MODE_PAIR_ID = "recommendation:NETEASE_MODES"
+
 /** Style, source availability, and titles can change without changing a stored module ID. */
 enum class HomeModule(
     val id: String,
     val recommendationProvider: RecommendationProvider? = null,
+    val compactSource: MusicSource? = null,
 ) {
     NETEASE_DAILY("recommendation:NETEASE", RecommendationProvider.NETEASE),
     NETEASE_RADAR("recommendation:NETEASE_RADAR", RecommendationProvider.NETEASE_RADAR),
-    NETEASE_MODE_PAIR("recommendation:NETEASE_MODES"),
+    NETEASE_ROAM("mode:NETEASE_ROAM", compactSource = MusicSource.NETEASE),
+    NETEASE_HEARTBEAT("mode:NETEASE_HEARTBEAT", compactSource = MusicSource.NETEASE),
     QQ_DAILY("recommendation:QQ", RecommendationProvider.QQ),
+    QQ_GUESS("mode:QQ_GUESS", compactSource = MusicSource.QQ),
+    QQ_BRUSH("mode:QQ_BRUSH", compactSource = MusicSource.QQ),
     KUGOU_DAILY("recommendation:KUGOU", RecommendationProvider.KUGOU),
+    KUGOU_BRUSH("mode:KUGOU_BRUSH", compactSource = MusicSource.KUGOU),
+    KUGOU_GUESS("mode:KUGOU_GUESS", compactSource = MusicSource.KUGOU),
     QISHUI_DAILY("recommendation:QISHUI", RecommendationProvider.QISHUI),
     BODIAN_DAILY("recommendation:BODIAN", RecommendationProvider.BODIAN),
+    BODIAN_PRIVATE("mode:BODIAN_PRIVATE", compactSource = MusicSource.BODIAN),
+    BODIAN_FRESH("mode:BODIAN_FRESH", compactSource = MusicSource.BODIAN),
+    BODIAN_FAMILIAR("mode:BODIAN_FAMILIAR", compactSource = MusicSource.BODIAN),
+    BODIAN_AI_DJ("mode:BODIAN_AI_DJ", compactSource = MusicSource.BODIAN),
     PLUGIN_RECOMMENDATIONS("plugin_recommendations"),
     WEEKLY_LISTENING("weekly_listening"),
     IMMERSIVE("immersive"),
     RECENT_PLAYBACK("recent_playback"),
-    LISTENING_CURVE("listening_curve"),
+    LISTENING_CURVE("listening_curve");
+
+    val isCompact: Boolean get() = compactSource != null
 }
+
+internal val COMPACT_DISCOVERY_MODULES: List<HomeModule> = HomeModule.entries.filter(HomeModule::isCompact)
 
 private val legacyHomeModuleOrder = HomeModule.entries.filterNot { it == HomeModule.LISTENING_CURVE }
 
 val DEFAULT_HOME_MODULE_ORDER: List<HomeModule> = listOf(
     HomeModule.NETEASE_DAILY,
     HomeModule.NETEASE_RADAR,
-    HomeModule.NETEASE_MODE_PAIR,
+    HomeModule.NETEASE_ROAM,
+    HomeModule.NETEASE_HEARTBEAT,
     HomeModule.QQ_DAILY,
+    HomeModule.QQ_GUESS,
+    HomeModule.QQ_BRUSH,
     HomeModule.KUGOU_DAILY,
+    HomeModule.KUGOU_BRUSH,
+    HomeModule.KUGOU_GUESS,
     HomeModule.QISHUI_DAILY,
     HomeModule.BODIAN_DAILY,
+    HomeModule.BODIAN_PRIVATE,
+    HomeModule.BODIAN_FRESH,
+    HomeModule.BODIAN_FAMILIAR,
+    HomeModule.BODIAN_AI_DJ,
     HomeModule.PLUGIN_RECOMMENDATIONS,
     HomeModule.WEEKLY_LISTENING,
     HomeModule.IMMERSIVE,
@@ -429,7 +455,7 @@ internal fun restoredHomeModuleLayout(
     hidden: Set<String>,
     legacyProviders: List<RecommendationProvider>,
 ): HomeModuleLayout {
-    // Fresh install default: 每日推荐、私人雷达、聆听墙、沉浸、最近播放 visible; extra cards in tray.
+    // Fresh install default: 每日推荐、雷达歌单、各源独立小卡、聆听墙、沉浸、专属/推荐歌单 visible; extra cards in tray.
     if (savedOrder == null && hidden.isEmpty() && legacyProviders.isEmpty()) {
         return HomeModuleLayout(
             order = DEFAULT_HOME_MODULE_ORDER.map(HomeModule::id),
@@ -438,17 +464,54 @@ internal fun restoredHomeModuleLayout(
     }
     val defaults = if (legacyProviders.isEmpty()) DEFAULT_HOME_MODULE_ORDER
         else legacyProviders.mapNotNull(homeModulesByProvider::get) + legacyHomeModuleOrder
-    var order = (savedOrder.orEmpty() + defaults.map(HomeModule::id)).filter(String::isNotBlank).distinct()
-    // Keep unknown IDs so a temporary downgrade preserves unavailable module settings.
     val hiddenIds = hidden.filterTo(linkedSetOf(), String::isNotBlank)
-    val modesId = HomeModule.NETEASE_MODE_PAIR.id
-    if (savedOrder != null && modesId !in savedOrder) {
-        val anchorIndex = order.indexOf(HomeModule.NETEASE_RADAR.id)
-            .takeIf { it >= 0 } ?: order.indexOf(HomeModule.NETEASE_DAILY.id)
-        order = (order - modesId).toMutableList().apply {
-            add(if (anchorIndex >= 0) (anchorIndex + 1).coerceAtMost(size) else 0, modesId)
+    val compactIds = COMPACT_DISCOVERY_MODULES.map(HomeModule::id)
+    val savedNormalized = savedOrder?.filter(String::isNotBlank)
+    val hasLegacyPair = savedNormalized != null && LEGACY_NETEASE_MODE_PAIR_ID in savedNormalized
+    val legacyPairHidden = hiddenIds.remove(LEGACY_NETEASE_MODE_PAIR_ID)
+
+    val expandedSaved: List<String> = when {
+        savedNormalized == null -> emptyList()
+        hasLegacyPair -> buildList {
+            val missingCompact = compactIds.filterNot(savedNormalized::contains)
+            savedNormalized.forEach { entry ->
+                if (entry == LEGACY_NETEASE_MODE_PAIR_ID) {
+                    addAll(missingCompact)
+                } else {
+                    add(entry)
+                }
+            }
+            if (legacyPairHidden) hiddenIds.addAll(missingCompact)
         }
+        else -> savedNormalized
     }
+    var order = (expandedSaved + defaults.map(HomeModule::id))
+        .filter { it.isNotBlank() && it != LEGACY_NETEASE_MODE_PAIR_ID }
+        .distinct()
+
+    if (savedNormalized != null && !hasLegacyPair) {
+        // Place any newly introduced per-source compact cards right after their source's anchor.
+        val sourceAnchors = listOf(
+            listOf(HomeModule.NETEASE_ROAM.id, HomeModule.NETEASE_HEARTBEAT.id) to listOf(HomeModule.NETEASE_RADAR.id, HomeModule.NETEASE_DAILY.id),
+            listOf(HomeModule.QQ_GUESS.id, HomeModule.QQ_BRUSH.id) to listOf(HomeModule.QQ_DAILY.id),
+            listOf(HomeModule.KUGOU_BRUSH.id, HomeModule.KUGOU_GUESS.id) to listOf(HomeModule.KUGOU_DAILY.id),
+            listOf(HomeModule.BODIAN_PRIVATE.id, HomeModule.BODIAN_FRESH.id, HomeModule.BODIAN_FAMILIAR.id, HomeModule.BODIAN_AI_DJ.id) to listOf(HomeModule.BODIAN_DAILY.id),
+        )
+        val mutable = order.toMutableList()
+        sourceAnchors.forEach { (groupIds, anchors) ->
+            val missing = groupIds.filterNot(savedNormalized::contains)
+            if (missing.isNotEmpty()) {
+                mutable.removeAll(missing)
+                val anchorIndex = anchors.firstNotNullOfOrNull { anchor ->
+                    mutable.indexOf(anchor).takeIf { it >= 0 }
+                }
+                val insertAt = if (anchorIndex != null) (anchorIndex + 1).coerceAtMost(mutable.size) else 0
+                mutable.addAll(insertAt, missing)
+            }
+        }
+        order = mutable
+    }
+
     val curveId = HomeModule.LISTENING_CURVE.id
     if (savedOrder?.contains(curveId) == true) return HomeModuleLayout(order, hiddenIds)
 

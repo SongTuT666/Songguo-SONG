@@ -340,6 +340,7 @@ data class PlatformLyricsPayload(
     // Keep the real word timings alongside the existing line LRC, without a second request/source.
     val wordTimedLyrics: String? = null,
     val wordTimingFormat: LyricWordTimingFormat? = null,
+    val romanizationLrc: String? = null,
 )
 
 /** 每个平台只接受并解析自己的歌曲标识，禁止跨平台标题搜索。 */

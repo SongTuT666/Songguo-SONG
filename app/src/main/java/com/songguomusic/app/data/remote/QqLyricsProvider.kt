@@ -91,7 +91,7 @@ class QqLyricsProvider internal constructor(
             .build()
         val root = executeJson(request) ?: return null
         val data = root.obj("lyric")?.obj("data") ?: return null
-        return qqLyricPayload(data.text("lyric"), data.text("trans"), data.text("qrc"))
+        return qqLyricPayload(data.text("lyric"), data.text("trans"), data.text("qrc"), data.text("roma"))
     }
 
     private suspend fun fetchFromLegacy(songMid: String, cookie: String?): PlatformLyricsPayload? {
@@ -117,7 +117,7 @@ class QqLyricsProvider internal constructor(
             .get()
             .build()
         val root = executeJson(request) ?: return null
-        return qqLyricPayload(root.text("lyric"), root.text("trans") ?: root.text("tlyric"), root.text("qrc"))
+        return qqLyricPayload(root.text("lyric"), root.text("trans") ?: root.text("tlyric"), root.text("qrc"), root.text("roma"))
     }
 
     private suspend fun executeJson(request: Request): JsonObject? = client.newCall(request).readCancellable { response ->
@@ -208,7 +208,7 @@ private fun qqWordBody(text: String): String {
     return normalizeQqLyricText(body)
 }
 
-internal fun qqLyricPayload(lyric: String?, translation: String?, qrc: String?): PlatformLyricsPayload? {
+internal fun qqLyricPayload(lyric: String?, translation: String?, qrc: String?, roma: String? = null): PlatformLyricsPayload? {
     val main = decodeQqLyricEnvelope(lyric)
     val words = sequenceOf(decodeQqWordTimedSource(qrc), qqWordBody(main))
         .firstOrNull { WordTimedLyricsParser.containsWordTimings(it, LyricWordTimingFormat.QRC) }
@@ -217,7 +217,8 @@ internal fun qqLyricPayload(lyric: String?, translation: String?, qrc: String?):
         ?: decodeQqWordTimedLyrics(words)
     val translatedLrc = decodeQqLyricText(translation).takeIf(String::isNotBlank)
     if (original.isBlank() && translatedLrc == null) return null
-    return PlatformLyricsPayload(original, translatedLrc, words, LyricWordTimingFormat.QRC.takeIf { words != null })
+    val romanization = roma?.let { decodeQqWordTimedLyrics(it).takeIf(::isUsableTimedLyrics) }
+    return PlatformLyricsPayload(original, translatedLrc, words, LyricWordTimingFormat.QRC.takeIf { words != null }, romanization)
 }
 
 internal fun mergeQqLyrics(
@@ -234,6 +235,7 @@ internal fun mergeQqLyrics(
     val timing = sequenceOf(original, primary, legacy).filterNotNull()
         .firstOrNull { it.wordTimedLyrics != null && it.wordTimingFormat != null }
     return original.copy(translationLrc = translation,
+        romanizationLrc = primary?.romanizationLrc ?: legacy?.romanizationLrc,
         wordTimedLyrics = timing?.wordTimedLyrics, wordTimingFormat = timing?.wordTimingFormat)
 }
 

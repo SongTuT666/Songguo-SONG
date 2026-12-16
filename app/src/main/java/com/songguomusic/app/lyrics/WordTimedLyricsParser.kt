@@ -56,10 +56,12 @@ object WordTimedLyricsParser {
         val parts = when (effectiveFormat) {
             LyricWordTimingFormat.YRC -> {
                 val markers = yrcWord.findAll(body).toList()
+                val earlyRelative = start in 1L until 500L && markers.size > 1 &&
+                    markers.firstOrNull()?.groupValues?.get(1)?.toLongOrNull() == 0L
                 markers.mapIndexedNotNull { index, word ->
                     val rawStart = word.groupValues[1].toLongOrNull() ?: return@mapIndexedNotNull null
                     val length = word.groupValues[2].toLongOrNull() ?: return@mapIndexedNotNull null
-                    val absoluteStart = if (rawStart >= start - 500L) rawStart else start + rawStart
+                    val absoluteStart = if (!earlyRelative && rawStart >= start - 500L) rawStart else start + rawStart
                     val textEnd = markers.getOrNull(index + 1)?.range?.first ?: body.length
                     WordPart(body.substring(word.range.last + 1, textEnd), absoluteStart, length)
                 }
@@ -289,7 +291,10 @@ object WordTimedLyricsParser {
                 }
                 remaining.remove(original)
                 matchedOriginal += original.index
-                timedRows[native.index] = native.value.copy(translation = original.value.translation)
+                timedRows[native.index] = native.value.copy(
+                    translation = original.value.translation,
+                    romanization = original.value.romanization,
+                )
             }
         }
         // Leave separate plain lyrics, credits, and repeated lines without a paired cue intact.

@@ -87,9 +87,13 @@ import com.songguomusic.app.data.model.neteaseServiceId
 import com.songguomusic.app.data.model.platformRowKey
 import com.songguomusic.app.data.remote.NeteaseAccountRepository
 import com.songguomusic.app.data.remote.NeteaseRecommendedPlaylist
+import com.songguomusic.app.data.remote.PlatformAccountRepository
+import com.songguomusic.app.data.remote.PlatformDiscoveryRepository
 import com.songguomusic.app.data.remote.PlatformPlaylist
 import com.songguomusic.app.data.remote.RemoteMusicRepository
+import com.songguomusic.app.data.remote.catalog.KugouCatalogProvider
 import com.songguomusic.app.data.remote.catalog.NeteaseCatalogProvider
+import com.songguomusic.app.data.remote.catalog.QqCatalogProvider
 import com.songguomusic.app.player.PlayerController
 import com.songguomusic.app.player.collectionPlaybackStartIndex
 import com.songguomusic.app.ui.components.AccountPlaylistSongRow
@@ -157,6 +161,11 @@ import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
+internal const val RECOMMENDED_KIND_EXCLUSIVE = "exclusive"
+internal const val RECOMMENDED_KIND_RADAR = "radar"
+internal const val RECOMMENDED_KIND_KUGOU = "kugou_recommended"
+internal const val RECOMMENDED_KIND_QQ = "qq_recommended"
+
 internal sealed interface RecommendedTracksState {
     data object Loading : RecommendedTracksState
     data class Loaded(val songs: List<Song>) : RecommendedTracksState
@@ -168,23 +177,57 @@ internal sealed interface RecommendedTracksState {
 class RecommendedPlaylistsViewModel @Inject constructor(
     savedStateHandle: SavedStateHandle,
     private val neteaseAccountRepository: NeteaseAccountRepository,
+    private val platformAccountRepository: PlatformAccountRepository,
+    private val platformDiscoveryRepository: PlatformDiscoveryRepository,
     private val neteaseCatalogProvider: NeteaseCatalogProvider,
+    private val kugouCatalogProvider: KugouCatalogProvider,
+    private val qqCatalogProvider: QqCatalogProvider,
     private val remoteMusicRepository: RemoteMusicRepository,
     internal val playerController: PlayerController,
 ) : ViewModel() {
     val initialIndex: Int = (savedStateHandle.get<Int>("initialIndex") ?: 0).coerceAtLeast(0)
-    val playlists: StateFlow<List<NeteaseRecommendedPlaylist>> = neteaseAccountRepository.recommendedPlaylists
+    val kind: String = savedStateHandle.get<String>("kind")
+        ?.takeIf(String::isNotBlank) ?: RECOMMENDED_KIND_EXCLUSIVE
+    val source: MusicSource = when (kind) {
+        RECOMMENDED_KIND_KUGOU -> MusicSource.KUGOU
+        RECOMMENDED_KIND_QQ -> MusicSource.QQ
+        else -> MusicSource.NETEASE
+    }
+    val isRadar: Boolean = kind == RECOMMENDED_KIND_RADAR
+    val screenTitle: String = when (kind) {
+        RECOMMENDED_KIND_RADAR -> "雷达歌单"
+        RECOMMENDED_KIND_KUGOU, RECOMMENDED_KIND_QQ -> "推荐歌单"
+        else -> "专属歌单"
+    }
+    val playlists: StateFlow<List<NeteaseRecommendedPlaylist>> = when (kind) {
+        RECOMMENDED_KIND_RADAR -> neteaseAccountRepository.radarPlaylists
+        RECOMMENDED_KIND_KUGOU -> platformDiscoveryRepository.kugouRecommendedPlaylists
+        RECOMMENDED_KIND_QQ -> platformDiscoveryRepository.qqRecommendedPlaylists
+        else -> neteaseAccountRepository.recommendedPlaylists
+    }
     val playlistsLoading = MutableStateFlow(false)
     val pullRefreshing = MutableStateFlow(false)
     val playlistsError = MutableStateFlow<String?>(null)
-    val neteaseAccountId: StateFlow<String?> = neteaseAccountRepository.session
-        .map { it?.profile?.userId?.toString() }
+    val accountId: StateFlow<String?> = when (source) {
+        MusicSource.NETEASE -> neteaseAccountRepository.session
+            .map { it?.profile?.userId?.toString() }
+        else -> platformAccountRepository.session(source)
+            .map { session -> session?.takeIf { it.loggedIn }?.userId?.takeIf(String::isNotBlank) }
+    }
         .distinctUntilChanged()
         .stateIn(viewModelScope, SharingStarted.Eagerly, null)
-    val collectedPlaylistIds: StateFlow<Set<Long>> = neteaseAccountRepository.playlistCatalog
-        .map { rows -> rows.mapTo(HashSet()) { it.id } }
-        .stateIn(viewModelScope, SharingStarted.Eagerly, emptySet())
-    internal val favoriteRevision = neteaseAccountRepository.favoriteRevision
+    val collectedPlaylistIds: StateFlow<Set<Long>> = when (source) {
+        MusicSource.NETEASE -> neteaseAccountRepository.playlistCatalog
+            .map { rows -> rows.mapTo(HashSet()) { it.id } }
+        else -> platformAccountRepository.playlistCatalog
+            .map { bySource -> bySource[source].orEmpty().mapNotNullTo(HashSet()) { it.id.toLongOrNull() } }
+    }.stateIn(viewModelScope, SharingStarted.Eagerly, emptySet())
+    internal val favoriteRevision: StateFlow<Long> = when (source) {
+        MusicSource.NETEASE -> neteaseAccountRepository.favoriteRevision
+        else -> platformAccountRepository.favoriteSnapshots
+            .map { snapshots -> snapshots[source]?.hashCode()?.toLong() ?: 0L }
+            .stateIn(viewModelScope, SharingStarted.Eagerly, 0L)
+    }
     internal val tracksByPlaylistId = MutableStateFlow<Map<Long, RecommendedTracksState>>(emptyMap())
     val resolvingSongKey = MutableStateFlow<String?>(null)
     val collectingPlaylistId = MutableStateFlow<Long?>(null)
@@ -197,9 +240,22 @@ class RecommendedPlaylistsViewModel @Inject constructor(
 
     init {
         viewModelScope.launch {
-            neteaseAccountRepository.restoreCachedPlaylists()
-            neteaseAccountRepository.restoreLikedSongs()
-            neteaseAccountRepository.restoreRecommendedPlaylistsDiskCache()
+            when (source) {
+                MusicSource.NETEASE -> {
+                    neteaseAccountRepository.restoreCachedPlaylists()
+                    neteaseAccountRepository.restoreLikedSongs()
+                    if (isRadar) {
+                        neteaseAccountRepository.restoreRadarPlaylistsDiskCache()
+                    } else {
+                        neteaseAccountRepository.restoreRecommendedPlaylistsDiskCache()
+                    }
+                }
+                else -> {
+                    platformAccountRepository.restoreCachedPlaylists(source)
+                    platformAccountRepository.restoreLiked(source)
+                    platformDiscoveryRepository.restoreDiskCaches()
+                }
+            }
             if (playlists.value.isEmpty()) {
                 refreshPlaylists(forceRefresh = false)
             }
@@ -207,7 +263,7 @@ class RecommendedPlaylistsViewModel @Inject constructor(
     }
 
     internal fun playbackBinding(playlistId: Long): PlaylistPlaybackBinding =
-        PlaylistPlaybackBinding(playerController, "NETEASE:$playlistId")
+        PlaylistPlaybackBinding(playerController, "${source.name}:$playlistId")
 
     fun refreshPlaylists(forceRefresh: Boolean = true) {
         if (playlistsLoading.value) return
@@ -215,11 +271,16 @@ class RecommendedPlaylistsViewModel @Inject constructor(
         playlistsError.value = null
         viewModelScope.launch {
             try {
-                neteaseAccountRepository.loadRecommendedPlaylists(forceRefresh = forceRefresh)
+                when (kind) {
+                    RECOMMENDED_KIND_RADAR -> neteaseAccountRepository.loadRadarPlaylists(forceRefresh = forceRefresh)
+                    RECOMMENDED_KIND_KUGOU -> platformDiscoveryRepository.loadKugouRecommendedPlaylists(forceRefresh = forceRefresh)
+                    RECOMMENDED_KIND_QQ -> platformDiscoveryRepository.loadQqRecommendedPlaylists(forceRefresh = forceRefresh)
+                    else -> neteaseAccountRepository.loadRecommendedPlaylists(forceRefresh = forceRefresh)
+                }
             } catch (cancelled: CancellationException) {
                 throw cancelled
             } catch (error: Exception) {
-                playlistsError.value = error.message ?: "推荐歌单加载失败，请稍后重试"
+                playlistsError.value = error.message ?: "${screenTitle}加载失败，请稍后重试"
             } finally {
                 playlistsLoading.value = false
             }
@@ -247,14 +308,19 @@ class RecommendedPlaylistsViewModel @Inject constructor(
             val startedAt = SystemClock.elapsedRealtime()
             try {
                 try {
-                    neteaseAccountRepository.loadRecommendedPlaylists(forceRefresh = true)
+                    when (kind) {
+                        RECOMMENDED_KIND_RADAR -> neteaseAccountRepository.loadRadarPlaylists(forceRefresh = true)
+                        RECOMMENDED_KIND_KUGOU -> platformDiscoveryRepository.loadKugouRecommendedPlaylists(forceRefresh = true)
+                        RECOMMENDED_KIND_QQ -> platformDiscoveryRepository.loadQqRecommendedPlaylists(forceRefresh = true)
+                        else -> neteaseAccountRepository.loadRecommendedPlaylists(forceRefresh = true)
+                    }
                 } catch (cancelled: CancellationException) {
                     throw cancelled
                 } catch (error: Exception) {
                     if (playlists.value.isEmpty()) {
-                        playlistsError.value = error.message ?: "推荐歌单加载失败，请稍后重试"
+                        playlistsError.value = error.message ?: "${screenTitle}加载失败，请稍后重试"
                     } else {
-                        AppNoticeCenter.post(error.message ?: "推荐歌单刷新失败，请稍后重试", failure = true)
+                        AppNoticeCenter.post(error.message ?: "${screenTitle}刷新失败，请稍后重试", failure = true)
                     }
                 }
                 val latest = playlists.value
@@ -302,17 +368,30 @@ class RecommendedPlaylistsViewModel @Inject constructor(
             tracksByPlaylistId.update { it + (playlistId to RecommendedTracksState.Loading) }
         }
         try {
-            val loggedIn = neteaseAccountRepository.session.first() != null
-            val songs = if (loggedIn) {
-                try {
-                    neteaseAccountRepository.loadPlaylistSongs(playlistId, forceRefresh = forceRefresh).second
-                } catch (cancelled: CancellationException) {
-                    throw cancelled
-                } catch (_: Exception) {
-                    neteaseCatalogProvider.publicPlaylist(playlistId.toString()).second
+            val songs = when (source) {
+                MusicSource.KUGOU -> kugouCatalogProvider.publicPlaylist(playlistId.toString()).second
+                MusicSource.QQ -> {
+                    val discovered = runCatching {
+                        platformDiscoveryRepository.loadQqRecommendedPlaylistSongs(playlistId)
+                    }.getOrDefault(emptyList())
+                    discovered.ifEmpty {
+                        qqCatalogProvider.publicPlaylist(playlistId.toString()).second
+                    }
                 }
-            } else {
-                neteaseCatalogProvider.publicPlaylist(playlistId.toString()).second
+                else -> {
+                    val loggedIn = neteaseAccountRepository.session.first() != null
+                    if (loggedIn) {
+                        try {
+                            neteaseAccountRepository.loadPlaylistSongs(playlistId, forceRefresh = forceRefresh).second
+                        } catch (cancelled: CancellationException) {
+                            throw cancelled
+                        } catch (_: Exception) {
+                            neteaseCatalogProvider.publicPlaylist(playlistId.toString()).second
+                        }
+                    } else {
+                        neteaseCatalogProvider.publicPlaylist(playlistId.toString()).second
+                    }
+                }
             }
             tracksByPlaylistId.update { it + (playlistId to RecommendedTracksState.Loaded(songs)) }
         } catch (cancelled: CancellationException) {
@@ -330,9 +409,14 @@ class RecommendedPlaylistsViewModel @Inject constructor(
     }
 
     fun isSongFavorite(song: Song): Boolean? {
-        val owner = neteaseAccountId.value ?: return null
-        val id = song.neteaseServiceId() ?: return null
-        return neteaseAccountRepository.cachedLiked(id, owner)
+        val owner = accountId.value ?: return null
+        return when (source) {
+            MusicSource.NETEASE -> {
+                val id = song.neteaseServiceId() ?: return null
+                neteaseAccountRepository.cachedLiked(id, owner)
+            }
+            else -> platformAccountRepository.cachedLiked(song)
+        }
     }
 
     fun playAll(playlist: NeteaseRecommendedPlaylist, songs: List<Song>, onStarted: () -> Unit) {
@@ -355,7 +439,7 @@ class RecommendedPlaylistsViewModel @Inject constructor(
                 playerController.warmTrackForPlayback(target)
                 val resolution = remoteMusicRepository.resolvePlayback(target)
                 if (!playerController.isHistoryPlaybackGuardCurrent(guard)) return@launch
-                val key = "NETEASE:${playlist.id}"
+                val key = "${source.name}:${playlist.id}"
                 val playable = resolution.song
                 if (playable == null) {
                     if (playerController.playAfterUnavailable(
@@ -451,19 +535,31 @@ class RecommendedPlaylistsViewModel @Inject constructor(
     }
 
     fun toggleFavorite(song: Song, displayedLiked: Boolean?) {
-        val owner = neteaseAccountId.value
+        val owner = accountId.value
         if (owner == null) {
-            AppNoticeCenter.post("请先登录网易云音乐账号", failure = true)
+            AppNoticeCenter.post("请先登录${source.displayName}账号", failure = true)
             return
         }
-        val songId = song.neteaseServiceId() ?: return
         if (resolvingSongKey.value != null || batchBusy.value) return
         resolvingSongKey.value = song.stableKey
         viewModelScope.launch {
             try {
                 val desired = displayedLiked != true
-                neteaseAccountRepository.setSongLiked(songId, desired, expectedOwner = owner)
-                AppNoticeCenter.post(if (desired) "已添加到网易云我喜欢" else "已从网易云我喜欢移除")
+                when (source) {
+                    MusicSource.NETEASE -> {
+                        val songId = song.neteaseServiceId() ?: return@launch
+                        neteaseAccountRepository.setSongLiked(songId, desired, expectedOwner = owner)
+                        AppNoticeCenter.post(if (desired) "已添加到网易云我喜欢" else "已从网易云我喜欢移除")
+                    }
+                    else -> {
+                        val next = platformAccountRepository.toggleFavoriteFromUi(
+                            song = song,
+                            expectedOwner = owner,
+                            displayedLiked = displayedLiked,
+                        )
+                        AppNoticeCenter.post(if (next) "已添加到${source.displayName}我喜欢" else "已从${source.displayName}我喜欢移除")
+                    }
+                }
             } catch (cancelled: CancellationException) {
                 throw cancelled
             } catch (error: Exception) {
@@ -475,8 +571,8 @@ class RecommendedPlaylistsViewModel @Inject constructor(
     }
 
     fun toggleCollectPlaylist(playlist: NeteaseRecommendedPlaylist) {
-        if (neteaseAccountId.value == null) {
-            AppNoticeCenter.post("请先登录网易云音乐账号", failure = true)
+        if (accountId.value == null) {
+            AppNoticeCenter.post("请先登录${source.displayName}账号", failure = true)
             return
         }
         if (collectingPlaylistId.value != null) return
@@ -484,7 +580,10 @@ class RecommendedPlaylistsViewModel @Inject constructor(
         collectingPlaylistId.value = playlist.id
         viewModelScope.launch {
             try {
-                neteaseAccountRepository.setPlaylistCollected(playlist.id, collect)
+                when (source) {
+                    MusicSource.NETEASE -> neteaseAccountRepository.setPlaylistCollected(playlist.id, collect)
+                    else -> platformAccountRepository.setPlaylistCollected(source, playlist.id.toString(), collect)
+                }
                 AppNoticeCenter.post(
                     if (collect) "已收藏歌单《${playlist.name}》" else "已取消收藏歌单《${playlist.name}》",
                 )
@@ -502,29 +601,33 @@ class RecommendedPlaylistsViewModel @Inject constructor(
     }
 
     fun loadWritablePlaylists(forceRefresh: Boolean = false) {
-        if (neteaseAccountId.value == null) {
-            AppNoticeCenter.post("请先登录网易云音乐账号", failure = true)
+        if (accountId.value == null) {
+            AppNoticeCenter.post("请先登录${source.displayName}账号", failure = true)
             return
         }
         writablePlaylistsLoading.value = true
         writablePlaylistsError.value = null
         viewModelScope.launch {
             try {
-                writablePlaylists.value = neteaseAccountRepository.loadPlaylists(forceRefresh = forceRefresh)
-                    .filter { it.owned }
-                    .map { row ->
-                        PlatformPlaylist(
-                            source = MusicSource.NETEASE,
-                            id = row.id.toString(),
-                            name = row.name,
-                            artworkUrl = row.coverUrl,
-                            trackCount = row.trackCount,
-                            owned = row.owned,
-                            writable = row.owned,
-                            favorite = row.favorite,
-                            creatorName = row.creatorName,
-                        )
-                    }
+                writablePlaylists.value = when (source) {
+                    MusicSource.NETEASE -> neteaseAccountRepository.loadPlaylists(forceRefresh = forceRefresh)
+                        .filter { it.owned }
+                        .map { row ->
+                            PlatformPlaylist(
+                                source = MusicSource.NETEASE,
+                                id = row.id.toString(),
+                                name = row.name,
+                                artworkUrl = row.coverUrl,
+                                trackCount = row.trackCount,
+                                owned = row.owned,
+                                writable = row.owned,
+                                favorite = row.favorite,
+                                creatorName = row.creatorName,
+                            )
+                        }
+                    else -> platformAccountRepository.loadPlaylists(source, forceRefresh = forceRefresh)
+                        .filter { it.writable }
+                }
             } catch (cancelled: CancellationException) {
                 throw cancelled
             } catch (error: Exception) {
@@ -536,8 +639,7 @@ class RecommendedPlaylistsViewModel @Inject constructor(
     }
 
     fun addSongsToPlaylist(target: PlatformPlaylist, songs: List<Song>, onCompleted: () -> Unit = {}) {
-        val owner = neteaseAccountId.value ?: return
-        val playlistId = target.id.toLongOrNull() ?: return
+        val owner = accountId.value ?: return
         val tracks = songs.distinctBy(Song::platformRowKey)
         if (tracks.isEmpty() || batchBusy.value) return
         batchBusy.value = true
@@ -546,10 +648,20 @@ class RecommendedPlaylistsViewModel @Inject constructor(
             try {
                 for (song in tracks) {
                     currentCoroutineContext().ensureActive()
-                    val songId = song.neteaseServiceId() ?: continue
-                    runCatching {
-                        neteaseAccountRepository.addSongToPlaylist(playlistId, songId, expectedOwner = owner)
-                    }.onSuccess { done++ }
+                    when (source) {
+                        MusicSource.NETEASE -> {
+                            val playlistId = target.id.toLongOrNull() ?: continue
+                            val songId = song.neteaseServiceId() ?: continue
+                            runCatching {
+                                neteaseAccountRepository.addSongToPlaylist(playlistId, songId, expectedOwner = owner)
+                            }.onSuccess { done++ }
+                        }
+                        else -> {
+                            runCatching {
+                                platformAccountRepository.addToPlaylist(target, song, expectedOwner = owner)
+                            }.onSuccess { done++ }
+                        }
+                    }
                 }
                 if (done == tracks.size) {
                     AppNoticeCenter.post(
@@ -591,7 +703,7 @@ fun RecommendedPlaylistsScreen(
     val collectingPlaylistId by viewModel.collectingPlaylistId.collectAsStateWithLifecycle()
     val batchBusy by viewModel.batchBusy.collectAsStateWithLifecycle()
     val collectedIds by viewModel.collectedPlaylistIds.collectAsStateWithLifecycle()
-    val neteaseAccountId by viewModel.neteaseAccountId.collectAsStateWithLifecycle()
+    val accountId by viewModel.accountId.collectAsStateWithLifecycle()
     val favoriteRevision by viewModel.favoriteRevision.collectAsStateWithLifecycle()
     val writablePlaylists by viewModel.writablePlaylists.collectAsStateWithLifecycle()
     val writableLoading by viewModel.writablePlaylistsLoading.collectAsStateWithLifecycle()
@@ -622,6 +734,20 @@ fun RecommendedPlaylistsScreen(
     val selectedPlaylist = playlists.getOrNull(currentPage)
     val selectedCoverUri = remember(selectedPlaylist?.coverUrl) {
         selectedPlaylist?.coverUrl?.takeIf(String::isNotBlank)?.let(Uri::parse)
+    }
+
+    var lastBatchSignature by remember { mutableStateOf<String?>(null) }
+    val batchSignature = remember(playlists) { playlists.joinToString(",") { it.id.toString() } }
+    LaunchedEffect(batchSignature) {
+        if (playlists.isEmpty()) return@LaunchedEffect
+        val previous = lastBatchSignature
+        lastBatchSignature = batchSignature
+        if (previous != null && previous != batchSignature) {
+            if (pagerState.currentPage != 0) {
+                pagerState.scrollToPage(0)
+            }
+            viewModel.ensureLoadedAround(0)
+        }
     }
 
     val listState = rememberLazyListState()
@@ -821,7 +947,7 @@ fun RecommendedPlaylistsScreen(
                                     ),
                             ) {
                                 Text(
-                                    text = "推荐歌单",
+                                    text = viewModel.screenTitle,
                                     style = MaterialTheme.typography.headlineMedium.copy(
                                         fontSize = PageHeaderMetrics.PageTitleSize,
                                         lineHeight = PageHeaderMetrics.PageTitleLineHeight,
@@ -892,7 +1018,7 @@ fun RecommendedPlaylistsScreen(
                                         verticalArrangement = Arrangement.spacedBy(10.dp),
                                     ) {
                                         Text(
-                                            text = playlistsError ?: "暂时没有可显示的推荐歌单",
+                                            text = playlistsError ?: "暂时没有可显示的${viewModel.screenTitle}",
                                             style = MaterialTheme.typography.bodyMedium,
                                             color = ClearGlassSecondaryInk,
                                         )
@@ -930,7 +1056,7 @@ fun RecommendedPlaylistsScreen(
                                         .semantics {
                                             if (!pullRefreshing) {
                                                 customActions = listOf(
-                                                    CustomAccessibilityAction("刷新推荐歌单") {
+                                                    CustomAccessibilityAction("刷新${viewModel.screenTitle}") {
                                                         onPullRefresh()
                                                         true
                                                     },
@@ -1106,7 +1232,7 @@ fun RecommendedPlaylistsScreen(
                                                 // Fixed-height source mark + creator row matching PlaylistDetailHero
                                                 val creatorOrReason = current.creatorName
                                                     .ifBlank { current.copywriter }
-                                                    .ifBlank { "网易云音乐" }
+                                                    .ifBlank { viewModel.source.displayName }
                                                 Row(
                                                     modifier = Modifier
                                                         .fillMaxWidth()
@@ -1116,7 +1242,7 @@ fun RecommendedPlaylistsScreen(
                                                     horizontalArrangement = Arrangement.spacedBy(5.dp, Alignment.CenterHorizontally),
                                                 ) {
                                                     CatalogCollectionSourceMark(
-                                                        source = MusicSource.NETEASE,
+                                                        source = viewModel.source,
                                                         modifier = Modifier.testTag("recommended_playlist_source_mark"),
                                                     )
                                                     Text(
@@ -1162,9 +1288,9 @@ fun RecommendedPlaylistsScreen(
                                                     viewModel.loadWritablePlaylists(forceRefresh = false)
                                                 }
                                             },
-                                            canCollect = neteaseAccountId != null,
+                                            canCollect = accountId != null,
                                             playback = playbackControls,
-                                            restingLeadingAction = if (neteaseAccountId != null) {
+                                            restingLeadingAction = if (accountId != null) {
                                                 { slotEnabled ->
                                                     if (collecting) {
                                                         CircularProgressIndicator(
@@ -1256,7 +1382,7 @@ fun RecommendedPlaylistsScreen(
                                                     key = { idx, _ -> songRowKeys[idx] },
                                                     contentType = { _, _ -> "playlist_song" },
                                                 ) { idx, song ->
-                                                    val favoriteState = remember(song.id, favoriteRevision, neteaseAccountId) {
+                                                    val favoriteState = remember(song.id, favoriteRevision, accountId) {
                                                         viewModel.isSongFavorite(song)
                                                     }
                                                     val topPad = if (idx == 0) 6.dp else 0.dp
@@ -1330,7 +1456,7 @@ fun RecommendedPlaylistsScreen(
         val first = pickedSongs.firstOrNull()
         if (first != null) {
             PlatformAddToPlaylistDialog(
-                source = MusicSource.NETEASE,
+                source = viewModel.source,
                 playlists = writablePlaylists,
                 loading = writableLoading,
                 errorMessage = writableError,
@@ -1343,7 +1469,7 @@ fun RecommendedPlaylistsScreen(
                 onRefresh = { viewModel.loadWritablePlaylists(forceRefresh = true) },
                 onDismiss = { addTargetSongs = null },
                 song = first.takeUnless { isBatch },
-                expectedOwner = neteaseAccountId,
+                expectedOwner = accountId,
                 glassColor = activeBarColor,
             )
         }

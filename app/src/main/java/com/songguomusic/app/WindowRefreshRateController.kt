@@ -19,6 +19,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.runtime.staticCompositionLocalOf
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.composed
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.preferredFrameRate
 import androidx.compose.ui.window.DialogWindowProvider
@@ -145,6 +146,90 @@ private object MotionRefreshRateRequests {
     }
 
     fun owns(view: View): Boolean = owners[view]?.isNotEmpty() == true
+
+    fun hasActiveIn(rootView: View): Boolean {
+        for ((owner, tokens) in owners) {
+            if (tokens.isNotEmpty() && owner.isAttachedToWindow && owner.rootView === rootView) {
+                return true
+            }
+        }
+        return false
+    }
+}
+
+internal fun resolveWindowPreferredRefreshRate(
+    preference: DisplayRefreshRatePreference,
+    highestRefreshRateHz: Float,
+    capped60Hz: Float,
+    hasActiveMotion: Boolean,
+    sdk: Int,
+): Float {
+    val high = highestRefreshRateHz.takeIf { it.isFinite() && it > 0f } ?: 0f
+    val cap60 = minOf(capped60Hz.takeIf { it.isFinite() && it > 0f } ?: 60f, 60f)
+    if (sdk >= 35) {
+        return when (preference) {
+            DisplayRefreshRatePreference.POWER_SAVING_60 -> cap60
+            DisplayRefreshRatePreference.LOCKED_HIGH -> high
+            DisplayRefreshRatePreference.FOLLOW_DISPLAY -> if (hasActiveMotion) high else 0f
+        }
+    }
+    return when (preference) {
+        DisplayRefreshRatePreference.POWER_SAVING_60 -> cap60
+        DisplayRefreshRatePreference.LOCKED_HIGH,
+        DisplayRefreshRatePreference.FOLLOW_DISPLAY -> high
+    }
+}
+
+internal fun resolveWindowPreferredDisplayModeId(
+    preference: DisplayRefreshRatePreference,
+    highestModeId: Int,
+    capped60ModeId: Int,
+    hasActiveMotion: Boolean,
+    sdk: Int,
+): Int {
+    if (sdk >= 35) {
+        return when (preference) {
+            DisplayRefreshRatePreference.POWER_SAVING_60 -> capped60ModeId
+            DisplayRefreshRatePreference.LOCKED_HIGH -> highestModeId
+            DisplayRefreshRatePreference.FOLLOW_DISPLAY -> if (hasActiveMotion) highestModeId else 0
+        }
+    }
+    if (sdk == 34) {
+        return when (preference) {
+            DisplayRefreshRatePreference.POWER_SAVING_60 -> capped60ModeId
+            DisplayRefreshRatePreference.LOCKED_HIGH,
+            DisplayRefreshRatePreference.FOLLOW_DISPLAY -> highestModeId
+        }
+    }
+    return if (preference == DisplayRefreshRatePreference.POWER_SAVING_60) capped60ModeId else highestModeId
+}
+
+internal fun resolveFrameRatePowerSavingsBalanced(
+    preference: DisplayRefreshRatePreference,
+    hasActiveMotion: Boolean,
+): Boolean = when (preference) {
+    DisplayRefreshRatePreference.POWER_SAVING_60 -> true
+    DisplayRefreshRatePreference.LOCKED_HIGH -> false
+    DisplayRefreshRatePreference.FOLLOW_DISPLAY -> !hasActiveMotion
+}
+
+internal fun resolveFrameRateBoostOnTouchEnabled(
+    preference: DisplayRefreshRatePreference,
+): Boolean = preference != DisplayRefreshRatePreference.POWER_SAVING_60
+
+internal fun resolveViewRequestedFrameRate(
+    preference: DisplayRefreshRatePreference,
+    highestRefreshRateHz: Float,
+    moving: Boolean,
+    defaultCategory: Float,
+    highCategory: Float,
+): Float {
+    val high = highestRefreshRateHz.takeIf { it.isFinite() && it > 0f } ?: highCategory
+    return when (preference) {
+        DisplayRefreshRatePreference.LOCKED_HIGH -> high
+        DisplayRefreshRatePreference.POWER_SAVING_60 -> 60f
+        DisplayRefreshRatePreference.FOLLOW_DISPLAY -> if (moving) high else defaultCategory
+    }
 }
 
 internal fun requestMotionHighRefreshRate(view: View, token: Any, active: Boolean) {
@@ -173,8 +258,12 @@ internal class WindowRefreshRateController private constructor(
     private var displayId = Display.INVALID_DISPLAY
     private var originalWindowRate = 0f
     private var originalWindowMode = 0
+    private var originalPowerSavingsBalanced = true
+    private var originalBoostOnTouch = true
     private var appliedWindowRate = 0f
     private var appliedWindowMode = 0
+    private var appliedPowerSavingsBalanced = true
+    private var appliedBoostOnTouch = true
     private val displayListener = object : DisplayManager.DisplayListener {
         override fun onDisplayAdded(displayId: Int) = refresh()
         override fun onDisplayRemoved(displayId: Int) = refresh()
@@ -209,6 +298,12 @@ internal class WindowRefreshRateController private constructor(
         active = true
         originalWindowRate = attributes.preferredRefreshRate
         originalWindowMode = attributes.preferredDisplayModeId
+        if (Build.VERSION.SDK_INT >= 35) {
+            originalPowerSavingsBalanced = attributes.isFrameRatePowerSavingsBalanced
+            appliedPowerSavingsBalanced = originalPowerSavingsBalanced
+            originalBoostOnTouch = attributes.frameRateBoostOnTouchEnabled
+            appliedBoostOnTouch = originalBoostOnTouch
+        }
         MotionRefreshRateRequests.register(this)
         DisplayRefreshRateRuntime.register(this)
         displayManager?.registerDisplayListener(displayListener, handler)
@@ -234,6 +329,10 @@ internal class WindowRefreshRateController private constructor(
             abs(attributes.preferredRefreshRate - appliedWindowRate) < .01f) {
             attributes.preferredRefreshRate = originalWindowRate
             attributes.preferredDisplayModeId = originalWindowMode
+            if (Build.VERSION.SDK_INT >= 35) {
+                attributes.isFrameRatePowerSavingsBalanced = originalPowerSavingsBalanced
+                attributes.frameRateBoostOnTouchEnabled = originalBoostOnTouch
+            }
             applyWindowAttributes(attributes)
         }
         if (Build.VERSION.SDK_INT >= 35) {
@@ -262,8 +361,10 @@ internal class WindowRefreshRateController private constructor(
 
     internal fun refreshMotionViewRates(owner: View) {
         if (active && (owner.rootView === decor.rootView ||
-                (!owner.isAttachedToWindow && originalViewRates.containsKey(owner))))
-            updateViewRates(owner)
+                (!owner.isAttachedToWindow && originalViewRates.containsKey(owner)))) {
+            updateWindowRate()
+            updateViewRates(decor)
+        }
     }
 
     private fun updateWindowRate() {
@@ -271,33 +372,43 @@ internal class WindowRefreshRateController private constructor(
         val display = decor.display ?: windowManager.defaultDisplay
         displayId = display.displayId
         val pref = DisplayRefreshRateRuntime.mode
-        val desiredRate: Float
-        val desiredMode: Int
-        if (Build.VERSION.SDK_INT >= 35) {
-            // Android 15+ ARR: FOLLOW_DISPLAY / LOCKED_HIGH drive refresh via View votes
-            // (so touch/scroll/motion/immersive run at native display rate, while idle can LTPO downclock in FOLLOW_DISPLAY);
-            // POWER_SAVING_60 caps the window cleanly at 60Hz.
-            desiredRate = if (pref == DisplayRefreshRatePreference.POWER_SAVING_60) 60f else 0f
-            desiredMode = 0
-        } else {
-            val selected = if (pref == DisplayRefreshRatePreference.POWER_SAVING_60) {
-                display.highestRefreshMode(60f)
-            } else {
-                display.highestRefreshMode()
-            }
-            if (!selected.refreshRate.isFinite() || selected.refreshRate <= 0f) return
-            desiredRate = if (pref == DisplayRefreshRatePreference.POWER_SAVING_60 && Build.VERSION.SDK_INT >= 34) {
-                minOf(selected.refreshRate, 60f)
-            } else selected.refreshRate
-            desiredMode = if (Build.VERSION.SDK_INT >= 34) 0 else selected.id
-        }
+        val highest = display.highestRefreshMode()
+        val capped60 = display.highestRefreshMode(60f)
+        val hasActiveMotion = Build.VERSION.SDK_INT >= 35 && MotionRefreshRateRequests.hasActiveIn(decor.rootView)
+        val desiredRate = resolveWindowPreferredRefreshRate(
+            preference = pref,
+            highestRefreshRateHz = highest.refreshRate,
+            capped60Hz = capped60.refreshRate,
+            hasActiveMotion = hasActiveMotion,
+            sdk = Build.VERSION.SDK_INT,
+        )
+        val desiredMode = resolveWindowPreferredDisplayModeId(
+            preference = pref,
+            highestModeId = highest.id,
+            capped60ModeId = capped60.id,
+            hasActiveMotion = hasActiveMotion,
+            sdk = Build.VERSION.SDK_INT,
+        )
+        val desiredBalanced = resolveFrameRatePowerSavingsBalanced(pref, hasActiveMotion)
+        val desiredBoostOnTouch = resolveFrameRateBoostOnTouchEnabled(pref)
+        if (Build.VERSION.SDK_INT < 35 && (!desiredRate.isFinite() || desiredRate <= 0f)) return
         appliedWindowRate = desiredRate
         appliedWindowMode = desiredMode
+        appliedPowerSavingsBalanced = desiredBalanced
+        appliedBoostOnTouch = desiredBoostOnTouch
         val attributes = windowAttributes() ?: return
+        val balancedChanged = Build.VERSION.SDK_INT >= 35 &&
+            (attributes.isFrameRatePowerSavingsBalanced != appliedPowerSavingsBalanced ||
+                attributes.frameRateBoostOnTouchEnabled != appliedBoostOnTouch)
         if (attributes.preferredDisplayModeId != appliedWindowMode ||
-            abs(attributes.preferredRefreshRate - appliedWindowRate) >= .01f) {
+            abs(attributes.preferredRefreshRate - appliedWindowRate) >= .01f ||
+            balancedChanged) {
             attributes.preferredRefreshRate = appliedWindowRate
             attributes.preferredDisplayModeId = appliedWindowMode
+            if (Build.VERSION.SDK_INT >= 35) {
+                attributes.isFrameRatePowerSavingsBalanced = appliedPowerSavingsBalanced
+                attributes.frameRateBoostOnTouchEnabled = appliedBoostOnTouch
+            }
             applyWindowAttributes(attributes)
         }
     }
@@ -310,23 +421,31 @@ internal class WindowRefreshRateController private constructor(
         else if (decor.isAttachedToWindow) windowManager.updateViewLayout(decor, attributes)
     }
 
-    private fun updateViewRates(view: View, movingParent: Boolean = MotionRefreshRateRequests.contains(view)) {
+    private fun updateViewRates(
+        view: View,
+        movingParent: Boolean = MotionRefreshRateRequests.contains(view) ||
+            (view === decor && MotionRefreshRateRequests.hasActiveIn(decor.rootView)),
+        highestHz: Float = view.highestRefreshRate(),
+    ) {
         if (Build.VERSION.SDK_INT < 35) return
         val pref = DisplayRefreshRateRuntime.mode
         val previous = view.requestedFrameRate
         val moving = movingParent || MotionRefreshRateRequests.owns(view)
-        val requested = when (pref) {
-            DisplayRefreshRatePreference.LOCKED_HIGH -> View.REQUESTED_FRAME_RATE_CATEGORY_HIGH
-            DisplayRefreshRatePreference.POWER_SAVING_60 -> 60f
-            DisplayRefreshRatePreference.FOLLOW_DISPLAY ->
-                if (moving) View.REQUESTED_FRAME_RATE_CATEGORY_HIGH else View.REQUESTED_FRAME_RATE_CATEGORY_DEFAULT
-        }
+        // Explicit numeric Hz ensures devices whose FrameRateCategoryRate.high is <120Hz
+        // (e.g. OnePlus 13: high=90Hz, hasArrSupport=false) still reach native 120Hz when active.
+        val requested = resolveViewRequestedFrameRate(
+            preference = pref,
+            highestRefreshRateHz = highestHz,
+            moving = moving,
+            defaultCategory = View.REQUESTED_FRAME_RATE_CATEGORY_DEFAULT,
+            highCategory = View.REQUESTED_FRAME_RATE_CATEGORY_HIGH,
+        )
         val renderer = view as? RendererWebView
         val webViewRate = renderer?.let {
             when (pref) {
                 DisplayRefreshRatePreference.POWER_SAVING_60 -> 60f
-                DisplayRefreshRatePreference.LOCKED_HIGH -> it.highestRefreshRate()
-                DisplayRefreshRatePreference.FOLLOW_DISPLAY -> if (moving) it.highestRefreshRate() else 0f
+                DisplayRefreshRatePreference.LOCKED_HIGH -> highestHz
+                DisplayRefreshRatePreference.FOLLOW_DISPLAY -> if (moving) highestHz else 0f
             }
         }
         val rates = originalViewRates.getOrPut(view) {
@@ -341,13 +460,33 @@ internal class WindowRefreshRateController private constructor(
             view.requestedFrameRate = requested
         }
         if (view is ViewGroup) {
-            for (index in 0 until view.childCount) updateViewRates(view.getChildAt(index), moving)
+            for (index in 0 until view.childCount) updateViewRates(view.getChildAt(index), moving, highestHz)
         }
     }
 }
 
 /** On API 35+ ARR, active touch/motion leases drive 120Hz via motionFrameRate without pinning idle frames. */
 internal fun Modifier.followDisplayRefreshRate(): Modifier = this
+
+/**
+ * Root Compose frame-rate vote for explicit user modes on API 35+.
+ * Compose's AndroidComposeView resets requestedFrameRate every dispatchDraw from its
+ * drawn OwnedLayers; placing a trailing graphicsLayer ensures FrameRateModifierNode
+ * binds directly to a non-null OwnedLayer so LOCKED_HIGH and POWER_SAVING_60 always vote.
+ */
+internal fun Modifier.rootRefreshRatePreference(preference: DisplayRefreshRatePreference): Modifier {
+    if (Build.VERSION.SDK_INT < 35) return this
+    return when (preference) {
+        DisplayRefreshRatePreference.FOLLOW_DISPLAY -> this
+        DisplayRefreshRatePreference.POWER_SAVING_60 -> this.preferredFrameRate(60f).graphicsLayer {}
+        DisplayRefreshRatePreference.LOCKED_HIGH -> composed {
+            val view = LocalView.current
+            val highHz = remember(view) { displayMaxRefreshRateHz(view).toFloat() }
+            if (highHz > 60f) Modifier.preferredFrameRate(highHz).graphicsLayer {}
+            else Modifier
+        }
+    }
+}
 
 private fun View.highestRefreshRate(): Float {
     val targetDisplay = display ?: context.getSystemService(DisplayManager::class.java)

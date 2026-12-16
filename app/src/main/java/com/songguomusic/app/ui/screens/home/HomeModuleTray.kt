@@ -128,7 +128,7 @@ internal fun BoxScope.HomeModuleTray(
     choices: List<HomeModule>,
     glassColor: Color,
     returningCard: HomeModuleReturn?,
-    onRestore: (HomeModule, Rect?, Float?) -> Boolean,
+    onRestore: (HomeModule, Rect?, Offset?) -> Boolean,
     onDismiss: () -> Unit,
     onDragPreview: (HomeTrayDragPreview?) -> Unit = {},
     cardContent: @Composable (HomeModule) -> Unit,
@@ -201,8 +201,8 @@ internal fun BoxScope.HomeModuleTray(
     val dropGap = with(density) { 10.dp.toPx() }
     val bodyHeightPx = (sheetHeightPx - titleHeightPx - navInsetPx).coerceAtLeast(0f)
     fun retreatOffset() = (retreatOnClose ?: retreat.value.coerceIn(0f, 1f)) * bodyHeightPx
-    fun restore(module: HomeModule, origin: Rect?, dropY: Float? = null): Boolean {
-        if (closing || !onRestore(module, origin, dropY)) return false
+    fun restore(module: HomeModule, origin: Rect?, dropPoint: Offset? = null): Boolean {
+        if (closing || !onRestore(module, origin, dropPoint)) return false
         sentModule = module
         requestDismiss()
         return true
@@ -310,7 +310,7 @@ internal fun BoxScope.HomeModuleTray(
                                         onRelease = { completed ->
                                             val drag = dragging?.takeIf { it.module == module }
                                             if (drag != null &&
-                                                !(completed && drag.canDrop && restore(module, drag.bounds(), drag.position.y))) {
+                                                !(completed && drag.canDrop && restore(module, drag.bounds(), drag.position))) {
                                                 clearDrag()
                                             }
                                         },
@@ -346,8 +346,13 @@ internal fun BoxScope.HomeModuleTray(
             else Modifier.testTag("home_tray_dragged").semantics { contentDescription = "正在拖动${flyingModule.title()}" })) {
                 Box(Modifier.paintOnlyRetiringScene(true)) { cardContent(flyingModule) }
                 if (returningCard == null && drag != null) {
-                    Box(Modifier.matchParentSize().padding(horizontal = PageCardMetrics.HorizontalPadding)
-                        .border(1.4.dp, Color.White.copy(alpha = .56f), LiftedCardShape))
+                    Box(Modifier.matchParentSize()
+                        .padding(horizontal = if (flyingModule.isCompact) 0.dp else PageCardMetrics.HorizontalPadding)
+                        .border(
+                            1.4.dp,
+                            Color.White.copy(alpha = .56f),
+                            if (flyingModule.isCompact) RoundedCornerShape(18.dp) else LiftedCardShape,
+                        ))
                 }
             }
         }
@@ -371,17 +376,24 @@ private fun StoredHomeCard(
     val lift by rememberUpdatedState(onLift)
     val updateDrag by rememberUpdatedState(onDrag)
     val release by rememberUpdatedState(onRelease)
-    Box(Modifier.fillMaxWidth()) {
-        Box(Modifier.graphicsLayer {
-            alpha = when {
-                sent -> 0f
-                lifted -> .24f
-                else -> 1f
-            }
-        }.clearAndSetSemantics {}) { cardContent(module) }
-        // The stored card is painted at its normal size. One overlay owns tap and lift input,
-        // including over the preview's nested play, date and track controls.
-        Box(Modifier.matchParentSize().testTag("home_module_add_${module.id}")
+    BoxWithConstraints(Modifier.fillMaxWidth()) {
+        val compactHalfWidth = ((maxWidth - PageCardMetrics.HorizontalPadding * 2 - 6.dp) * 0.5f).coerceAtLeast(120.dp)
+        val slotModifier = if (module.isCompact) {
+            Modifier.padding(start = PageCardMetrics.HorizontalPadding).requiredSize(width = compactHalfWidth, height = 100.dp)
+        } else {
+            Modifier.fillMaxWidth()
+        }
+        Box(slotModifier) {
+            Box(Modifier.graphicsLayer {
+                alpha = when {
+                    sent -> 0f
+                    lifted -> .24f
+                    else -> 1f
+                }
+            }.clearAndSetSemantics {}) { cardContent(module) }
+            // The stored card is painted at its normal size. One overlay owns tap and lift input,
+            // including over the preview's nested play, date and track controls.
+            Box(Modifier.matchParentSize().testTag("home_module_add_${module.id}")
             .onGloballyPositioned { coordinates = it }
             .pointerInput(module, enabled) {
                 if (!enabled) return@pointerInput
@@ -440,5 +452,6 @@ private fun StoredHomeCard(
                     enabled
                 }
             })
+        }
     }
 }
