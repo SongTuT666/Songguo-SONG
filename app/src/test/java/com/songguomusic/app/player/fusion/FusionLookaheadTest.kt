@@ -7,7 +7,7 @@ import org.junit.Test
 
 class FusionLookaheadTest {
 
-    @Test fun lookaheadPolicyPermitsOnlyHealthySequentialIdleWindows() {
+    @Test fun lookaheadPolicyPermitsHealthySequentialAndDeterministicShuffleIdleWindows() {
         assertTrue(
             shouldRunFusionLookahead(
                 aiEnabled = true, isPlaying = true, isMixing = false, preparingPrimaryAi = false,
@@ -16,15 +16,23 @@ class FusionLookaheadTest {
                 eitherTrial = false, sleepWaitingForTrackEnd = false,
             ),
         )
-        // Reject when remaining time is too short, mixing active, primary AI still running, or non-deterministic mode.
-        assertFalse(shouldRunFusionLookahead(true, true, false, false, 40_000L, 180_000L, PlayMode.LIST_LOOP, false, false, false, false, false))
+        // Deterministic shuffle bag (ShuffleQueueNavigator / ExoPlayer ShuffleOrder) is permitted down to 38 s remaining.
+        assertTrue(
+            shouldRunFusionLookahead(
+                aiEnabled = true, isPlaying = true, isMixing = false, preparingPrimaryAi = false,
+                remainingMs = 38_000L, nextDurationMs = 180_000L, playMode = PlayMode.SHUFFLE,
+                powerSaveMode = false, thermalThrottled = false, sameTrack = false,
+                eitherTrial = false, sleepWaitingForTrackEnd = false,
+            ),
+        )
+        // Reject when remaining time is too short (< 38 s), mixing active, primary AI still running, or repeat-one.
+        assertFalse(shouldRunFusionLookahead(true, true, false, false, 37_999L, 180_000L, PlayMode.LIST_LOOP, false, false, false, false, false))
         assertFalse(shouldRunFusionLookahead(true, true, true, false, 120_000L, 180_000L, PlayMode.LIST_LOOP, false, false, false, false, false))
         assertFalse(shouldRunFusionLookahead(true, true, false, true, 120_000L, 180_000L, PlayMode.LIST_LOOP, false, false, false, false, false))
         assertFalse(shouldRunFusionLookahead(true, false, false, false, 120_000L, 180_000L, PlayMode.LIST_LOOP, false, false, false, false, false))
         assertFalse(shouldRunFusionLookahead(false, true, false, false, 120_000L, 180_000L, PlayMode.LIST_LOOP, false, false, false, false, false))
         assertFalse(shouldRunFusionLookahead(true, true, false, false, 120_000L, 35_000L, PlayMode.LIST_LOOP, false, false, false, false, false))
         assertFalse(shouldRunFusionLookahead(true, true, false, false, 120_000L, 180_000L, PlayMode.REPEAT_ONE, false, false, false, false, false))
-        assertFalse(shouldRunFusionLookahead(true, true, false, false, 120_000L, 180_000L, PlayMode.SHUFFLE, false, false, false, false, false))
         assertFalse(shouldRunFusionLookahead(true, true, false, false, 120_000L, 180_000L, PlayMode.LIST_LOOP, true, false, false, false, false))
         assertFalse(shouldRunFusionLookahead(true, true, false, false, 120_000L, 180_000L, PlayMode.LIST_LOOP, false, true, false, false, false))
         assertFalse(shouldRunFusionLookahead(true, true, false, false, 120_000L, 180_000L, PlayMode.LIST_LOOP, false, false, true, false, false))
@@ -47,6 +55,23 @@ class FusionLookaheadTest {
             assertFalse(cache.hasCachedEntry(key, ai = false))
             cache.setLimitMb(0)
             assertFalse(cache.hasCachedEntry(key, ai = true))
+        } finally {
+            dir.deleteRecursively()
+        }
+    }
+
+    @Test fun diskCacheHasCachedStemChecksSizeWithoutReadingPayload() {
+        val dir = Files.createTempDirectory("song-stem-head-check").toFile()
+        try {
+            val cache = FusionDiskCache(dir)
+            val id = "b".repeat(64)
+            cache.setLimitMb(64)
+            assertFalse(cache.hasCachedStem(id, cache.revision))
+            val parts = Array(4) { FloatArray(StemBlocks.COUNT) { 0.05f } }
+            cache.writeStems(id, parts, cache.revision)
+            assertTrue(cache.hasCachedStem(id, cache.revision))
+            assertFalse(cache.hasCachedStem(id, cache.revision + 1))
+            assertFalse(cache.hasCachedStem("not-a-digest", cache.revision))
         } finally {
             dir.deleteRecursively()
         }

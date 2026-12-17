@@ -32,7 +32,7 @@ import com.songguomusic.app.followDisplayRefreshRate
 import com.songguomusic.app.ui.theme.SongText as Text
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
-import kotlinx.serialization.json.jsonPrimitive
+import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.contentOrNull
 
 @Composable
@@ -72,8 +72,8 @@ internal fun PluginLoginHost(repository: MusicPluginRepository, pluginId: String
 
 @Composable
 internal fun PluginLoginPromptContent(prompt: PluginLoginRequest, showQrInstructions: Boolean = true) {
-    val qr = prompt.options["qr"]?.jsonPrimitive?.contentOrNull.orEmpty()
-    val message = prompt.options["text"]?.jsonPrimitive?.contentOrNull.orEmpty()
+    val qr = (prompt.options["qr"] as? JsonPrimitive)?.contentOrNull.orEmpty()
+    val message = (prompt.options["text"] as? JsonPrimitive)?.contentOrNull.orEmpty()
     if (qr.isNotBlank() && qr.length <= 4096) {
         val result = key(qr) {
             val image by produceState<Result<ImageBitmap>?>(null) {

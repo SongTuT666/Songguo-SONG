@@ -15,6 +15,7 @@ import androidx.compose.material3.Icon
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.remember
 import androidx.compose.ui.platform.LocalContext
+import com.songguomusic.app.data.model.MusicSource
 import com.songguomusic.app.data.model.Song
 import com.songguomusic.app.data.model.officialTrackUrl
 import com.songguomusic.app.ui.theme.SongText as Text
@@ -55,8 +56,13 @@ private fun copyOfficialTrackUrl(context: Context, url: String) {
     else if (Build.VERSION.SDK_INT < 33) AppNoticeCenter.post("已复制歌曲链接")
 }
 
+/** QQ Music official track link / copy URL entries are intentionally omitted from menus. */
+internal fun shouldShowOfficialTrackMenuItems(song: Song): Boolean =
+    song.source != MusicSource.QQ && song.officialTrackUrl() != null
+
 @Composable
 internal fun OfficialTrackMenuItems(song: Song, onDismiss: () -> Unit) {
+    if (!shouldShowOfficialTrackMenuItems(song)) return
     val url = remember(song) { song.officialTrackUrl() } ?: return
     val context = LocalContext.current
     GlassDropdownMenuItem(

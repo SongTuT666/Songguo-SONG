@@ -123,7 +123,7 @@ class LocalBackupRepository @Inject constructor(
                 preferences = prefs,
                 favorites = rows("SELECT songId,addedAt FROM favorites") { BackupRow(it.getLong(0), it.getLong(1)) },
                 playlists = rows("SELECT id,createdAt,name FROM playlists") { BackupRow(it.getLong(0), it.getLong(1), it.getString(2)) },
-                playlistSongs = rows("SELECT playlistId,addedAt,songId FROM playlist_songs") { BackupRow(it.getLong(0), it.getLong(1), song = it.getLong(2)) },
+                playlistSongs = rows("SELECT ps.playlistId,ps.addedAt,ps.songId FROM playlist_songs ps INNER JOIN playlists p ON p.id=ps.playlistId") { BackupRow(it.getLong(0), it.getLong(1), song = it.getLong(2)) },
                 recent = rows("SELECT songId,playedAt FROM recent_plays") { BackupRow(it.getLong(0), it.getLong(1)) },
                 listeningRecords = records.snapshotForBackup(),
                 musicArchive = archive.snapshotForBackup(),
@@ -134,20 +134,35 @@ class LocalBackupRepository @Inject constructor(
 
     internal suspend fun export(uri: Uri, password: CharArray): BackupExportResult = lock.withLock {
         withContext(Dispatchers.IO) {
+            var openedForWrite = false
             var written = false
             try {
                 val captured = captureSnapshot()
                 val backup = captured.backup
+                validate(backup)
                 val encrypted = BackupCodec.encrypt(backup, password)
                 val size = encrypted.size
                 try {
                     check(size > 0) { "备份数据生成失败" }
-                    checkNotNull(context.contentResolver.openOutputStream(uri, "wt")) { "无法写入所选文件" }
-                        .use { stream ->
-                            stream.write(encrypted)
-                            stream.flush()
-                            (stream as? FileOutputStream)?.fd?.sync()
-                        }
+                    val stream = checkNotNull(
+                        try {
+                            context.contentResolver.openOutputStream(uri, "wt")
+                        } catch (_: IllegalArgumentException) {
+                            context.contentResolver.openOutputStream(uri, "w")?.also { fallback ->
+                                runCatching { (fallback as? FileOutputStream)?.channel?.truncate(0L) }
+                            }
+                        } catch (_: UnsupportedOperationException) {
+                            context.contentResolver.openOutputStream(uri, "w")?.also { fallback ->
+                                runCatching { (fallback as? FileOutputStream)?.channel?.truncate(0L) }
+                            }
+                        },
+                    ) { "无法写入所选文件" }
+                    openedForWrite = true
+                    stream.use { out ->
+                        out.write(encrypted)
+                        out.flush()
+                        (out as? FileOutputStream)?.fd?.sync()
+                    }
                     written = true
                 } finally {
                     encrypted.fill(0)
@@ -161,7 +176,12 @@ class LocalBackupRepository @Inject constructor(
                 )
             } catch (error: Exception) {
                 if (!written) {
-                    runCatching { DocumentsContract.deleteDocument(context.contentResolver, uri) }
+                    val safeToDelete = openedForWrite || runCatching {
+                        context.contentResolver.openAssetFileDescriptor(uri, "r")?.use { it.length == 0L } ?: false
+                    }.getOrDefault(false)
+                    if (safeToDelete) {
+                        runCatching { DocumentsContract.deleteDocument(context.contentResolver, uri) }
+                    }
                 }
                 throw error
             }
@@ -207,6 +227,15 @@ class LocalBackupRepository @Inject constructor(
                                 val encrypted = runCatching { platformCrypto.encrypt(entry.value) }.getOrNull() ?: continue
                                 entry.copy(value = encrypted)
                             }
+                            !sameDevice && name == "settings" && key == "archive_collection_v1" -> {
+                                val decoded = com.songguomusic.app.data.musicarchive.ArchiveCollectionCodec.decode(entry.value)
+                                val sanitized = decoded.map { ref ->
+                                    if (ref.metadata.coverUri?.startsWith("content:") == true) {
+                                        ref.copy(metadata = ref.metadata.copy(coverUri = null))
+                                    } else ref
+                                }
+                                entry.copy(value = com.songguomusic.app.data.musicarchive.ArchiveCollectionCodec.encode(sanitized))
+                            }
                             else -> entry
                         }
                         put(prefs, key, local)
@@ -217,7 +246,7 @@ class LocalBackupRepository @Inject constructor(
                     try {
                         val store = PreferenceDataStoreFactory.create(scope = CoroutineScope(Dispatchers.IO + job), produceFile = { file })
                         store.updateData { prefs }
-                    } finally { job.cancelAndJoin() }
+                    } finally { withContext(kotlinx.coroutines.NonCancellable) { job.cancelAndJoin() } }
                 }
                 val file = File(root, "new/${BackupInstaller.DATABASE_PATH}")
                 check(file.parentFile!!.isDirectory || file.parentFile!!.mkdirs())
@@ -261,9 +290,9 @@ class LocalBackupRepository @Inject constructor(
         }
     }
 
-    fun consumeResult(): String? {
+    suspend fun consumeResult(): String? = withContext(Dispatchers.IO) {
         val file = File(context.noBackupFilesDir, "restore_result")
-        return if (file.exists()) file.readText().also { file.delete() } else null
+        if (file.exists()) file.readText().also { file.delete() } else null
     }
 
     private fun encode(value: Any): BackupValue = when (value) {

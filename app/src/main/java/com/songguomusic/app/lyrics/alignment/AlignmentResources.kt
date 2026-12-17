@@ -115,11 +115,16 @@ internal class AlignmentResources private constructor(private val app: Context) 
             val client = OkHttpClient.Builder().cache(null).cookieJar(CookieJar.NO_COOKIES)
                 .followRedirects(false).followSslRedirects(false).retryOnConnectionFailure(false)
                 .callTimeout(45, TimeUnit.SECONDS).build()
-            client.newCall(Request.Builder().url(url).get().build()).execute().use { response ->
-                check(response.code == 200)
-                val body = requireNotNull(response.body)
-                require(body.contentLength() == AlignmentArchive.BYTES.toLong())
-                body.byteStream().use { AlignmentArchive.install(it, directory) }
+            try {
+                client.newCall(Request.Builder().url(url).get().build()).execute().use { response ->
+                    check(response.code == 200)
+                    val body = requireNotNull(response.body)
+                    require(body.contentLength() == AlignmentArchive.BYTES.toLong())
+                    body.byteStream().use { AlignmentArchive.install(it, directory) }
+                }
+            } finally {
+                client.dispatcher.executorService.shutdown()
+                client.connectionPool.evictAll()
             }
         }
     }

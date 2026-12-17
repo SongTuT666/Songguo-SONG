@@ -307,12 +307,18 @@ internal fun DailyCoverShelf(
     }
     val renderedPosition = if (inputMoving && directBrowse && !viewing && switchPhase == DailyCdSwitchPhase.MOVING &&
         rackCompact == 0f && extractions.values.all { it <= .001f }) position else scenePosition
-    val extraction = extractions[song.stableKey] ?: 0f
-    val opening by animateFloatAsState(
-        if (openedSongKey == song.stableKey && extraction >= .999f && canExtract) 1f else 0f,
-        animationSpec = motion.spatialSpring(stiffness = 160f, visibilityThreshold = .001f),
-        label = "dailyCdCaseOpening",
-    )
+    val openings = songs.associate { item ->
+        key(item.stableKey) {
+            val itemExtraction = extractions[item.stableKey] ?: 0f
+            val itemOpening by animateFloatAsState(
+                if (openedSongKey == item.stableKey && itemExtraction >= .999f && canExtract) 1f else 0f,
+                animationSpec = motion.spatialSpring(stiffness = 160f, visibilityThreshold = .001f),
+                label = "dailyCdCaseOpening",
+            )
+            item.stableKey to itemOpening
+        }
+    }
+    val opening = openings[song.stableKey] ?: 0f
     val hintBottomClearance = WindowInsets.navigationBars.asPaddingValues().calculateBottomPadding() +
         miniPlayerChromeGeometry(true, 0f).heightDp.dp + miniPlayerBottomPaddingTargetDp().dp + 6.dp
     Box(modifier.fillMaxSize()) {
@@ -419,7 +425,7 @@ internal fun DailyCoverShelf(
                             }
                         }
                     }, contentAlignment = Alignment.Center) {
-                        DailyCdShelfScene(songs, rendererOwnerKey, renderedPosition, openedSongKey, opening, extractions, rackCompact,
+                        DailyCdShelfScene(songs, rendererOwnerKey, renderedPosition, openings, extractions, rackCompact,
                             cardSize, spacingPx, touchIntensity, touchColor,
                             touchArtworkColor != null, song.stableKey, artworkFocusIndex = selected, onSelect = { index ->
                                 if (inspectedSongKey == songs[index].stableKey ||

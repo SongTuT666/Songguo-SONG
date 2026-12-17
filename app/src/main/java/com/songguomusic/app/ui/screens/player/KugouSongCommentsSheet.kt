@@ -191,16 +191,18 @@ internal class KugouCommentsViewModel @Inject constructor(
                 paginationErrorMessage = null,
             )
         }
+        val expectedKey = song.kugouCommentsKey()
         feedJob = viewModelScope.launch {
             try {
                 val result = repository.loadPage(song, page)
+                if (mutableState.value.songKey != expectedKey) return@launch
                 val newEntries = result.entries.associateBy { it.comment.id }
                 val ordered = if (page == 1) newEntries else entries + newEntries
                 val continues = result.hasMore && (page == 1 || ordered.size > entries.size)
                 entries = ordered
                 target = result.target ?: target
                 mutableState.update {
-                    it.copy(
+                    if (it.songKey != expectedKey) it else it.copy(
                         comments = ordered.values.map(KugouCommentEntry::comment),
                         totalCount = maxOf(result.total, ordered.size.toLong()),
                         pageNumber = page,
@@ -212,6 +214,7 @@ internal class KugouCommentsViewModel @Inject constructor(
             } catch (cancelled: CancellationException) {
                 throw cancelled
             } catch (failure: Exception) {
+                if (mutableState.value.songKey != expectedKey) return@launch
                 val message = failure.commentMessage("酷狗评论加载失败，请稍后重试")
                 mutableState.update {
                     it.copy(

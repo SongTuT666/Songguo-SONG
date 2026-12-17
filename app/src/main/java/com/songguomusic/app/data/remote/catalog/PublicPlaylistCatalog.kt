@@ -63,7 +63,13 @@ class PublicPlaylistCatalog @Inject constructor(
 
     private suspend fun loadNeteasePublicPlaylist(id: String): Pair<PlatformPlaylist, List<Song>> {
         val numericId = neteasePublicPlaylistId(id) ?: throw CatalogLoadException("缺少有效的网易云公开歌单编号")
-        val loggedIn = runCatching { neteaseAccounts.session.first() != null }.getOrDefault(false)
+        val loggedIn = try {
+            neteaseAccounts.session.first() != null
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (_: Exception) {
+            false
+        }
         if (loggedIn) {
             try {
                 val (meta, songs) = neteaseAccounts.loadPlaylistSongs(numericId, forceRefresh = false)

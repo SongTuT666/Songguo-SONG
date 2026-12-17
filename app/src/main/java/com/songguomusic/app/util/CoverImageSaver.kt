@@ -11,11 +11,13 @@ import android.provider.MediaStore
 import androidx.core.graphics.drawable.toBitmap
 import coil3.asDrawable
 import coil3.imageLoader
+import coil3.request.CachePolicy
 import coil3.request.ImageRequest
 import coil3.request.SuccessResult
 import coil3.request.allowHardware
 import coil3.request.crossfade
 import coil3.size.Size
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import java.io.File
@@ -49,45 +51,85 @@ internal suspend fun saveCoverImageToAppFolder(
     title: String,
     category: CoverSaveCategory,
 ): Result<CoverSaveResult> = withContext(Dispatchers.IO) {
-    runCatching {
+    try {
         val appContext = context.applicationContext
         val originalUri = resolveOriginalCoverUri(uri)
-        val bitmap: Bitmap = decodeOriginalCoverBitmap(appContext, originalUri)
+        val decoded = decodeOriginalCoverBitmap(appContext, originalUri)
             ?: (if (originalUri != uri) decodeOriginalCoverBitmap(appContext, uri) else null)
             ?: throw IOException("无法获取高清封面图片")
+        val (bitmap, owned) = decoded
 
         val safeTitle = sanitizeCoverFileName(title, category.displayLabel)
         val stamp = SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date())
         val fileName = "${safeTitle}_${stamp}.jpg"
         val relativeFolder = "松果SONG/${category.folderName}"
 
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-            saveViaMediaStore(appContext, bitmap, fileName, "${Environment.DIRECTORY_PICTURES}/$relativeFolder")
-        } else {
-            saveToAppExternalDir(appContext, bitmap, fileName, relativeFolder)
+        try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                saveViaMediaStore(appContext, bitmap, fileName, "${Environment.DIRECTORY_PICTURES}/$relativeFolder")
+            } else {
+                saveToAppExternalDir(appContext, bitmap, fileName, relativeFolder)
+            }
+        } finally {
+            if (owned && !bitmap.isRecycled) bitmap.recycle()
         }
-        CoverSaveResult(displayFolder = relativeFolder, fileName = fileName)
+        Result.success(CoverSaveResult(displayFolder = relativeFolder, fileName = fileName))
+    } catch (cancelled: CancellationException) {
+        throw cancelled
+    } catch (error: Throwable) {
+        Result.failure(error)
     }
 }
 
 private fun resolveOriginalCoverUri(uri: Uri): Uri {
     val raw = uri.toString()
     if (uri.scheme != "http" && uri.scheme != "https") return uri
-    val original = artworkRequestPlan(raw, 2048).original
-    return if (original.isNotBlank() && original != raw) Uri.parse(original) else uri
+    val host = uri.host?.lowercase(Locale.ROOT).orEmpty()
+    val upgraded = when {
+        // Netease CDN: strip ?param=WxH resize query to fetch the full original artwork.
+        host.endsWith(".music.126.net") || host == "music.126.net" -> {
+            if (uri.getQueryParameter("param") != null) {
+                val builder = uri.buildUpon().clearQuery()
+                uri.queryParameterNames.forEach { key ->
+                    if (key != "param") {
+                        uri.getQueryParameters(key).forEach { value -> builder.appendQueryParameter(key, value) }
+                    }
+                }
+                builder.build().toString()
+            } else raw
+        }
+        // QQ Music CDN: upgrade T00[12]R<w>x<h> thumbnails to 800x800 high-resolution cover.
+        host.endsWith("y.gtimg.cn") || host.endsWith("qqmusic.qq.com") ->
+            raw.replace(Regex("T00([12])R\\d+x\\d+"), "T00$1R800x800")
+        // Kugou CDN: upgrade /150/, /240/, /400/ size segments to /480/ or strip size segment.
+        host.contains("kugou.com") ->
+            raw.replace(Regex("/stdmusic/\\d{2,4}/"), "/stdmusic/")
+                .replace("{size}", "480")
+        else -> raw
+    }
+    return if (upgraded.isNotBlank() && upgraded != raw) Uri.parse(upgraded) else uri
 }
 
-private suspend fun decodeOriginalCoverBitmap(context: Context, uri: Uri): Bitmap? {
+private suspend fun decodeOriginalCoverBitmap(context: Context, uri: Uri): Pair<Bitmap, Boolean>? {
     val request = ImageRequest.Builder(context)
         .data(ArtworkRequest(uri))
         .size(Size.ORIGINAL)
+        .memoryCachePolicy(CachePolicy.DISABLED)
         .allowHardware(false)
         .crossfade(false)
         .build()
     val result = context.imageLoader.execute(request) as? SuccessResult ?: return null
     val drawable = result.image.asDrawable(context.resources)
-    val bitmap = (drawable as? BitmapDrawable)?.bitmap ?: runCatching { drawable.toBitmap() }.getOrNull()
-    return bitmap?.takeUnless { it.isRecycled || it.width <= 0 || it.height <= 0 }
+    val shared = (drawable as? BitmapDrawable)?.bitmap
+    if (shared != null) {
+        return shared.takeUnless { it.isRecycled || it.width <= 0 || it.height <= 0 }?.let { it to false }
+    }
+    val rendered = runCatching { drawable.toBitmap() }.getOrNull() ?: return null
+    if (rendered.isRecycled || rendered.width <= 0 || rendered.height <= 0) {
+        if (!rendered.isRecycled) rendered.recycle()
+        return null
+    }
+    return rendered to true
 }
 
 private fun sanitizeCoverFileName(raw: String, fallback: String): String {
@@ -143,10 +185,15 @@ private fun saveToAppExternalDir(
         ?: File(context.filesDir, "Pictures")
     val targetDir = File(base, relativeFolder).apply { mkdirs() }
     val targetFile = File(targetDir, fileName)
-    FileOutputStream(targetFile).use { stream ->
-        if (!bitmap.compress(Bitmap.CompressFormat.JPEG, 96, stream)) {
-            throw IOException("封面编码失败")
+    try {
+        FileOutputStream(targetFile).use { stream ->
+            if (!bitmap.compress(Bitmap.CompressFormat.JPEG, 96, stream)) {
+                throw IOException("封面编码失败")
+            }
+            stream.flush()
         }
-        stream.flush()
+    } catch (error: Throwable) {
+        runCatching { targetFile.delete() }
+        throw error
     }
 }

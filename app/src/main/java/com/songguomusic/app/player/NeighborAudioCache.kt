@@ -1,7 +1,9 @@
 package com.songguomusic.app.player
 
 import android.content.Context
+import android.media.MediaDataSource
 import android.net.Uri
+import androidx.annotation.OptIn
 import androidx.media3.common.C
 import androidx.media3.common.util.UnstableApi
 import androidx.media3.database.StandaloneDatabaseProvider
@@ -29,12 +31,16 @@ import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicReference
 import kotlin.coroutines.resume
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withContext
 import okhttp3.CacheControl
 import okhttp3.Call
@@ -53,23 +59,78 @@ internal fun isAudioDiskCacheKey(key: String?): Boolean =
 
 @UnstableApi
 private object NeighborAudioDiskCache {
-    val writer = Mutex()
-    private val activeReaders = ConcurrentHashMap<String, AtomicInteger>()
+    val prefetchSlots = kotlinx.coroutines.sync.Semaphore(1)
+    private val keyLocks = ConcurrentHashMap<String, Mutex>()
+    private val stateLock = Any()
+    private val activeReaders = HashMap<String, Int>()
     private val activePrefetches = ConcurrentHashMap<String, () -> Unit>()
+    private val pendingEvictions = HashSet<String>()
+    private val evictionsInFlight = HashSet<String>()
+    private val evictionScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private var cache: SimpleCache? = null
 
-    fun acquireReader(key: String) {
-        activeReaders.computeIfAbsent(key) { AtomicInteger(0) }.incrementAndGet()
+    fun keyLock(key: String): Mutex {
+        if (keyLocks.size > 256) {
+            keyLocks.entries.removeIf { !it.value.isLocked }
+        }
+        return keyLocks.computeIfAbsent(key) { Mutex() }
     }
 
-    fun releaseReader(key: String) {
-        val counter = activeReaders[key] ?: return
-        if (counter.decrementAndGet() <= 0) {
-            activeReaders.remove(key, counter)
+    fun tryAcquireReaderIfNotEvicting(key: String): Boolean = synchronized(stateLock) {
+        if (key in pendingEvictions) return false
+        activeReaders[key] = (activeReaders[key] ?: 0) + 1
+        true
+    }
+
+    fun releaseReader(context: Context, key: String) {
+        val launchEviction = synchronized(stateLock) {
+            val next = (activeReaders[key] ?: 0) - 1
+            if (next <= 0) activeReaders.remove(key) else activeReaders[key] = next
+            next <= 0 && key in pendingEvictions && evictionsInFlight.add(key)
+        }
+        if (launchEviction) {
+            val app = context.applicationContext
+            evictionScope.launch {
+                try {
+                    keyLock(key).withLock {
+                        val shouldRemove = synchronized(stateLock) {
+                            key in pendingEvictions && (activeReaders[key] ?: 0) <= 0
+                        }
+                        if (shouldRemove) {
+                            runCatching { get(app)?.removeResource(key) }
+                            synchronized(stateLock) {
+                                if ((activeReaders[key] ?: 0) <= 0) {
+                                    pendingEvictions.remove(key)
+                                }
+                            }
+                        }
+                    }
+                } finally {
+                    synchronized(stateLock) {
+                        evictionsInFlight.remove(key)
+                    }
+                }
+            }
         }
     }
 
-    fun hasActiveReader(key: String): Boolean = (activeReaders[key]?.get() ?: 0) > 0
+    fun hasActiveReader(key: String): Boolean = synchronized(stateLock) { (activeReaders[key] ?: 0) > 0 }
+
+    fun isPendingEviction(key: String): Boolean = synchronized(stateLock) { key in pendingEvictions }
+
+    fun markPendingEviction(key: String) {
+        synchronized(stateLock) {
+            pendingEvictions.add(key)
+        }
+    }
+
+    fun clearPendingEvictionIfIdle(key: String) {
+        synchronized(stateLock) {
+            if ((activeReaders[key] ?: 0) <= 0) {
+                pendingEvictions.remove(key)
+            }
+        }
+    }
 
     fun registerPrefetch(key: String, cancel: () -> Unit) {
         activePrefetches[key] = cancel
@@ -149,12 +210,270 @@ internal suspend fun awaitCompleteAnalysisAudio(context: Context, item: androidx
 internal fun openCompleteAnalysisAudio(context: Context, item: androidx.media3.common.MediaItem): java.io.InputStream? {
     val source = item.localConfiguration ?: return null
     val key = item.analysisCacheKey() ?: return null
-    val cache = NeighborAudioDiskCache.get(context.applicationContext) ?: return null
-    if (!cache.hasWholeTrack(key)) return null
-    val length = ContentMetadata.getContentLength(cache.getContentMetadata(key))
-    val request = DataSpec.Builder().setUri(source.uri).setKey(key).setLength(length).build()
-    val reader = CacheDataSource.Factory().setCache(cache).setCacheWriteDataSinkFactory(null).createDataSource()
-    return androidx.media3.datasource.DataSourceInputStream(reader, request)
+    val app = context.applicationContext
+    val cache = NeighborAudioDiskCache.get(app) ?: return null
+    if (!NeighborAudioDiskCache.tryAcquireReaderIfNotEvicting(key)) return null
+    val length = runCatching {
+        if (!cache.hasWholeTrack(key)) -1L
+        else ContentMetadata.getContentLength(cache.getContentMetadata(key))
+    }.getOrDefault(-1L)
+    if (length !in 1..MAX_TRACK_BYTES) {
+        NeighborAudioDiskCache.releaseReader(app, key)
+        return null
+    }
+    return SynchronizedCacheInputStream(app, cache, source.uri, key, length)
+}
+
+/**
+ * Thread-safe sequential [java.io.InputStream] over an already-complete [SimpleCache] track.
+ * Holds a reader ref for its lifetime and serializes read/skip/close so asynchronous cancellation
+ * (e.g. WebView track switches) can never race Media3's unsynchronized CacheDataSource/DataSourceInputStream.
+ */
+@UnstableApi
+private class SynchronizedCacheInputStream(
+    private val appContext: Context,
+    private val cache: SimpleCache,
+    private val uri: Uri,
+    private val cacheKey: String,
+    private val totalLength: Long,
+) : java.io.InputStream() {
+    private val lock = Any()
+    private val closed = AtomicBoolean(false)
+    private var dataSource: DataSource? = null
+    private var opened = false
+    private var position = 0L
+
+    private fun ensureOpenLocked(): DataSource? {
+        if (closed.get()) return null
+        dataSource?.let { return it }
+        if (opened) return null
+        opened = true
+        val ds = CacheDataSource.Factory()
+            .setCache(cache)
+            .setCacheWriteDataSinkFactory(null)
+            .createDataSource()
+        val spec = DataSpec.Builder()
+            .setUri(uri)
+            .setKey(cacheKey)
+            .setPosition(position)
+            .setLength(totalLength - position)
+            .build()
+        try {
+            ds.open(spec)
+            dataSource = ds
+            return ds
+        } catch (error: RuntimeException) {
+            runCatching { ds.close() }
+            if (closed.get()) return null
+            throw IOException("本地音频缓存读取中断", error)
+        }
+    }
+
+    override fun read(): Int {
+        val one = ByteArray(1)
+        val n = read(one, 0, 1)
+        return if (n <= 0) -1 else one[0].toInt() and 0xFF
+    }
+
+    override fun read(b: ByteArray, off: Int, len: Int): Int {
+        if (len == 0) return 0
+        synchronized(lock) {
+            if (closed.get() || position >= totalLength) return -1
+            val ds = ensureOpenLocked() ?: return -1
+            val toRead = minOf(len.toLong(), totalLength - position).toInt()
+            return try {
+                val n = ds.read(b, off, toRead)
+                if (n > 0) position += n
+                n
+            } catch (error: RuntimeException) {
+                if (closed.get()) -1 else throw IOException("本地音频缓存读取异常", error)
+            }
+        }
+    }
+
+    override fun skip(n: Long): Long {
+        if (n <= 0L) return 0L
+        synchronized(lock) {
+            if (closed.get() || position >= totalLength) return 0L
+            val toSkip = minOf(n, totalLength - position)
+            if (dataSource == null && !opened) {
+                position += toSkip
+                return toSkip
+            }
+            val buf = ByteArray(minOf(toSkip, 8192L).toInt())
+            var remaining = toSkip
+            var skipped = 0L
+            while (remaining > 0L && !closed.get()) {
+                val r = read(buf, 0, minOf(remaining, buf.size.toLong()).toInt())
+                if (r <= 0) break
+                skipped += r
+                remaining -= r
+            }
+            return skipped
+        }
+    }
+
+    override fun close() {
+        if (closed.compareAndSet(false, true)) {
+            synchronized(lock) {
+                runCatching { dataSource?.close() }
+                dataSource = null
+            }
+            NeighborAudioDiskCache.releaseReader(appContext, cacheKey)
+        }
+    }
+}
+
+/**
+ * Read-only random-access [MediaDataSource] over an already-complete [SimpleCache] track.
+ * Holds a reader ref for its lifetime so concurrent eviction cannot touch spans mid-decode,
+ * keeps a sequential cursor to avoid reopening span files on every extractor read, and never
+ * touches upstream network or writes to disk.
+ */
+@OptIn(UnstableApi::class)
+internal fun openCachedFullAudioDataSource(
+    context: Context,
+    uri: Uri,
+    cacheKey: String,
+): MediaDataSource? {
+    if (!isAudioDiskCacheKey(cacheKey)) return null
+    val app = context.applicationContext
+    val cache = NeighborAudioDiskCache.get(app) ?: return null
+    if (!NeighborAudioDiskCache.tryAcquireReaderIfNotEvicting(cacheKey)) return null
+    val totalLength = runCatching {
+        if (!cache.hasWholeTrack(cacheKey)) -1L
+        else ContentMetadata.getContentLength(cache.getContentMetadata(cacheKey))
+    }.getOrDefault(-1L)
+    if (totalLength !in 1..MAX_TRACK_BYTES) {
+        NeighborAudioDiskCache.releaseReader(app, cacheKey)
+        return null
+    }
+    return CachedFullAudioMediaDataSource(app, cache, uri, cacheKey, totalLength)
+}
+
+@UnstableApi
+private class CachedFullAudioMediaDataSource(
+    private val appContext: Context,
+    private val cache: SimpleCache,
+    private val uri: Uri,
+    private val cacheKey: String,
+    private val totalLength: Long,
+) : MediaDataSource() {
+    private val closed = AtomicBoolean(false)
+    private var cursor: DataSource? = null
+    private var cursorPos = -1L
+
+    private fun closeCursor() {
+        runCatching { cursor?.close() }
+        cursor = null
+        cursorPos = -1L
+    }
+
+    override fun getSize(): Long = totalLength
+
+    @Synchronized
+    override fun readAt(position: Long, buffer: ByteArray, offset: Int, size: Int): Int {
+        if (size == 0) return 0
+        if (closed.get() || Thread.currentThread().isInterrupted) throw IOException("本地音频缓存读取已取消")
+        if (position < 0L || position >= totalLength) return -1
+        val toRead = minOf(size.toLong(), totalLength - position).toInt()
+        if (cursor == null || cursorPos != position) {
+            closeCursor()
+            val ds = CacheDataSource.Factory()
+                .setCache(cache)
+                .setCacheWriteDataSinkFactory(null)
+                .createDataSource()
+            val spec = DataSpec.Builder()
+                .setUri(uri)
+                .setKey(cacheKey)
+                .setPosition(position)
+                .setLength(totalLength - position)
+                .build()
+            try {
+                ds.open(spec)
+            } catch (t: Throwable) {
+                runCatching { ds.close() }
+                throw t
+            }
+            cursor = ds
+            cursorPos = position
+        }
+        val active = checkNotNull(cursor)
+        var copied = 0
+        while (copied < toRead) {
+            if (closed.get() || Thread.currentThread().isInterrupted) throw IOException("本地音频缓存读取已取消")
+            val n = active.read(buffer, offset + copied, toRead - copied)
+            if (n <= 0) {
+                closeCursor()
+                return if (copied > 0) copied else -1
+            }
+            copied += n
+            cursorPos += n
+        }
+        return copied
+    }
+
+    override fun close() {
+        if (closed.compareAndSet(false, true)) {
+            synchronized(this) { closeCursor() }
+            NeighborAudioDiskCache.releaseReader(appContext, cacheKey)
+        }
+    }
+}
+
+/**
+ * Read-only single-page hit from [SimpleCache] (e.g. prefetched 2.5 MiB head of next track).
+ * Returns `(pageBytes, totalTrackBytes)` if the exact page is already cached on disk; `null` on miss.
+ */
+@OptIn(UnstableApi::class)
+internal fun readCachedAudioRange(
+    context: Context,
+    uri: Uri,
+    cacheKey: String,
+    start: Long,
+    pageBytes: Int,
+    expectedTotal: Long = -1L,
+    recycled: ByteArray? = null,
+): Pair<ByteArray, Long>? {
+    if (!isAudioDiskCacheKey(cacheKey) || start < 0L || pageBytes <= 0) return null
+    val app = context.applicationContext
+    val cache = NeighborAudioDiskCache.get(app) ?: return null
+    if (!NeighborAudioDiskCache.tryAcquireReaderIfNotEvicting(cacheKey)) return null
+    try {
+        val knownTotal = ContentMetadata.getContentLength(cache.getContentMetadata(cacheKey))
+        if (knownTotal !in 1..MAX_TRACK_BYTES) return null
+        if (expectedTotal > 0L && expectedTotal != knownTotal) return null
+        if (start >= knownTotal) return null
+        val required = minOf(pageBytes.toLong(), knownTotal - start).toInt()
+        if (required <= 0 || !cache.isCached(cacheKey, start, required.toLong())) return null
+        val bytes = recycled?.takeIf { it.size == required } ?: ByteArray(required)
+        val ds = CacheDataSource.Factory()
+            .setCache(cache)
+            .setCacheWriteDataSinkFactory(null)
+            .createDataSource()
+        val spec = DataSpec.Builder()
+            .setUri(uri)
+            .setKey(cacheKey)
+            .setPosition(start)
+            .setLength(required.toLong())
+            .build()
+        try {
+            ds.open(spec)
+            var filled = 0
+            while (filled < required) {
+                val n = ds.read(bytes, filled, required - filled)
+                if (n <= 0) return null
+                filled += n
+            }
+            return bytes to knownTotal
+        } finally {
+            runCatching { ds.close() }
+        }
+    } catch (_: Exception) {
+        return null
+    } finally {
+        NeighborAudioDiskCache.releaseReader(app, cacheKey)
+    }
 }
 
 @UnstableApi
@@ -176,9 +495,13 @@ internal suspend fun cacheNeighborAudio(
     cacheKey: String,
 ): Boolean {
     if (uri.scheme !in setOf("http", "https") || !isAudioDiskCacheKey(cacheKey)) return false
-    return NeighborAudioDiskCache.writer.withLock {
-        withContext(Dispatchers.IO) {
+    return NeighborAudioDiskCache.prefetchSlots.withPermit {
+        NeighborAudioDiskCache.keyLock(cacheKey).withLock {
+            withContext(Dispatchers.IO) {
             val cache = NeighborAudioDiskCache.get(context.applicationContext) ?: return@withContext false
+            if (NeighborAudioDiskCache.isPendingEviction(cacheKey) ||
+                NeighborAudioDiskCache.hasActiveReader(cacheKey)
+            ) return@withContext false
             val alreadyCached = runCatching { cache.hasVerifiedHead(cacheKey) }.getOrElse {
                 if (!NeighborAudioDiskCache.hasActiveReader(cacheKey)) {
                     runCatching { cache.removeResource(cacheKey) }
@@ -186,15 +509,23 @@ internal suspend fun cacheNeighborAudio(
                 return@withContext false
             }
             if (alreadyCached) return@withContext true
-            if (NeighborAudioDiskCache.hasActiveReader(cacheKey)) return@withContext false
+            if (NeighborAudioDiskCache.isPendingEviction(cacheKey) ||
+                NeighborAudioDiskCache.hasActiveReader(cacheKey)
+            ) return@withContext false
 
             suspendCancellableCoroutine { continuation ->
                 val calls = NeighborDownloadCalls(scopedPlaybackRequestClient(clients, headers.keys))
                 val http = OkHttpDataSource.Factory(calls).setDefaultRequestProperties(headers)
                 val observedTotalBytes = AtomicReference<Long>(C.LENGTH_UNSET.toLong())
-                val source = CacheDataSource.Factory().setCache(cache)
+                val preExistingTotal = runCatching {
+                    ContentMetadata.getContentLength(cache.getContentMetadata(cacheKey))
+                }.getOrDefault(C.LENGTH_UNSET.toLong())
+                val source = CacheDataSource.Factory().setCache(NoMetadataMutationCache(cache))
                     .setUpstreamDataSourceFactory {
-                        NeighborDownloadSource(http.createDataSource()) { total ->
+                        NeighborDownloadSource(
+                            upstream = http.createDataSource(),
+                            expectedTotalBytes = preExistingTotal,
+                        ) { total ->
                             if (total in 1..MAX_TRACK_BYTES) observedTotalBytes.set(total)
                         }
                     }
@@ -254,6 +585,7 @@ internal suspend fun cacheNeighborAudio(
                 continuation.resume(usable)
             }
         }
+        }
     }
 }
 
@@ -262,10 +594,12 @@ internal suspend fun cacheNeighborAudio(
 internal suspend fun evictNeighborAudioCache(context: Context, cacheKey: String) {
     if (!isAudioDiskCacheKey(cacheKey)) return
     NeighborAudioDiskCache.cancelPrefetchFor(cacheKey)
-    NeighborAudioDiskCache.writer.withLock {
+    NeighborAudioDiskCache.markPendingEviction(cacheKey)
+    NeighborAudioDiskCache.keyLock(cacheKey).withLock {
         withContext(Dispatchers.IO) {
             if (!NeighborAudioDiskCache.hasActiveReader(cacheKey)) {
                 runCatching { NeighborAudioDiskCache.get(context.applicationContext)?.removeResource(cacheKey) }
+                NeighborAudioDiskCache.clearPendingEvictionIfIdle(cacheKey)
             }
         }
     }
@@ -286,11 +620,19 @@ private class NeighborDownloadCalls(private val delegate: Call.Factory) : Call.F
     }
 }
 
-private fun parseAuthoritativeAudioTotalBytes(
+internal data class ParsedAudioCacheHeaders(
+    val totalBytes: Long,
+    val responseCacheable: Boolean,
+    val fullyCacheable: Boolean,
+)
+
+internal fun parseAuthoritativeAudioTotalBytes(
     headers: Map<String, List<String>>,
     position: Long,
     openedLength: Long,
-): Pair<Long, Boolean> {
+    requestLength: Long = C.LENGTH_UNSET.toLong(),
+    responseCode: Int? = null,
+): ParsedAudioCacheHeaders {
     val cacheHeaders = Headers.Builder().apply {
         for ((name, values) in headers) {
             if (name.equals("Cache-Control", ignoreCase = true) || name.equals("Pragma", ignoreCase = true)) {
@@ -305,23 +647,42 @@ private fun parseAuthoritativeAudioTotalBytes(
     val contentLengthHeader = headers.entries.firstOrNull { it.key.equals("Content-Length", ignoreCase = true) }
         ?.value?.firstOrNull()
     val totalBytes = when {
-        !contentRange.isNullOrBlank() -> HttpUtil.getDocumentSize(contentRange)
-        position == 0L -> contentLengthHeader?.toLongOrNull()
-            ?: openedLength.takeIf { it != C.LENGTH_UNSET.toLong() }
-            ?: C.LENGTH_UNSET.toLong()
+        !contentRange.isNullOrBlank() -> parseContentRangeDocumentSize(contentRange)
+        position == 0L && (responseCode == null || responseCode == 200) ->
+            contentLengthHeader?.toLongOrNull()?.takeIf { it > 0L }
+                ?: openedLength.takeIf {
+                    it != C.LENGTH_UNSET.toLong() && requestLength == C.LENGTH_UNSET.toLong() && responseCode == null
+                }
+                ?: C.LENGTH_UNSET.toLong()
         else -> C.LENGTH_UNSET.toLong()
     }
-    val cacheable = totalBytes in 1..MAX_TRACK_BYTES &&
-        !CacheControl.parse(cacheHeaders).noStore &&
+    val responseCacheable = !CacheControl.parse(cacheHeaders).noStore &&
         contentType !in nonAudioResponseTypes &&
-        position <= MAX_TRACK_BYTES &&
+        (position == 0L || !contentRange.isNullOrBlank()) &&
+        position in 0..MAX_TRACK_BYTES &&
         (openedLength == C.LENGTH_UNSET.toLong() || openedLength <= MAX_TRACK_BYTES - position)
-    return totalBytes to cacheable
+    val fullyCacheable = responseCacheable && totalBytes in 1..MAX_TRACK_BYTES
+    return ParsedAudioCacheHeaders(totalBytes, responseCacheable, fullyCacheable)
+}
+
+private val CONTENT_RANGE_TOTAL_REGEX = Regex("""bytes\s+(?:\d+-\d+|\*)/(\d+)""", RegexOption.IGNORE_CASE)
+
+private fun parseContentRangeDocumentSize(contentRange: String): Long {
+    val match = CONTENT_RANGE_TOTAL_REGEX.matchEntire(contentRange.trim()) ?: return C.LENGTH_UNSET.toLong()
+    return match.groupValues[1].toLongOrNull()?.takeIf { it > 0L } ?: C.LENGTH_UNSET.toLong()
+}
+
+@UnstableApi
+private class NoMetadataMutationCache(
+    private val delegate: Cache,
+) : Cache by delegate {
+    override fun applyContentMetadataMutations(key: String, mutations: ContentMetadataMutations) = Unit
 }
 
 @UnstableApi
 private class NeighborDownloadSource(
     private val upstream: DataSource,
+    private val expectedTotalBytes: Long = C.LENGTH_UNSET.toLong(),
     private val onAuthoritativeTotalBytes: (Long) -> Unit = {},
 ) : DataSource by upstream {
     private var requestUri: Uri? = null
@@ -331,15 +692,24 @@ private class NeighborDownloadSource(
         requestUri = dataSpec.uri
         position = dataSpec.position
         val length = upstream.open(dataSpec)
-        val (totalBytes, cacheable) = parseAuthoritativeAudioTotalBytes(upstream.responseHeaders, position, length)
-        if (totalBytes > MAX_TRACK_BYTES) {
+        val parsed = parseAuthoritativeAudioTotalBytes(
+            headers = upstream.responseHeaders,
+            position = position,
+            openedLength = length,
+            requestLength = dataSpec.length,
+            responseCode = (upstream as? HttpDataSource)?.responseCode?.takeIf { it > 0 },
+        )
+        if (parsed.totalBytes > MAX_TRACK_BYTES) {
             throw IOException("音频超过预缓存上限")
         }
-        if (!cacheable) {
+        if (!parsed.fullyCacheable) {
             // TeeDataSource has not opened its sink yet, so this response cannot touch disk.
             throw IOException("音频不适合预缓存")
         }
-        onAuthoritativeTotalBytes(totalBytes)
+        if (expectedTotalBytes in 1..MAX_TRACK_BYTES && parsed.totalBytes != expectedTotalBytes) {
+            throw IOException("音频总长度与已有缓存不一致")
+        }
+        onAuthoritativeTotalBytes(parsed.totalBytes)
         return length
     }
 
@@ -375,9 +745,14 @@ private class WriteThroughValidatedUpstream(
         requestUri = dataSpec.uri
         allowDiskWrite.set(false)
         val length = upstream.open(dataSpec)
-        val (parsedTotal, cacheable) = parseAuthoritativeAudioTotalBytes(
-            upstream.responseHeaders, dataSpec.position, length,
+        val parsed = parseAuthoritativeAudioTotalBytes(
+            headers = upstream.responseHeaders,
+            position = dataSpec.position,
+            openedLength = length,
+            requestLength = dataSpec.length,
+            responseCode = (upstream as? HttpDataSource)?.responseCode?.takeIf { it > 0 },
         )
+        val parsedTotal = parsed.totalBytes
         val recordedTotal = runCatching { ContentMetadata.getContentLength(cache.getContentMetadata(cacheKey)) }
             .getOrDefault(C.LENGTH_UNSET.toLong())
         // If two CDN mirrors serve different file lengths for the same track key, never overwrite
@@ -390,9 +765,14 @@ private class WriteThroughValidatedUpstream(
             parsedTotal in 1..MAX_TRACK_BYTES -> parsedTotal
             else -> recordedTotal
         }
-        val canPersist = !lengthMismatch && (cacheable || (dataSpec.position > 0L && knownTotal in 1..MAX_TRACK_BYTES &&
-            length > 0L && dataSpec.position + length <= knownTotal))
-        if (canPersist && knownTotal in 1..MAX_TRACK_BYTES) {
+        // Strictly require cacheable audio headers (and Content-Range for position > 0) so HTML/JSON
+        // error pages, no-store responses, or 200-OK payloads can never poison SimpleCache.
+        val canPersist = parsed.responseCacheable &&
+            !lengthMismatch &&
+            knownTotal in 1..MAX_TRACK_BYTES &&
+            dataSpec.position < knownTotal &&
+            (length == C.LENGTH_UNSET.toLong() || (length > 0L && dataSpec.position + length <= knownTotal))
+        if (canPersist) {
             allowDiskWrite.set(true)
             runCatching {
                 if (recordedTotal != knownTotal) {
@@ -482,17 +862,17 @@ private class NeighborPlaybackDataSource(
             NeighborAudioDiskCache.get(context)
         }
         if (cache == null) return openUpstream(dataSpec)
+        if (!NeighborAudioDiskCache.tryAcquireReaderIfNotEvicting(key)) return openUpstream(dataSpec)
+        holdingReaderLock = true
         // Cancel any competing background prefetch for this exact track so live playback/seeking
         // immediately gets lock-free cache access and full network bandwidth.
         NeighborAudioDiskCache.cancelPrefetchFor(key)
-        NeighborAudioDiskCache.acquireReader(key)
-        holdingReaderLock = true
         val allowDiskWrite = AtomicBoolean(false)
         val rawSinkFactory = CacheDataSink.Factory()
             .setCache(cache)
             .setFragmentSize(2L * 1024 * 1024)
         val source = CacheDataSource.Factory()
-            .setCache(cache)
+            .setCache(NoMetadataMutationCache(cache))
             .setUpstreamDataSourceFactory {
                 WriteThroughValidatedUpstream(upstream.createDataSource(), cache, key, allowDiskWrite)
             }
@@ -505,12 +885,11 @@ private class NeighborPlaybackDataSource(
         return try {
             openSource(source, dataSpec)
         } catch (error: IOException) {
-            val httpError = generateSequence<Throwable>(error) { it.cause }
-                .filterIsInstance<HttpDataSource.InvalidResponseCodeException>()
-                .firstOrNull()
-            // Never retry an expired signed CDN URL (401/403/404/410) a second time on the same
-            // stale URL; let SongLoadErrorHandlingPolicy trigger immediate URL refresh instead.
-            if (httpError != null && httpError.responseCode in setOf(401, 403, 404, 410)) {
+            // Upstream HTTP failures (4xx expired URLs, timeouts, DNS/5xx) are NOT local disk-cache
+            // faults: never poison cacheFailed or synchronously double-retry upstream inside open().
+            val isUpstreamHttpError = generateSequence<Throwable>(error) { it.cause }
+                .any { it is HttpDataSource.HttpDataSourceException }
+            if (isUpstreamHttpError) {
                 close()
                 throw error
             }
@@ -523,6 +902,9 @@ private class NeighborPlaybackDataSource(
             checkNotNull(active).read(buffer, offset, length)
         } catch (error: IOException) {
             if (!fromCache) throw error
+            val isUpstreamHttpError = generateSequence<Throwable>(error) { it.cause }
+                .any { it is HttpDataSource.HttpDataSourceException }
+            if (isUpstreamHttpError) throw error
             val data = checkNotNull(request)
             if (data.length != C.LENGTH_UNSET.toLong() && bytesRead >= data.length) return C.RESULT_END_OF_INPUT
             fallbackToUpstream(data.subrange(bytesRead))
@@ -545,7 +927,7 @@ private class NeighborPlaybackDataSource(
             request = null
             if (holdingReaderLock) {
                 holdingReaderLock = false
-                NeighborAudioDiskCache.releaseReader(key)
+                NeighborAudioDiskCache.releaseReader(context, key)
             }
         }
     }
@@ -564,7 +946,7 @@ private class NeighborPlaybackDataSource(
         runCatching { active?.close() }
         if (holdingReaderLock) {
             holdingReaderLock = false
-            NeighborAudioDiskCache.releaseReader(key)
+            NeighborAudioDiskCache.releaseReader(context, key)
         }
         return openUpstream(data)
     }

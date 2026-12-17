@@ -5,12 +5,15 @@ import android.os.SystemClock
 import android.system.Os
 import com.songguomusic.app.ai.StemResources
 import com.songguomusic.app.ai.StemModel
+import com.songguomusic.app.ai.StemSignal
 import com.songguomusic.app.data.model.Song
 import com.songguomusic.app.network.SongHttpClients
+import kotlin.math.roundToLong
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.async
+import kotlinx.coroutines.asCoroutineDispatcher
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runInterruptible
@@ -67,6 +70,10 @@ internal class FusionPreparation(
         StemClient.releaseWarm()
     }
 
+    fun touchWarmWorker() {
+        if (aiEnabled) StemClient.touchWarm()
+    }
+
     suspend fun clearAI() {
         synchronized(reviewedStandardKeys) { reviewedStandardKeys.clear() }
         StemClient.releaseWarm()
@@ -83,16 +90,25 @@ internal class FusionPreparation(
      * so switching to B hits ai_disk / ai_memory in < 150 ms.
      */
     suspend fun prewarm(
-        a: Song, b: Song, durationUs: Long, onlineKey: String?, active: () -> Boolean,
+        a: Song,
+        b: Song,
+        durationUs: Long,
+        onlineKey: String?,
+        active: () -> Boolean,
+        resolveOnlineKey: (suspend (Long) -> String?)? = null,
+        cacheKeyA: String? = null,
+        cacheKeyB: String? = null,
+        bufferedMs: Long = 30_000L,
     ): String {
         if (!aiEnabled || durationUs < 43_000_000L || !active()) return "ineligible"
+        StemClient.touchWarm()
         if (freeBytes() < 192L * 1024 * 1024) return "headroom"
         val blocked = withContext(Dispatchers.IO) { StemClient.unavailableReason(context) }
         if (blocked != null) return "resource"
         val revision = generation
         val cacheRevision = disk.revision
         val key = if (a.isLocal || b.isLocal) localKey(a, b, durationUs, onlineKey) else onlineKey
-        val modelRevision = StemModel.activeRevision(context.noBackupFilesDir)
+        val modelRevision = runInterruptible(Dispatchers.IO) { StemModel.activeRevision(context.noBackupFilesDir) }
         val keys = key?.let { FusionKeys(it, modelRevision) } ?: return "no_key"
         if (memory.get(keys.enhanced, SystemClock.elapsedRealtime()) != null) return "already_memory"
         val alreadyOnDisk = runInterruptible(Dispatchers.IO) {
@@ -103,6 +119,9 @@ internal class FusionPreparation(
         val prepared = prepare(
             a = a, b = b, durationUs = durationUs, onlineKey = onlineKey,
             attempt = 0, remainingMs = durationUs / 1000L, pcm = true, forceCompact = false,
+            bufferedMs = bufferedMs,
+            resolveDurationOnlineKey = resolveOnlineKey,
+            cacheKeyA = cacheKeyA, cacheKeyB = cacheKeyB,
         )
         val offer = prepared.offer ?: return "unplanned"
         if (prepared.enhanced) return "ai_cached"
@@ -121,14 +140,76 @@ internal class FusionPreparation(
         return "cancelled"
     }
 
-    fun retryJob(previous: StemJob, a: Song, b: Song) =
+    /**
+     * Fallback idle prewarm for a track's canonical opening 7.8 s stem block (`start = 0`).
+     * Decodes only the compact 10 s head (bit-identical to full head and usually 0 HTTP calls
+     * from Media3's neighbor head cache) so any future partner entering [song] cuts SCNet work ~50%.
+     */
+    suspend fun prewarmHeadStem(
+        song: Song,
+        cacheKey: String?,
+        active: () -> Boolean,
+    ): String {
+        if (!aiEnabled || !active()) return "ineligible"
+        StemClient.touchWarm()
+        if (freeBytes() < 192L * 1024 * 1024) return "headroom"
+        val blocked = withContext(Dispatchers.IO) { StemClient.unavailableReason(context) }
+        if (blocked != null) return "resource"
+        val revision = generation
+        val cacheRevision = disk.revision
+        val modelRevision = runInterruptible(Dispatchers.IO) { StemModel.activeRevision(context.noBackupFilesDir) }
+        fun stillLiveIo() = aiEnabled && revision == generation && cacheRevision == disk.revision
+        fun stillLiveMain() = active() && stillLiveIo()
+        if (!stillLiveMain()) return "cancelled"
+        val clip = try {
+            edge(song, tail = false, compact = true, cacheKey = cacheKey)
+        } catch (_: java.io.IOException) {
+            return "read_error"
+        }
+        if (!stillLiveMain()) return "cancelled"
+        if (clip.sourceRate !in 32_000..192_000 || clip.hasGaplessTrim ||
+            clip.startSec > .05 || clip.pcm.size / 2 < StemSignal.INPUT) {
+            return "head_ineligible"
+        }
+        val (input, id) = runInterruptible(Dispatchers.Default) {
+            val buf = StemSignal.segment(clip.pcm, 0)
+            buf to StemBlocks.digest(buf, modelRevision)
+        }
+        if (!stillLiveMain()) return "cancelled"
+        val already = runInterruptible(Dispatchers.IO) { disk.hasCachedStem(id, cacheRevision) }
+        if (already) return "head_already_disk"
+        if (!stillLiveMain()) return "cancelled"
+        var saved = false
+        val ok = StemClient.split(
+            context = context,
+            count = 1,
+            input = { input },
+            overlap = false,
+            // StemClient.split evaluates `current` on Dispatchers.IO; never invoke Main-only `active()` there.
+            current = ::stillLiveIo,
+        ) { _, _, parts ->
+            if (!stillLiveIo()) return@split false
+            synchronized(disk) {
+                if (stillLiveIo()) {
+                    disk.writeStems(id, parts, cacheRevision)
+                    saved = true
+                }
+            }
+            saved
+        }
+        return if (ok && saved && stillLiveMain()) "head_stem_ready" else if (ok && saved) "head_stem_cached" else "head_cancelled"
+    }
+
+    fun retryJob(previous: StemJob, a: Song, b: Song, cacheKeyA: String? = null, cacheKeyB: String? = null) =
         StemJob(previous.key, previous.revision, previous.baseKey, recheckHeadroom = true, cacheRevision = previous.cacheRevision) {
-            readEdgePair(a, b)
+            readEdgePair(a, b, cacheKeyA, cacheKeyB)
         }
 
-    private suspend fun readEdgePair(a: Song, b: Song): Pair<TrackClip, TrackClip> {
+    private suspend fun readEdgePair(a: Song, b: Song, cacheKeyA: String? = null, cacheKeyB: String? = null): Pair<TrackClip, TrackClip> {
         val parallel = Runtime.getRuntime().availableProcessors() >= 6 && freeBytes() >= 160L * 1024 * 1024
-        return readFusionWindows(parallel) { tail -> edge(if (tail) a else b, tail, false) }
+        return readFusionWindows(parallel) { tail ->
+            edge(if (tail) a else b, tail, false, if (tail) cacheKeyA else cacheKeyB)
+        }
     }
 
     suspend fun refine(job: StemJob, base: FusionOffer, canRetry: () -> Boolean): StemResult? {
@@ -246,14 +327,18 @@ internal class FusionPreparation(
     suspend fun prepare(
         a: Song, b: Song, durationUs: Long, onlineKey: String?,
         attempt: Int, remainingMs: Long, pcm: Boolean, forceCompact: Boolean, bufferedMs: Long = 0L,
+        resolveDurationOnlineKey: (suspend (Long) -> String?)? = null,
+        cacheKeyA: String? = null,
+        cacheKeyB: String? = null,
     ): PreparedFusion = worker.withLock {
         val revision = generation
         val cacheRevision = disk.revision
         val key = if (!enabled || clearing) null else if (a.isLocal || b.isLocal) localKey(a,b,durationUs,onlineKey) else onlineKey
-        val modelRevision = StemModel.activeRevision(context.noBackupFilesDir)
+        val modelRevision = runInterruptible(Dispatchers.IO) { StemModel.activeRevision(context.noBackupFilesDir) }
         val keys = key?.let { FusionKeys(it, modelRevision) }
         fun reusable() = key != null && enabled && !clearing && revision == generation && cacheRevision == disk.revision
         val ai = resources.state.enabled && pcm
+        if (ai) StemClient.touchWarm()
         // A late seek may still have time for a normal tail. Never let an
         // early cached render that cannot be entered mask the shorter route.
         var preserveEarly = false
@@ -321,7 +406,7 @@ internal class FusionPreparation(
         if (standard != null) {
             if (eligible && reusable()) {
                 standard.refinement = StemJob(keys?.enhanced, revision, keys?.standard, !capacity.sufficient, cacheRevision) {
-                    readEdgePair(a, b)
+                    readEdgePair(a, b, cacheKeyA, cacheKeyB)
                 }
             }
             if (standard.refinement == null) standard.aiNote = skipReason()
@@ -339,7 +424,9 @@ internal class FusionPreparation(
         var reusableEdit = false
         val analysis = try {
             analyze(a, b, durationUs, compact = compact, pcm = pcm, parallel = parallel,
-                review = ReviewBudget.forPlayback(free,remainingMs,a.isLocal && b.isLocal), capacity = capacity) { tail, head, plan, afterRead ->
+                review = ReviewBudget.forPlayback(free,remainingMs,a.isLocal && b.isLocal), capacity = capacity,
+                useDecodedDuration = resolveDurationOnlineKey != null,
+                cacheKeyA = cacheKeyA, cacheKeyB = cacheKeyB) { tail, head, plan, afterRead ->
                 reusableEdit = capacity.reusable(afterRead)
                 if (eligible && plan.offer?.span != null && revision == generation && resources.state.enabled) {
                     val alternate = plan.alternate
@@ -356,21 +443,70 @@ internal class FusionPreparation(
             // failed allocation. The current standard key was checked above.
             return@withLock PreparedFusion(null, "allocation")
         }
+        var effectiveKeys = keys
+        val actualDurationUs = analysis.offer?.time?.durationUs
+        if (resolveDurationOnlineKey != null && actualDurationUs != null && actualDurationUs != durationUs) {
+            val resolvedOnline = resolveDurationOnlineKey(actualDurationUs)
+            val resolvedKey = if (!enabled || clearing) null
+                else if (a.isLocal || b.isLocal) localKey(a, b, actualDurationUs, resolvedOnline)
+                else resolvedOnline
+            effectiveKeys = resolvedKey?.let { FusionKeys(it, modelRevision) }
+            if (effectiveKeys != null && revision == generation && cacheRevision == disk.revision) {
+                val nowPosUs = actualDurationUs - remainingMs.coerceIn(0L, actualDurationUs / 1000) * 1000
+                val cachedAi = memory.get(effectiveKeys.enhanced, SystemClock.elapsedRealtime())
+                    ?.offer
+                    ?.takeIf { kotlin.math.abs(it.time.durationUs - actualDurationUs) <= 100_000L && it.time.canEnter(nowPosUs) }
+                if (cachedAi != null) {
+                    analysis.refinement = null
+                    return@withLock PreparedFusion(cachedAi, "ai_memory", choice = "ai_cached", enhanced = true)
+                }
+                val diskAi = runInterruptible(Dispatchers.IO) {
+                    disk.read(effectiveKeys.enhanced, ai = true)
+                }?.takeIf { kotlin.math.abs(it.time.durationUs - actualDurationUs) <= 100_000L && it.time.canEnter(nowPosUs) }
+                if (diskAi != null) {
+                    diskAi.prepareOutput()
+                    memory.put(effectiveKeys.enhanced, diskAi, SystemClock.elapsedRealtime())
+                    analysis.refinement = null
+                    return@withLock PreparedFusion(diskAi, "ai_disk", choice = "ai_cached", enhanced = true)
+                }
+                val reviewedStandard = synchronized(reviewedStandardKeys) { effectiveKeys.enhanced in reviewedStandardKeys } ||
+                    runInterruptible(Dispatchers.IO) { disk.isReviewedStandard(effectiveKeys.enhanced, cacheRevision) }
+                if (reviewedStandard) {
+                    synchronized(reviewedStandardKeys) { reviewedStandardKeys.add(effectiveKeys.enhanced) }
+                    analysis.refinement = null
+                    analysis.aiNote = "当前 AI 版本复评已保留标准智能"
+                } else {
+                    analysis.refinement?.let { prev ->
+                        analysis.refinement = prev.rekey(
+                            effectiveKeys.enhanced,
+                            effectiveKeys.standard.takeIf { reusableEdit },
+                        )
+                    }
+                }
+            } else {
+                analysis.refinement = null
+            }
+        }
         if (analysis.refinement == null && analysis.aiNote.isBlank()) analysis.aiNote = skipReason()
         // Save the selected full PCM even while AI is pending. Write the disk copy
         // asynchronously when persistScope is available so enhanceFusion starts immediately.
-        if (reusableEdit && analysis.offer != null && keys != null && reusable() && analysis.origin != "compact" && !preserveEarly) {
-            remember(keys.standard, analysis.offer, revision, cacheRevision, asyncDisk = analysis.refinement != null)
+        if (reusableEdit && analysis.offer != null && effectiveKeys != null && enabled && !clearing &&
+            revision == generation && cacheRevision == disk.revision && analysis.origin != "compact" && !preserveEarly
+        ) {
+            remember(effectiveKeys.standard, analysis.offer, revision, cacheRevision, asyncDisk = analysis.refinement != null)
         }
         analysis
     }
 
-    private suspend fun edge(song: Song, tail: Boolean, compact: Boolean): TrackClip =
+    private suspend fun edge(song: Song, tail: Boolean, compact: Boolean, cacheKey: String? = null): TrackClip =
         if (song.isLocal) runInterruptible(Dispatchers.IO) { LocalAudio.decode(context, song.contentUri, tail, compact) }
-        else decodeFusionClip(clients, song, tail, compact)
+        else decodeFusionClip(clients, song, tail, compact, context = context, cacheKey = cacheKey)
 
     private suspend fun analyze(
         current: Song, next: Song, durationUs: Long, compact: Boolean, pcm: Boolean, review: ReviewBudget, capacity: FusionCapacity, parallel: Boolean,
+        useDecodedDuration: Boolean = false,
+        cacheKeyA: String? = null,
+        cacheKeyB: String? = null,
         onPlanned: (TrackClip, TrackClip, PreparedFusion, Long) -> Unit,
     ): PreparedFusion {
         // Use the same account-scoped lyric cache as the UI. Do not look
@@ -383,7 +519,7 @@ internal class FusionPreparation(
             val right = if (guides) async(Dispatchers.IO) { phrases(next) } else null
             try {
                 val (x,y) = readFusionWindows(parallel) { tail ->
-                    edge(if (tail) current else next, tail, compact)
+                    edge(if (tail) current else next, tail, compact, if (tail) cacheKeyA else cacheKeyB)
                 }
                 // Fast range reads on a new device can beat the first lyric request.
                 // Give both running requests ONE shared grace period, never a new lookup.
@@ -402,17 +538,21 @@ internal class FusionPreparation(
         val afterRead = freeBytes()
         val options = capacity.review(review, afterRead)
         val detailed = capacity.detailed(afterRead)
-        return runInterruptible(Dispatchers.Default) {
+        val planDurationUs = if (useDecodedDuration) {
+            a.containerDurationUs.takeIf { it > 0L && kotlin.math.abs(a.durationSec * 1e6 - it) <= 100_000 }
+                ?: if (a.durationSec > 0.0) (a.durationSec * 1000.0).roundToLong() * 1000L else durationUs
+        } else durationUs
+        return runInterruptible(fusionBackgroundDispatcher) {
             // Scan peaks on the same worker as the render. The caller resumes
             // on the player thread for publication and must never walk the PCM.
-            planFusion(a, b, durationUs, compact, pcm, options, detailed).also { it.offer?.prepareOutput() }
+            planFusion(a, b, planDurationUs, compact, pcm, options, detailed).also { it.offer?.prepareOutput() }
         }.also {
             if (it.offer == null) it.aiNote = when {
                 !pcm -> "当前解码输出不支持整段替换"
                 a.sourceRate !in 32_000..192_000 || b.sourceRate !in 32_000..192_000 ->
                     "采样率超出支持范围（${a.sourceRate} / ${b.sourceRate} Hz）"
                 a.hasGaplessTrim || b.hasGaplessTrim -> "音频带有首尾裁切标记"
-                kotlin.math.abs(a.durationSec * 1e6 - durationUs) > 100_000 -> "前曲解码时长不匹配"
+                kotlin.math.abs(a.durationSec * 1e6 - planDurationUs) > 100_000 -> "前曲解码时长不匹配"
                 b.startSec > .05 -> "后曲起始时间偏移"
                 else -> "未找到可合成的过渡区间"
             }
@@ -424,7 +564,18 @@ internal class FusionPreparation(
     }
 }
 
-/** Pure policy gate for idle 1-hop B -> C lookahead prewarming. */
+/** Bounded nice=5 dispatcher: yields to 120 Hz UI/audio while staying out of SP_BACKGROUND (>=10) little-core cgroups. */
+internal val fusionBackgroundDispatcher: kotlinx.coroutines.CoroutineDispatcher by lazy {
+    val threadCounter = java.util.concurrent.atomic.AtomicInteger(1)
+    java.util.concurrent.Executors.newFixedThreadPool(2) { task ->
+        Thread({
+            runCatching { android.os.Process.setThreadPriority(5) }
+            task.run()
+        }, "SONG-Fusion-${threadCounter.getAndIncrement()}").apply { isDaemon = true }
+    }.asCoroutineDispatcher()
+}
+
+/** Pure policy gate for idle 1-hop B -> C lookahead prewarming (sequential and deterministic shuffle). */
 internal fun shouldRunFusionLookahead(
     aiEnabled: Boolean,
     isPlaying: Boolean,
@@ -440,9 +591,8 @@ internal fun shouldRunFusionLookahead(
     sleepWaitingForTrackEnd: Boolean,
 ): Boolean {
     if (!aiEnabled || !isPlaying || isMixing || preparingPrimaryAi) return false
-    if (remainingMs < 55_000L || nextDurationMs < 43_000L) return false
-    if (playMode == com.songguomusic.app.player.PlayMode.REPEAT_ONE ||
-        playMode == com.songguomusic.app.player.PlayMode.SHUFFLE) return false
+    if (remainingMs < 38_000L || nextDurationMs < 43_000L) return false
+    if (playMode == com.songguomusic.app.player.PlayMode.REPEAT_ONE) return false
     if (powerSaveMode || thermalThrottled || sameTrack || eitherTrial || sleepWaitingForTrackEnd) return false
     return true
 }

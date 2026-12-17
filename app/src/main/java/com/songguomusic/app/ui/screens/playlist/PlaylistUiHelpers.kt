@@ -1,7 +1,11 @@
 package com.songguomusic.app.ui.screens.playlist
 
 import android.os.Build
+import android.view.HapticFeedbackConstants
+import androidx.compose.animation.core.Animatable
+import androidx.compose.animation.core.LinearEasing
 import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.tween
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.gestures.Orientation
 import androidx.compose.foundation.gestures.rememberScrollableState
@@ -20,6 +24,7 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.LocalContentColor
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.pulltorefresh.PullToRefreshState
 import androidx.compose.material3.pulltorefresh.pullToRefresh
 import androidx.compose.runtime.*
 import androidx.compose.runtime.Composable
@@ -33,7 +38,9 @@ import androidx.compose.ui.layout.LayoutCoordinates
 import androidx.compose.ui.node.CompositionLocalConsumerModifierNode
 import androidx.compose.ui.node.GlobalPositionAwareModifierNode
 import androidx.compose.ui.node.ModifierNodeElement
+import androidx.compose.ui.node.ObserverModifierNode
 import androidx.compose.ui.node.currentValueOf
+import androidx.compose.ui.node.observeReads
 import androidx.compose.ui.platform.InspectorInfo
 import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.geometry.CornerRadius
@@ -49,10 +56,17 @@ import androidx.compose.ui.graphics.drawscope.DrawScope
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.drawscope.rotate
 import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.layout.layout
 import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.layout.positionInRoot
+import androidx.compose.ui.platform.LocalHapticFeedback
+import androidx.compose.ui.platform.LocalView
+import androidx.compose.ui.platform.LocalWindowInfo
 import androidx.compose.ui.platform.testTag
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.compose.LocalLifecycleOwner
+import androidx.lifecycle.compose.currentStateAsState
 import androidx.compose.ui.semantics.CustomAccessibilityAction
 import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.semantics.contentDescription
@@ -70,6 +84,7 @@ import com.songguomusic.app.ui.components.chrome.songChromePlaybackMaterial
 import com.songguomusic.app.ui.components.clearLiquidGlass
 import com.songguomusic.app.ui.glass.DemoContinuousShape
 import com.songguomusic.app.ui.glass.GlassRenderRole
+import com.songguomusic.app.ui.motion.LocalDecorativeMotionAllowed
 import com.songguomusic.app.ui.motion.LocalSongMotion
 import com.songguomusic.app.ui.motion.referenceCardSmoothPhase
 import com.songguomusic.app.ui.screens.mine.LibraryPullRefreshMark
@@ -78,6 +93,7 @@ import com.songguomusic.app.ui.screens.mine.rememberLibraryPullRefreshState
 import java.net.SocketTimeoutException
 import java.net.UnknownHostException
 import javax.net.ssl.SSLException
+import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlin.math.ceil
 import kotlin.math.floor
 import kotlin.math.roundToInt
@@ -204,10 +220,180 @@ private fun DrawScope.drawGlyphStroke(
     }
 }
 
+internal data class TopBarRefreshPullPose(
+    val buttonScaleX: Float,
+    val buttonScaleY: Float,
+    val buttonTranslationYDp: Float,
+    val iconRotationZ: Float,
+    val iconScale: Float,
+)
+
+internal fun computeTopBarRefreshPullPose(
+    distanceFraction: Float,
+    refreshing: Boolean,
+    thresholdPop: Float,
+    spinDegrees: Float,
+    spatialMotionEnabled: Boolean,
+): TopBarRefreshPullPose {
+    val raw = if (distanceFraction.isFinite()) distanceFraction.coerceIn(-0.15f, 1.5f) else 0f
+    val pull = raw.coerceIn(0f, 1f)
+    val overPull = (raw - 1f).coerceIn(0f, 0.5f)
+    val rebound = raw.coerceAtMost(0f)
+    val pop = if (thresholdPop.isFinite()) thresholdPop.coerceIn(-0.35f, 1.4f) else 0f
+    val spin = if (spinDegrees.isFinite()) spinDegrees else 0f
+    if (!spatialMotionEnabled) {
+        return TopBarRefreshPullPose(
+            buttonScaleX = 1f,
+            buttonScaleY = 1f,
+            buttonTranslationYDp = 0f,
+            iconRotationZ = pull * 180f + spin,
+            iconScale = 1f,
+        )
+    }
+    val baseExpand = 0.085f * pull + 0.055f * overPull + 0.12f * pop + if (refreshing && pull < 0.05f) 0.025f else 0f
+    val stretchBias = 0.032f * pull + 0.045f * overPull
+    val scaleX = (1f + baseExpand - stretchBias * 0.35f + rebound * 0.14f).coerceIn(0.90f, 1.24f)
+    val scaleY = (1f + baseExpand + stretchBias * 0.65f + rebound * 0.18f).coerceIn(0.90f, 1.28f)
+    val translationYDp = (3.6f * pull + 2.4f * overPull + 1.2f * pop + 2.0f * rebound).coerceIn(-1.5f, 7.5f)
+    val iconRotation = pull * 210f + overPull * 110f + spin
+    val iconScale = (1f + 0.08f * pull + 0.04f * overPull + 0.14f * pop).coerceIn(0.92f, 1.26f)
+    return TopBarRefreshPullPose(
+        buttonScaleX = scaleX,
+        buttonScaleY = scaleY,
+        buttonTranslationYDp = translationYDp,
+        iconRotationZ = iconRotation,
+        iconScale = iconScale,
+    )
+}
+
+@Stable
+internal class TopBarRefreshPullDriver(
+    private val pullProgressState: State<() -> Float>,
+    private val refreshingState: State<Boolean>,
+    private val thresholdPop: Animatable<Float, *>,
+    private val refreshSpin: Animatable<Float, *>,
+    private val spatialMotionState: State<Boolean>,
+) {
+    fun currentPose(): TopBarRefreshPullPose = computeTopBarRefreshPullPose(
+        distanceFraction = pullProgressState.value(),
+        refreshing = refreshingState.value,
+        thresholdPop = thresholdPop.value,
+        spinDegrees = refreshSpin.value,
+        spatialMotionEnabled = spatialMotionState.value,
+    )
+}
+
+@Composable
+internal fun rememberTopBarRefreshPullDriver(
+    pullProgress: () -> Float,
+    refreshing: Boolean,
+): TopBarRefreshPullDriver {
+    val motion = LocalSongMotion.current
+    val pullProgressState = rememberUpdatedState(pullProgress)
+    val refreshingState = rememberUpdatedState(refreshing)
+    val spatialMotionState = rememberUpdatedState(motion.spatialMotionEnabled)
+    val thresholdPop = remember { Animatable(0f) }
+    val refreshSpin = remember { Animatable(0f) }
+    val lifecycleState by LocalLifecycleOwner.current.lifecycle.currentStateAsState()
+    val windowFocused = LocalWindowInfo.current.isWindowFocused
+    val decorativeMotionAllowed = LocalDecorativeMotionAllowed.current
+    val motionActive = motion.animationsEnabled &&
+        decorativeMotionAllowed &&
+        windowFocused &&
+        lifecycleState.isAtLeast(Lifecycle.State.RESUMED)
+
+    val popArmed = remember { booleanArrayOf(true) }
+    LaunchedEffect(motionActive, motion.spatialMotionEnabled) {
+        if (!motionActive || !motion.spatialMotionEnabled) {
+            thresholdPop.snapTo(0f)
+            return@LaunchedEffect
+        }
+        snapshotFlow {
+            val fraction = pullProgressState.value()
+            when {
+                !refreshingState.value && fraction >= 1f -> 1
+                fraction < 0.65f -> -1
+                else -> 0
+            }
+        }.distinctUntilChanged().collect { crossing ->
+            if (crossing == 1 && popArmed[0]) {
+                popArmed[0] = false
+                thresholdPop.snapTo(0f)
+                thresholdPop.animateTo(
+                    targetValue = 0.88f,
+                    animationSpec = tween(durationMillis = motion.durationMillis(85).coerceAtLeast(1)),
+                )
+                thresholdPop.animateTo(
+                    targetValue = 0f,
+                    animationSpec = motion.spatialSpring(dampingRatio = 0.46f, stiffness = 380f),
+                )
+            } else if (crossing == -1) {
+                popArmed[0] = true
+            }
+        }
+    }
+
+    LaunchedEffect(refreshing, motionActive) {
+        if (!motionActive) {
+            refreshSpin.snapTo(0f)
+            return@LaunchedEffect
+        }
+        if (refreshing) {
+            while (true) {
+                refreshSpin.animateTo(
+                    targetValue = refreshSpin.value + 360f,
+                    animationSpec = tween(
+                        durationMillis = motion.durationMillis(760).coerceAtLeast(1),
+                        easing = LinearEasing,
+                    ),
+                )
+            }
+        } else {
+            val remainder = refreshSpin.value % 360f
+            if (remainder > 0.5f) {
+                refreshSpin.snapTo(remainder)
+                refreshSpin.animateTo(
+                    targetValue = 360f,
+                    animationSpec = motion.spatialSpring(dampingRatio = 0.72f, stiffness = 360f),
+                )
+            }
+            refreshSpin.snapTo(0f)
+        }
+    }
+
+    return remember(thresholdPop, refreshSpin) {
+        TopBarRefreshPullDriver(
+            pullProgressState = pullProgressState,
+            refreshingState = refreshingState,
+            thresholdPop = thresholdPop,
+            refreshSpin = refreshSpin,
+            spatialMotionState = spatialMotionState,
+        )
+    }
+}
+
+@Stable
+internal class SongCollectionPullState @OptIn(ExperimentalMaterial3Api::class) internal constructor(
+    internal val materialState: PullToRefreshState,
+) {
+    @OptIn(ExperimentalMaterial3Api::class)
+    val distanceFraction: Float
+        get() = materialState.distanceFraction
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+internal fun rememberSongCollectionPullState(): SongCollectionPullState {
+    val state = rememberLibraryPullRefreshState()
+    return remember(state) { SongCollectionPullState(state) }
+}
+
 internal data class SongCollectionRefresh(
     val refreshing: Boolean,
     val enabled: Boolean,
     val onRefresh: () -> Unit,
+    val state: SongCollectionPullState? = null,
+    val showIndicator: Boolean = true,
 )
 
 @OptIn(ExperimentalMaterial3Api::class)
@@ -218,10 +404,40 @@ internal fun SongCollectionPagePullRefresh(
     needsVerticalGestureSource: Boolean = false,
     content: @Composable () -> Unit,
 ) {
-    val state = rememberLibraryPullRefreshState()
+    val fallbackState = rememberLibraryPullRefreshState()
+    val state = refresh.state?.materialState ?: fallbackState
     val spatialMotion = LocalSongMotion.current.spatialMotionEnabled
     val emptyScroll = rememberScrollableState { 0f }
     val pullVisible by remember(state) { derivedStateOf { state.distanceFraction > 0f } }
+    if (!refresh.showIndicator) {
+        val view = LocalView.current
+        val haptics = LocalHapticFeedback.current
+        val pullReadyHapticFired = remember { booleanArrayOf(false) }
+        val currentHaptics by rememberUpdatedState(haptics)
+        LaunchedEffect(state, refresh.refreshing, refresh.enabled) {
+            if (!refresh.enabled && !refresh.refreshing) {
+                pullReadyHapticFired[0] = false
+                return@LaunchedEffect
+            }
+            snapshotFlow {
+                val fraction = state.distanceFraction
+                when {
+                    !refresh.refreshing && fraction >= 1f -> 1
+                    fraction < 0.65f -> -1
+                    else -> 0
+                }
+            }.distinctUntilChanged().collect { crossing ->
+                if (crossing == 1 && !pullReadyHapticFired[0]) {
+                    pullReadyHapticFired[0] = true
+                    if (!view.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)) {
+                        currentHaptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                    }
+                } else if (crossing == -1 && pullReadyHapticFired[0]) {
+                    pullReadyHapticFired[0] = false
+                }
+            }
+        }
+    }
     Box(modifier.fillMaxSize().testTag("song_collection_pull_to_refresh")
         // Below this boundary, track scrolling and header expansion consume their deltas first.
         .pullToRefresh(refresh.refreshing, state, enabled = refresh.enabled, onRefresh = refresh.onRefresh)
@@ -239,7 +455,7 @@ internal fun SongCollectionPagePullRefresh(
             }) {
             content()
         }
-        if (refresh.refreshing || pullVisible) {
+        if (refresh.showIndicator && (refresh.refreshing || pullVisible)) {
             LibraryPullRefreshMark(state, refresh.refreshing, Modifier.align(Alignment.TopCenter)
                 .padding(top = WindowInsets.statusBars.asPaddingValues().calculateTopPadding() + 4.dp))
         }
@@ -256,6 +472,30 @@ internal fun songCollectionRowKeys(songs: List<Song>): List<String> {
         occurrences[identity] = count + 1
         "$count:$identity"
     }
+}
+
+/**
+ * Re-locate the user's tapped song in the latest playlist rows after an async refresh or index shift.
+ * Falls back to the captured snapshot when the latest list is transiently empty or already moved.
+ */
+internal fun resolveLivePlaylistTapTarget(
+    latestSongs: List<Song>,
+    snapshotSongs: List<Song>,
+    requestedIndex: Int,
+    expectedRowKey: String,
+): Pair<List<Song>, Int>? {
+    if (latestSongs.getOrNull(requestedIndex)?.platformRowKey() == expectedRowKey) {
+        return latestSongs to requestedIndex
+    }
+    val relocated = latestSongs.indexOfFirst { it.platformRowKey() == expectedRowKey }
+    if (relocated >= 0) {
+        return latestSongs to relocated
+    }
+    if (snapshotSongs.getOrNull(requestedIndex)?.platformRowKey() == expectedRowKey) {
+        return snapshotSongs to requestedIndex
+    }
+    val fallbackIndex = snapshotSongs.indexOfFirst { it.platformRowKey() == expectedRowKey }
+    return if (fallbackIndex >= 0) snapshotSongs to fallbackIndex else null
 }
 
 internal fun playlistBatchGlassShape(
@@ -402,13 +642,18 @@ private data class GlassListViewportElement(
 
 private class GlassListViewportNode(
     private var state: Any,
-) : Modifier.Node(), CompositionLocalConsumerModifierNode, GlobalPositionAwareModifierNode {
-    private var top = 0f
+) : Modifier.Node(),
+    CompositionLocalConsumerModifierNode,
+    GlobalPositionAwareModifierNode,
+    androidx.compose.ui.node.ObserverModifierNode {
+    private var top by androidx.compose.runtime.mutableFloatStateOf(0f)
+    private var positioned by androidx.compose.runtime.mutableStateOf(false)
     private var registeredGeometry: GlassListGeometry? = null
     private var viewport = buildViewport(state)
 
     private fun buildViewport(target: Any): GlassViewport = when (target) {
         is LazyListState -> GlassViewport({ top }) {
+            if (!positioned) return@GlassViewport null to null
             val layout = target.layoutInfo
             val items = layout.visibleItemsInfo
             val first = items.firstOrNull { it.index == 0 }?.offset?.toFloat()
@@ -416,6 +661,7 @@ private class GlassListViewportNode(
             first to last
         }
         is LazyGridState -> GlassViewport({ top }) {
+            if (!positioned) return@GlassViewport null to null
             val layout = target.layoutInfo
             val first = layout.visibleItemsInfo.firstOrNull { it.index == 0 }?.offset?.y?.toFloat()
             val last = layout.visibleItemsInfo.lastOrNull { it.index == layout.totalItemsCount - 1 }
@@ -435,17 +681,25 @@ private class GlassListViewportNode(
     }
 
     private fun syncRegistration() {
-        val geometry = currentValueOf(LocalGlassListGeometry)
-        val active = currentValueOf(LocalGlassListActive)
+        var geometry: GlassListGeometry? = null
+        var active = false
+        observeReads {
+            geometry = currentValueOf(LocalGlassListGeometry)
+            active = currentValueOf(LocalGlassListActive)
+        }
         if (active && geometry != null) {
             if (registeredGeometry != null && registeredGeometry !== geometry && registeredGeometry?.source === viewport) {
                 registeredGeometry?.source = null
             }
-            geometry.source = viewport
+            geometry?.source = viewport
             registeredGeometry = geometry
         } else {
             unregister()
         }
+    }
+
+    override fun onObservedReadsChanged() {
+        if (isAttached) syncRegistration()
     }
 
     private fun unregister() {
@@ -460,11 +714,13 @@ private class GlassListViewportNode(
     }
 
     override fun onDetach() {
+        positioned = false
         unregister()
     }
 
     override fun onGloballyPositioned(coordinates: LayoutCoordinates) {
         top = coordinates.positionInRoot().y
+        positioned = true
         syncRegistration()
     }
 }

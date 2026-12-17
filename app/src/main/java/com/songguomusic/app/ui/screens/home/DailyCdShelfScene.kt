@@ -56,14 +56,16 @@ import kotlin.math.abs
 import kotlin.math.ceil
 import kotlin.math.roundToInt
 
+internal fun dailyCdRackItemOpening(opening: Float, extraction: Float): Float =
+    opening.coerceIn(0f, 1f) * dailyCdRackSmoothStep((extraction - .9f) / .1f)
+
 /** One local GL scene displays the shelf. Compose retains all browsing and playback intent. */
 @Composable
 internal fun DailyCdShelfScene(
     songs: List<Song>,
     rendererOwnerKey: String,
     position: Float,
-    openedSongKey: String?,
-    opening: Float,
+    openings: Map<String, Float>,
     extractions: Map<String, Float>,
     rackCompact: Float,
     cardSize: Dp,
@@ -132,7 +134,7 @@ internal fun DailyCdShelfScene(
     var presented by remember(lease) { mutableStateOf(false) }
     var failure by remember(lease) { mutableStateOf<String?>(null) }
     val lifecycle = LocalLifecycleOwner.current.lifecycle
-    var active by remember(lifecycle) { mutableStateOf(lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED)) }
+    var active by remember(lifecycle) { mutableStateOf(lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED)) }
     val currentSelect by rememberUpdatedState<(String) -> Unit> { key ->
         val index = songs.indexOfFirst { it.stableKey == key }
         if (index >= 0) onSelect(index)
@@ -188,8 +190,7 @@ internal fun DailyCdShelfScene(
                 val pull = dailyCdRackPreviewPull(itemExtraction, peek)
                 val turn = dailyCdRackPreviewTurn(itemExtraction, peek)
                 val slotX = dailyCdRackSlotOffset(index, position, rackCenter, spacingPx, previewGap)
-                val itemOpening = if (songs[index].stableKey == openedSongKey)
-                    opening.coerceIn(0f, 1f) * dailyCdRackSmoothStep((itemExtraction - .9f) / .1f) else 0f
+                val itemOpening = dailyCdRackItemOpening(openings[songs[index].stableKey] ?: 0f, itemExtraction)
                 val closedYaw = 90f * (1f - turn)
                 put(JSONObject().apply {
                     put("index", index)
@@ -232,7 +233,7 @@ internal fun DailyCdShelfScene(
     DisposableEffect(lifecycle, sceneView, lease) {
         val view = sceneView
         val observer = LifecycleEventObserver { _, _ ->
-            active = lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED)
+            active = lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED)
             if (lease.isCurrent) view?.setActive(active)
         }
         lifecycle.addObserver(observer)
@@ -318,8 +319,8 @@ internal fun DailyCdShelfScene(
                 val fullPull = dailyCdRackPull(itemExtraction)
                 val pull = dailyCdRackPreviewPull(itemExtraction, peek)
                 val turn = dailyCdRackPreviewTurn(itemExtraction, peek)
-                val itemOpening = if (songs[index].stableKey == openedSongKey)
-                    opening * dailyCdRackTurn(itemExtraction) else 0f
+                val itemOpening = (openings[songs[index].stableKey] ?: 0f).coerceIn(0f, 1f) *
+                    dailyCdRackTurn(itemExtraction)
                 val yaw = 90f * (1f - turn)
                 val pitch = -12f * itemOpening
                 val localBounds = remember(cardPx, yaw, pitch, itemOpening) {

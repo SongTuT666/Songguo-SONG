@@ -22,6 +22,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.TransformOrigin
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.style.TextAlign
@@ -44,6 +45,8 @@ import com.songguomusic.app.ui.components.chrome.songChromePlaybackMaterial
 import com.songguomusic.app.ui.components.clearLiquidGlass
 import com.songguomusic.app.ui.glass.GlassRenderRole
 import com.songguomusic.app.ui.motion.LocalSongMotion
+import com.songguomusic.app.ui.screens.playlist.TopBarRefreshPullDriver
+import com.songguomusic.app.ui.screens.playlist.rememberTopBarRefreshPullDriver
 import com.songguomusic.app.ui.theme.SongText as Text
 
 internal const val DAILY_RECOMMENDATION_TITLE = "每日推荐"
@@ -84,9 +87,15 @@ internal fun DailyRecommendationHeader(
     onReturnToShelf: (() -> Unit)? = null,
     shelfExpansion: (() -> Float)? = null,
     backdropHandoff: ChromeBackdropHandoff? = null,
+    pullProgress: () -> Float = { 0f },
+    refreshing: Boolean = false,
 ) {
     RecommendationChromeMaterial(backdropHandoff) {
         val material = rememberSongChromeNavigationMaterial()
+        val refreshDriver = rememberTopBarRefreshPullDriver(
+            pullProgress = pullProgress,
+            refreshing = refreshing,
+        )
         val title = when (source) {
             MusicSource.NETEASE -> collection.title
             MusicSource.QQ -> DAILY_RECOMMENDATION_TITLE
@@ -97,11 +106,22 @@ internal fun DailyRecommendationHeader(
         RecommendationHeaderRow(title, modifier) {
             if (shelfExpansion != null) {
                 RecommendationShelfCapsule(material != null, glassInk, shelfExpansion,
-                    onReturnToShelf, refreshEnabled, onRefresh)
+                    onReturnToShelf, refreshEnabled, onRefresh, refreshDriver)
             } else RecommendationGlassAction(materialAvailable = material != null,
                 enabled = refreshEnabled, onClick = onRefresh, tag = "recommendation_refresh",
+                modifier = Modifier.size(PageHeaderMetrics.TouchSize).graphicsLayer {
+                    val pose = refreshDriver.currentPose()
+                    translationY = pose.buttonTranslationYDp.dp.toPx()
+                    scaleX = pose.buttonScaleX
+                    scaleY = pose.buttonScaleY
+                },
                 surfaceInset = PageHeaderMetrics.ButtonSurfaceInset, elasticTap = true) {
-                Icon(Icons.Filled.Refresh, "刷新", Modifier.size(PageHeaderMetrics.IconSize),
+                Icon(Icons.Filled.Refresh, "刷新", Modifier.size(PageHeaderMetrics.IconSize).graphicsLayer {
+                    val pose = refreshDriver.currentPose()
+                    rotationZ = pose.iconRotationZ
+                    scaleX = pose.iconScale
+                    scaleY = pose.iconScale
+                },
                     tint = glassInk.copy(alpha = if (refreshEnabled) 1f else .38f))
             }
         }
@@ -117,10 +137,20 @@ private fun RecommendationShelfCapsule(
     onReturnToShelf: (() -> Unit)?,
     refreshEnabled: Boolean,
     onRefresh: () -> Unit,
+    refreshDriver: TopBarRefreshPullDriver,
 ) {
     val touch = PageHeaderMetrics.TouchSize
     val fraction = expansion().coerceIn(0f, 1f)
-    Box(Modifier.width(touch * 2).height(touch), contentAlignment = Alignment.CenterEnd) {
+    Box(
+        Modifier.width(touch * 2).height(touch).graphicsLayer {
+            val pose = refreshDriver.currentPose()
+            transformOrigin = TransformOrigin(0.75f, 0.5f)
+            translationY = pose.buttonTranslationYDp.dp.toPx()
+            scaleX = pose.buttonScaleX
+            scaleY = pose.buttonScaleY
+        },
+        contentAlignment = Alignment.CenterEnd,
+    ) {
         Box(Modifier.width(touch * (1f + fraction)).height(touch)
             .padding(PageHeaderMetrics.ButtonSurfaceInset)
             .shadow(6.dp, RecommendationActionShape, clip = false,
@@ -149,7 +179,12 @@ private fun RecommendationShelfCapsule(
         }
         GlassIconButton(onClick = onRefresh, enabled = refreshEnabled, elasticTap = true,
             modifier = Modifier.size(touch).testTag("recommendation_refresh")) {
-            Icon(Icons.Filled.Refresh, "刷新", Modifier.size(PageHeaderMetrics.IconSize),
+            Icon(Icons.Filled.Refresh, "刷新", Modifier.size(PageHeaderMetrics.IconSize).graphicsLayer {
+                val pose = refreshDriver.currentPose()
+                rotationZ = pose.iconRotationZ
+                scaleX = pose.iconScale
+                scaleY = pose.iconScale
+            },
                 tint = ink.copy(alpha = if (refreshEnabled) 1f else .38f))
         }
     }

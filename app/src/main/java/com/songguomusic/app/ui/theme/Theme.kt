@@ -36,9 +36,7 @@ val WarmInk = Color(0xFF33291C)            // 暖棕黑（正文）
 val WarmInkMuted = Color(0xFF6F6553)       // 暖灰棕（次要文字）
 
 // 霓虹色保留给沉浸式播放页（暗色舞台的粒子光效）
-val NeonViolet = Color(0xFF8A7CFF)
 val NeonCyan = Color(0xFF29D9E0)
-val NeonPink = Color(0xFFFF5C8A)
 
 // 播放页暖色暗底（沉浸式舞台，配合粒子光效）
 val DeepBackground = Color(0xFF1D1711)

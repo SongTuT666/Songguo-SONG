@@ -129,7 +129,7 @@ internal fun CatalogAlbumArtistLine(
         LazyRow(modifier = if (centered) Modifier.fillMaxWidth() else Modifier,
             horizontalArrangement = if (centered) Arrangement.spacedBy(10.dp, Alignment.CenterHorizontally)
                 else Arrangement.spacedBy(10.dp)) {
-            items(distinctArtists, key = CatalogArtist::stableKey) { artist ->
+            items(distinctArtists, key = CatalogArtist::stableKey, contentType = { "catalog_artist_chip" }) { artist ->
                 Row(
                     Modifier.widthIn(max = lineWidth).heightIn(min = if (compact) 18.dp else 28.dp)
                         .catalogEntrySource(artist.stableKey)
@@ -425,7 +425,7 @@ internal fun CatalogAlbumSection(
             horizontalArrangement = Arrangement.spacedBy(14.dp),
             verticalArrangement = Arrangement.spacedBy(if (grid) 18.dp else 0.dp),
         ) {
-            items(ordered, key = CatalogAlbum::stableKey) { album ->
+            items(ordered, key = CatalogAlbum::stableKey, contentType = { "catalog_album_card" }) { album ->
                 val artworkUrl by rememberUpdatedState(album.artworkUrl)
                 val artwork = remember(album.stableKey) {
                     movableContentOf<Modifier, Dp> { modifier, cornerRadius ->
@@ -607,7 +607,7 @@ internal fun CatalogDescriptionSection(
                             style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                     }
                 }
-                itemsIndexed(paragraphs, key = { index, _ -> "description-$index" }) { index, paragraph ->
+                itemsIndexed(paragraphs, key = { index, _ -> "description-$index" }, contentType = { _, _ -> "catalog_desc_para" }) { index, paragraph ->
                     Text(paragraph,
                         modifier = Modifier.fillMaxWidth().padding(bottom = if (index == paragraphs.lastIndex) 0.dp else 12.dp),
                         style = MaterialTheme.typography.bodyMedium, lineHeight = 24.sp,

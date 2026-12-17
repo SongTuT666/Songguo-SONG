@@ -149,8 +149,6 @@ private data class DemoGlassGeometryUniformKey(
 
 private data class DemoGlassSamplingUniformKey(val size: Size, val insetPx: Int)
 
-private data class DemoGlassProgressiveKey(val size: Size, val insetPx: Int, val density: Float)
-
 /** Only these parameter fields enter this shader; motion and foreground effects stay separate. */
 private data class DemoGlassOpticalUniformKey(
     val material: GlassMaterial, val dark: Boolean, val nested: Boolean,
@@ -223,15 +221,11 @@ internal class DemoGlassEffectCache(private val preferBatchRoleProgram: Boolean 
     }
     var hasOpticalLens = false
         private set
-    var hasProgressivePreblur = false
-        private set
     var hasRegularPreblur = false
         private set
     private var lastPreparedRegularBlur: android.graphics.RenderEffect? = null
     private var opticalComposite: MiniPlayerOpticalEffect? = null
     private var wasOpticalComposite = false
-    private var progressiveCache: DemoProgressiveEffectCache? = null
-    private var preparedProgressiveKey: DemoGlassProgressiveKey? = null
     private var hasRawKey = false
     private var rawSize = Size.Zero
     private var rawInsetPx = 0
@@ -246,7 +240,6 @@ internal class DemoGlassEffectCache(private val preferBatchRoleProgram: Boolean 
     private var rawOpticalProfile: DemoGlassOpticalProfile? = null
     private var rawPass: MiniPlayerOpticalPass? = null
     private var rawNeutralBodyProtection = false
-    private var rawProgressiveEnabled = false
     private var cached: RenderEffect? = null
     private var regularBlurKey: DemoGlassRegularBlurKey? = null
     private var cachedRegularBlur: android.graphics.RenderEffect? = null
@@ -290,7 +283,6 @@ internal class DemoGlassEffectCache(private val preferBatchRoleProgram: Boolean 
             val owner = opticalComposite ?: MiniPlayerOpticalEffect().also { opticalComposite = it }
             val effect = owner.effect(size, insetPx, density, shape, parameters, dark, nested)
             hasOpticalLens = owner.hasOpticalLens
-            hasProgressivePreblur = false
             hasRegularPreblur = effect != null
             reportBackend(opticalProfile, role, hasOpticalLens)
             return effect
@@ -301,20 +293,18 @@ internal class DemoGlassEffectCache(private val preferBatchRoleProgram: Boolean 
             wasOpticalComposite = false
             hasRawKey = false
             hasOpticalLens = false
-            hasProgressivePreblur = false
         }
         val pass = if (optical) opticalPass else MiniPlayerOpticalPass.COMPOSITE
-        val nativeReference = opticalProfile == DemoGlassOpticalProfile.MINIPLAYER_PROGRESSIVE || optical || unified
+        val nativeReference = optical || unified
         val programRole = if (nativeReference || role == GlassRenderRole.LIFTED) GlassRenderRole.LEGACY else role
         val lightProfile = glassLightProfile(programRole)
         val ink = opticalProfile.effectiveReadabilityInk(parameters.appearance, parameters.opacity, readabilityInk)
-        val progressiveEnabled = opticalProfile.usesProgressiveSampling && Build.VERSION.SDK_INT >= 33
         // Zero-allocation fast path retaining exact raw request equality and same-failure-key fallback behaviour.
         if (hasRawKey && rawSize == size && rawInsetPx == insetPx && rawDensity == density &&
             rawRadiusDp == shape.radiusDp && rawSmoothing == shape.smoothing && rawParameters == parameters &&
             rawDark == dark && rawNested == nested && rawLightProfile == lightProfile && rawInk == ink &&
             rawOpticalProfile == opticalProfile && rawPass == pass &&
-            rawNeutralBodyProtection == neutralBodyProtection && rawProgressiveEnabled == progressiveEnabled
+            rawNeutralBodyProtection == neutralBodyProtection
         ) return cached
         fun storeRawKey() {
             hasRawKey = true
@@ -331,9 +321,7 @@ internal class DemoGlassEffectCache(private val preferBatchRoleProgram: Boolean 
             rawOpticalProfile = opticalProfile
             rawPass = pass
             rawNeutralBodyProtection = neutralBodyProtection
-            rawProgressiveEnabled = progressiveEnabled
         }
-        val progressiveKey = if (progressiveEnabled) DemoGlassProgressiveKey(size, insetPx, density) else null
         val geometryKey = DemoGlassGeometryUniformKey(size, density, shape.radiusDp, shape.smoothing)
         val samplingKey = DemoGlassSamplingUniformKey(size, insetPx)
         val opticalKey = DemoGlassOpticalUniformKey(parameters.material, dark, nested,
@@ -346,14 +334,13 @@ internal class DemoGlassEffectCache(private val preferBatchRoleProgram: Boolean 
         // A successful lens can ignore changes that do not affect its shader or blur graph.
         // A failed blur preparation has no matching key, so a new raw request still retries.
         if (hasOpticalLens && uniformProgram === compiled && geometryUniformKey == geometryKey && samplingUniformKey == samplingKey &&
-            opticalUniformKey == opticalKey && preparedProgressiveKey == progressiveKey &&
+            opticalUniformKey == opticalKey &&
             (blurKey == null || regularBlurKey == blurKey)) {
             storeRawKey()
             return cached
         }
         storeRawKey()
         hasOpticalLens = false
-        hasProgressivePreblur = false
         val blur = if (pass.blursBackground) regularBlur(parameters, density, dark) else null
         lastPreparedRegularBlur = blur
         hasRegularPreblur = blur != null
@@ -471,21 +458,10 @@ internal class DemoGlassEffectCache(private val preferBatchRoleProgram: Boolean 
                 opticalUniformUploadCount++
             }
             val lens = android.graphics.RenderEffect.createRuntimeShaderEffect(shader, "background")
-            // Filter the same mapped background before the regular graph and lens.
-            // Its masks only remap phase; they never rescale or replace source pixels.
-            val progressive = if (progressiveKey != null) {
-                val owner = progressiveCache ?: DemoProgressiveEffectCache(
-                    DemoProgressiveDomain.MINIPLAYER_REFERENCE).also { progressiveCache = it }
-                owner.nativeEffect(size, insetPx, density, parameters, topEnabled = false, bottomEnabled = true)
-            } else null
-            val prefilter = if (progressive == null) blur else if (blur == null) progressive
-                else android.graphics.RenderEffect.createChainEffect(blur, progressive)
-            val effect = (if (prefilter == null) lens else android.graphics.RenderEffect.createChainEffect(lens, prefilter))
+            val effect = (if (blur == null) lens else android.graphics.RenderEffect.createChainEffect(lens, blur))
                 .asComposeRenderEffect()
             effectPreparationCount++
             hasOpticalLens = true
-            hasProgressivePreblur = progressive != null
-            preparedProgressiveKey = progressiveKey
             effect
         }.getOrElse {
             // A setter or filter failure may leave only part of the program updated.
@@ -494,8 +470,6 @@ internal class DemoGlassEffectCache(private val preferBatchRoleProgram: Boolean 
             samplingUniformKey = null
             opticalUniformKey = null
             hasOpticalLens = false
-            hasProgressivePreblur = false
-            preparedProgressiveKey = null
             groupBoundsReady = false
             if (batchRoleProgramActive) {
                 batchRoleProgramActive = false
@@ -627,12 +601,7 @@ internal fun Modifier.demoLiquidGlass(shape: Shape, parameters: GlassParameters?
     val geometryObservation = remember { GlassGeometryObservation() }
     Modifier.observeGlassGeometry(geometryObservation)
         .then(if (backgroundCoverageCandidate) Modifier else Modifier.clip(lensShape)).drawWithCache {
-        // Sequential progressive + regular filters need support for both kernels.
-        // Only this API33+ empty Mini background profile receives the extra margin.
-        val progressiveMarginDp = if (Build.VERSION.SDK_INT >= 33 &&
-            opticalProfile.usesProgressiveSampling)
-            3f * MiniPlayerProgressiveMaterial.MaxBlurDp else 0f
-        val originalInsetPx = (demoGlassSamplingInsetDp(p) + progressiveMarginDp) * density
+        val originalInsetPx = demoGlassSamplingInsetDp(p) * density
         val originalInset = ceil(originalInsetPx).toInt()
         val originalBuffer = IntSize(ceil(size.width).toInt() + 2 * originalInset,
             ceil(size.height).toInt() + 2 * originalInset)

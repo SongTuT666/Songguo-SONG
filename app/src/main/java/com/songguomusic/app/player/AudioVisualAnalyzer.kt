@@ -66,6 +66,12 @@ internal class AudioVisualAnalyzer @JvmOverloads constructor(
     private val windowSize = when { sampleRate <= 48_000 -> 2048; sampleRate <= 96_000 -> 4096; else -> 8192 }
     private val hopSize = windowSize / 4
     private val samples = FloatArray(windowSize)
+    private val hopSqSums = FloatArray(4)
+    private var ringWrite = 0
+    private var hopFilled = 0
+    private var hopSlot = 0
+    private var curHopSq = 0f
+    private var windowReady = false
     private val real = FloatArray(windowSize)
     private val imaginary = FloatArray(windowSize)
     private val hann = FloatArray(windowSize) { i ->
@@ -75,12 +81,29 @@ internal class AudioVisualAnalyzer @JvmOverloads constructor(
     private val previousBands = FloatArray(SPECTRUM_BAND_COUNT)
     private val envelopes = FloatArray(SPECTRUM_BAND_COUNT)
     private val upperFrequency = minOf(20_000f, sampleRate / 2f)
-    private val binBands = IntArray(windowSize / 2) { bin ->
+    private val halfBins = windowSize / 2
+    private val binBands = IntArray(halfBins) { bin ->
         val frequency = bin * sampleRate.toFloat() / windowSize
         if (frequency < 30f || frequency > upperFrequency || upperFrequency <= 30f) -1
         else ((ln(frequency / 30f) / ln(upperFrequency / 30f)) * SPECTRUM_BAND_COUNT)
             .toInt().coerceIn(0, SPECTRUM_BAND_COUNT - 1)
     }
+    private val binFlags = ByteArray(halfBins) { bin ->
+        val f = bin * sampleRate.toFloat() / windowSize
+        var bits = 0
+        if (f >= 20f && f < 250f) bits = bits or 1
+        else if (f >= 250f && f < 2500f) bits = bits or 2
+        else if (f >= 2500f && f <= 20_000f) bits = bits or 4
+        if (f >= 38f && f < 155f) bits = bits or 8
+        if (f >= 130f && f < 420f) bits = bits or 16
+        if (f >= 420f && f < 2600f) bits = bits or 32
+        if (f >= 1800f && f <= 9000f) bits = bits or 64
+        bits.toByte()
+    }
+    private val halfWindowUs = windowSize / 2L * 1_000_000L / sampleRate
+    private val sqrt2 = sqrt(2f)
+    private val normalization = 32f / (3f * windowSize * windowSize)
+    private val cooldownSamples = (sampleRate * 0.14f).toLong()
     private val hopSeconds = hopSize.toFloat() / sampleRate
     private val attack = (1.0 - exp(-hopSeconds / 0.035)).toFloat()
     private val release = (1.0 - exp(-hopSeconds / 0.22)).toFloat()
@@ -119,6 +142,12 @@ internal class AudioVisualAnalyzer @JvmOverloads constructor(
 
     fun reset() {
         filled = 0
+        ringWrite = 0
+        hopFilled = 0
+        hopSlot = 0
+        curHopSq = 0f
+        windowReady = false
+        hopSqSums.fill(0f)
         drum.reset()
         beatTimeUs = Long.MIN_VALUE
         kick = DrumHit.NONE
@@ -132,26 +161,29 @@ internal class AudioVisualAnalyzer @JvmOverloads constructor(
     }
 
     fun addSample(sample: Float, capturedAtMs: Long, sampleTimeUs: Long = Long.MIN_VALUE): AudioVisualFrame? {
-        samples[filled++] = if (sample.isFinite()) sample.coerceIn(-1f, 1f) else 0f
+        val clamped = if (sample.isFinite()) sample.coerceIn(-1f, 1f) else 0f
+        samples[ringWrite] = clamped
+        ringWrite = (ringWrite + 1) and (windowSize - 1)
+        curHopSq += clamped * clamped
         sampleCount++
-        if (filled != windowSize) return null
-        val frame = analyze(capturedAtMs, if (sampleTimeUs == Long.MIN_VALUE) sampleTimeUs else sampleTimeUs - windowSize / 2L * 1_000_000L / sampleRate)
-        samples.copyInto(samples, destinationOffset = 0, startIndex = hopSize)
-        filled = windowSize - hopSize
-        return frame
+        hopFilled++
+        if (hopFilled < hopSize) return null
+        hopSqSums[hopSlot] = curHopSq
+        hopSlot = (hopSlot + 1) and 3
+        curHopSq = 0f
+        hopFilled = 0
+        if (!windowReady) {
+            filled += hopSize
+            if (filled < windowSize) return null
+            windowReady = true
+        }
+        val pts = if (sampleTimeUs == Long.MIN_VALUE) sampleTimeUs else sampleTimeUs - halfWindowUs
+        return analyze(capturedAtMs, pts)
     }
 
     private fun analyze(capturedAtMs: Long, presentationTimeUs: Long): AudioVisualFrame {
         val full = analysisMode == NativeAudioAnalysisMode.FULL
-        var squareSum = 0f
-        for (i in samples.indices) {
-            val sample = samples[i]
-            squareSum += sample * sample
-            if (full) {
-                real[i] = sample * hann[i]
-                imaginary[i] = 0f
-            }
-        }
+        val squareSum = hopSqSums[0] + hopSqSums[1] + hopSqSums[2] + hopSqSums[3]
         val rms = sqrt(squareSum / windowSize)
         silenceWindows = if (rms < SILENCE_RMS) silenceWindows + 1 else 0
         if (silenceWindows >= 2) {
@@ -165,10 +197,17 @@ internal class AudioVisualAnalyzer @JvmOverloads constructor(
                 kick = kick, snare = snare, hat = hat), analysisMode)
         }
         if (!full) {
-            val rawEnergy = (rms * sqrt(2f)).coerceIn(0f, 1f)
+            val rawEnergy = (rms * sqrt2).coerceIn(0f, 1f)
             energy = envelope(energy, rawEnergy)
             return AudioVisualFrame(noSpectrum, AudioVisualFeatures(energy = energy,
                 capturedAtMs = capturedAtMs, presentationTimeUs = presentationTimeUs), analysisMode)
+        }
+        val mask = windowSize - 1
+        var cursor = ringWrite
+        for (i in 0 until windowSize) {
+            real[i] = samples[cursor] * hann[i]
+            imaginary[i] = 0f
+            cursor = (cursor + 1) and mask
         }
         spectralTransform(real, imaginary)
         bandPower.fill(0f)
@@ -176,23 +215,22 @@ internal class AudioVisualAnalyzer @JvmOverloads constructor(
         var bassPower = 0f
         var midPower = 0f
         var treblePower = 0f
-        for (bin in 1 until windowSize / 2) {
-            val frequency = bin * sampleRate.toFloat() / windowSize
-            val power = real[bin] * real[bin] + imaginary[bin] * imaginary[bin]
-            when {
-                frequency in 20f..<250f -> bassPower += power
-                frequency in 250f..<2500f -> midPower += power
-                frequency in 2500f..20_000f -> treblePower += power
-            }
-            if (frequency in 38f..<155f) drumPower[0] += power
-            if (frequency in 130f..<420f) drumPower[1] += power
-            if (frequency in 420f..<2600f) drumPower[2] += power
-            if (frequency in 1800f..9000f) drumPower[3] += power
+        for (bin in 1 until halfBins) {
+            val re = real[bin]
+            val im = imaginary[bin]
+            val power = re * re + im * im
+            val flags = binFlags[bin].toInt()
+            if (flags and 1 != 0) bassPower += power
+            else if (flags and 2 != 0) midPower += power
+            else if (flags and 4 != 0) treblePower += power
+            if (flags and 8 != 0) drumPower[0] += power
+            if (flags and 16 != 0) drumPower[1] += power
+            if (flags and 32 != 0) drumPower[2] += power
+            if (flags and 64 != 0) drumPower[3] += power
             val band = binBands[bin]
             if (band >= 0) bandPower[band] += power
         }
         // Hann-window energy correction. A full-amplitude sine measures approximately 1.
-        val normalization = 32f / (3f * windowSize * windowSize)
         fun normalized(power: Float) = sqrt(power * normalization).coerceIn(0f, 1f)
         for (i in drumPower.indices) drumPower[i] = normalized(drumPower[i])
         val previousKick = drum.kickSequence
@@ -209,7 +247,7 @@ internal class AudioVisualAnalyzer @JvmOverloads constructor(
             if (drum.hatSequence != previousHat)
                 hat = DrumHit(drum.hatSequence, presentationTimeUs, drum.hatStrength, drum.hatConfidence)
         }
-        val rawEnergy = (rms * sqrt(2f)).coerceIn(0f, 1f)
+        val rawEnergy = (rms * sqrt2).coerceIn(0f, 1f)
         var flux = 0f
         for (i in bandPower.indices) {
             val raw = normalized(bandPower[i])
@@ -219,7 +257,7 @@ internal class AudioVisualAnalyzer @JvmOverloads constructor(
         }
         flux /= SPECTRUM_BAND_COUNT
         val onsetThreshold = max(0.004f, fluxAverage * 1.8f)
-        val cooledDown = sampleCount - lastOnsetSample >= sampleRate * 0.14f
+        val cooledDown = sampleCount - lastOnsetSample >= cooldownSamples
         onset *= onsetDecay
         if (rawEnergy > 0.035f && flux > onsetThreshold && cooledDown) {
             onset = ((flux - onsetThreshold) / (onsetThreshold + 0.015f)).coerceIn(0.15f, 1f)

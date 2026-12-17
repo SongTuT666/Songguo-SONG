@@ -1,5 +1,6 @@
 package com.songguomusic.app.ui.screens.settings
 
+import android.content.ActivityNotFoundException
 import android.net.Uri
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
@@ -37,6 +38,7 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -50,6 +52,8 @@ import androidx.compose.ui.graphics.TransformOrigin
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.LiveRegionMode
@@ -67,6 +71,7 @@ import coil3.compose.AsyncImage
 import com.songguomusic.app.data.prefs.BackgroundCropRect
 import com.songguomusic.app.data.prefs.BackgroundImageDraft
 import com.songguomusic.app.data.prefs.HomeBackgroundRepository
+import com.songguomusic.app.ui.components.AppNoticeCenter
 import com.songguomusic.app.ui.components.GlassPressKind
 import com.songguomusic.app.ui.components.LocalSettingsDetailStyle
 import com.songguomusic.app.ui.components.SoftLiquidGlyph
@@ -100,10 +105,18 @@ class HomeBackgroundSettingsViewModel @Inject constructor(
 
     fun select(uri: Uri?) {
         if (uri == null) return // Canceling the system picker never changes the saved image.
-        execute("", "正在读取…") { draft = repository.prepareImage(uri) }
+        execute("", "正在读取…") {
+            val next = repository.prepareImage(uri)
+            draft?.let(repository::discardDraft)
+            draft = next
+        }
     }
 
-    fun editCurrent() = execute("", "正在读取…") { draft = repository.prepareCurrent() }
+    fun editCurrent() = execute("", "正在读取…") {
+        val next = repository.prepareCurrent()
+        draft?.let(repository::discardDraft)
+        draft = next
+    }
 
     fun confirm(crop: BackgroundCropRect) {
         val editing = draft ?: return
@@ -163,6 +176,11 @@ internal fun rememberHomeBackgroundSectionContent(
 ): @Composable () -> Unit {
     val image by viewModel.image.collectAsStateWithLifecycle()
     val picker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument(), viewModel::select)
+    LaunchedEffect(showDialogs, viewModel.busy) {
+        if (!showDialogs && !viewModel.busy && viewModel.draft != null) {
+            viewModel.dismissCrop()
+        }
+    }
     val shape = RoundedCornerShape(22.dp)
     val content: @Composable () -> Unit = {
         val ink = MaterialTheme.colorScheme.onSurface
@@ -171,7 +189,11 @@ internal fun rememberHomeBackgroundSectionContent(
         val haptic = LocalHapticFeedback.current
         val openPicker = {
             haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-            picker.launch(arrayOf("image/*"))
+            try {
+                picker.launch(arrayOf("image/*"))
+            } catch (_: ActivityNotFoundException) {
+                AppNoticeCenter.post("当前设备没有可用的图片选择器", failure = true)
+            }
         }
         Column(
             modifier = Modifier
@@ -427,8 +449,16 @@ private fun BackgroundPickerCircleButton(
                 contentAlignment = Alignment.Center,
             ) {
                 if (image != null) {
+                    val thumbContext = LocalContext.current
+                    val thumbPx = with(LocalDensity.current) { 34.dp.roundToPx() }.coerceAtLeast(64)
+                    val thumbRequest = remember(thumbContext, image, thumbPx) {
+                        coil3.request.ImageRequest.Builder(thumbContext)
+                            .data(image)
+                            .size(thumbPx)
+                            .build()
+                    }
                     AsyncImage(
-                        model = image,
+                        model = thumbRequest,
                         contentDescription = "当前页面背景",
                         contentScale = ContentScale.Crop,
                         modifier = Modifier

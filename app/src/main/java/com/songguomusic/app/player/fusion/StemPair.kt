@@ -1,7 +1,35 @@
 package com.songguomusic.app.player.fusion
 
 import com.songguomusic.app.ai.StemSignal
+import java.util.concurrent.ExecutionException
+import java.util.concurrent.LinkedBlockingQueue
+import java.util.concurrent.ThreadPoolExecutor
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicInteger
 import kotlin.math.*
+
+/**
+ * Shrink strictly silent outer margins (< -80 dBFS) inward while retaining a 120 ms safety guard
+ * on both sides, so leading/trailing digital silence never forces an extra 7.8 s SCNet inference block.
+ */
+internal fun trimSilentStemBounds(src: FloatArray, lo: Int, hi: Int): Pair<Int, Int> {
+    if (lo < 0 || hi <= lo || hi * 2 + 1 >= src.size) return lo to hi
+    val guard = 5_760 // 120 ms at 48 kHz
+    val threshold = 1e-4f // -80 dBFS digital silence
+    if (hi - lo <= guard * 2 + 1) return lo to hi
+    var first = lo
+    while (first <= hi && abs(src[first * 2]) < threshold && abs(src[first * 2 + 1]) < threshold) {
+        first++
+    }
+    if (first > hi) return lo to hi // Completely silent span: preserve original bounds.
+    var last = hi
+    while (last > first && abs(src[last * 2]) < threshold && abs(src[last * 2 + 1]) < threshold) {
+        last--
+    }
+    val activeLo = max(lo, first - guard)
+    val activeHi = min(hi, max(activeLo + 1, last + guard))
+    return activeLo to activeHi
+}
 
 /** Exact wet interval in the rendered 48 kHz clock, independent of Media3 read-ahead. */
 internal class StemSpan(val enter: Int, val leave: Int, val pivot: Int, val warp: Boolean, val harmony: Double,
@@ -48,7 +76,8 @@ internal class StemTrace(private val start: Int, val count: Int) {
     fun deck(src: FloatArray): StemDeck? {
         if (covered != count || src.size/2 < StemSignal.INPUT || lo < 0 || hi >= src.size/2) return null
         val srcFrames = src.size/2
-        val starts = StemWindows.plan(lo,hi+1,srcFrames)
+        val (activeLo, activeHi) = trimSilentStemBounds(src, lo, hi)
+        val starts = StemWindows.plan(activeLo, activeHi + 1, srcFrames)
         if (starts.size > StemWindows.MAX_PER_SIDE) return null
         // Retain only the slice actually read by StemSignal (with 32-frame FIR margin)
         // and StemTrace.project so the full 38-62s decoded clips are released before inference.
@@ -67,11 +96,12 @@ internal class StemTrace(private val start: Int, val count: Int) {
         if (covered != count || sharedStarts.isEmpty() || src.size / 2 < StemSignal.INPUT ||
             lo < 0 || hi >= src.size / 2) return null
         val srcFrames = src.size / 2
+        val (activeLo, activeHi) = trimSilentStemBounds(src, lo, hi)
         val firstStart = sharedStarts.first()
         val lastEnd = sharedStarts.last() + StemSignal.INPUT
         val margin = 6_000 // 125 ms Demucs edge guard unless anchored to clip start/end
-        val loOk = lo >= firstStart + margin || (firstStart == 0 && lo >= 0)
-        val hiOk = hi + 1 <= lastEnd - margin || (lastEnd == srcFrames && hi < srcFrames)
+        val loOk = activeLo >= firstStart + margin || (firstStart == 0 && activeLo >= 0)
+        val hiOk = activeHi + 1 <= lastEnd - margin || (lastEnd == srcFrames && activeHi < srcFrames)
         if (!loOk || !hiOk) return null
         val cropLo = max(0, lo - 32)
         val cropHi = min(srcFrames, hi + 1 + 32)
@@ -169,6 +199,10 @@ internal object StemWindows {
     private val ramp by lazy { cosine(FADE) }
     private val closeRamp by lazy { cosine(CLOSE_FADE) }
     private fun envelope(hop: Int) = if (hop<=STEP) ramp else closeRamp
+    internal fun warmEnvelopes() {
+        ramp
+        closeRamp
+    }
 
     fun taper(stereo: FloatArray, positions: IntArray, index: Int) {
         val start = positions[index]
@@ -214,23 +248,83 @@ internal class StemDeck(private val trace: StemTrace, source: FloatArray,
     fun input(index: Int, into: FloatArray = FloatArray(2*StemSignal.FRAMES)) =
         StemSignal.segment(checkNotNull(source), starts[index] - sourceBase, into)
 
-    fun accept(index: Int, samples: FloatArray, parts: Array<FloatArray>,
-               buffer: FloatArray = FloatArray(2*StemSignal.INPUT),
-               mirror: StemDeck? = null): Boolean {
+    fun accept(
+        index: Int,
+        samples: FloatArray,
+        parts: Array<FloatArray>,
+        buffer: FloatArray = FloatArray(2 * StemSignal.INPUT),
+        mirror: StemDeck? = null,
+        alreadyVerified: Boolean = false,
+        parallelBuffers: Array<FloatArray>? = null,
+    ): Boolean {
         require(!sealed && !received[index])
-        val levels = StemSignal.levels(samples,parts)
-        if (levels.residualDb > -9 || !levels.residualDb.isFinite()) return false
-        require(buffer.size == 2*StemSignal.INPUT)
-        for (lane in intArrayOf(0,1,3)) {
-            ensureFusionActive()
-            restore(parts[lane],buffer)
-            StemWindows.taper(buffer,starts,index)
-            trace.project(buffer,starts[index],lanes[lane])
-            mirror?.projectPrepared(index,lane,buffer)
+        if (!alreadyVerified) {
+            val levels = StemSignal.levels(samples, parts)
+            if (levels.residualDb > -9 || !levels.residualDb.isFinite()) return false
+        }
+        require(buffer.size == 2 * StemSignal.INPUT)
+        val multi = parallelBuffers?.takeIf {
+            it.size == 3 &&
+                it[0].size == 2 * StemSignal.INPUT &&
+                it[1].size == 2 * StemSignal.INPUT &&
+                it[2].size == 2 * StemSignal.INPUT
+        }
+        if (multi != null) {
+            // Materialize lazy backing arrays & FIR/taper tables before parallel lane writes.
+            val dstLanes = lanes
+            mirror?.prepareForParallelAccept(index)
+            taps
+            StemWindows.warmEnvelopes()
+            val laneIds = intArrayOf(0, 1, 3)
+            fun processLane(slot: Int) {
+                val lane = laneIds[slot]
+                val scratch = multi[slot]
+                ensureFusionActive()
+                restore(parts[lane], scratch)
+                StemWindows.taper(scratch, starts, index)
+                trace.project(scratch, starts[index], dstLanes[lane])
+                mirror?.projectPrepared(index, lane, scratch)
+            }
+            val f1 = stemRestorePool.submit { processLane(1) }
+            val f2 = stemRestorePool.submit { processLane(2) }
+            try {
+                processLane(0)
+                f1.get()
+                f2.get()
+            } catch (e: InterruptedException) {
+                f1.cancel(true)
+                f2.cancel(true)
+                Thread.currentThread().interrupt()
+                throw e
+            } catch (e: ExecutionException) {
+                f1.cancel(true)
+                f2.cancel(true)
+                val cause = e.cause
+                if (cause is Error) throw cause
+                if (cause is Exception) throw cause
+                throw e
+            } catch (t: Throwable) {
+                f1.cancel(true)
+                f2.cancel(true)
+                throw t
+            }
+        } else {
+            for (lane in intArrayOf(0, 1, 3)) {
+                ensureFusionActive()
+                restore(parts[lane], buffer)
+                StemWindows.taper(buffer, starts, index)
+                trace.project(buffer, starts[index], lanes[lane])
+                mirror?.projectPrepared(index, lane, buffer)
+            }
         }
         received[index] = true
         mirror?.markReceived(index)
         return true
+    }
+
+    internal fun prepareForParallelAccept(index: Int) {
+        require(!sealed && !received[index])
+        lanes
     }
 
     internal fun projectPrepared(index: Int, lane: Int, tapered: FloatArray) {
@@ -270,6 +364,18 @@ internal class StemDeck(private val trace: StemTrace, source: FloatArray,
     }
 
     companion object {
+        private val restoreThreadIds = AtomicInteger(1)
+        // Bounded 2-thread helper pool for parallel 3-lane (drum/bass/lead) 29-tap upsampling.
+        // Threads time out after 15 s idle so resting memory footprint stays zero.
+        private val stemRestorePool: ThreadPoolExecutor by lazy {
+            ThreadPoolExecutor(2, 2, 15L, TimeUnit.SECONDS, LinkedBlockingQueue()) { task ->
+                Thread({
+                    runCatching { android.os.Process.setThreadPriority(5) }
+                    task.run()
+                }, "SONG-StemRestore-${restoreThreadIds.getAndIncrement()}").apply { isDaemon = true }
+            }.apply { allowCoreThreadTimeOut(true) }
+        }
+
         // Phase-coherent 44.1 -> 48 kHz upsampling, same kernel for every lane.
         private const val R=14
         private val taps by lazy {
@@ -322,10 +428,19 @@ internal class StemPair(val first: Int, val count: Int, val pivot: Int, val beat
     class Piece(val deck: StemDeck, val index: Int, val isLeft: Boolean = true) {
         fun input(into: FloatArray) = deck.input(index,into)
         fun input() = input(FloatArray(2*StemSignal.FRAMES))
-        fun accept(samples: FloatArray, parts: Array<FloatArray>,
-                   scratch: FloatArray = FloatArray(2*StemSignal.INPUT),
-                   mirrorPair: StemPair? = null) =
-            deck.accept(index,samples,parts,scratch,mirrorPair?.let { if (isLeft) it.a else it.b })
+        fun accept(
+            samples: FloatArray,
+            parts: Array<FloatArray>,
+            scratch: FloatArray = FloatArray(2 * StemSignal.INPUT),
+            mirrorPair: StemPair? = null,
+            alreadyVerified: Boolean = false,
+            parallelBuffers: Array<FloatArray>? = null,
+        ) = deck.accept(
+            index, samples, parts, scratch,
+            mirrorPair?.let { if (isLeft) it.a else it.b },
+            alreadyVerified = alreadyVerified,
+            parallelBuffers = parallelBuffers,
+        )
     }
 
     val pieces = (a.starts.indices.map { Piece(a,it,true) } + b.starts.indices.map { Piece(b,it,false) })

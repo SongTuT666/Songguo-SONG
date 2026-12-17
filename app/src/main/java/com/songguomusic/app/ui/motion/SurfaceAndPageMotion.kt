@@ -169,17 +169,22 @@ internal fun <K> cardDropIndex(
     val landingTops = original.indices.map { index ->
         cardSlots(movedCard(original, from, index), heights, spacing).getValue(draggedKey).top
     }
-    var target = currentTarget
-    while (true) {
+    var target = currentTarget.coerceIn(0, original.lastIndex)
+    var steps = 0
+    while (steps < original.size) {
+        steps++
         val top = landingTops[target]
         target = when {
             target < original.lastIndex &&
+                landingTops[target + 1] > top &&
                 draggedTop >= top + (landingTops[target + 1] - top) * 0.58f -> target + 1
             target > 0 &&
+                top > landingTops[target - 1] &&
                 draggedTop <= top - (top - landingTops[target - 1]) * 0.58f -> target - 1
             else -> return target
         }
     }
+    return target
 }
 
 internal data class AnchoredSurfacePlacement(val offset: IntOffset, val origin: TransformOrigin)
@@ -605,8 +610,12 @@ internal fun surfaceMotionAnchor(anchor: SurfaceAnchor, destination: Rect): Surf
     if (surfaceCoversAnchor(anchor, destination)) return anchor
     val w = min(anchor.bounds.width, destination.width)
     val h = min(anchor.bounds.height, destination.height)
-    val x = anchor.center.x.coerceIn(destination.left + w / 2, destination.right - w / 2)
-    val y = anchor.center.y.coerceIn(destination.top + h / 2, destination.bottom - h / 2)
+    val minX = destination.left + w / 2f
+    val maxX = destination.right - w / 2f
+    val x = if (minX <= maxX) anchor.center.x.coerceIn(minX, maxX) else (minX + maxX) * 0.5f
+    val minY = destination.top + h / 2f
+    val maxY = destination.bottom - h / 2f
+    val y = if (minY <= maxY) anchor.center.y.coerceIn(minY, maxY) else (minY + maxY) * 0.5f
     return SurfaceAnchor(Rect(x - w / 2, y - h / 2, x + w / 2, y + h / 2),
         min(anchor.radius, min(w, h) / 2))
 }

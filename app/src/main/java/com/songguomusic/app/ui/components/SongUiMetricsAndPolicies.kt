@@ -33,6 +33,7 @@ import androidx.compose.ui.node.CompositionLocalConsumerModifierNode
 import androidx.compose.ui.node.DrawModifierNode
 import androidx.compose.ui.node.ModifierNodeElement
 import androidx.compose.ui.node.currentValueOf
+import androidx.compose.ui.node.invalidateDraw
 import androidx.compose.ui.platform.InspectorInfo
 import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.draw.clip
@@ -316,19 +317,28 @@ internal class MenuBackdropMappingCache {
 internal fun HoldInitialBackgroundDrawUntil(ready: Boolean) {
     val view = LocalView.current
     val currentReady by rememberUpdatedState(ready)
+    val releasedRef = remember(view) { booleanArrayOf(false) }
     DisposableEffect(view) {
+        if (releasedRef[0]) return@DisposableEffect onDispose {}
         val deadline = SystemClock.uptimeMillis() + 600L
-        var released = false
-        val listener = ViewTreeObserver.OnPreDrawListener {
-            if (!released && (currentReady || SystemClock.uptimeMillis() >= deadline)) released = true
-            released
+        lateinit var listener: ViewTreeObserver.OnPreDrawListener
+        listener = ViewTreeObserver.OnPreDrawListener {
+            if (!releasedRef[0] && (currentReady || SystemClock.uptimeMillis() >= deadline)) {
+                releasedRef[0] = true
+                if (view.viewTreeObserver.isAlive) {
+                    view.viewTreeObserver.removeOnPreDrawListener(listener)
+                }
+            }
+            releasedRef[0]
         }
         view.viewTreeObserver.addOnPreDrawListener(listener)
         onDispose {
             if (view.viewTreeObserver.isAlive) view.viewTreeObserver.removeOnPreDrawListener(listener)
         }
     }
-    SideEffect { view.invalidate() }
+    SideEffect {
+        if (!releasedRef[0]) view.invalidate()
+    }
 }
 
 /** One frame clock for the whole column, sampled only by each card's existing graphics layer. */
@@ -420,11 +430,17 @@ private data class NestedGlassFillElement(
 ) : ModifierNodeElement<NestedGlassFillNode>() {
     override fun create(): NestedGlassFillNode = NestedGlassFillNode(shape, strength)
     override fun update(node: NestedGlassFillNode) {
+        var changed = false
         if (node.shape != shape) {
             node.shape = shape
             node.invalidateOutline()
+            changed = true
         }
-        node.strength = strength
+        if (node.strength != strength) {
+            node.strength = strength
+            changed = true
+        }
+        if (changed) node.invalidateDraw()
     }
     override fun InspectorInfo.inspectableProperties() {
         name = "nestedGlassFill"
@@ -440,6 +456,7 @@ private class NestedGlassFillNode(
     private var cachedOutline: Outline? = null
     private var cachedSize: Size = Size.Unspecified
     private var cachedLayoutDirection: LayoutDirection? = null
+    private var cachedDensity: Float = Float.NaN
 
     fun invalidateOutline() {
         cachedOutline = null
@@ -470,11 +487,14 @@ private class NestedGlassFillNode(
         val visible = (reveal?.invoke() ?: currentValueOf(LocalGlassPanelMotion)?.visualProgress ?: 1f)
             .takeIf { it.isFinite() }?.coerceIn(0f, 1f) ?: 0f
         if (alpha > 0f && visible > 0f) {
-            val outline = cachedOutline?.takeIf { cachedSize == size && cachedLayoutDirection == layoutDirection }
+            val outline = cachedOutline?.takeIf {
+                cachedSize == size && cachedLayoutDirection == layoutDirection && cachedDensity == density
+            }
                 ?: shape.createOutline(size, layoutDirection, this).also {
                     cachedOutline = it
                     cachedSize = size
                     cachedLayoutDirection = layoutDirection
+                    cachedDensity = density
                 }
             drawOutline(outline, fill.copy(alpha = alpha * visible))
         }

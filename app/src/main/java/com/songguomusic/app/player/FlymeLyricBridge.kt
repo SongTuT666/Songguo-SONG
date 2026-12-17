@@ -57,12 +57,6 @@ internal object FlymeLyricBridge {
         decorate(notification)
     }
 
-    /** Decorate async artwork update callback without overwriting cached notification reference. */
-    fun decorateOnly(notification: Notification) {
-        if (!isSupported()) return
-        decorate(notification)
-    }
-
     fun setEnabled(context: Context, value: Boolean) {
         appContext = context.applicationContext
         val effective = value && isSupported()
@@ -95,6 +89,13 @@ internal object FlymeLyricBridge {
                 repost(it)
             }
         }
+    }
+
+    fun detach() {
+        clear()
+        mediaNotification = null
+        mediaNotificationId = -1
+        postedConfirmed = false
     }
 
     private fun decorate(n: Notification) {

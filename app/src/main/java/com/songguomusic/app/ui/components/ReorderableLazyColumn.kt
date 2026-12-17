@@ -161,7 +161,7 @@ internal fun <T, K : Any> ReorderableLazyColumn(
         }
     }
 
-    val start by rememberUpdatedState<(Float, Any) -> Unit>({ y, itemKey ->
+    val start by rememberUpdatedState<(Float, Any) -> Boolean>({ y, itemKey ->
         val index = keys.indexOfFirst { it == itemKey }
         val info = state.layoutInfo.visibleItemsInfo.firstOrNull { it.key == itemKey }
         if (index >= 0 && info != null && keys.size > 1 && session == null) {
@@ -169,7 +169,8 @@ internal fun <T, K : Any> ReorderableLazyColumn(
             session = LazyRowDrag(sessionOwner.begin(), items, keys, index, index, y, y, top, index * step)
             releaseMotion.begin(top, step, SystemClock.uptimeMillis())
             haptics.performHapticFeedback(HapticFeedbackType.LongPress)
-        }
+            true
+        } else false
     })
     val move by rememberUpdatedState<(Float) -> Unit>({ y ->
         session?.takeIf { it.releaseY == null }?.let { update(it.copy(pointerY = y)) }
@@ -293,7 +294,7 @@ internal fun <T, K : Any> ReorderableLazyColumn(
                         it.key in activeKeys && listY >= it.offset && listY < it.offset + it.size
                     } ?: return@awaitEachGesture // account/header children retain their own gestures
                     val pressed = awaitLongPressOrCancellation(down.id) ?: return@awaitEachGesture
-                    start(pressed.position.y, hit.key)
+                    if (!start(pressed.position.y, hit.key)) return@awaitEachGesture
                     pressed.id
                 }
                 try {

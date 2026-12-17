@@ -86,10 +86,11 @@
     withVoice(cue, () => {
       // Share the existing cooperative builder, including the exact masks,
       // readability layer, glow texture and animated word shader.
+      // Keep per-lane slice tight (1.1 ms) so 2 duet lanes never blow a 120 Hz cover handoff frame.
       const start = stageLyricNowMs();
-      let remaining = 2.1;
+      let remaining = 1.1;
       do {
-        if (stepCooperativeLyricMeshBuild(cue.build, 12, remaining)) {
+        if (stepCooperativeLyricMeshBuild(cue.build, 4, remaining)) {
           const mesh = finishCooperativeLyricMeshBuild(cue.build);
           cue.build = null;
           if (!mesh) { lane.pending = null; return; }
@@ -101,7 +102,7 @@
           stageLyrics.group.add(mesh);
           return;
         }
-        remaining = 2.1 - (stageLyricNowMs() - start);
+        remaining = 1.1 - (stageLyricNowMs() - start);
       } while (remaining > 0);
     });
   }

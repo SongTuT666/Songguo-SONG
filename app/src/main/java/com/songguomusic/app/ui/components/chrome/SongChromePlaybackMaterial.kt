@@ -413,10 +413,13 @@ internal fun ProvideSongChromePlaybackMaterial(
         content = content)
 }
 
+private val DefaultPlaybackThickness: () -> Float = { 1f }
+private val DefaultPlaybackSurfaceTint: () -> androidx.compose.ui.graphics.Color = { androidx.compose.ui.graphics.Color.Transparent }
+
 /** Empty background only; text, SoftLiquid pixels, click targets and semantics stay outside. */
 internal fun Modifier.songChromePlaybackMaterial(
     shape: Shape,
-    thickness: () -> Float = { 1f },
+    thickness: () -> Float = DefaultPlaybackThickness,
     morphProgress: (() -> Float)? = null,
     opticalSize: (() -> androidx.compose.ui.geometry.Size)? = null,
     fusion: (() -> SongChromeControlFusionGeometry)? = null,
@@ -428,13 +431,14 @@ internal fun Modifier.songChromePlaybackMaterial(
     refractionScale: Float = 1f,
     refractionScaleAtPose: (() -> Float)? = null,
     archiveConsumer: ArchiveRimConsumer? = null,
-    surfaceTint: () -> androidx.compose.ui.graphics.Color = { androidx.compose.ui.graphics.Color.Transparent },
+    surfaceTint: () -> androidx.compose.ui.graphics.Color = DefaultPlaybackSurfaceTint,
 ): Modifier = composed {
     val environment = LocalChromeMaterial.current
     val source = environment?.source
     if (Build.VERSION.SDK_INT < 31 || environment == null || source == null) return@composed this
     val direction = LocalLayoutDirection.current
     val corners = remember(shape, direction, opticalCorners) { opticalCorners ?: chromeCorners(shape, direction) }
+    val cornersProvider = remember(corners) { { corners } }
     val geometry = remember { GlassGeometryObservation { _, _ -> } }
     this.observeGlassGeometry(geometry)
         .drawWithContent {
@@ -448,7 +452,7 @@ internal fun Modifier.songChromePlaybackMaterial(
             if (opticalSize == null) corners else RoundedCornerShape(0.dp),
             ChromeMaterialRole.Playback, thickness = thickness,
             morphProgress = morphProgress,
-            opticalSize = opticalSize, opticalShape = opticalSize?.let { { corners } },
+            opticalSize = opticalSize, opticalShape = if (opticalSize != null) cornersProvider else null,
             surfaceShape = if (opticalSize == null) shape else null,
             surfaceTint = surfaceTint,
             fusion = fusion, accountFusion = accountFusion, opticalOffset = opticalOffset,

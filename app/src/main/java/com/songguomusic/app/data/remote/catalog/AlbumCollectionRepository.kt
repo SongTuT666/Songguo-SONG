@@ -99,6 +99,7 @@ class AlbumCollectionRepository @Inject constructor(
         val completed = withTimeoutOrNull<Unit>(90_000L) {
             writes.withLock {
                 var keys = aliases(album, expectedOwner)
+                var writeAttempted = false
                 try {
                     requireReference(album, expectedOwner)
                     requireOwner(album.source, expectedOwner)
@@ -118,6 +119,7 @@ class AlbumCollectionRepository @Inject constructor(
                         return@withLock
                     }
                     requireOwner(target.source, expectedOwner)
+                    writeAttempted = true
                     when (target.source) {
                         MusicSource.NETEASE -> netease.setAlbumCollected(target.id.toLong(), desired, expectedOwner)
                         MusicSource.QQ, MusicSource.KUGOU, MusicSource.QISHUI, MusicSource.BODIAN -> platforms.setAlbumCollected(target, desired, expectedOwner)
@@ -126,15 +128,21 @@ class AlbumCollectionRepository @Inject constructor(
                     requireOwner(target.source, expectedOwner)
                     clearUnknownKeys(keys)
                 } catch (cancelled: CancellationException) {
-                    markUnknown(keys)
+                    if (writeAttempted) markUnknown(keys)
                     throw cancelled
-                } catch (_: Exception) {
-                    markUnknown(keys)
-                    throw CatalogLoadException("平台未明确确认专辑收藏结果，请先重新读取状态后再操作")
+                } catch (error: Exception) {
+                    if (writeAttempted) {
+                        markUnknown(keys)
+                        throw CatalogLoadException("平台未明确确认专辑收藏结果，请先重新读取状态后再操作")
+                    }
+                    throw (error as? CatalogLoadException)
+                        ?: CatalogLoadException(error.message ?: "无法执行专辑收藏操作，请重新读取状态")
                 } finally {
                     // Includes cancellation/unknown results: cached Library rows cannot keep a
                     // previous read's 60-second eligibility after an attempted platform write.
-                    changed.update { if (it == Long.MAX_VALUE) 0L else it + 1L }
+                    if (writeAttempted) {
+                        changed.update { if (it == Long.MAX_VALUE) 0L else it + 1L }
+                    }
                 }
             }
         }

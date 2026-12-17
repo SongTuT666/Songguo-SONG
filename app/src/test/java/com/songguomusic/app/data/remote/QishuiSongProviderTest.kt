@@ -211,7 +211,7 @@ class QishuiSongProviderTest {
         }
     }
 
-    @Test fun resolveFallsBackToSeoTrackOnlyWhenTrackV2Fails() = runBlocking {
+    @Test fun resolveFallsBackToSeoTrackAfterOneAccountRetryAndTrackV2Failure() = runBlocking {
         val song = search().items.single()
         val requests = mutableListOf<Pair<String, String?>>()
         val client = OkHttpClient.Builder().addInterceptor { chain ->
@@ -229,6 +229,7 @@ class QishuiSongProviderTest {
             assertFalse(requireNotNull(result.song).isTrial)
             assertEquals(
                 listOf(
+                    "api.qishui.com/luna/track" to "sessionid=abc",
                     "api.qishui.com/luna/track" to "sessionid=abc",
                     "api.qishui.com/luna/h5/track_v2" to "sessionid=abc",
                     "api.qishui.com/luna/h5/seo_track" to "sessionid=abc",
@@ -360,6 +361,45 @@ class QishuiSongProviderTest {
             assertNull(result.song)
             assertEquals("/luna/track", seen.single().url.encodedPath)
         }
+    }
+
+    @Test fun accountExpiryInsideHttpSuccessIsNotAnUnplayableSong() {
+        for (code in listOf(401, 100001, 100002)) {
+            val seen = mutableListOf<Request>()
+            val result = resolveAccount(seen) { 200 to """{"status_info":{"status_code":$code}}""" }
+            assertEquals(PlaybackFailureKind.SESSION, result.failureKind)
+            assertNull(result.song)
+            assertEquals("/luna/track", seen.single().url.encodedPath)
+        }
+        val preview = resolveAccount(mutableListOf()) { 200 to seoTrackFixture(videoDurationSec = 60.0, videoModelType = 2) }
+        assertTrue(requireNotNull(preview.song).isTrial)
+        assertNull(preview.failureKind)
+    }
+
+    @Test fun temporaryAccountFailureRetriesOnceBeforeAcceptingAPublicPreview() {
+        for (response in listOf(200 to "", 503 to "busy")) {
+            val seen = mutableListOf<Request>()
+            val result = resolveAccount(seen) { request ->
+                when {
+                    seen.size == 1 -> response
+                    request.url.encodedPath == "/luna/track" -> 200 to seoTrackFixture()
+                    else -> 200 to seoTrackFixture(videoDurationSec = 60.0, videoModelType = 2)
+                }
+            }
+            assertEquals(listOf("/luna/track", "/luna/track"), seen.map { it.url.encodedPath })
+            assertTrue(seen.all { it.cacheControl.noCache && it.cacheControl.noStore })
+            assertFalse(requireNotNull(result.song).isTrial)
+        }
+    }
+
+    @Test fun repeatedAccountOutageStillAllowsAnAvailableFullPublicRecording() {
+        val seen = mutableListOf<Request>()
+        val result = resolveAccount(seen) {
+            if (it.url.encodedPath == "/luna/track") throw java.io.IOException("offline fixture")
+            200 to seoTrackFixture()
+        }
+        assertEquals(listOf("/luna/track", "/luna/track", "/luna/h5/track_v2"), seen.map { it.url.encodedPath })
+        assertFalse(requireNotNull(result.song).isTrial)
     }
 
     @Test fun protectedOrUnidentifiedMediaIsNeverPassedToMedia3() {

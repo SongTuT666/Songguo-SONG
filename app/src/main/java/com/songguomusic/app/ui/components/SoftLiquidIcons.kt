@@ -258,6 +258,21 @@ internal suspend fun prepareSoftLiquidPlaybackArtwork(resources: Resources) {
     }
 }
 
+/** Off-main startup pre-warm for Frame-1 bottom bar & mini-player SoftLiquid icons. */
+internal fun prepareSoftLiquidStartupArtworkSync(resources: Resources) {
+    val startupIcons = intArrayOf(
+        R.drawable.soft_liquid_home,
+        R.drawable.soft_liquid_library,
+        R.drawable.soft_liquid_play,
+        R.drawable.soft_liquid_pause,
+        R.drawable.soft_liquid_favorite,
+        R.drawable.soft_liquid_queue,
+    )
+    for (id in startupIcons) {
+        softLiquidBitmap(resources, id)
+    }
+}
+
 /**
  * 附件图标库没有 Settings，因此补充一枚常见的圆润齿轮。资源使用珍珠白到暖灰的
  * 内部渐变，并保留真正透明的中心孔；没有额外底板或边框。

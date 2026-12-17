@@ -105,14 +105,66 @@ internal class ShuffleQueueNavigator(
         return targetIndex
     }
 
-    /** Pins an explicitly requested "play next" item without advancing the current cursor. */
+    /**
+     * Remaps retained shuffle history & bag indices after a `playNext` queue mutation
+     * (removing zero or more duplicate occurrences and optionally inserting at [insertionIndex])
+     * so previously forced "play next" items remain intact in exact order.
+     */
+    fun remapForPlayNext(
+        newQueueSize: Int,
+        removalsDescending: List<Int>,
+        insertionIndex: Int?,
+        newCurrentIndex: Int,
+    ) {
+        if (newQueueSize <= 0 || newCurrentIndex !in 0 until newQueueSize) {
+            clear()
+            return
+        }
+        if (size <= 0 || cursor !in history.indices) {
+            reset(newQueueSize, newCurrentIndex)
+            return
+        }
+        val removed = removalsDescending.toHashSet()
+        fun remap(oldIdx: Int): Int? {
+            if (oldIdx in removed) return null
+            var shifted = oldIdx - removalsDescending.count { it < oldIdx }
+            if (insertionIndex != null && shifted >= insertionIndex) shifted++
+            return shifted.takeIf { it in 0 until newQueueSize }
+        }
+        val remappedHistory = mutableListOf<Int>()
+        var newCursor = -1
+        for (i in history.indices) {
+            val mapped = remap(history[i])
+            if (mapped != null) {
+                if (i == cursor) newCursor = remappedHistory.size
+                remappedHistory += mapped
+            }
+        }
+        if (newCursor !in remappedHistory.indices || remappedHistory[newCursor] != newCurrentIndex) {
+            reset(newQueueSize, newCurrentIndex)
+            return
+        }
+        val remappedRemaining = remaining.mapNotNull(::remap)
+        history.clear()
+        history.addAll(remappedHistory)
+        cursor = newCursor
+        remaining.clear()
+        remaining.addAll(remappedRemaining)
+        size = newQueueSize
+    }
+
+    /** Pins an explicitly requested "play next" item directly after the cursor without wiping batched items. */
     fun forceNext(queueSize: Int, currentIndex: Int, targetIndex: Int): Int {
         if (targetIndex !in 0 until queueSize) return -1
         if (!ensure(queueSize, currentIndex)) return -1
         if (targetIndex == currentIndex) return currentIndex
 
-        while (history.lastIndex > cursor) history.removeAt(history.lastIndex)
-        history += targetIndex
+        var i = history.lastIndex
+        while (i > cursor) {
+            if (history[i] == targetIndex) history.removeAt(i)
+            i--
+        }
+        history.add(cursor + 1, targetIndex)
         remaining.remove(targetIndex)
         return targetIndex
     }

@@ -9,13 +9,14 @@
     uniform mat4 rotation;
     uniform mat4 projection;
     uniform float distanceToCamera;
+    uniform float positionScale;
     varying vec3 localPoint;
     varying vec3 worldPoint;
     varying vec3 worldNormal;
     varying vec2 uv;
   
     void main() {
-      localPoint = position * 1000.0;
+      localPoint = position * positionScale;
       worldPoint = (rotation * vec4(localPoint, 1.0)).xyz;
       worldNormal = (rotation * vec4(normal, 0.0)).xyz;
       uv = texcoord;
@@ -427,7 +428,7 @@
     const sizes = { SCALAR: 1, VEC2: 2, VEC3: 3 };
     const anisotropy = gl.getExtension("EXT_texture_filter_anisotropic");
     gl.useProgram(program);
-    for (const name of ["rotation", "projection", "distanceToCamera", "colorTexture", "baseColor", "hasTexture", "material", "opacity", "selectionLightRegion", "selectionLightState", "touchLightRegion", "touchLightColor"]) {
+    for (const name of ["rotation", "projection", "distanceToCamera", "positionScale", "colorTexture", "baseColor", "hasTexture", "material", "opacity", "selectionLightRegion", "selectionLightState", "touchLightRegion", "touchLightColor"]) {
       locations[name] = gl.getUniformLocation(program, name);
     }
     for (const name of Object.keys(attributeNames)) attributes[name] = gl.getAttribLocation(program, attributeNames[name]);
@@ -480,15 +481,26 @@
         source.revision, source.ready, source.kind, source.title]);
       const existing = textures.get(identity);
       if (existing) {
-        existing.priority = existing.lastUsed === renderedFrame ? Math.min(existing.priority, priority) : priority;
-        existing.lastUsed = renderedFrame;
-        return existing;
+        if (existing.failed) {
+          const nowMs = performance.now();
+          if (existing.retryCount < 3 && nowMs >= existing.retryAfter) {
+            textures.delete(identity);
+          } else {
+            return existing;
+          }
+        } else {
+          existing.priority = existing.lastUsed === renderedFrame ? Math.min(existing.priority, priority) : priority;
+          existing.lastUsed = renderedFrame;
+          return existing;
+        }
       }
+      const prevRetries = existing && existing.failed ? (existing.retryCount || 0) : 0;
       const record = {
         texture: null, id: ++textureSerial,
         key: item.key, coverKey: source.key || null, revision: finite(source.revision, -1),
         url: url.href, width: 0, height: 0, ready: false, kind: source.kind || "pending",
-        title: source.title || null, lastUsed: renderedFrame, priority: priority, decoded: null
+        title: source.title || null, lastUsed: renderedFrame, priority: priority, decoded: null,
+        failed: false, retryCount: prevRetries, retryAfter: 0
       };
       textures.set(identity, record);
       const image = new Image();
@@ -500,8 +512,10 @@
         requestDraw();
       };
       image.onerror = function () {
-        if (generation !== resourceGeneration) return;
+        if (generation !== resourceGeneration || textures.get(identity) !== record) return;
         record.failed = true;
+        record.retryCount = prevRetries + 1;
+        record.retryAfter = performance.now() + 1800 * record.retryCount;
       };
       image.src = url.href;
       return record;
@@ -545,9 +559,11 @@
       return {
         buffer: buffers.get(accessor.bufferView), count: accessor.count,
         type: accessor.componentType, size: sizes[accessor.type],
+        normalized: !!accessor.normalized,
         stride: view.byteStride || 0, offset: accessor.byteOffset || 0
       };
     }
+    const modelPositionScale = (model.extras && Number.isFinite(model.extras.positionScale) ? model.extras.positionScale : 1) * 1000;
 
     const materialIds = {
       label: 1, read: 1, mirror: 2, hub: 3, hub_back: 3, rim: 4,
@@ -577,6 +593,7 @@
         primitives.push({
           node: node.name, kind: materialIds[material.name], role: material.name,
           transparent: material.alphaMode === "BLEND", attrs: attrs,
+          positionScale: modelPositionScale,
           center: bounds.min.map(function (value, index) { return (value + bounds.max[index]) * 500; }),
           base: material.pbrMetallicRoughness.baseColorFactor || [1, 1, 1, 1],
           index: bindAccessor(primitive.indices, gl.ELEMENT_ARRAY_BUFFER)
@@ -595,6 +612,7 @@
 
     const shadow = {
       kind: 11, base: [1, 1, 1, 0.51], role: "shadow",
+      positionScale: 1000,
       attrs: {
         POSITION: upload(new Float32Array([-0.077, -0.070, 0, 0.077, -0.070, 0, 0.077, 0.070, 0, -0.077, 0.070, 0]), gl.ARRAY_BUFFER, 3, gl.FLOAT),
         NORMAL: upload(new Float32Array([0, 0, 1, 0, 0, 1, 0, 0, 1, 0, 0, 1]), gl.ARRAY_BUFFER, 3, gl.FLOAT),
@@ -615,6 +633,7 @@
       const textured = primitive.role === "cover" || isSpine;
       const texture = primitive.role === "cover" ? instance.cover : isSpine ? instance.spine : fallback;
       gl.uniformMatrix4fv(locations.rotation, false, matrix);
+      gl.uniform1f(locations.positionScale, primitive.positionScale || 1000);
       gl.uniform1i(locations.material, primitive.kind);
       gl.uniform4fv(locations.baseColor, primitive.base);
       gl.uniform1f(locations.hasTexture, textured && texture.ready ? 1 : 0);
@@ -631,7 +650,7 @@
         if (attribute) {
           gl.bindBuffer(gl.ARRAY_BUFFER, attribute.buffer);
           gl.enableVertexAttribArray(location);
-          gl.vertexAttribPointer(location, attribute.size, attribute.type, false, attribute.stride, attribute.offset);
+          gl.vertexAttribPointer(location, attribute.size, attribute.type, !!attribute.normalized, attribute.stride, attribute.offset);
         } else {
           gl.disableVertexAttribArray(location);
           gl.vertexAttrib2f(location, 0, 0);

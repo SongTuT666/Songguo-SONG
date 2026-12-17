@@ -62,6 +62,7 @@ internal fun songChromeNavigationProjectedTarget(position: Float, releaseVelocit
  * No route callback or frame loop lives here. The UI owns UP/CANCEL and uses the
  * same displayed value for optics, layout and release projection.
  */
+@androidx.compose.runtime.Stable
 internal class SongChromeNavigationMotion(
     private val scope: CoroutineScope,
     initial: Float,

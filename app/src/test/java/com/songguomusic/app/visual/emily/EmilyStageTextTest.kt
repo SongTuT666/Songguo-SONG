@@ -62,4 +62,28 @@ class EmilyStageTextTest {
         assertSame(shown, emilyLayoutDocument(shown))
         assertEquals(4, original.lines.size)
     }
+
+    @Test fun transportCadenceTightensOnlyDuringActiveMixHandoff() {
+        val cadence = EmilyTransportCadence<Int>()
+        assertEquals(EmilyTransportCadence.CLOCK_INTERVAL_MS, cadence.intervalMs)
+
+        assertTrue(cadence.shouldPublish(1, stablePause = false, healthCheck = false, seed = false))
+        cadence.didPublish(1, activeMixHandoff = false)
+        assertEquals(EmilyTransportCadence.CLOCK_INTERVAL_MS, cadence.intervalMs)
+
+        assertTrue(cadence.shouldPublish(2, stablePause = false, healthCheck = false, seed = false))
+        cadence.didPublish(2, activeMixHandoff = true)
+        assertEquals(EmilyTransportCadence.MIX_HANDOFF_INTERVAL_MS, cadence.intervalMs)
+
+        // Settled pause still drops down to the 1s health check even if mix handoff flag was true.
+        assertTrue(cadence.shouldPublish(3, stablePause = true, healthCheck = false, seed = false))
+        cadence.didPublish(3, activeMixHandoff = true)
+        assertEquals(EmilyTransportCadence.PAUSED_HEALTH_INTERVAL_MS, cadence.intervalMs)
+        assertFalse(cadence.shouldPublish(3, stablePause = true, healthCheck = true, seed = false))
+
+        // Resuming normal playback restores the 80ms clock cadence.
+        assertTrue(cadence.shouldPublish(4, stablePause = false, healthCheck = false, seed = false))
+        cadence.didPublish(4, activeMixHandoff = false)
+        assertEquals(EmilyTransportCadence.CLOCK_INTERVAL_MS, cadence.intervalMs)
+    }
 }

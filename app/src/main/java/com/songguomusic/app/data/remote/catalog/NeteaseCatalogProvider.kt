@@ -15,10 +15,8 @@ import com.songguomusic.app.data.remote.NeteaseTrack
 import com.songguomusic.app.data.remote.PlatformPlaylist
 import com.songguomusic.app.data.remote.withNeteasePlaybackAvailability
 import com.songguomusic.app.util.SuspendingLruCache
-import java.text.SimpleDateFormat
-import java.util.Date
-import java.util.Locale
-import java.util.TimeZone
+import java.time.Instant
+import java.time.ZoneId
 import javax.inject.Inject
 import javax.inject.Singleton
 import kotlinx.coroutines.CancellationException
@@ -115,17 +113,16 @@ class NeteaseCatalogProvider @Inject constructor(
                 }.awaitAll()
             }
             batches.forEach { response ->
-                if (response.number("code") == 200) {
-                    response.array("privileges").orEmpty().forEach { element ->
-                        runCatching { json.decodeFromJsonElement<NeteasePrivilege>(element) }.getOrNull()?.let {
-                            if (it.id > 0L) privilegesById[it.id] = it
-                        }
+                requireNeteaseCatalogSuccess(response)
+                response.array("privileges").orEmpty().forEach { element ->
+                    runCatching { json.decodeFromJsonElement<NeteasePrivilege>(element) }.getOrNull()?.let {
+                        if (it.id > 0L) privilegesById[it.id] = it
                     }
-                    response.array("songs").orEmpty().forEach { element ->
-                        val obj = element as? JsonObject ?: return@forEach
-                        val song = parseNeteaseCatalogSong(obj, json, privilegesById[obj.long("id")]) ?: return@forEach
-                        songsById[song.id] = song
-                    }
+                }
+                response.array("songs").orEmpty().forEach { element ->
+                    val obj = element as? JsonObject ?: return@forEach
+                    val song = parseNeteaseCatalogSong(obj, json, privilegesById[obj.long("id")]) ?: return@forEach
+                    songsById[song.id] = song
                 }
             }
         }
@@ -219,7 +216,13 @@ class NeteaseCatalogProvider @Inject constructor(
                 referer = "https://music.163.com/",
             )
             if (primary.number("code") == 200) primary
-            else runCatching { read("api/search/get/web", params) }.getOrDefault(primary)
+            else try {
+                read("api/search/get/web", params)
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (_: Exception) {
+                primary
+            }
         } catch (cancelled: CancellationException) {
             throw cancelled
         } catch (primaryError: Exception) {
@@ -401,6 +404,8 @@ internal fun parseNeteaseCatalogArtist(raw: JsonObject): CatalogArtist? {
     )
 }
 
+private val SHANGHAI_ZONE: ZoneId = ZoneId.of("Asia/Shanghai")
+
 internal fun parseNeteaseCatalogAlbum(raw: JsonObject): CatalogAlbum? {
     val id = raw.long("id")?.takeIf { it > 0 } ?: return null
     val name = raw.text("name")?.trim()?.takeIf(String::isNotEmpty) ?: return null
@@ -414,8 +419,7 @@ internal fun parseNeteaseCatalogAlbum(raw: JsonObject): CatalogAlbum? {
         artistName = artists.joinToString(" / ", transform = CatalogArtist::name),
         artworkUrl = neteaseCatalogArtwork(raw.text("picUrl")),
         releaseDate = raw.long("publishTime")?.takeIf { it > 0 }?.let { timestamp ->
-            SimpleDateFormat("yyyy-MM-dd", Locale.ROOT).apply { timeZone = TimeZone.getTimeZone("Asia/Shanghai") }
-                .format(Date(timestamp))
+            Instant.ofEpochMilli(timestamp).atZone(SHANGHAI_ZONE).toLocalDate().toString()
         },
         songCount = raw.number("size")?.takeIf { it >= 0 },
         artists = artists,

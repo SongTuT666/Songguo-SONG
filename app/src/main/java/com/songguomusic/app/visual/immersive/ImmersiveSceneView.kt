@@ -70,34 +70,6 @@ class ImmersiveSceneView(context: Context) : TextureView(context), TextureView.S
     @Volatile private var released = false
     private var renderThread: StageThread? = null
     private var firstFramePresented = false
-    private var snapshotPending = false
-
-    private fun capturePreview() {
-        if (snapshotPending || !firstFramePresented || !isAvailable || width <= 0 || height <= 0) return
-        val texture = surfaceTexture ?: return
-        val capturedInput = input.get()
-        // The separate Emily surface is not present in this TextureView snapshot.
-        // Do not replace the native fallback preview with a background-only image.
-        if (!capturedInput.renderMusicStage) return
-        val key = capturedInput.songKey
-        val textColorArgb = capturedInput.textColorArgb
-        if (key.isBlank()) return
-        val aspect = width.toFloat() / height
-        val bitmap = Bitmap.createBitmap(360, (360 / aspect).toInt().coerceIn(1, 1200), Bitmap.Config.ARGB_8888)
-        val surface = android.view.Surface(texture)
-        snapshotPending = true
-        try {
-            android.view.PixelCopy.request(surface, bitmap, { result ->
-                snapshotPending = false
-                surface.release()
-                if (result == android.view.PixelCopy.SUCCESS && input.get().textColorArgb == textColorArgb)
-                    StagePreviewCache.store(key, bitmap, aspect, textColorArgb)
-                else bitmap.recycle()
-            }, android.os.Handler(android.os.Looper.getMainLooper()))
-        } catch (_: IllegalArgumentException) {
-            snapshotPending = false; surface.release(); bitmap.recycle()
-        }
-    }
 
     init {
         isOpaque = false
@@ -158,7 +130,6 @@ class ImmersiveSceneView(context: Context) : TextureView(context), TextureView.S
 
     fun setActive(active: Boolean) {
         if (requestedActive == active) return
-        if (!active) capturePreview()
         consumedAudioAtBoundary = audio.get()
         requestedActive = active
         input.updateAndGet(::withLatestAudio)
@@ -172,7 +143,6 @@ class ImmersiveSceneView(context: Context) : TextureView(context), TextureView.S
     /** Idempotent. Never waits for the GPU on the main thread. */
     fun release() {
         if (released) return
-        capturePreview()
         released = true
         animate().cancel()
         requestedActive = false
@@ -537,7 +507,10 @@ class ImmersiveSceneView(context: Context) : TextureView(context), TextureView.S
             display = EGL14.eglGetDisplay(EGL14.EGL_DEFAULT_DISPLAY)
             check(display != EGL14.EGL_NO_DISPLAY) { "No EGL display" }
             val versions = IntArray(2)
-            check(EGL14.eglInitialize(display, versions, 0, versions, 1)) { "Unable to initialize EGL" }
+            if (!EGL14.eglInitialize(display, versions, 0, versions, 1)) {
+                display = EGL14.EGL_NO_DISPLAY
+                error("Unable to initialize EGL")
+            }
             val configs = arrayOfNulls<EGLConfig>(1)
             val count = IntArray(1)
             val attributes = intArrayOf(

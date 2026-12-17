@@ -26,7 +26,12 @@ import kotlinx.coroutines.sync.withLock
 import javax.inject.Inject
 import javax.inject.Singleton
 
-internal val Context.sessionDataStore: DataStore<Preferences> by preferencesDataStore(name = "playback_session")
+internal val Context.sessionDataStore: DataStore<Preferences> by preferencesDataStore(
+    name = "playback_session",
+    corruptionHandler = androidx.datastore.core.handlers.ReplaceFileCorruptionHandler {
+        androidx.datastore.preferences.core.emptyPreferences()
+    },
+)
 
 /** 一条最近播放的歌单/队列记录 */
 @Serializable
@@ -208,11 +213,14 @@ class PlaybackSessionRepository internal constructor(
         .map(::decodeRecent)
         .flowOn(Dispatchers.Default)
 
-    suspend fun saveQueue(songs: List<Song>, index: Int, source: String, positionMs: Long = 0L, playlistKey: String? = null,
-        orderedHistoryDay: Boolean = false, accountOwner: String? = null, replayEpochDay: Long? = null) =
+    suspend fun saveQueue(
+        songs: List<Song>, index: Int, source: String, positionMs: Long = 0L, playlistKey: String? = null,
+        orderedHistoryDay: Boolean = false, accountOwner: String? = null, replayEpochDay: Long? = null,
+        recentSession: RecentSession? = null,
+    ) =
         PlaybackSessionStorage.mutex.withLock {
             writeQueueUnlocked(songs.map(Song::withoutResolvedPlaybackQuality), index, source, positionMs,
-                playlistKey, orderedHistoryDay, accountOwner, replayEpochDay)
+                playlistKey, orderedHistoryDay, accountOwner, replayEpochDay, recentSession = recentSession)
             Unit
         }
 

@@ -110,7 +110,7 @@ internal fun ArchiveCalendarMovingTile(
     val density = LocalDensity.current
     val ink = MaterialTheme.colorScheme.onSurface
     val future = value > today
-    val hasArtwork = reference != null && !future
+    val hasArtwork = !reference?.metadata?.coverUri.isNullOrBlank() && !future
     val decode = decodeSide.roundToInt().coerceAtLeast(1)
     val sourceKey = remember(reference, value) { reference?.let { archiveReferenceKey(it, "calendar:$value") } }
     val artworkStore = LocalArchiveCalendarArtwork.current

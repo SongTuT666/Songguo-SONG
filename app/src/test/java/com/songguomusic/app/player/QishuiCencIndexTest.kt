@@ -53,6 +53,38 @@ class QishuiCencIndexTest {
         reject(movie(oversizedTenc = true))
     }
 
+    @Test fun chapterSamplesDoNotChangeAudioOffsetsOrEncryptionHeaders() {
+        val expected = QishuiCencIndex.parse(movie(), moovOffset, fileSize)
+        for (withChapters in listOf(movie(extraMovieBox = chapter()), movie(beforeAudio = chapter()))) {
+            val actual = QishuiCencIndex.parse(withChapters, moovOffset, fileSize)
+            for (offset in listOf(2048L, 2161L, 3072L)) {
+                val i = expected.sampleAt(offset)
+                assertEquals(i, actual.sampleAt(offset))
+                assertEquals(expected.size(i), actual.size(i))
+                val header = ByteArray(9)
+                val other = ByteArray(9)
+                expected.writeHeader(i, header)
+                actual.writeHeader(i, other)
+                org.junit.Assert.assertArrayEquals(header, other)
+            }
+        }
+    }
+
+    @Test fun onlyUnencryptedTextMayAccompanyTheAudioTrack() {
+        reject(movie(extraMovieBox = chapter(handler = "vide")))
+        reject(movie(extraMovieBox = chapter(handler = "soun")))
+        reject(movie(extraMovieBox = chapter(entry = "enca")))
+        reject(movie(extraMovieBox = chapter(aux = box("senc", ints(0, 0)))))
+        reject(box("moov", chapter()))
+    }
+
+    private fun chapter(handler: String = "text", entry: String = "text", aux: ByteArray = byteArrayOf()): ByteArray {
+        val hdlr = box("hdlr", ints(0, 0), handler.toByteArray(), ByteArray(12))
+        val desc = box("stsd", ints(0, 1), box(entry, ByteArray(51)))
+        val stbl = box("stbl", desc, box("stsz", ints(0, 14, 2)), aux)
+        return box("trak", box("mdia", hdlr, box("minf", stbl)))
+    }
+
     private fun reject(moov: ByteArray) {
         assertThrows(IllegalArgumentException::class.java) {
             QishuiCencIndex.parse(moov, moovOffset, fileSize)
@@ -64,6 +96,7 @@ class QishuiCencIndexTest {
         sencCount: Int = 3,
         ivBytes: Int = 24,
         auxiliaryDelta: Int = 0,
+        beforeAudio: ByteArray = byteArrayOf(),
         extraMovieBox: ByteArray = byteArrayOf(),
         duplicateTrack: Boolean = false,
         oversizedTenc: Boolean = false,
@@ -82,12 +115,12 @@ class QishuiCencIndexTest {
         val stco = box("stco", ints(0, 2, 2048, 3072))
         val senc = box("senc", ints(0, sencCount), ByteArray(ivBytes) { (it + 1).toByte() })
         // Five container headers precede stsd: moov, trak, mdia, minf and stbl.
-        val sencStart = moovOffset.toInt() + 5 * 8 + stsd.size + stsz.size + stsc.size + stco.size
+        val sencStart = moovOffset.toInt() + beforeAudio.size + 5 * 8 + stsd.size + stsz.size + stsc.size + stco.size
         val saio = box("saio", ints(0, 1, sencStart + 16 + auxiliaryDelta))
         val saiz = box("saiz", ints(0), byteArrayOf(8), ints(3))
         val stbl = box("stbl", stsd, stsz, stsc, stco, senc, saio, saiz)
         val track = box("trak", box("mdia", box("minf", stbl)))
-        return box("moov", track, if (duplicateTrack) track else byteArrayOf(), extraMovieBox)
+        return box("moov", beforeAudio, track, if (duplicateTrack) track else byteArrayOf(), extraMovieBox)
     }
 
     private fun ints(vararg values: Int): ByteArray =

@@ -45,6 +45,7 @@ import androidx.compose.ui.node.LayoutAwareModifierNode
 import androidx.compose.ui.node.LayoutModifierNode
 import androidx.compose.ui.node.ModifierNodeElement
 import androidx.compose.ui.node.invalidateDraw
+import androidx.compose.ui.node.invalidatePlacement
 import androidx.compose.ui.node.requireGraphicsContext
 import androidx.compose.ui.platform.InspectorInfo
 import androidx.compose.ui.unit.Constraints
@@ -950,6 +951,7 @@ private class ChromeReferenceGlassElement(
 private class ChromeReferenceGlassNode(
     private var spec: ChromeReferenceGlassElement,
 ) : Modifier.Node(), LayoutModifierNode, LayoutAwareModifierNode, DrawModifierNode, GlobalPositionAwareModifierNode {
+    override val shouldAutoInvalidate: Boolean = false
     // Two-layer post-effect cache: HWUI executes backdropLayer's RenderEffect (blur + AGSL)
     // when rendering into outputLayer's persistent Offscreen SkSurface (renderEffect = null).
     // On unchanged frames (marquee/halo/idle), drawLayer(outputLayer) is a plain texture blit
@@ -965,6 +967,8 @@ private class ChromeReferenceGlassNode(
     // so both this node's layer and any enclosing CaptureCoverBackdrop (e.g. RootArchivePage)
     // redraw when a lens/control slides without adding any idle-frame invalidation.
     private var positionedRevision by mutableLongStateOf(0L)
+    private var lastDrawnThickness: Float = Float.NaN
+    private var lastDrawnSurfaceTint: Color = Color.Unspecified
     private val effectCache = ChromeReferenceEffectCache()
     private val recordingState = ChromeBackdropRecordingState()
     private val effectScope = ChromeBackdropEffectScopeBridge()
@@ -1004,11 +1008,43 @@ private class ChromeReferenceGlassNode(
     }
 
     fun update(next: ChromeReferenceGlassElement) {
-        if (spec.backdrop != next.backdrop || spec.role != next.role) {
+        val prev = spec
+        val clipChanged = prev.shape != next.shape ||
+            prev.surfaceShape != next.surfaceShape ||
+            prev.fusion !== next.fusion ||
+            prev.accountFusion !== next.accountFusion ||
+            prev.opticalOffset !== next.opticalOffset
+        val structuralChanged = clipChanged ||
+            prev.backdrop != next.backdrop ||
+            prev.quality != next.quality ||
+            prev.dark != next.dark ||
+            prev.role != next.role ||
+            prev.renderEdges != next.renderEdges ||
+            prev.refractionScale != next.refractionScale ||
+            prev.opticalSize !== next.opticalSize ||
+            prev.opticalShape !== next.opticalShape ||
+            prev.morphProgress !== next.morphProgress ||
+            prev.rimSoftening !== next.rimSoftening ||
+            prev.detailDiffusionProgress !== next.detailDiffusionProgress ||
+            prev.refractionScaleAtPose !== next.refractionScaleAtPose
+        if (prev.backdrop != next.backdrop || prev.role != next.role) {
             recordingState.reset()
         }
         spec = next
-        invalidateDraw()
+        if (clipChanged) {
+            invalidatePlacement()
+        }
+        // Check whether plain-value provider lambdas (not backed by SnapshotState) actually changed
+        // value without forcing idle invalidations on lambda-identity-only recompositions.
+        val valueChanged = !structuralChanged && (
+            (prev.thickness !== next.thickness &&
+                androidx.compose.runtime.snapshots.Snapshot.withoutReadObservation { next.thickness() } != lastDrawnThickness) ||
+                (prev.surfaceTint !== next.surfaceTint &&
+                    androidx.compose.runtime.snapshots.Snapshot.withoutReadObservation { next.surfaceTint() } != lastDrawnSurfaceTint)
+            )
+        if (structuralChanged || valueChanged) {
+            invalidateDraw()
+        }
     }
 
     override fun onPlaced(coordinates: LayoutCoordinates) {
@@ -1080,7 +1116,9 @@ private class ChromeReferenceGlassNode(
         }
 
         val high = current.quality == SongChromeQuality.High
-        val weight = current.thickness().coerceIn(0f, 1.8f)
+        val rawThickness = current.thickness()
+        lastDrawnThickness = rawThickness
+        val weight = rawThickness.coerceIn(0f, 1.8f)
         val morph = current.morphProgress?.invoke()?.coerceIn(0f, 1f)
         val fieldWeight = morph?.let(::chromePopoverOpticalThickness) ?: weight
         val diffusionWeight = if (current.role != ChromeMaterialRole.Lens) {
@@ -1115,7 +1153,9 @@ private class ChromeReferenceGlassNode(
             val baseEffect = BackdropBlurEffects.effect(scaledBlurRadius)
             val rawSurfaceSize = current.opticalSize?.invoke() ?: size
             val liveShape = current.opticalShape?.invoke() ?: current.shape
-            if (rawSurfaceSize.width > 0f && rawSurfaceSize.height > 0f) {
+            if (rawSurfaceSize.width.isFinite() && rawSurfaceSize.height.isFinite() &&
+                rawSurfaceSize.width > 0f && rawSurfaceSize.height > 0f
+            ) {
                 val maxRadius = rawSurfaceSize.minDimension / 2f
                 val physicalCorners = liveShape is AbsoluteRoundedCornerShape ||
                     layoutDirection == LayoutDirection.Ltr
@@ -1238,7 +1278,13 @@ private class ChromeReferenceGlassNode(
                 if (cached != null) {
                     cached
                 } else {
-                    val shader = SharedTransmittedOpticsShader.get()
+                    val shader = runCatching { SharedTransmittedOpticsShader.get() }.getOrNull()
+                    if (shader == null || !surfaceW.isFinite() || !surfaceH.isFinite() ||
+                        !originX.isFinite() || !originY.isFinite() ||
+                        !bevelPx.isFinite() || !fieldRefractionPx.isFinite()
+                    ) {
+                        baseEffect
+                    } else {
                     shader.setFloatUniform("fieldFusionEnabled", if (fusionEnabled) 1f else 0f)
                     shader.setFloatUniform("fusionCircleA", fusionAx, fusionAy, fusionAr)
                     shader.setFloatUniform("fusionCircleB", fusionBx, fusionBy, fusionBr)
@@ -1269,11 +1315,14 @@ private class ChromeReferenceGlassNode(
                     shader.setFloatUniform("hasAppearanceState", if (commonState != null) 1f else 0f)
                     shader.setFloatUniform("stateRow", stateRowVal)
                     shader.setFloatUniform("protectionEdge", protEdgeX, protEdgeY)
-                    val shaderEffect = android.graphics.RenderEffect.createRuntimeShaderEffect(shader, "content")
-                    val currentBase = baseEffect?.asAndroidRenderEffect()
-                    val built = (if (currentBase != null) {
-                        android.graphics.RenderEffect.createChainEffect(shaderEffect, currentBase)
-                    } else shaderEffect).asComposeRenderEffect()
+                    val built = runCatching {
+                        val shaderEffect = android.graphics.RenderEffect.createRuntimeShaderEffect(shader, "content")
+                        val currentBase = baseEffect?.asAndroidRenderEffect()
+                        (if (currentBase != null) {
+                            android.graphics.RenderEffect.createChainEffect(shaderEffect, currentBase)
+                        } else shaderEffect).asComposeRenderEffect()
+                    }.getOrElse { baseEffect }
+                    if (built != null) {
                     effectCache.store(
                         built = built,
                         baseEffect = baseEffect,
@@ -1328,7 +1377,9 @@ private class ChromeReferenceGlassNode(
                         accountCircleR = accountCircleR,
                         accountSmooth = accountSmooth,
                     )
+                    }
                     built
+                    }
                 }
             } else baseEffect
         }
@@ -1387,6 +1438,7 @@ private class ChromeReferenceGlassNode(
             drawRect(if (current.dark) Color.White.copy(alpha = .010f) else Color.Black.copy(alpha = .035f))
         }
         val tint = current.surfaceTint()
+        lastDrawnSurfaceTint = tint
         if (tint.alpha > 0f) drawRect(tint)
         drawContent()
     }

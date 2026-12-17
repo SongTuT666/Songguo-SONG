@@ -59,9 +59,10 @@ internal class BodianCommentsRepository @Inject constructor(
             extraHeaders = COMMENT_HEADERS,
         )
         val parsed = data.bodianArray("comment_list").mapNotNull(::parseBodianComment)
-        val merged = if (previous == null) parsed else (previous.comments + parsed).distinctBy { it.id }
+        val merged = (if (previous == null) parsed else previous.comments + parsed).distinctBy { it.id }
         val total = data.bodianLong("comment_total") ?: previous?.total ?: merged.size.toLong()
-        val hasMore = (data.bodianBool("more") == true || parsed.size >= PAGE_SIZE) && parsed.isNotEmpty()
+        val grew = previous == null || merged.size > previous.comments.size
+        val hasMore = (data.bodianBool("more") ?: (parsed.size >= PAGE_SIZE)) && parsed.isNotEmpty() && grew
         BodianCommentFeed(
             songKey = key,
             comments = merged,

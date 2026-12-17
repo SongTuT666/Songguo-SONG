@@ -8,6 +8,7 @@ import androidx.media3.common.MimeTypes
 import androidx.media3.common.ParserException
 import androidx.media3.common.util.ParsableByteArray
 import androidx.media3.common.util.UnstableApi
+import androidx.media3.extractor.DiscardingTrackOutput
 import androidx.media3.extractor.Extractor
 import androidx.media3.extractor.ExtractorInput
 import androidx.media3.extractor.ExtractorOutput
@@ -37,6 +38,8 @@ internal class AuthorizedAacExtractor : Extractor {
     override fun init(output: ExtractorOutput) {
         mp4.init(object : ForwardingExtractorOutput(output) {
             override fun track(id: Int, type: Int): TrackOutput {
+                // The validated chapter track is separate from the sole authorized audio track.
+                if (type == C.TRACK_TYPE_TEXT) return DiscardingTrackOutput()
                 if (type != C.TRACK_TYPE_AUDIO) invalid()
                 val table = index ?: invalid()
                 return EncryptedAudio(output.track(id, type), table)

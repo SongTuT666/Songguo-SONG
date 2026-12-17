@@ -96,6 +96,7 @@ class ArtistCollectionRepository @Inject constructor(
         val completed = withTimeoutOrNull<Unit>(90_000L) {
             writes.withLock {
                 val key = artistKey(artist, expectedOwner)
+                var writeAttempted = false
                 try {
                     requireReference(artist, expectedOwner)
                     requireOwner(artist.source, expectedOwner)
@@ -107,6 +108,7 @@ class ArtistCollectionRepository @Inject constructor(
                         return@withLock
                     }
                     requireOwner(artist.source, expectedOwner)
+                    writeAttempted = true
                     when (artist.source) {
                         MusicSource.NETEASE -> {
                             val id = artist.id.toLongOrNull()?.takeIf { it > 0L } ?: error("网易云歌手标识无效")
@@ -120,13 +122,19 @@ class ArtistCollectionRepository @Inject constructor(
                     requireOwner(artist.source, expectedOwner)
                     synchronized(uncertain) { uncertain.remove(key) }
                 } catch (cancelled: CancellationException) {
-                    synchronized(uncertain) { uncertain.add(key) }
+                    if (writeAttempted) synchronized(uncertain) { uncertain.add(key) }
                     throw cancelled
-                } catch (_: Exception) {
-                    synchronized(uncertain) { uncertain.add(key) }
-                    throw CatalogLoadException("平台未明确确认歌手关注结果，请先重新读取状态后再操作")
+                } catch (error: Exception) {
+                    if (writeAttempted) {
+                        synchronized(uncertain) { uncertain.add(key) }
+                        throw CatalogLoadException("平台未明确确认歌手关注结果，请先重新读取状态后再操作")
+                    }
+                    throw (error as? CatalogLoadException)
+                        ?: CatalogLoadException(error.message ?: "无法执行歌手关注操作，请重新读取状态")
                 } finally {
-                    changed.update { if (it == Long.MAX_VALUE) 0L else it + 1L }
+                    if (writeAttempted) {
+                        changed.update { if (it == Long.MAX_VALUE) 0L else it + 1L }
+                    }
                 }
             }
         }

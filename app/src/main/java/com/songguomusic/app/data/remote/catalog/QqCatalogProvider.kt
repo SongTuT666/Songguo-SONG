@@ -206,11 +206,13 @@ class QqCatalogProvider @Inject constructor(private val http: CatalogHttp) : Cat
             // trackDetail checked the recording IDs. Keep the selected file, duration and queue key.
             val price = detail.platformData["pay_play"]
             val type = detail.platformData["songtype"]
-            if (price == null && type == null) return song
+            val preview = detail.platformData[QQ_PREVIEW_MID_KEY]
+            if (price == null && type == null && preview == null) return song
             return song.copy(platformData = song.platformData.toMutableMap().apply {
                 detail.platformData["songid"]?.let { put("songid", it) }
                 if (price != null) put("pay_play", price)
                 if (type != null) put("songtype", type)
+                if (preview != null) put(QQ_PREVIEW_MID_KEY, preview)
             })
         }
         // Keep the queue and favorites keys, including numeric IDs from older playlists.
@@ -218,6 +220,16 @@ class QqCatalogProvider @Inject constructor(private val http: CatalogHttp) : Cat
             platformData = song.platformData + detail.platformData,
             durationMs = detail.durationMs.takeIf { it > 0 } ?: song.durationMs,
         )
+    }
+
+    /** Look up QQ's official RS02 preview media MID (track_info.vs[0]) only when full-track vkey yielded no stream. */
+    internal suspend fun previewMid(song: Song): String? {
+        song.platformData[QQ_PREVIEW_MID_KEY]?.let(::qqMid)?.let { return it }
+        return try {
+            trackDetail(song).platformData[QQ_PREVIEW_MID_KEY]?.let(::qqMid)
+        } catch (_: CatalogLoadException) {
+            null
+        }
     }
 
     /** Public track metadata only. Account writes can request a missing MID or number here. */
@@ -379,6 +391,8 @@ internal fun parseQqCatalogSong(raw: JsonObject): Song? {
     }
     val file = item.qqObj("file")
     val mediaMid = file?.qqFirstMid("media_mid", "mediaMid") ?: item.qqFirstMid("strMediaMid", "media_mid", "mediaMid")
+    val previewMid = (item.qqArray("vs")?.firstOrNull() as? JsonPrimitive)
+        ?.takeIf(JsonPrimitive::isString)?.contentOrNull?.let(::qqMid)
     // The legacy directory wrapper's type describes its row format. The track's own type
     // is available beside file on the newer track schema.
     val songType = item.qqCount("songtype") ?: item.qqCount("song_type")
@@ -401,6 +415,7 @@ internal fun parseQqCatalogSong(raw: JsonObject): Song? {
                 put("media_mid", it)
                 if (it == mid) put(QQ_EXPLICIT_FILE_MID, "1")
             }
+            previewMid?.let { put(QQ_PREVIEW_MID_KEY, it) }
             songType?.let { put("songtype", it.toString()) }
             albumMid?.let { put("album_mid", it) }
             albumNumericId?.let { put("album_id", it) }
@@ -591,5 +606,6 @@ private fun qqInvalidCatalog() = CatalogLoadException("QQ 音乐返回的资料�
 private val QQ_PUBLIC_APP_HEADERS = mapOf("User-Agent" to "SongguoMusic/${BuildConfig.VERSION_NAME}")
 private const val QQ_PUBLIC_PLAYLIST_DOCUMENT = "https://c.y.qq.com/qzone/fcg-bin/fcg_ucc_getcdinfo_byids_cp.fcg" +
     "?format=json&outCharset=utf-8&type=1&json=1&utf8=1&onlysong=0&new_format=1"
+internal const val QQ_PREVIEW_MID_KEY = "qq_preview_mid"
 private const val QQ_CATALOG_URL = "https://u.y.qq.com/cgi-bin/musicu.fcg"
 private const val QQ_CATALOG_USER_AGENT = "Mozilla/5.0 (Linux; Android 14) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0 Mobile Safari/537.36"

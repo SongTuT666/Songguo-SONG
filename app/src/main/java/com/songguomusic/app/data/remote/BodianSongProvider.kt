@@ -7,6 +7,7 @@ import com.songguomusic.app.data.model.PlaybackQuality
 import com.songguomusic.app.data.model.Song
 import com.songguomusic.app.data.model.normalizePlaybackQuality
 import com.songguomusic.app.data.model.withPlaybackQuality
+import com.songguomusic.app.data.remote.catalog.CatalogLoadException
 import com.songguomusic.app.lyrics.WordTimedLyricsParser
 import java.util.Base64
 import javax.inject.Inject
@@ -125,7 +126,9 @@ internal class BodianSongProvider @Inject constructor(
                 continue
             } catch (error: Exception) {
                 lastError = error.message
-                if (error is java.io.IOException || error.cause is java.io.IOException) {
+                if ((error is java.io.IOException && error !is CatalogLoadException) ||
+                    error.cause is java.io.IOException
+                ) {
                     break
                 }
                 continue
@@ -175,7 +178,11 @@ internal class BodianSongProvider @Inject constructor(
         }
 
         if (signedOut) {
-            return RemoteMusicRepository.PlaybackResolution(null, lastError ?: "波点音乐登录状态已失效，请重新扫码登录")
+            return RemoteMusicRepository.PlaybackResolution(
+                song = null,
+                message = lastError ?: "波点音乐登录状态已失效，请重新扫码登录",
+                failureKind = PlaybackFailureKind.SESSION,
+            )
         }
         val usingTrial = bestUrl == null && trialUrl != null
         val finalUrl = bestUrl ?: trialUrl

@@ -193,6 +193,7 @@ import com.songguomusic.app.ui.components.MusicSourceMark
 import com.songguomusic.app.ui.components.musicSourceMarkSelection
 import com.songguomusic.app.ui.components.PlatformAddToPlaylistDialog
 import com.songguomusic.app.ui.components.OfficialTrackMenuItems
+import com.songguomusic.app.ui.components.shouldShowOfficialTrackMenuItems
 import com.songguomusic.app.ui.components.SongVipBadge
 import com.songguomusic.app.ui.components.requiresVipBadge
 import com.songguomusic.app.ui.motion.LocalSongMotion
@@ -429,8 +430,13 @@ class SearchViewModel @Inject constructor(
             if (account != null) {
                 if (account.source == MusicSource.QISHUI) emit(emptyMap())
                 else emit(mapOf(account.source.name to SearchFavoriteRows(account)))
-                if (account.source == MusicSource.NETEASE) accountRepository.restoreLikedSongs()
-                else platformAccountRepository.restoreLiked(account.source)
+                try {
+                    if (account.source == MusicSource.NETEASE) accountRepository.restoreLikedSongs()
+                    else platformAccountRepository.restoreLiked(account.source)
+                } catch (cancelled: CancellationException) {
+                    throw cancelled
+                } catch (_: Exception) {
+                }
             }
             emitAll(combine(onlineResults, platformAccountRepository.favoriteSnapshots, accountRepository.favoriteRevision,
                 platformAccountRepository.pluginFavoriteRevision) { songs, _, _, _ ->
@@ -519,7 +525,11 @@ class SearchViewModel @Inject constructor(
                     if (needsLocalSongs) {
                         musicRepository.observeSongs().collect { result ->
                             allSongs.value = result.getOrDefault(emptyList())
-                            if (result.isFailure) mutableNotice.value = "本地音乐加载失败，请检查读取权限后重试"
+                            if (result.isFailure) {
+                                val message = "本地音乐加载失败，请检查读取权限后重试"
+                                mutableNotice.value = message
+                                AppNoticeCenter.post(message, failure = true)
+                            }
                         }
                     } else allSongs.value = emptyList()
                 }
@@ -703,7 +713,9 @@ class SearchViewModel @Inject constructor(
         val owner = platformAccountRepository.pluginSongAccountOwner(song)
         val action = if (scope != null && owner != null) PluginSearchAction(song, pluginId, scope, owner, searchGeneration) else null
         if (action == null || !pluginSearchActionCurrent(action)) {
-            mutableNotice.value = "音源或账号已变化，请重新搜索后操作"
+            val message = "音源或账号已变化，请重新搜索后操作"
+            mutableNotice.value = message
+            AppNoticeCenter.post(message, failure = true)
             return null
         }
         return action
@@ -1065,7 +1077,9 @@ class SearchViewModel @Inject constructor(
             MusicSource.PLUGIN -> {
                 val plugin = capturePluginSearchAction(song) ?: return
                 if (!plugin.belongsTo(displayedAccount)) {
-                    mutableNotice.value = "音源或账号已变化，请重新搜索后操作"
+                    val message = "音源或账号已变化，请重新搜索后操作"
+                    mutableNotice.value = message
+                    AppNoticeCenter.post(message, failure = true)
                     return
                 }
                 plugin
@@ -1125,10 +1139,14 @@ class SearchViewModel @Inject constructor(
                 throw cancelled
             } catch (error: Exception) {
                 if (current()) {
-                    mutableNotice.value = error.message ?: "歌单加载失败，请刷新后重试"
-                    if (action is QqSearchPlaylistAction) AppNoticeCenter.post("QQ 歌单读取失败，请刷新重试", failure = true)
-                    if (action is QishuiSearchPlaylistAction) AppNoticeCenter.post("汽水歌单读取失败，请刷新重试", failure = true)
-                    if (action is BodianSearchPlaylistAction) AppNoticeCenter.post("波点歌单读取失败，请刷新重试", failure = true)
+                    val message = error.message ?: "歌单加载失败，请刷新后重试"
+                    mutableNotice.value = message
+                    when (action) {
+                        is QqSearchPlaylistAction -> AppNoticeCenter.post("QQ 歌单读取失败，请刷新重试", failure = true)
+                        is QishuiSearchPlaylistAction -> AppNoticeCenter.post("汽水歌单读取失败，请刷新重试", failure = true)
+                        is BodianSearchPlaylistAction -> AppNoticeCenter.post("波点歌单读取失败，请刷新重试", failure = true)
+                        is PluginSearchAction -> AppNoticeCenter.post(message, failure = true)
+                    }
                 }
             } finally {
                 if (request == playlistLoadRevision && playlistTarget.value === action) playlistsLoading.value = false
@@ -1340,9 +1358,9 @@ internal data class PluginSearchAction(
 }
 
 internal fun Song.hasSearchRowMenu(canAddToPlaylist: Boolean): Boolean = canAddToPlaylist || when (source) {
-    MusicSource.QISHUI, MusicSource.BODIAN -> catalogSongLinks().any || supportsSongComments()
+    MusicSource.QQ, MusicSource.QISHUI, MusicSource.BODIAN -> catalogSongLinks().any || supportsSongComments()
     MusicSource.KUGOU -> true
-    else -> officialTrackUrl() != null
+    else -> shouldShowOfficialTrackMenuItems(this)
 }
 
 internal fun Song.canPlayFromSearch(grouped: Boolean = false): Boolean = when (source) {

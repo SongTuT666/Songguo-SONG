@@ -122,11 +122,18 @@ internal fun emilyStageStatus(phase: String?, playing: Boolean, reduced: Boolean
     phase == "mix" -> "跟随当前混音片段"
     phase in listOf("unavailable", "unsupported", "pcm") -> "当前仅能跟随实时频谱"
     phase == "analyzing" -> "正在分析整曲"
+    phase == "preview" -> if (playing) "首段已生效 · 补全整曲中" else "首段就绪 · 补全整曲中"
     phase == "restoring" -> "正在读取舞台缓存"
-    phase in listOf("ready", "memory", "disk") -> when {
-        !playing -> "分析就绪，播放后跟随音乐"
-        phase == "ready" -> "已跟随当前歌曲"
-        else -> "已复用本曲分析"
+    phase in listOf("ready", "prewarm", "memory", "disk") -> when {
+        !playing -> when (phase) {
+            "ready" -> "新分析就绪，播放后跟随"
+            "prewarm" -> "预分析就绪，播放后跟随"
+            else -> "缓存分析就绪，播放后跟随"
+        }
+        phase == "ready" -> "本次新分析 · 已跟随歌曲"
+        phase == "prewarm" -> "已提前预分析 · 跟随歌曲"
+        phase == "memory" -> "已复用内存缓存分析"
+        else -> "已复用本地缓存分析"
     }
     else -> "等待本曲音频"
 }

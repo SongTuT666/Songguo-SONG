@@ -26,14 +26,55 @@ open class SystemFavoritePlayer(player: Player) : ForwardingPlayer(player) {
     private var favorite = SystemFavoriteState.Empty
     private var liveMetadata = SystemLiveMetadataState.Empty
     private val listeners = linkedMapOf<Player.Listener, Player.Listener>()
+    private var cachedMetaBase: MediaMetadata? = null
+    private var cachedMetaItemId: String? = null
+    private var cachedMetaRowKey: String? = null
+    private var cachedMetaFav: SystemFavoriteState = SystemFavoriteState.Empty
+    private var cachedMetaLive: SystemLiveMetadataState = SystemLiveMetadataState.Empty
+    private var cachedMetaResult: MediaMetadata? = null
+    private var cachedItemBase: MediaItem? = null
+    private var cachedItemFav: SystemFavoriteState = SystemFavoriteState.Empty
+    private var cachedItemLive: SystemLiveMetadataState = SystemLiveMetadataState.Empty
+    private var cachedItemResult: MediaItem? = null
 
     /** Subclasses that augment available commands (e.g. online queue navigation) transform listener events too. */
     protected open fun transformAvailableCommands(commands: Player.Commands): Player.Commands = commands
 
-    override fun getCurrentMediaItem(): MediaItem? = super.getCurrentMediaItem()?.withSystemOverlays()
+    override fun getCurrentMediaItem(): MediaItem? {
+        val base = super.getCurrentMediaItem() ?: return null
+        if (base === cachedItemBase && favorite == cachedItemFav && liveMetadata == cachedItemLive) {
+            cachedItemResult?.let { return it }
+        }
+        val overlaid = base.withSystemOverlays()
+        cachedItemBase = base
+        cachedItemFav = favorite
+        cachedItemLive = liveMetadata
+        cachedItemResult = overlaid
+        return overlaid
+    }
 
-    override fun getMediaMetadata(): MediaMetadata =
-        super.getMediaMetadata().withSystemOverlays(super.getCurrentMediaItem())
+    override fun getMediaMetadata(): MediaMetadata {
+        val base = super.getMediaMetadata()
+        val item = super.getCurrentMediaItem()
+        val itemId = item?.mediaId
+        val rowKey = item?.mediaMetadata?.extras?.getString(SYSTEM_FAVORITE_ROW_KEY)
+        if (base === cachedMetaBase &&
+            itemId == cachedMetaItemId &&
+            rowKey == cachedMetaRowKey &&
+            favorite == cachedMetaFav &&
+            liveMetadata == cachedMetaLive
+        ) {
+            cachedMetaResult?.let { return it }
+        }
+        val overlaid = base.withSystemOverlays(item)
+        cachedMetaBase = base
+        cachedMetaItemId = itemId
+        cachedMetaRowKey = rowKey
+        cachedMetaFav = favorite
+        cachedMetaLive = liveMetadata
+        cachedMetaResult = overlaid
+        return overlaid
+    }
 
     internal fun updateFavoriteState(state: SystemFavoriteState) {
         if (favorite == state) return
@@ -78,7 +119,7 @@ open class SystemFavoritePlayer(player: Player) : ForwardingPlayer(player) {
 
             override fun onMediaMetadataChanged(mediaMetadata: MediaMetadata) {
                 listener.onMediaMetadataChanged(
-                    mediaMetadata.withSystemOverlays(this@SystemFavoritePlayer.currentMediaItem)
+                    mediaMetadata.withSystemOverlays(super@SystemFavoritePlayer.getCurrentMediaItem())
                 )
             }
 
@@ -199,8 +240,13 @@ open class SystemFavoritePlayer(player: Player) : ForwardingPlayer(player) {
         }
 
         if (matchesLiveSong && !live.wholeLrc.isNullOrBlank()) {
-            nextExtras.putString(UCAR_LYRICS_WHOLE_KEY, live.wholeLrc)
-            nextExtras.putLong(UCAR_LYRICS_STATUS_KEY, 0L)
+            if (live.includeCarLine) {
+                nextExtras.putString(UCAR_LYRICS_WHOLE_KEY, live.wholeLrc)
+                nextExtras.putLong(UCAR_LYRICS_STATUS_KEY, 0L)
+            } else {
+                if (nextExtras.containsKey(UCAR_LYRICS_WHOLE_KEY)) nextExtras.remove(UCAR_LYRICS_WHOLE_KEY)
+                if (nextExtras.containsKey(UCAR_LYRICS_STATUS_KEY)) nextExtras.remove(UCAR_LYRICS_STATUS_KEY)
+            }
             nextExtras.putString(FRAMEWORK_LYRICS_KEY, live.wholeLrc)
             extrasTouched = true
         } else {

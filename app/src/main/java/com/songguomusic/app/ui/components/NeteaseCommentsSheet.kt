@@ -186,6 +186,7 @@ fun NeteaseCommentsSheet(
     providerName: String = "网易云",
     onRetryInitial: (() -> Unit)? = null,
     postedRevision: Long? = null,
+    allowReply: Boolean = true,
 ) {
     val context = LocalContext.current
     val panelMotion = rememberGlassPanelMotion(returnKey = "comments:${song.stableKey}")
@@ -214,15 +215,35 @@ fun NeteaseCommentsSheet(
         mutableStateMapOf<NeteaseCommentSort, CommentSortFeed>()
     }
     val liveFeed = if (initialLoading && comments.isEmpty()) null else CommentSortFeed(comments, errorMessage)
-    fun createVoicePlayer(): ExoPlayer = ExoPlayer.Builder(context).build().apply {
-        repeatMode = Player.REPEAT_MODE_OFF
-        setAudioAttributes(
-            AudioAttributes.Builder()
-                .setUsage(C.USAGE_MEDIA)
-                .setContentType(C.AUDIO_CONTENT_TYPE_SPEECH)
-                .build(),
-            true,
+    @androidx.annotation.OptIn(androidx.media3.common.util.UnstableApi::class)
+    fun createVoicePlayer(): ExoPlayer {
+        val voiceRenderers = androidx.media3.exoplayer.RenderersFactory { eventHandler, _, audioListener, _, _ ->
+            arrayOf(
+                androidx.media3.exoplayer.audio.MediaCodecAudioRenderer(
+                    context,
+                    androidx.media3.exoplayer.mediacodec.MediaCodecSelector.DEFAULT,
+                    eventHandler,
+                    audioListener,
+                ),
+            )
+        }
+        val voiceMediaSourceFactory = androidx.media3.exoplayer.source.ProgressiveMediaSource.Factory(
+            androidx.media3.datasource.DefaultDataSource.Factory(context),
+            com.songguomusic.app.player.audioOnlyExtractorsFactory(),
         )
+        return ExoPlayer.Builder(context, voiceRenderers)
+            .setMediaSourceFactory(voiceMediaSourceFactory)
+            .build()
+            .apply {
+                repeatMode = Player.REPEAT_MODE_OFF
+                setAudioAttributes(
+                    AudioAttributes.Builder()
+                        .setUsage(C.USAGE_MEDIA)
+                        .setContentType(C.AUDIO_CONTENT_TYPE_SPEECH)
+                        .build(),
+                    true,
+                )
+            }
     }
     // Existing callers remain eager; the ordinary full-player comments surface opts in.
     val voicePlayer = if (lazyVoicePlayer) null else remember(context) { createVoicePlayer() }
@@ -299,6 +320,22 @@ fun NeteaseCommentsSheet(
         }
     }
 
+    val commentsLifecycleOwner = androidx.lifecycle.compose.LocalLifecycleOwner.current
+    DisposableEffect(commentsLifecycleOwner) {
+        val observer = androidx.lifecycle.LifecycleEventObserver { _, event ->
+            if (event == androidx.lifecycle.Lifecycle.Event.ON_STOP) {
+                currentVoicePlayer(create = false)?.let { player ->
+                    if (player.isPlaying || player.playWhenReady) {
+                        player.pause()
+                    }
+                }
+                voiceIsPlaying = false
+            }
+        }
+        commentsLifecycleOwner.lifecycle.addObserver(observer)
+        onDispose { commentsLifecycleOwner.lifecycle.removeObserver(observer) }
+    }
+
     LaunchedEffect(song.stableKey) {
         currentVoicePlayer(create = false)?.let { player ->
             player.pause()
@@ -368,7 +405,7 @@ fun NeteaseCommentsSheet(
     LaunchedEffect(posting, errorMessage, postedRevision) {
         val submitted = submittedDraft
         if (!posting && submitted != null) {
-            if (commentPostAccepted(postedRevision, submittedRevision, errorMessage) && draft == submitted) {
+            if (commentPostAccepted(postedRevision, submittedRevision, errorMessage) && draft.trim() == submitted) {
                 draft = ""
                 replyTarget = null
             }
@@ -526,7 +563,7 @@ fun NeteaseCommentsSheet(
                         ) {
                             itemsIndexed(
                                 items = feed.comments,
-                                key = { index, comment -> comment.opaqueId?.let { "qq-row:$it" } ?: "${comment.id}:$index" },
+                                key = { index, comment -> comment.opaqueId?.let { "qq-row:$it:$index" } ?: "${comment.id}:$index" },
                                 contentType = { _, _ -> "comment_row" },
                             ) { index, comment ->
                                 CommentRow(
@@ -542,7 +579,7 @@ fun NeteaseCommentsSheet(
                                             threadRootCommentId = comment.id,
                                         )
                                         replyFocusRequest += 1L
-                                    }.takeIf { onSendComment != null },
+                                    }.takeIf { allowReply && onSendComment != null },
                                     onOpenReplies = onLoadReplies?.let { loadReplies ->
                                         {
                                             repliesTarget = comment
@@ -1390,7 +1427,7 @@ private fun NeteaseCommentRepliesSheet(
         val submitted = submittedDraft
         if (!posting && submitted != null) {
             val accepted = commentPostAccepted(postedRevision, submittedRevision, errorMessage)
-            if (accepted && draft == submitted) {
+            if (accepted && draft.trim() == submitted) {
                 draft = ""
                 replyTarget = null
                 sendErrorMessage = null

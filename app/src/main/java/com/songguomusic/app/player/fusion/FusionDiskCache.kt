@@ -83,7 +83,7 @@ internal class FusionDiskCache(private val directory: File) {
             val size = file.length()
             require(size in V4_OVERHEAD..minOf(limit, OVERHEAD + SPAN_BYTES + MAX_SAMPLES * 4L))
             val crc = checksum(key)
-            val offer = DataInputStream(CheckedInputStream(file.inputStream(), crc)).use { input ->
+            val offer = DataInputStream(CheckedInputStream(file.inputStream().buffered(65_536), crc)).use { input ->
                 require(input.readInt() == MAGIC)
                 val format = input.readInt()
                 val hasSpan = format and WITH_SPAN != 0
@@ -180,7 +180,7 @@ internal class FusionDiskCache(private val directory: File) {
             try {
                 val crc = checksum(key)
                 val fingerprint: Int
-                DataOutputStream(CheckedOutputStream(tmp.outputStream(), crc)).use { output ->
+                DataOutputStream(CheckedOutputStream(tmp.outputStream().buffered(65_536), crc)).use { output ->
                     output.writeInt(MAGIC)
                     val version = when {
                         offer.time.early && offer.time.hinged -> EARLY_HINGED
@@ -250,7 +250,7 @@ internal class FusionDiskCache(private val directory: File) {
             val count = file.length()-12L
             require(count in 8L..StageTrace.MAX_BYTES * 10L / 8L)
             val crc = checksum(key)
-            val result = DataInputStream(CheckedInputStream(file.inputStream(),crc)).use { input ->
+            val result = DataInputStream(CheckedInputStream(file.inputStream().buffered(16_384), crc)).use { input ->
                 require(input.readInt()==fingerprint)
                 // Only the optional sidecar changes. Legacy firstMs is always nonnegative.
                 val header = input.readInt()
@@ -284,7 +284,7 @@ internal class FusionDiskCache(private val directory: File) {
         val part = File(directory,"$key.part")
         val file = File(directory,"$key.cues")
         val crc = checksum(key)
-        DataOutputStream(CheckedOutputStream(part.outputStream(),crc)).use { output ->
+        DataOutputStream(CheckedOutputStream(part.outputStream().buffered(16_384), crc)).use { output ->
             output.writeInt(fingerprint)
             output.writeInt(if (vocals == null) trace.firstMs else trace.firstMs or Int.MIN_VALUE)
             output.write(trace.data)
@@ -303,6 +303,13 @@ internal class FusionDiskCache(private val directory: File) {
             directory.listFiles()?.any { it.isFile && it.name.endsWith(".stem") } == true
 
     @Synchronized
+    fun hasCachedStem(key: String, cacheRevision: Long = revision): Boolean {
+        if (cacheRevision != revision || limit < STEM_SIZE || !KEY.matches(key)) return false
+        val file = File(directory, "$key.stem")
+        return file.isFile && file.length() == STEM_SIZE
+    }
+
+    @Synchronized
     fun readStems(key: String, reuse: Array<FloatArray>? = null, cacheRevision: Long = revision): Array<FloatArray>? {
         if (cacheRevision != revision) return null
         require(reuse==null || (reuse.size==4 && reuse.all { it.size==StemBlocks.COUNT }))
@@ -312,7 +319,7 @@ internal class FusionDiskCache(private val directory: File) {
         return try {
             require(file.length()==STEM_SIZE)
             val crc=checksum(key)
-            val parts=DataInputStream(CheckedInputStream(file.inputStream(),crc)).use { stream ->
+            val parts=DataInputStream(CheckedInputStream(file.inputStream().buffered(65_536), crc)).use { stream ->
                 val data=reuse ?: Array(4) { FloatArray(StemBlocks.COUNT) }
                 for (lane in data) StemBlocks.read(stream,lane)
                 val value=crc.value.toInt()
@@ -340,7 +347,7 @@ internal class FusionDiskCache(private val directory: File) {
             val tmp=File(directory,"$key.part")
             try {
                 val crc=checksum(key)
-                DataOutputStream(CheckedOutputStream(tmp.outputStream(),crc)).use { stream ->
+                DataOutputStream(CheckedOutputStream(tmp.outputStream().buffered(65_536), crc)).use { stream ->
                     data.forEach { StemBlocks.write(it,stream) }
                     stream.writeInt(crc.value.toInt())
                 }
@@ -362,7 +369,7 @@ internal class FusionDiskCache(private val directory: File) {
         return try {
             require(file.length() == REV_SIZE)
             val crc = checksum(key)
-            DataInputStream(CheckedInputStream(file.inputStream(), crc)).use { input ->
+            DataInputStream(CheckedInputStream(file.inputStream().buffered(1024), crc)).use { input ->
                 require(input.readInt() == REV_MAGIC)
                 require(input.readInt() == REV_VERSION)
                 val expected = crc.value.toInt()
@@ -386,7 +393,7 @@ internal class FusionDiskCache(private val directory: File) {
             val tmp = File(directory, "$key.part")
             try {
                 val crc = checksum(key)
-                DataOutputStream(CheckedOutputStream(tmp.outputStream(), crc)).use { output ->
+                DataOutputStream(CheckedOutputStream(tmp.outputStream().buffered(1024), crc)).use { output ->
                     output.writeInt(REV_MAGIC)
                     output.writeInt(REV_VERSION)
                     output.writeInt(crc.value.toInt())
@@ -402,6 +409,7 @@ internal class FusionDiskCache(private val directory: File) {
 
     @Synchronized
     fun clearAI() {
+        revision++
         directory.listFiles()?.filter {
             it.extension in setOf("stem","aimix","cues","rev") && KEY.matches(it.nameWithoutExtension)
         }?.forEach { it.delete() }

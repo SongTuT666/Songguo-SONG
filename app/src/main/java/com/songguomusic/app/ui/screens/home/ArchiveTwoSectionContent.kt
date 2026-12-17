@@ -108,7 +108,7 @@ internal fun ArchiveRecordsContent(
     var source by rememberSaveable { mutableStateOf<String?>(null) }
     var fromText by rememberSaveable { mutableStateOf("") }
     var toText by rememberSaveable { mutableStateOf("") }
-    var confirmDay by rememberSaveable { mutableStateOf(false) }
+    var confirmDay by remember { mutableStateOf(false) }
     var wallReplay by remember { mutableStateOf<Pair<LocalDate, ListeningWallFilter>?>(null) }
     var skipDayReplayPrompt by remember(listeningWallViewModel) { mutableStateOf(false) }
     val calendarWeekMode = rememberSaveable { mutableStateOf(false) }
@@ -367,6 +367,7 @@ internal fun ArchiveRecordsContent(
                             active = sceneEnabled,
                             loading = state.curveLoading, error = state.curveError, onRetry = actions.refreshCurve,
                             weekStart = startOfWeek(date), onWeekChange = {}, snapshotMonth = state.curveSnapshotMonth,
+                            snapshotToday = state.curveSnapshotToday,
                             onRequestMonth = actions.curveMonth, includeShortListening = state.includeShortListening,
                             excludedSources = state.excludedSources, locateRequest = curveLocateRequest,
                         )
@@ -409,11 +410,15 @@ internal fun ArchiveRecordsContent(
         }
         if (replayFeedback != null) item("feedback") { replayFeedbackContent() }
     }
+    val hiddenSources = remember(details.sessions.toList()) {
+        if (details.sessions.isEmpty()) emptyMap()
+        else details.sessions.filter { it.target is ArchiveDetail.Track }
+            .groupBy { (it.target as ArchiveDetail.Track).reference.let { ref -> ref.accountScopeKey to ref.trackKey } }
+            .mapValues { (_, sessions) -> sessions.flatMap { listOfNotNull(it.source, it.sourceTitle, it.sourceArtist) }.toSet() }
+    }
     CompositionLocalProvider(LocalMusicArchivePageActive provides isPageActive,
         LocalMusicArchiveBackOwner provides (isPageActive && ownsBack),
-        LocalArchiveHiddenSources provides details.sessions.filter { it.target is ArchiveDetail.Track }
-            .groupBy { (it.target as ArchiveDetail.Track).reference.let { ref -> ref.accountScopeKey to ref.trackKey } }
-            .mapValues { (_, sessions) -> sessions.flatMap { listOfNotNull(it.source, it.sourceTitle, it.sourceArtist) }.toSet() }) {
+        LocalArchiveHiddenSources provides hiddenSources) {
     TintedGlassContent {
         Box(Modifier.fillMaxSize().sharedPageBackground(MaterialTheme.colorScheme.background)
             .statusBarsPadding().navigationBarsPadding().onGloballyPositioned {
@@ -460,8 +465,13 @@ internal fun ArchiveRecordsContent(
         }
     }
     }
+    val dayDetailOpen = details.owner?.target is ArchiveDetail.Day
+    LaunchedEffect(isPageActive, dayDetailOpen, requestedDay) {
+        if (!isPageActive || !dayDetailOpen) confirmDay = false
+        if (!isPageActive) wallReplay = null
+    }
     val showReplay = (wallReplay != null && details.owner == null) ||
-        (confirmDay && details.owner?.target is ArchiveDetail.Day)
+        (confirmDay && dayDetailOpen)
     ArchiveInputModal(showReplay && isPageActive && ownsBack) {
         val request = wallReplay
         ListeningWallReplayDialog(

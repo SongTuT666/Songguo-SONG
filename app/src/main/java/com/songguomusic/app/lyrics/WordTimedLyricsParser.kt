@@ -56,12 +56,17 @@ object WordTimedLyricsParser {
         val parts = when (effectiveFormat) {
             LyricWordTimingFormat.YRC -> {
                 val markers = yrcWord.findAll(body).toList()
-                val earlyRelative = start in 1L until 500L && markers.size > 1 &&
-                    markers.firstOrNull()?.groupValues?.get(1)?.toLongOrNull() == 0L
+                val rawStarts = markers.mapNotNull { it.groupValues[1].toLongOrNull() }
+                val firstRaw = rawStarts.firstOrNull()
+                val lineIsRelative = markers.isNotEmpty() && firstRaw != null && (
+                    (start in 1L until 500L && markers.size > 1 && firstRaw == 0L) ||
+                        (start >= 500L && firstRaw < start - 500L &&
+                            (markers.size == 1 || rawStarts.last() <= duration + 500L || rawStarts.all { it < start - 500L }))
+                    )
                 markers.mapIndexedNotNull { index, word ->
                     val rawStart = word.groupValues[1].toLongOrNull() ?: return@mapIndexedNotNull null
                     val length = word.groupValues[2].toLongOrNull() ?: return@mapIndexedNotNull null
-                    val absoluteStart = if (!earlyRelative && rawStart >= start - 500L) rawStart else start + rawStart
+                    val absoluteStart = if (!lineIsRelative && rawStart >= start - 500L) rawStart else start + rawStart
                     val textEnd = markers.getOrNull(index + 1)?.range?.first ?: body.length
                     WordPart(body.substring(word.range.last + 1, textEnd), absoluteStart, length)
                 }
@@ -249,12 +254,15 @@ object WordTimedLyricsParser {
         val source = neteaseCharacters(native)
         val target = neteaseCharacters(original)
         if (source.size != target.size || source.indices.any { source[it].value != target[it].value }) return emptyList()
+        var cursor = 0
         return words.mapNotNull { word ->
             val first = source.indexOfFirst { it.end > word.startChar }
             val last = source.indexOfLast { it.start < word.endChar }
             if (first < 0 || last < first) return@mapNotNull null
-            val start = target[first].start
+            val start = maxOf(cursor, target[first].start)
             val end = target[last].end
+            if (end <= start) return@mapNotNull null
+            cursor = end
             word.copy(text = original.substring(start, end), startChar = start, endChar = end)
         }
     }
@@ -276,6 +284,7 @@ object WordTimedLyricsParser {
             .groupBy { comparableText(it.value.text) }
         val nativeByText = nativeRows.withIndex().groupBy { comparableText(it.value.text) }
         val matchedOriginal = HashSet<Int>()
+        val matchedNative = HashSet<Int>()
         val timedRows = nativeRows.toMutableList()
         for ((text, nativeOccurrences) in nativeByText) {
             val originals = originalByText[text] ?: continue
@@ -291,9 +300,42 @@ object WordTimedLyricsParser {
                 }
                 remaining.remove(original)
                 matchedOriginal += original.index
+                matchedNative += native.index
                 timedRows[native.index] = native.value.copy(
                     translation = original.value.translation,
                     romanization = original.value.romanization,
+                )
+            }
+        }
+        // Second pass: catch slight variant spellings (e.g. Traditional/Simplified or punctuation
+        // tweaks in QQ LRC vs QRC) at matching timestamps so we merge their translation/romanization
+        // instead of emitting duplicate sung rows at the same timestamp.
+        for (i in timedRows.indices) {
+            if (timedRows[i].translation != null || timedRows[i].romanization != null) matchedNative += i
+        }
+        for ((index, row) in attached.lines.withIndex()) {
+            if (index in matchedOriginal || row.text.isBlank() || LrcParser.isLyricCreditLine(row.text)) continue
+            val origCompact = compactText(row.text)
+            if (origCompact.isEmpty()) continue
+            val nearIdx = timedRows.indices
+                .filter { it !in matchedNative && abs(timedRows[it].timeMs - row.timeMs) <= 450L }
+                .minByOrNull { abs(timedRows[it].timeMs - row.timeMs) }
+                ?: continue
+            val nativeCompact = compactText(timedRows[nearIdx].text)
+            if (nativeCompact.isEmpty()) continue
+            val sharedChars = origCompact.count { it in nativeCompact }
+            val minLen = minOf(origCompact.length, nativeCompact.length)
+            val maxLen = maxOf(origCompact.length, nativeCompact.length)
+            val likelySameLine = (sharedChars * 2 >= minLen && minLen * 3 >= maxLen * 2) ||
+                (abs(timedRows[nearIdx].timeMs - row.timeMs) <= 120L &&
+                    origCompact.length == nativeCompact.length &&
+                    (sharedChars > 0 || comparableText(row.text) == comparableText(timedRows[nearIdx].text)))
+            if (likelySameLine) {
+                matchedOriginal += index
+                matchedNative += nearIdx
+                timedRows[nearIdx] = timedRows[nearIdx].copy(
+                    translation = timedRows[nearIdx].translation ?: row.translation,
+                    romanization = timedRows[nearIdx].romanization ?: row.romanization,
                 )
             }
         }

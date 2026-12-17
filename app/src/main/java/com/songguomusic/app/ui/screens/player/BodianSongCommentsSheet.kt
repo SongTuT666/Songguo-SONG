@@ -23,6 +23,7 @@ import dagger.hilt.android.lifecycle.HiltViewModel
 import javax.inject.Inject
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.distinctUntilChanged
@@ -80,6 +81,7 @@ internal fun BodianSongCommentsSheet(
             providerName = "波点音乐",
             onRetryInitial = { viewModel.retry(song) },
             postedRevision = state?.postedRevision,
+            allowReply = false,
         )
     }
 }
@@ -104,6 +106,8 @@ internal class BodianCommentsViewModel @Inject constructor(
     val loggedIn = mutableLoggedIn.asStateFlow()
 
     private var activeSong: Song? = null
+    private var accountOwner: String? = null
+    private var accountObserved: Boolean = false
     private var loadJob: Job? = null
     private var postJob: Job? = null
     private val likeInFlight = mutableSetOf<Long>()
@@ -111,9 +115,27 @@ internal class BodianCommentsViewModel @Inject constructor(
     init {
         viewModelScope.launch {
             accounts.session(MusicSource.BODIAN)
-                .map { it?.loggedIn == true }
+                .map { session ->
+                    session?.takeIf { it.loggedIn }?.let { s ->
+                        s.userId.takeIf(String::isNotBlank) ?: "logged_in"
+                    }
+                }
                 .distinctUntilChanged()
-                .collect { mutableLoggedIn.value = it }
+                .collect { owner ->
+                    val changed = accountObserved && accountOwner != owner
+                    accountObserved = true
+                    accountOwner = owner
+                    mutableLoggedIn.value = owner != null
+                    if (changed) {
+                        loadJob?.cancel()
+                        loadJob = null
+                        postJob?.cancel()
+                        postJob = null
+                        likeInFlight.clear()
+                        mutableState.value = BodianCommentsUiState()
+                        activeSong?.let { open(it) }
+                    }
+                }
         }
     }
 
@@ -122,6 +144,9 @@ internal class BodianCommentsViewModel @Inject constructor(
         activeSong = song
         if (mutableState.value.songKey == key && (mutableState.value.feed != null || mutableState.value.loading)) return
         loadJob?.cancel()
+        postJob?.cancel()
+        postJob = null
+        likeInFlight.clear()
         mutableState.value = BodianCommentsUiState(songKey = key, loading = true)
         load(song, reset = true)
     }
@@ -130,10 +155,14 @@ internal class BodianCommentsViewModel @Inject constructor(
         if (activeSong?.platformRowKey() == songKey) {
             loadJob?.cancel()
             loadJob = null
+            postJob?.cancel()
+            postJob = null
+            likeInFlight.clear()
             activeSong = null
             mutableState.update { current ->
-                if (current.songKey == songKey && current.loading) {
-                    if (current.feed == null) BodianCommentsUiState() else current.copy(loading = false)
+                if (current.songKey == songKey) {
+                    if (current.feed == null) BodianCommentsUiState()
+                    else current.copy(loading = false, posting = false)
                 } else current
             }
         }
@@ -178,11 +207,14 @@ internal class BodianCommentsViewModel @Inject constructor(
 
     fun toggleLike(song: Song, comment: NeteaseSongComment) {
         val key = song.platformRowKey()
+        val ownerAtStart = accountOwner
         if (!likeInFlight.add(comment.id)) return
         val desired = !comment.liked
         viewModelScope.launch {
             try {
                 repository.toggleLike(song, comment.id, desired)
+                ensureActive()
+                if (accountOwner != ownerAtStart) return@launch
                 mutableState.update { current ->
                     if (current.songKey != key) current
                     else current.copy(
@@ -200,7 +232,9 @@ internal class BodianCommentsViewModel @Inject constructor(
             } catch (cancelled: CancellationException) {
                 throw cancelled
             } catch (error: Exception) {
-                AppNoticeCenter.post(error.message ?: "评论点赞失败", failure = true)
+                if (accountOwner == ownerAtStart) {
+                    AppNoticeCenter.post(error.message ?: "评论点赞失败", failure = true)
+                }
             } finally {
                 likeInFlight.remove(comment.id)
             }
@@ -209,14 +243,18 @@ internal class BodianCommentsViewModel @Inject constructor(
 
     fun post(song: Song, content: String) {
         val key = song.platformRowKey()
+        val ownerAtStart = accountOwner
         if (mutableState.value.posting) return
         postJob?.cancel()
         mutableState.update { it.copy(posting = true) }
-        postJob = viewModelScope.launch {
+        var currentJob: Job? = null
+        currentJob = viewModelScope.launch {
             try {
                 val posted = repository.postComment(song, content)
-                if (mutableState.value.songKey == key) {
-                    mutableState.update { current ->
+                ensureActive()
+                if (accountOwner != ownerAtStart || mutableState.value.songKey != key) return@launch
+                mutableState.update { current ->
+                    if (current.songKey != key) current else {
                         val existing = current.feed
                         val updatedFeed = if (existing != null) {
                             existing.copy(
@@ -237,9 +275,15 @@ internal class BodianCommentsViewModel @Inject constructor(
             } catch (cancelled: CancellationException) {
                 throw cancelled
             } catch (error: Exception) {
+                ensureActive()
                 if (mutableState.value.songKey == key) mutableState.update { it.copy(posting = false) }
                 AppNoticeCenter.post(error.message ?: "发表评论失败", failure = true)
+            } finally {
+                if (postJob === currentJob && mutableState.value.songKey == key && mutableState.value.posting) {
+                    mutableState.update { it.copy(posting = false) }
+                }
             }
         }
+        postJob = currentJob
     }
 }

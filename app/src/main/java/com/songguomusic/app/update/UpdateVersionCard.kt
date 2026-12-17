@@ -368,7 +368,7 @@ private fun UpdateAvailableCapsule(
                     .clickable(
                         interactionSource = upgradeInteraction,
                         indication = null,
-                        enabled = interactive && stage != UpdateActionVisualStage.VERIFYING,
+                        enabled = interactive && !updateState.checking && stage != UpdateActionVisualStage.VERIFYING,
                         role = Role.Button,
                         onClick = onUpgradeClick,
                     ),

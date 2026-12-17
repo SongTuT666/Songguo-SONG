@@ -80,6 +80,7 @@ internal fun SelectedSongCommentsSheet(
         loadingMore = matches && state.loadingMore,
         hasMore = matches && state.hasMore,
         posting = matches && state.posting,
+        postedRevision = if (matches) state.postedRevision else 0,
         errorMessage = state.errorMessage.takeIf { matches },
         paginationErrorMessage = state.paginationErrorMessage.takeIf { matches },
         replyThreads = if (matches) state.replyThreads else emptyMap(),

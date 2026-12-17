@@ -98,9 +98,18 @@ class EmilyTuningTest {
 
     @Test fun phaseLabelsDistinguishReadyFromLiveFallbackAndReducedMotion() {
         assertNotEquals(emilyStageStatus("ready", true, false), emilyStageStatus("ready", false, false))
+        assertTrue(emilyStageStatus("ready", true, false).contains("新分析"))
+        assertTrue(emilyStageStatus("preview", true, false).contains("首段"))
+        assertNotEquals(emilyStageStatus("preview", true, false), emilyStageStatus("preview", false, false))
+        assertTrue(emilyStageStatus("prewarm", true, false).contains("预分析"))
+        assertNotEquals(emilyStageStatus("prewarm", true, false), emilyStageStatus("prewarm", false, false))
         assertTrue(emilyStageStatus("unavailable", true, false).contains("实时频谱"))
         assertTrue(emilyStageStatus("ready", true, true).contains("减少"))
         assertTrue(emilyStageStatus("disk", true, false).contains("复用"))
+        assertTrue(emilyStageStatus("memory", true, false).contains("复用"))
+        assertNotEquals(emilyStageStatus("ready", true, false), emilyStageStatus("disk", true, false))
+        assertNotEquals(emilyStageStatus("disk", true, false), emilyStageStatus("memory", true, false))
+        assertNotEquals(emilyStageStatus("ready", true, false), emilyStageStatus("prewarm", true, false))
         assertTrue(emilyStageStatus("comparing", true, false).contains("松开后恢复"))
     }
 }

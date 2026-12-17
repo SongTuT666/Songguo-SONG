@@ -177,7 +177,12 @@ private fun Float?.orOne(): Float = this ?: 1f
 private fun Float?.orZero(): Float = this ?: 0f
 
 internal val Context.playbackProgressDataStore: DataStore<Preferences> by
-    preferencesDataStore(name = "playback_progress")
+    preferencesDataStore(
+        name = "playback_progress",
+        corruptionHandler = androidx.datastore.core.handlers.ReplaceFileCorruptionHandler {
+            androidx.datastore.preferences.core.emptyPreferences()
+        },
+    )
 
 internal object PlaybackSessionKeys {
     val IDS = stringPreferencesKey("session_ids")

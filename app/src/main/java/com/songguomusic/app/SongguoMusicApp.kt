@@ -29,10 +29,30 @@ class SongguoMusicApp : Application(), SingletonImageLoader.Factory {
     override fun onCreate() {
         super.onCreate()
         if (isSecondaryProcess()) return
+        // Pre-warm bundled SoftLiquid bottom-bar & playback WebP bitmaps off the Main thread
+        // so Frame 1 hits RAM directly without blocking UI composition on WebP decoding.
+        val appResources = resources
+        java.util.concurrent.Executors.newSingleThreadExecutor { runnable ->
+            Thread(runnable, "SONG-IconWarm").apply { isDaemon = true }
+        }.let { exec ->
+            exec.execute {
+                runCatching {
+                    com.songguomusic.app.ui.components.prepareSoftLiquidStartupArtworkSync(appResources)
+                }
+                exec.shutdown()
+            }
+        }
         // Defer constructing the full PlayerController graph until after Application.onCreate()
         // so MainActivity cold-start inflation and first-frame composition are not blocked.
         android.os.Handler(android.os.Looper.getMainLooper()).post {
             playerController.get().restoreSession()
+        }
+    }
+
+    override fun onTrimMemory(level: Int) {
+        super.onTrimMemory(level)
+        if (level >= android.content.ComponentCallbacks2.TRIM_MEMORY_RUNNING_LOW) {
+            com.songguomusic.app.ui.screens.home.RecommendationMosaicCache.trimMemory()
         }
     }
 

@@ -572,6 +572,7 @@ internal fun parseBodianPlaylist(
     val data = buildMap {
         put(BODIAN_PLAYLIST_RAW_ID_KEY, rawId)
         put(BODIAN_PLAYLIST_SOURCE_KEY, sourceType.toString())
+        put("bodian_count_v", "2")
         if (description.isNotBlank()) put(BODIAN_PLAYLIST_DESC_KEY, description)
         if (rawPic.isNotBlank()) put(BODIAN_PLAYLIST_PIC_KEY, rawPic)
         if (creatorId.isNotBlank()) put("creator_id", creatorId)

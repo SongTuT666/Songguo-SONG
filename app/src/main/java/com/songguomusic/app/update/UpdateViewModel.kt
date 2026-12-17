@@ -6,6 +6,7 @@ import androidx.lifecycle.viewModelScope
 import dagger.hilt.android.lifecycle.HiltViewModel
 import java.io.File
 import java.io.IOException
+import java.util.concurrent.atomic.AtomicLong
 import javax.inject.Inject
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Job
@@ -43,6 +44,7 @@ class UpdateViewModel @Inject constructor(private val repository: AppUpdateRepos
     private var revealAutomaticUpdate = false
     private var manualCheckRequested = false
     private var downloadJob: Job? = null
+    private val downloadGeneration = AtomicLong(0L)
     private var notesJob: Job? = null
     private var downloaded: File? = null
 
@@ -205,7 +207,8 @@ class UpdateViewModel @Inject constructor(private val repository: AppUpdateRepos
     fun download() {
         val current = mutableState.value
         val release = current.release ?: return
-        if (current.installBlockReason != null || downloadJob?.isCompleted == false) return
+        if (current.checking || current.installBlockReason != null || downloadJob?.isActive == true) return
+        val previousJob = downloadJob
         mutableState.update {
             it.copy(
                 progress = 0,
@@ -215,9 +218,13 @@ class UpdateViewModel @Inject constructor(private val repository: AppUpdateRepos
                 backupReason = null,
             )
         }
+        val generation = downloadGeneration.incrementAndGet()
         downloadJob = viewModelScope.launch {
             try {
+                previousJob?.join()
+                if (downloadGeneration.get() != generation) return@launch
                 downloaded = repository.download(release) { progress ->
+                    if (downloadGeneration.get() != generation) return@download
                     mutableState.update {
                         it.copy(
                             progress = progress,
@@ -225,6 +232,7 @@ class UpdateViewModel @Inject constructor(private val repository: AppUpdateRepos
                         )
                     }
                 }
+                if (downloadGeneration.get() != generation) return@launch
                 mutableState.update {
                     it.copy(
                         progress = null,
@@ -236,6 +244,7 @@ class UpdateViewModel @Inject constructor(private val repository: AppUpdateRepos
                 throw cancel
             } catch (error: Exception) {
                 ensureActive()
+                if (downloadGeneration.get() != generation) return@launch
                 val msg = error.userMessage()
                 mutableState.update {
                     it.copy(
@@ -255,6 +264,7 @@ class UpdateViewModel @Inject constructor(private val repository: AppUpdateRepos
     }
 
     fun cancelDownload() {
+        downloadGeneration.incrementAndGet()
         downloadJob?.cancel()
         repository.cancelDownload()
         val version = mutableState.value.release?.versionName
@@ -275,13 +285,24 @@ class UpdateViewModel @Inject constructor(private val repository: AppUpdateRepos
         mutableState.update { it.copy(preparingInstall = true, status = "正在校验安装包…", error = null, backupReason = null) }
         viewModelScope.launch {
             try {
-                onIntent(repository.installIntent(file, release))
+                val intent = try {
+                    repository.installIntent(file, release)
+                } catch (cancel: CancellationException) {
+                    throw cancel
+                } catch (error: Exception) {
+                    // Only discard the cached APK when file/signature verification itself fails.
+                    downloaded = null
+                    val msg = error.userMessage()
+                    mutableState.update { it.copy(status = msg, error = msg, readyToInstall = false) }
+                    return@launch
+                }
+                onIntent(intent)
             } catch (cancel: CancellationException) {
                 throw cancel
             } catch (error: Exception) {
+                // Keep the verified APK when launching the system installer UI fails so the user can retry without re-downloading.
                 val msg = error.userMessage()
-                downloaded = null
-                mutableState.update { it.copy(status = msg, error = msg, readyToInstall = false) }
+                mutableState.update { it.copy(status = msg, error = msg) }
             } finally {
                 mutableState.update { cur ->
                     cur.copy(

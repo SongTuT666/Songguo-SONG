@@ -179,14 +179,23 @@ class ListeningHistoryReplay @Inject constructor(
         val uri = ContentUris.withAppendedId(MediaStore.Audio.Media.EXTERNAL_CONTENT_URI, id)
         val projection = arrayOf(MediaStore.Audio.Media._ID, MediaStore.Audio.Media.TITLE, MediaStore.Audio.Media.ARTIST,
             MediaStore.Audio.Media.ALBUM, MediaStore.Audio.Media.ALBUM_ID, MediaStore.Audio.Media.DURATION,
-            MediaStore.Audio.Media.DATE_ADDED, MediaStore.Audio.Media.TRACK)
+            MediaStore.Audio.Media.DATE_ADDED, MediaStore.Audio.Media.TRACK, MediaStore.Audio.Media.DISPLAY_NAME)
         try {
             val song = context.contentResolver.query(uri, projection, null, null, null)?.use { cursor ->
                 if (!cursor.moveToFirst()) return@use null
-                fun text(column: String): String = cursor.getString(cursor.getColumnIndexOrThrow(column)).orEmpty()
+                fun cleanTag(raw: String?): String? =
+                    raw?.trim()?.takeIf { it.isNotEmpty() && !it.equals("<unknown>", ignoreCase = true) }
+                fun text(column: String): String? = cursor.getString(cursor.getColumnIndexOrThrow(column))
                 fun number(column: String): Long = cursor.getLong(cursor.getColumnIndexOrThrow(column))
-                Song(number(MediaStore.Audio.Media._ID), text(MediaStore.Audio.Media.TITLE), text(MediaStore.Audio.Media.ARTIST),
-                    text(MediaStore.Audio.Media.ALBUM), number(MediaStore.Audio.Media.ALBUM_ID), number(MediaStore.Audio.Media.DURATION),
+                val songId = number(MediaStore.Audio.Media._ID)
+                val displayFallback = text(MediaStore.Audio.Media.DISPLAY_NAME)?.substringBeforeLast('.')
+                val title = cleanTag(text(MediaStore.Audio.Media.TITLE))
+                    ?: cleanTag(displayFallback)
+                    ?: "未知歌曲 #$songId"
+                val artist = cleanTag(text(MediaStore.Audio.Media.ARTIST)).orEmpty()
+                val album = cleanTag(text(MediaStore.Audio.Media.ALBUM)).orEmpty()
+                Song(songId, title, artist, album, number(MediaStore.Audio.Media.ALBUM_ID),
+                    number(MediaStore.Audio.Media.DURATION).coerceAtLeast(0L),
                     null, number(MediaStore.Audio.Media.DATE_ADDED), number(MediaStore.Audio.Media.TRACK).toInt())
             } ?: return@withContext missingLocal()
             // An index row is not evidence that the actual file still exists or is readable.

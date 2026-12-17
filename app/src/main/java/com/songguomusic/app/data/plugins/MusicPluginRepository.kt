@@ -221,7 +221,8 @@ class MusicPluginRepository @Inject constructor(
         val identity = accountScope(id)
         val requestedQuality = quality ?: store.setting(id, "songPlaybackQuality")
             .takeIf { it in setOf("standard", "high", "lossless") } ?: "high"
-        val value = call(id, "stream", buildJsonObject { put("id", song.remoteId.orEmpty()); put("quality", requestedQuality) }, identity).jsonObject
+        val value = call(id, "stream", buildJsonObject { put("id", song.remoteId.orEmpty()); put("quality", requestedQuality) }, identity) as? JsonObject
+            ?: throw MusicPluginException("插件返回的播放资料格式无效", "invalid_stream")
         val current = store.plugins.value.firstOrNull { it.manifest.id == id && it.enabled }
         if (current?.contentHash != plugin.contentHash || accountScope(id) != identity) {
             throw MusicPluginException("插件或账号已变化，请重新播放", "changed")
@@ -264,7 +265,7 @@ class MusicPluginRepository @Inject constructor(
             val data = buildMap {
                 put("pluginName", name)
                 if (track["showId"] != null) put("pluginKind", "episode")
-                if (track["unavailable"]?.jsonPrimitive?.booleanOrNull == true) put("pluginUnavailable", "true")
+                if ((track["unavailable"] as? JsonPrimitive)?.booleanOrNull == true) put("pluginUnavailable", "true")
                 if (id == "mygotify") put("pluginActualSource", "YouTube Music")
             }
             Song(

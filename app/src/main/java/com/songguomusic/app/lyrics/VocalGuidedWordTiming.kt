@@ -150,6 +150,7 @@ internal object VocalGuidedWordTiming {
         }
 
         val activeSpanMs = (activeEndMs - activeStartMs).coerceAtLeast(1L)
+        val minWordMs = minOf(MIN_WORD_DURATION_MS, (activeSpanMs / tokens.size.coerceAtLeast(1)).coerceAtLeast(1L))
         val words = ArrayList<LyricWord>(tokens.size)
         var accWeight = 0f
         var previousEndMs = activeStartMs
@@ -164,7 +165,7 @@ internal object VocalGuidedWordTiming {
             val rawEnd = mapFractionToMs(endFrac, activeStartMs, activeSpanMs, cdf)
 
             val wordStart = maxOf(previousEndMs, rawStart).coerceAtMost(activeEndMs - 1L)
-            val minEnd = minOf(activeEndMs, wordStart + MIN_WORD_DURATION_MS)
+            val minEnd = minOf(activeEndMs, wordStart + minWordMs)
             val wordEnd = if (i == tokens.lastIndex) {
                 maxOf(minEnd, rawEnd, activeEndMs)
             } else {
@@ -183,7 +184,9 @@ internal object VocalGuidedWordTiming {
 
         val candidate = line.copy(
             words = words,
-            durationMs = (previousEndMs - startMs).coerceAtLeast(1L),
+            // Never overwrite line.durationMs with a synthetic span so LyricTimeline / StageDuet
+            // do not dim still-singing lines or spawn false interludes on slow songs.
+            durationMs = line.durationMs,
             wordTimingsEstimated = false,
             wordTimingsAligned = false,
             wordTimingsVocalGuided = true,
@@ -376,6 +379,38 @@ internal object VocalGuidedWordTiming {
         }
         flushWord()
         if (raw.isEmpty()) return emptyList()
+        // Absorb any uncovered non-whitespace punctuation (e.g., leading quotes/brackets or
+        // space-separated dashes) into adjacent tokens so AGSL renders all ink brightly and
+        // retains the completed-line fast path.
+        var cursor = 0
+        for (i in raw.indices) {
+            val tok = raw[i]
+            var nextStart = tok.start
+            if (cursor < tok.start) {
+                var firstNonSpace = cursor
+                while (firstNonSpace < tok.start && text[firstNonSpace].isWhitespace()) firstNonSpace++
+                if (firstNonSpace < tok.start) {
+                    if (i == 0) {
+                        nextStart = firstNonSpace
+                    } else {
+                        val prev = raw[i - 1]
+                        var lastNonSpace = tok.start
+                        while (lastNonSpace > firstNonSpace && text[lastNonSpace - 1].isWhitespace()) lastNonSpace--
+                        raw[i - 1] = prev.copy(end = lastNonSpace)
+                    }
+                }
+            }
+            if (nextStart != tok.start) raw[i] = tok.copy(start = nextStart)
+            cursor = raw[i].end
+        }
+        if (cursor < text.length) {
+            var trailingEnd = text.length
+            while (trailingEnd > cursor && text[trailingEnd - 1].isWhitespace()) trailingEnd--
+            if (trailingEnd > cursor) {
+                val tail = raw.last()
+                raw[raw.lastIndex] = tail.copy(end = trailingEnd)
+            }
+        }
         // Final syllable naturally sustains slightly longer; strip trailing pause after last token.
         val last = raw.last()
         raw[raw.lastIndex] = last.copy(weight = last.weight * 1.28f, pauseAfterWeight = 0f)

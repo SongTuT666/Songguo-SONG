@@ -50,6 +50,27 @@ object LrcParser {
             val times = timeTagRegex.findAll(line).toList()
             if (times.isEmpty()) continue
 
+            val hasInterleavedText = times.size > 1 && (0 until times.lastIndex).any { idx ->
+                line.substring(times[idx].range.last + 1, times[idx + 1].range.first).isNotBlank()
+            }
+            if (hasInterleavedText) {
+                for (idx in times.indices) {
+                    val startMs = timestampMs(times[idx]) ?: continue
+                    val segEnd = if (idx < times.lastIndex) times[idx + 1].range.first else line.length
+                    val segText = line.substring(times[idx].range.last + 1, segEnd).trim()
+                    if (segText.isNotEmpty()) {
+                        val nextTagMs = if (idx < times.lastIndex) timestampMs(times[idx + 1]) else null
+                        val nextSegBlank = idx < times.lastIndex &&
+                            line.substring(times[idx + 1].range.last + 1, if (idx + 1 < times.lastIndex) times[idx + 2].range.first else line.length).isBlank()
+                        val explicitDur = if (nextSegBlank && nextTagMs != null && nextTagMs > startMs) nextTagMs - startMs else null
+                        mainLines += LyricLine(timeMs = startMs, text = segText, durationMs = explicitDur)
+                    } else if (preserveEmptyCues) {
+                        mainLines += LyricLine(timeMs = startMs, text = "")
+                    }
+                }
+                continue
+            }
+
             val text = line.substring(times.last().range.last + 1).trim()
             if (text.isEmpty() && !preserveEmptyCues) continue
 
@@ -93,6 +114,19 @@ object LrcParser {
         for (raw in lrc.lineSequence()) {
             val times = timeTagRegex.findAll(raw).toList()
             if (times.isEmpty()) continue
+            val hasInterleavedText = times.size > 1 && (0 until times.lastIndex).any { idx ->
+                raw.substring(times[idx].range.last + 1, times[idx + 1].range.first).isNotBlank()
+            }
+            if (hasInterleavedText) {
+                for (idx in times.indices) {
+                    val time = timestampMs(times[idx]) ?: continue
+                    val segEnd = if (idx < times.lastIndex) times[idx + 1].range.first else raw.length
+                    val segText = raw.substring(times[idx].range.last + 1, segEnd).trim()
+                    if (segText.isEmpty() || segText == "//" || isLyricCreditLine(segText)) continue
+                    available.getOrPut(time, ::ArrayDeque).addLast(segText)
+                }
+                continue
+            }
             val text = raw.substring(times.last().range.last + 1).trim()
             if (text.isEmpty() || text == "//" || isLyricCreditLine(text)) continue
             for (tag in times) {

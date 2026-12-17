@@ -92,6 +92,7 @@ private class ShaderLyricInk(masks: LyricGlyphs, timing: Bitmap, private val ori
         setFloatUniform("haloOrigin", masks.glowLeft, masks.glowTop)
         setFloatUniform("haloInvScale", if (masks.glow != null) 1f / masks.glowScale else 0f)
         setFloatUniform("maxLiftPx", maxLiftPx)
+        setFloatUniform("hasMultiLine", if (masks.edges.size > 2) 1f else 0f)
     }
     private val paint = Paint().apply { shader = program }
 
@@ -127,6 +128,7 @@ internal const val LYRIC_INK_AGSL = """
     uniform float2 faceSize;
     uniform float2 mapLimit;
     uniform float maxLiftPx;
+    uniform float hasMultiLine;
     layout(color) uniform float4 ink;
     uniform float inkAlpha;
     uniform float3 frame;
@@ -150,14 +152,51 @@ internal const val LYRIC_INK_AGSL = """
             timing = clockMap.eval(q + float2(0.0, 1.0)).rgb;
             dur = u16(timing.rg);
             if (frame.z > 0.5 && maxLiftPx > 0.05 && dt > 0.0 && dt < dur) {
-                // Restrained Apple-Music-style per-word vertical micro-lift: attenuates on rapid rap
-                // (<110ms), swells gently with 50 Hz vocal energy on sustained notes, and settles to
-                // exact 0 at dt=0 and dt=dur (zero seam with idle/completed fast paths, zero glyph shear).
                 float liftDur = smoothstep(105.0, 320.0, dur);
                 float liftRise = smoothstep(0.0, min(145.0, dur * 0.32), dt);
                 float liftSettle = smoothstep(0.0, min(260.0, dur * 0.42), dur - dt);
                 float sustainBoost = 0.58 + 0.42 * smoothstep(260.0, 720.0, dur) * clamp(frame.y, 0.85, 1.35);
                 liftPx = maxLiftPx * liftDur * liftRise * liftSettle * sustainBoost;
+            }
+        }
+
+        // If a wrapped row immediately below (nextLine > line) is actively lifted across the row
+        // seam into this pixel, switch to sampling that lifted ascender sliver instead of clipping it.
+        if (hasMultiLine > 0.5 && frame.z > 0.5 && maxLiftPx > 0.05 && p.y + maxLiftPx < faceSize.y) {
+            float belowRow = floor(clockMap.eval(float2(clamp(p.y + maxLiftPx, 0.0, mapLimit.y), 0.5)).b * 255.0 + 0.5);
+            if (belowRow > line + 0.25) {
+                float2 nq = float2(mp.x, 1.5 + 3.0 * belowRow);
+                float3 ncue = clockMap.eval(nq).rgb;
+                if (ncue.b > 0.5) {
+                    float ndt = frame.x - u16(ncue.rg);
+                    float3 ntiming = clockMap.eval(nq + float2(0.0, 1.0)).rgb;
+                    float ndur = u16(ntiming.rg);
+                    if (ndt > 0.0 && ndt < ndur) {
+                        float nlDur = smoothstep(105.0, 320.0, ndur);
+                        float nlRise = smoothstep(0.0, min(145.0, ndur * 0.32), ndt);
+                        float nlSettle = smoothstep(0.0, min(260.0, ndur * 0.42), ndur - ndt);
+                        float nlBoost = 0.58 + 0.42 * smoothstep(260.0, 720.0, ndur) * clamp(frame.y, 0.85, 1.35);
+                        float nlift = maxLiftPx * nlDur * nlRise * nlSettle * nlBoost;
+                        float nsampleY = p.y + nlift;
+                        if (nsampleY < faceSize.y) {
+                            float nsampleRow = floor(clockMap.eval(float2(clamp(nsampleY, 0.0, mapLimit.y), 0.5)).b * 255.0 + 0.5);
+                            if (abs(nsampleRow - belowRow) <= 0.25) {
+                                float2 nLocal = float2(p.x - glyphLeft, nsampleY);
+                                float nAlpha = (nLocal.x >= 0.0 && nLocal.x < faceSize.x && nsampleY >= 0.0 && nsampleY < faceSize.y)
+                                    ? glyph.eval(nLocal).a : 0.0;
+                                if (nAlpha > 0.01) {
+                                    line = belowRow;
+                                    q = nq;
+                                    cue = ncue;
+                                    dt = ndt;
+                                    timing = ntiming;
+                                    dur = ndur;
+                                    liftPx = nlift;
+                                }
+                            }
+                        }
+                    }
+                }
             }
         }
 
@@ -169,27 +208,32 @@ internal const val LYRIC_INK_AGSL = """
             if (abs(sampleRow - line) > 0.25) inBounds = 0.0;
         }
         float a = inBounds > 0.5 ? glyph.eval(local).a : 0.0;
-        float b = (haloInvScale > 0.0 && (inBounds > 0.5 || liftPx <= 0.05))
-            ? glow.eval((local - haloOrigin) * haloInvScale).a : 0.0;
-        if (a + b < 0.001) return half4(0.0);
 
         float light = 0.56 * a;
         if (cue.b > 0.5) {
             if (dt >= dur) {
+                if (a < 0.001) return half4(0.0);
                 light = 0.96 * a;
             } else if (dt > 0.0) {
-                float3 pos = clockMap.eval(q + float2(0.0, 2.0)).rgb;
                 float attack = smoothstep(0.0, min(155.0, dur * 0.28), dt);
+                float release = smoothstep(0.0, min(300.0, dur * 0.38), dur - dt);
+                float hold = frame.z * smoothstep(160.0, 620.0, dur) * attack * release;
+                float b = (hold > 0.0001 && haloInvScale > 0.0 && (inBounds > 0.5 || liftPx <= 0.05))
+                    ? glow.eval((local - haloOrigin) * haloInvScale).a : 0.0;
+                if (a + b < 0.001) return half4(0.0);
+                float3 pos = clockMap.eval(q + float2(0.0, 2.0)).rgb;
                 float phase = mix(dt / max(1.0, dur), 1.0, timing.b * attack);
                 float feather = max(0.00001, min(pos.b * 0.5, min(phase, 1.0 - phase)));
                 float lit = smoothstep(0.0, feather, phase - u16(pos.rg) / 65535.0);
-                float release = smoothstep(0.0, min(300.0, dur * 0.38), dur - dt);
-                float hold = frame.z * smoothstep(160.0, 620.0, dur) * attack * release;
                 // 8 位量化后前缘仍由时间控制，调光从已经亮起的字面内部开始。
                 float faceLight = 0.40 + 0.16 * (frame.y - 1.0) * hold * smoothstep(0.08, 0.72, lit);
                 float aura = 0.49 * frame.y * hold * b * (1.0 - a);
                 light += lit * (faceLight * a + aura);
+            } else {
+                if (a < 0.001) return half4(0.0);
             }
+        } else {
+            if (a < 0.001) return half4(0.0);
         }
         float alpha = inkAlpha * clamp(light, 0.0, 1.0);
         return half4(ink.rgb * alpha, alpha);

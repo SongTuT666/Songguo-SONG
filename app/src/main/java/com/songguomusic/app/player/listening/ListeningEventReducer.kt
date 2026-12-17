@@ -340,7 +340,7 @@ class ListeningEventReducer(
                     val midnight = date.plusDays(1).atStartOfDay(zone).toInstant().toEpochMilli()
                     val transition = zone.rules.nextTransition(instant)?.instant?.toEpochMilli()
                     val boundaryEnd = minOf(midnight, transition ?: Long.MAX_VALUE)
-                    val prevTransition = zone.rules.previousTransition(instant)?.instant?.toEpochMilli()
+                    val prevTransition = zone.rules.previousTransition(instant.plusNanos(1))?.instant?.toEpochMilli()
                     val boundaryStart = maxOf(dayStart, prevTransition ?: Long.MIN_VALUE)
                     dateText = date.toString()
                     offset = local.offset.totalSeconds

@@ -174,9 +174,11 @@ import com.songguomusic.app.ui.screens.settings.FirstLaunchStatementDialog
 import com.songguomusic.app.ui.screens.settings.SettingsScreen
 import com.songguomusic.app.update.AppUpdateHost
 import com.songguomusic.app.update.CurrentVersionReleaseNotes
+import com.songguomusic.app.update.POST_UPDATE_NOTES_SETTLE_DELAY_MS
 import com.songguomusic.app.update.PostUpdateReleaseNotesDialog
 import com.songguomusic.app.update.PostUpdateReleaseNotesViewModel
 import com.songguomusic.app.update.UpdateViewModel
+import com.songguomusic.app.update.shouldKeepPostUpdateReleaseNotesVisible
 import com.songguomusic.app.update.shouldShowPostUpdateReleaseNotes
 import com.songguomusic.app.ui.motion.LocalSongMotion
 import com.songguomusic.app.ui.motion.ProgressivePagerMotion
@@ -582,8 +584,6 @@ private fun AppRootContent(measureHomeStartup: Boolean, motionSettingsReady: Boo
     fun closePlayerSession(owner: String) {
         playerSessions.remove(owner)?.dispose()
         playerSurfaceSlots.remove(owner)
-        miniCoverSources.remove(owner)
-        immersiveCoverSources.remove(owner)
         playerHostOrigins.remove(owner)
         playerSaveableState.removeState(owner)
     }
@@ -819,6 +819,18 @@ private fun AppRootContent(measureHomeStartup: Boolean, motionSettingsReady: Boo
         CatalogRoutes.SONG_PATTERN, CatalogRoutes.ARTIST_PATTERN, CatalogRoutes.ALBUM_PATTERN)
     val immersivePlayerVisible = currentRoute == Routes.IMMERSIVE
     val immersiveRouteVisible = immersivePlayerVisible || visibleEntries.any { it.destination.route == Routes.IMMERSIVE }
+    // Silently prewarm native C++/NEON AI Stage curve + 4-band beat data on any foreground tab
+    // (Home, Playlist, Library, Daily Recommend, NowPlaying) so entering Immersive hits RAM in <50ms.
+    // Gate on Activity STARTED lifecycle so screen-off / background playback never triggers UI prewarm.
+    val appForegroundStarted = appLifecycleState.isAtLeast(androidx.lifecycle.Lifecycle.State.STARTED)
+    com.songguomusic.app.visual.emily.RememberStageCurvePrewarm(
+        song = song,
+        active = sessionMetadataReady && appForegroundStarted && isPlayingState.value && !immersiveRouteVisible,
+        immediate = false,
+    )
+    com.songguomusic.app.visual.emily.RememberNextStagePrewarm(
+        active = sessionMetadataReady && appForegroundStarted && isPlayingState.value,
+    )
     // Live source geometry changes during chrome travel. Root only observes whether
     // that source exists; its per-frame bounds belong to the local projection reads.
     val homeBarSourceAvailable by remember(immersivePlaybackBarLink) {
@@ -938,40 +950,57 @@ private fun AppRootContent(measureHomeStartup: Boolean, motionSettingsReady: Boo
         }
     }
 
+    val openPixels = preparedPlayerCoverPixels(song?.albumArtUri)
+    val preparedNow = rememberUpdatedState(openPixels)
+
     fun openPlayer() {
         // onStarted follows the controller update synchronously; Compose may still hold A.
-        val actualSong = playerViewModel.song.value
+        val actualSong = playerViewModel.song.value ?: return
         val pending = songPlayerOrigins.pending
         if (pending != null && pending.owner == playerOwner) {
-            if (pending.songKey != actualSong?.stableKey) return
-            pendingSongPlayerOpen = songPlayerOrigins.takeLaunch(playerOwner, actualSong.stableKey)
-            return
+            if (pending.songKey == actualSong.stableKey) {
+                pendingSongPlayerOpen = songPlayerOrigins.takeLaunch(playerOwner, actualSong.stableKey)
+                return
+            }
+            songPlayerOrigins.cancelPending()
         }
         val fromImmersive = immersiveCardProgress >= .5f
         val sourceBounds = if (fromImmersive) immersiveSourceCardBounds else miniSourceCardBounds
         val session = playerSessions.getOrPut(playerOwner) {
             val source = if (fromImmersive) immersiveCoverSources[playerOwner] else miniCoverSources[playerOwner]
-            val cover = usablePlayerCoverSource(source, playerOwner, actualSong?.albumArtUri?.toString())
+            val cover = usablePlayerCoverSource(source, playerOwner, actualSong.albumArtUri?.toString())
             PlayerSurfaceSession(sourceBounds, cover?.let(::PlayerCoverTransition))
         }
         session.settle(appScope, 1f, motion)
     }
 
     fun preparePlayerReturn(owner: String, session: PlayerSurfaceSession) {
-        if (owner != playerOwner || session.progress != 1f || session.stableProgress != 1f ||
-            session.gestureOrigin != null) return
+        if (owner != playerOwner || session.targetProgress != 1f || session.gestureOrigin != null) return
+        if (session.stableProgress != 1f && session.progress < MINI_PLAYER_RETURN_RETARGET_MIN_PROGRESS) return
         val actual = playerViewModel.song.value ?: return
         val uri = actual.albumArtUri?.toString()
-        val row = session.songLaunch?.let { songPlayerOrigins.returnOrigin(it, actual.stableKey, uri) }
         val fromImmersive = currentRoute == Routes.IMMERSIVE
-        val mini = if (fromImmersive) immersiveCoverSources[owner] else miniCoverSources[owner]
-        val source = row?.source ?: usablePlayerCoverSource(mini, owner, uri)
+        val targetNow = session.cover?.nativeTarget
+            ?: session.latestCoverTarget?.takeIf { it.first == uri }?.second
+        val pixelsReady = preparedNow.value?.fullyOpaque == true ||
+            session.cover?.source?.takeIf { it.uri == uri }?.prepared == true ||
+            targetNow?.hasJoinedMirrors() == true
+        val source = if (fromImmersive) {
+            usablePlayerCoverSource(immersiveCoverSources[owner], owner, uri)
+        } else {
+            resolveMiniPlayerReturnCoverSource(
+                owner = owner,
+                uri = uri,
+                ownerMiniSource = miniCoverSources[owner],
+                liveMiniSource = liveMiniCover[0],
+                pixelsPrepared = pixelsReady,
+            )
+        }
         val samePaintedSong = song?.stableKey == actual.stableKey && song?.albumArtUri == actual.albumArtUri
-        val next = source?.takeIf { samePaintedSong && session.cover?.nativeTarget != null }?.let(::PlayerCoverTransition)
+        val next = source?.takeIf { samePaintedSong && targetNow != null }?.let(::PlayerCoverTransition)
         // Seed the current Full layout at p=1; switching targets cannot change Full pixels.
-        session.cover?.nativeTarget?.let { next?.reportTarget(uri, true, it, 1f) }
-        session.retarget(if (row != null) row.source.boundsInRoot else
-            if (fromImmersive) immersiveSourceCardBounds else miniSourceCardBounds, next)
+        targetNow?.let { next?.reportTarget(uri, true, it, 1f) }
+        session.retarget(if (fromImmersive) immersiveSourceCardBounds else miniSourceCardBounds, next)
     }
 
     fun isCurrentOwner(expectedOwner: String?): Boolean {
@@ -987,7 +1016,8 @@ private fun AppRootContent(measureHomeStartup: Boolean, motionSettingsReady: Boo
     fun openRootAccounts() {
         val owner = rootEntry?.id ?: return
         if (!isCurrentOwner(owner) || !(rootDirectDraw || committedPageReturnToRoot) ||
-            homeSearchActive || librarySearchActive || queueOwnsInputNow() || playerOwnsInput) return
+            homeSearchActive || librarySearchActive || homeModuleTrayVisible ||
+            queueOwnsInputNow() || playerOwnsInput) return
         if (rootCardHost == null) {
             chromeScrollMotion.reveal()
             surfaceSource.returnAnchor(HomeAccountsSourceKey)?.let { anchor ->
@@ -1246,7 +1276,7 @@ private fun AppRootContent(measureHomeStartup: Boolean, motionSettingsReady: Boo
                                 playbackBarLink = if (catalogTransfer?.ready == true) catalogTransfer.link
                                     else if (linkedBar) immersivePlaybackBarLink else null,
                                 active = immersivePlayerVisible && session == null,
-                                sharpArtworkHidden = coverPresentation?.hidesSharp(song?.albumArtUri?.toString()) == true,
+                                sharpArtworkHidden = shouldHideMiniPlayerSharpArtwork(coverPresentation, song?.albumArtUri?.toString()),
                                 onArtworkGeometry = { uri, bounds, rootSize, prepared ->
                                     if (immersiveOwner == playerOwner)
                                         immersiveCoverSources[immersiveOwner] = PlayerCoverSource(immersiveOwner,
@@ -1356,7 +1386,7 @@ private fun AppRootContent(measureHomeStartup: Boolean, motionSettingsReady: Boo
             onPrevious = playerViewModel::previous,
             onNext = playerViewModel::next,
             onArtworkSettled = { settledMiniArtwork = song?.albumArtUri },
-            sharpArtworkHidden = coverPresentation?.hidesSharp(song?.albumArtUri?.toString()) == true,
+            sharpArtworkHidden = shouldHideMiniPlayerSharpArtwork(coverPresentation, song?.albumArtUri?.toString()),
             onArtworkGeometry = { uri, bounds, rootSize, prepared ->
                 if (miniOwner == playerOwner) {
                     val measured = PlayerCoverSource(miniOwner, uri?.toString(), bounds, rootSize, prepared, artworkCornerDp = 9f)
@@ -1476,9 +1506,7 @@ private fun AppRootContent(measureHomeStartup: Boolean, motionSettingsReady: Boo
     // URI preview can paint Home immediately; a genuinely empty session still waits for restore.
     HoldInitialBackgroundDrawUntil((song != null || sessionMetadataReady) && backgroundReady && motionSettingsReady)
     if (measureHomeStartup) ReportDrawnWhen { startupVisualReady }
-    val openPixels = preparedPlayerCoverPixels(song?.albumArtUri)
     val preparationSettled = preparedPlayerArtworkLoadSettled(song?.albumArtUri)
-    val preparedNow = rememberUpdatedState(openPixels)
     val settledNow = rememberUpdatedState(preparationSettled)
     val collectionSettledNow = rememberUpdatedState(
         preparedPlayerArtworkLoadSettled(song?.albumArtUri, requireComplete = true),
@@ -1562,8 +1590,8 @@ private fun AppRootContent(measureHomeStartup: Boolean, motionSettingsReady: Boo
                     (playerSession != null && (playerSession.progress in 0.001f..0.999f || playerSession.gestureOrigin != null || playerSession.backPreviewFraction > 0.0001f)) ||
                     (immersiveRouteVisible && !playerOwnsInput && (isPlayingState.value || immersiveScenePresence.value in 0.001f..0.999f ||
                         (linkedHomeImmersiveBar && immersivePlaybackBarLink.progress() in 0.001f..0.999f))) ||
-                    (chromeScrollMotion.horizontalProgress in 0.001f..0.999f) ||
-                    (chromeScrollMotion.verticalProgress in 0.001f..0.999f) ||
+                    (!chromeScrollMotion.isHeld && chromeScrollMotion.horizontalProgress in 0.001f..0.999f) ||
+                    (!chromeScrollMotion.isHeld && chromeScrollMotion.verticalProgress in 0.001f..0.999f) ||
                     (queueSurfacePresent && (showQueue != queueSurfacePresent || queueSourceReturnPending))
             },
         containerColor = coverAmbientBase(coverAmbientHue(miniBarColor)),
@@ -1681,7 +1709,14 @@ private fun AppRootContent(measureHomeStartup: Boolean, motionSettingsReady: Boo
                     val statementAcknowledged by statementViewModel.acknowledged.collectAsStateWithLifecycle()
                     val statementDialogVisible = statementAcknowledged == false
                     val lastSeenReleaseNotesVersionCode by postUpdateNotesViewModel.lastSeenVersionCode.collectAsStateWithLifecycle()
-                    val postUpdateNotesVisible = startupReady &&
+                    val shouldShowPostUpdateNotes = shouldShowPostUpdateReleaseNotes(
+                        statementAcknowledged = statementAcknowledged,
+                        lastSeenVersionCode = lastSeenReleaseNotesVersionCode,
+                        currentVersionCode = com.songguomusic.app.BuildConfig.VERSION_CODE,
+                        notesVersionCode = CurrentVersionReleaseNotes.VERSION_CODE,
+                        notesBody = CurrentVersionReleaseNotes.MARKDOWN,
+                    )
+                    val canOpenPostUpdateNotes = startupVisualReady &&
                         !statementDialogVisible &&
                         currentRoute == Routes.ROOT &&
                         !accountOwnsInput &&
@@ -1689,13 +1724,26 @@ private fun AppRootContent(measureHomeStartup: Boolean, motionSettingsReady: Boo
                         !homeModuleTrayVisible &&
                         !queueOwnsInput &&
                         !playerTransitionVisible &&
-                        shouldShowPostUpdateReleaseNotes(
-                            statementAcknowledged = statementAcknowledged,
-                            lastSeenVersionCode = lastSeenReleaseNotesVersionCode,
-                            currentVersionCode = com.songguomusic.app.BuildConfig.VERSION_CODE,
-                            notesVersionCode = CurrentVersionReleaseNotes.VERSION_CODE,
-                            notesBody = CurrentVersionReleaseNotes.MARKDOWN,
-                        )
+                        shouldShowPostUpdateNotes
+                    var postUpdateNotesLatched by remember { mutableStateOf(false) }
+                    LaunchedEffect(canOpenPostUpdateNotes, shouldShowPostUpdateNotes, statementDialogVisible) {
+                        if (!shouldShowPostUpdateNotes || statementDialogVisible) {
+                            postUpdateNotesLatched = false
+                        } else if (!postUpdateNotesLatched && canOpenPostUpdateNotes) {
+                            // Debounce briefly so cold-start artwork/playlist hydration settles
+                            // before presenting the dialog; once latched, transient readiness
+                            // dips never unmount and re-open it.
+                            kotlinx.coroutines.delay(POST_UPDATE_NOTES_SETTLE_DELAY_MS)
+                            postUpdateNotesLatched = true
+                        }
+                    }
+                    val postUpdateNotesVisible = shouldKeepPostUpdateReleaseNotesVisible(
+                        alreadyPresented = postUpdateNotesLatched,
+                        shouldShowNotes = shouldShowPostUpdateNotes,
+                        statementDialogVisible = statementDialogVisible,
+                    )
+                    val postUpdateNotesBlocking = postUpdateNotesVisible ||
+                        (shouldShowPostUpdateNotes && !statementDialogVisible)
                     val seenOnboardingScenes by onboardingGuideViewModel.seenScenes.collectAsStateWithLifecycle()
                     val onboardingAnchors = LocalOnboardingAnchors.current
                     val accountSheetExpanded = onboardingAnchors.accountSheetExpanded.value
@@ -1720,7 +1768,7 @@ private fun AppRootContent(measureHomeStartup: Boolean, motionSettingsReady: Boo
                     }
                     val onboardingAllowed = startupReady &&
                         statementAcknowledged == true &&
-                        !postUpdateNotesVisible &&
+                        !postUpdateNotesBlocking &&
                         (!accountOwnsInput || accountActiveForOnboarding) &&
                         !homeSearchActive &&
                         !homeModuleTrayVisible &&
@@ -1728,10 +1776,10 @@ private fun AppRootContent(measureHomeStartup: Boolean, motionSettingsReady: Boo
                         (!playerTransitionVisible || playerActiveForOnboarding || currentRoute == Routes.IMMERSIVE)
                     AppUpdateHost(
                         viewModel = updateViewModel,
-                        allowAutomaticCheck = startupReady && !statementDialogVisible && !postUpdateNotesVisible &&
+                        allowAutomaticCheck = startupReady && !statementDialogVisible && !postUpdateNotesBlocking &&
                             currentRoute == Routes.ROOT &&
                             topLevelPagerState.currentPage != SongChromeDestination.Settings.ordinal,
-                        canShowDialog = !statementDialogVisible && !postUpdateNotesVisible &&
+                        canShowDialog = !statementDialogVisible && !postUpdateNotesBlocking &&
                             currentRoute == Routes.ROOT && !accountOwnsInput,
                         glassColor = miniBarColor,
                     )
@@ -1987,6 +2035,7 @@ private fun AppRootContent(measureHomeStartup: Boolean, motionSettingsReady: Boo
                     })
                     CompositionLocalProvider(
                         LocalPlayerCoverPresentation provides coverPresentation,
+                        LocalPlayerCoverTargetReporter provides remember(session) { session::reportLatestCoverTarget },
                         LocalRetainedPlayerMenuHandoff provides session.moreMenuHandoff,
                     ) {
                     Box(Modifier.fillMaxSize()
@@ -2017,7 +2066,7 @@ private fun AppRootContent(measureHomeStartup: Boolean, motionSettingsReady: Boo
                         clip = true
                         alpha = if (coverPresentation?.awaitingSurfaceDecision == true) 0f
                             else if (coverPresentation?.active?.value == true) 1f
-                            else if (session.songLaunch != null) (p / .18f).coerceIn(0f, 1f)
+                            else if (session.cover?.source?.originToken != null) (p / .18f).coerceIn(0f, 1f)
                             else playerControlsReveal(p)
                     }.testTag("player_surface_content").semantics {
                         this[PlayerCoverProgressKey] = session.progress
@@ -3571,7 +3620,7 @@ private fun AppRootContent(measureHomeStartup: Boolean, motionSettingsReady: Boo
                         }
                         .sourceInputEnabled(!homeModuleTrayVisible && !homeSearchActive && !librarySearchActive && (!playerOwnsInput || holdingMiniGesture) && homeMiniInputAvailable)
                         .then(if (homeModuleTrayVisible || homeSearchActive || librarySearchActive || playerOwnsInput || !homeMiniInputAvailable) Modifier.clearAndSetSemantics { } else Modifier),
-                    false, { !playerOwnsInput && immersiveScenePresence.value < MiniPlayerImmersiveFadeEnd }, true,
+                    false, { !homeModuleTrayVisible && !immersiveOwnsBottom && !playerOwnsInput && immersiveScenePresence.value < MiniPlayerImmersiveFadeEnd }, true,
                 )
                 }
                 if (rootEntry != null && paintHomeTrayChrome) {
@@ -3885,7 +3934,7 @@ private fun AppRootContent(measureHomeStartup: Boolean, motionSettingsReady: Boo
                             glassColor = miniBarColor,
                             sourceAnchor = { surfaceSource.returnAnchor(HomeAccountsSourceKey) },
                             eligible = (rootDirectDraw || committedPageReturnToRoot) && !homeSearchActive && !librarySearchActive &&
-                                !playerOwnsInput,
+                                !homeModuleTrayVisible && !queueOwnsInput && !playerOwnsInput,
                             onSelect = { openRootAccounts() },
                             onClosed = {
                                 chromeScrollMotion.releaseHold(resumeMotion = false)
@@ -4052,6 +4101,9 @@ private fun rememberChromeRouteProgressReporter(
     SideEffect {
         if (eligible && provider != null) motion.bindSource(owner, token, provider)
         else motion.unbindSource(owner, token)
+    }
+    DisposableEffect(motion, owner, token) {
+        onDispose { motion.unbindSource(owner, token) }
     }
     return remember(motion, owner, token) {
         { provider ->

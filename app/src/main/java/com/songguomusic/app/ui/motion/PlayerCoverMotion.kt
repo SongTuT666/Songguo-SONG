@@ -497,6 +497,7 @@ internal fun playerMirrorBounds(clear: Rect, targetClear: Rect, mirror: Rect, pr
 }
 
 internal val LocalPlayerCoverPresentation = staticCompositionLocalOf<PlayerCoverPresentation?> { null }
+internal val LocalPlayerCoverTargetReporter = staticCompositionLocalOf<((String?, Boolean, PlayerCoverTarget?) -> Unit)?> { null }
 internal val PlayerCoverBoundsKey = SemanticsPropertyKey<Rect>("PlayerCoverPaintBounds")
 internal val PlayerCoverSourceBoundsKey = SemanticsPropertyKey<Rect>("PlayerCoverSourceBounds")
 internal val PlayerCoverCornerRadiiKey = SemanticsPropertyKey<List<Float>>("PlayerCoverCornerRadii")
@@ -548,7 +549,7 @@ internal fun PlayerCoverCanvas(presentation: PlayerCoverPresentation, applyTint:
             val canvas = composeCanvas.nativeCanvas
             val reveal = ((p - .08f) / .68f).coerceIn(0f, 1f).let { it * it * (3f - 2f * it) }
             fun reflection(bitmap: Bitmap?, measured: Rect?, top: Boolean) {
-                if (bitmap == null || measured == null || reveal <= 0f) return
+                if (bitmap == null || bitmap.isRecycled || measured == null || reveal <= 0f) return
                 val mirror = playerMirrorBounds(bounds, target.bounds, measured, p, top)
                 val destination = RectF(mirror.left, mirror.top, mirror.right, mirror.bottom)
                 val layer = if (applyTint) canvas.saveLayer(destination, null) else canvas.save()
@@ -571,6 +572,7 @@ internal fun PlayerCoverCanvas(presentation: PlayerCoverPresentation, applyTint:
             }
             reflection(pixels.topExtension, target.topExtensionBounds, true)
             reflection(pixels.bottomExtension, target.bottomExtensionBounds, false)
+            if (pixels.bitmap.isRecycled) return@drawIntoCanvas
             val outer = canvas.save()
             canvas.clipPath(clipPath)
             val hasFeather = pixels.topEdgeFeather > .01f || pixels.bottomEdgeFeather > .01f
@@ -605,12 +607,12 @@ internal fun PlayerCoverCanvas(presentation: PlayerCoverPresentation, applyTint:
             fun edgeInSourceSpace(rect: Rect) = RectF((rect.left - target.bounds.left) / fullScale,
                 (rect.top - target.bounds.top) / fullScale, (rect.right - target.bounds.left) / fullScale,
                 (rect.bottom - target.bounds.top) / fullScale)
-            pixels.topTransition?.let { edge ->
+            pixels.topTransition?.takeUnless { it.isRecycled }?.let { edge ->
                 target.topTransitionBounds?.let { rect ->
                     canvas.drawBitmap(edge, null, edgeInSourceSpace(rect), decorationPaint)
                 }
             }
-            pixels.bottomTransition?.let { edge ->
+            pixels.bottomTransition?.takeUnless { it.isRecycled }?.let { edge ->
                 target.bottomTransitionBounds?.let { rect ->
                     canvas.drawBitmap(edge, null, edgeInSourceSpace(rect), decorationPaint)
                 }

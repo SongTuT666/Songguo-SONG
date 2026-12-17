@@ -15,27 +15,37 @@ import com.songguomusic.app.util.stableSha256Id
 import dagger.hilt.android.qualifiers.ApplicationContext
 import javax.inject.Inject
 import javax.inject.Singleton
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.serialization.json.longOrNull
 import kotlinx.serialization.json.buildJsonArray
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.put
+import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import okhttp3.FormBody
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
 
-internal val Context.spotifyDataStore: DataStore<Preferences> by preferencesDataStore(name = "spotify_session")
+internal val Context.spotifyDataStore: DataStore<Preferences> by preferencesDataStore(
+    name = "spotify_session",
+    corruptionHandler = androidx.datastore.core.handlers.ReplaceFileCorruptionHandler {
+        androidx.datastore.preferences.core.emptyPreferences()
+    },
+)
 
 @Singleton
 class SpotifyRepository @Inject constructor(
@@ -44,6 +54,7 @@ class SpotifyRepository @Inject constructor(
     private val json: Json,
 ) {
     private val client: OkHttpClient get() = clientProvider.get()
+    private val tokenRefreshMutex = Mutex()
     data class Status(val configured: Boolean, val loggedIn: Boolean)
     data class Playlist(
         val id: String,
@@ -64,11 +75,17 @@ class SpotifyRepository @Inject constructor(
         Status(clientId(it).isNotBlank(), !it[Keys.ACCESS_TOKEN].isNullOrBlank())
     }
 
+    private val sessionGeneration = java.util.concurrent.atomic.AtomicLong(0L)
+
     suspend fun logout() {
-        context.spotifyDataStore.edit { prefs ->
-            val configured = prefs[Keys.CLIENT_ID]
-            prefs.clear()
-            configured?.let { prefs[Keys.CLIENT_ID] = it }
+        sessionGeneration.incrementAndGet()
+        tokenRefreshMutex.withLock {
+            sessionGeneration.incrementAndGet()
+            context.spotifyDataStore.edit { prefs ->
+                val configured = prefs[Keys.CLIENT_ID]
+                prefs.clear()
+                configured?.let { prefs[Keys.CLIENT_ID] = it }
+            }
         }
     }
 
@@ -81,8 +98,8 @@ class SpotifyRepository @Inject constructor(
         response.use {
             val text = it.body?.string().orEmpty()
             check(it.isSuccessful) { spotifyError(it.code, text) }
-            (json.parseToJsonElement(text) as? JsonArray)
-                ?.firstOrNull()?.jsonPrimitive?.contentOrNull == "true"
+            ((json.parseToJsonElement(text) as? JsonArray)
+                ?.firstOrNull() as? JsonPrimitive)?.contentOrNull == "true"
         }
     }
 
@@ -118,7 +135,11 @@ class SpotifyRepository @Inject constructor(
                         ?.let { it as? JsonObject }?.string("url").orEmpty(),
                 )
             }
-            url = root.string("next")
+            url = root.string("next")?.let { nextRaw ->
+                nextRaw.toHttpUrlOrNull()
+                    ?.takeIf { it.isHttps && it.host.equals("api.spotify.com", ignoreCase = true) }
+                    ?.toString()
+            }
         }
         playlists
     }
@@ -176,7 +197,9 @@ class SpotifyRepository @Inject constructor(
     suspend fun play(song: Song): String? = withContext(Dispatchers.IO) {
         val token = validToken() ?: return@withContext "请先登录 Spotify"
         val uri = song.externalPlaybackUri ?: "spotify:track:${song.remoteId ?: return@withContext "缺少 Spotify ID"}"
-        val body = "{\"uris\":[\"$uri\"]}".toRequestBody(JSON_MEDIA_TYPE)
+        val body = buildJsonObject {
+            put("uris", buildJsonArray { add(JsonPrimitive(uri)) })
+        }.toString().toRequestBody(JSON_MEDIA_TYPE)
         val request = Request.Builder().url("$API_BASE/me/player/play").bearer(token).put(body).build()
         client.newCall(request).execute().use { response ->
             when (response.code) {
@@ -194,28 +217,50 @@ class SpotifyRepository @Inject constructor(
         if (!access.isNullOrBlank() && (prefs[Keys.EXPIRES_AT] ?: 0L) > System.currentTimeMillis() + 60_000L) {
             return access
         }
-        val refresh = prefs[Keys.REFRESH_TOKEN] ?: return null
-        return refreshToken(refresh)
+        return tokenRefreshMutex.withLock {
+            val generation = sessionGeneration.get()
+            val freshPrefs = context.spotifyDataStore.data.first()
+            val freshAccess = freshPrefs[Keys.ACCESS_TOKEN]
+            if (!freshAccess.isNullOrBlank() && (freshPrefs[Keys.EXPIRES_AT] ?: 0L) > System.currentTimeMillis() + 60_000L) {
+                return@withLock freshAccess
+            }
+            val refresh = freshPrefs[Keys.REFRESH_TOKEN] ?: return@withLock null
+            refreshToken(refresh, generation)
+        }
     }
 
-    private suspend fun refreshToken(refresh: String): String? {
+    private suspend fun refreshToken(refresh: String, expectedGeneration: Long): String? {
         val body = FormBody.Builder()
             .add("client_id", clientId(context.spotifyDataStore.data.first()))
             .add("grant_type", "refresh_token")
             .add("refresh_token", refresh)
             .build()
-        return runCatching {
+        return try {
             val token = executeJson(Request.Builder().url(TOKEN_URL).post(body).build())
-            saveToken(token, fallbackRefresh = refresh)
+            if (sessionGeneration.get() != expectedGeneration) return null
+            saveToken(token, fallbackRefresh = refresh, expectedGeneration = expectedGeneration)
             token.string("access_token")
-        }.getOrNull()
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (_: Exception) {
+            null
+        }
     }
 
-    private suspend fun saveToken(root: JsonObject, fallbackRefresh: String? = null) {
+    private suspend fun saveToken(
+        root: JsonObject,
+        fallbackRefresh: String? = null,
+        expectedGeneration: Long? = null,
+    ) {
         val access = root.string("access_token") ?: error("Spotify token response missing access_token")
         val refresh = root.string("refresh_token") ?: fallbackRefresh
         val expires = root.long("expires_in") ?: 3_600L
         context.spotifyDataStore.edit {
+            if (expectedGeneration != null && (sessionGeneration.get() != expectedGeneration ||
+                    (fallbackRefresh != null && it[Keys.REFRESH_TOKEN] != fallbackRefresh))
+            ) {
+                return@edit
+            }
             it[Keys.ACCESS_TOKEN] = access
             refresh?.let { value -> it[Keys.REFRESH_TOKEN] = value }
             it[Keys.EXPIRES_AT] = System.currentTimeMillis() + expires * 1_000L
@@ -225,7 +270,7 @@ class SpotifyRepository @Inject constructor(
     private fun executeJson(request: Request): JsonObject = client.newCall(request).execute().use { response ->
         val text = response.body?.string().orEmpty()
         check(response.isSuccessful) { "HTTP ${response.code}: $text" }
-        json.parseToJsonElement(text).let { it as JsonObject }
+        json.parseToJsonElement(text) as? JsonObject ?: error("Spotify 返回格式无效")
     }
 
     private fun spotifyError(code: Int, body: String): String = when (code) {
@@ -237,8 +282,8 @@ class SpotifyRepository @Inject constructor(
     private fun Request.Builder.bearer(token: String): Request.Builder = header("Authorization", "Bearer $token")
     private fun JsonObject.obj(key: String): JsonObject? = this[key] as? JsonObject
     private fun JsonObject.array(key: String): JsonArray? = this[key] as? JsonArray
-    private fun JsonObject.string(key: String): String? = this[key]?.jsonPrimitive?.contentOrNull
-    private fun JsonObject.long(key: String): Long? = this[key]?.jsonPrimitive?.longOrNull
+    private fun JsonObject.string(key: String): String? = (this[key] as? JsonPrimitive)?.contentOrNull
+    private fun JsonObject.long(key: String): Long? = (this[key] as? JsonPrimitive)?.longOrNull
 
     private fun stableLong(value: String): Long = stableSha256Id(value)
 

@@ -115,6 +115,7 @@ internal fun ArchiveListeningCurve(
     weekStart: LocalDate,
     onWeekChange: (LocalDate) -> Unit,
     snapshotMonth: YearMonth?,
+    snapshotToday: LocalDate? = null,
     onRequestMonth: (YearMonth) -> Unit = {},
     includeShortListening: Boolean = false,
     excludedSources: Set<String> = emptySet(),
@@ -138,9 +139,10 @@ internal fun ArchiveListeningCurve(
         val target = value.coerceIn(firstMonth, lastMonth)
         if (pendingMonth != target) { pendingMonth = target; currentOnRequest(target) }
     }
-    LaunchedEffect(snapshotMonth, days, includeShortListening, excludedSources) {
-        val window = archiveListeningSnapshotWindow(snapshotMonth, today) ?: return@LaunchedEffect
-        cache = cache.merge(window, days, firstWeek, today)
+    LaunchedEffect(snapshotMonth, snapshotToday, days, includeShortListening, excludedSources) {
+        val effectiveToday = snapshotToday ?: today
+        val window = archiveListeningSnapshotWindow(snapshotMonth, effectiveToday) ?: return@LaunchedEffect
+        cache = cache.merge(window, days, firstWeek, effectiveToday)
     }
     var selectedDateText by rememberSaveable { mutableStateOf(date.toString()) }
     var hostDateText by rememberSaveable { mutableStateOf(date.toString()) }
@@ -289,7 +291,11 @@ internal fun ArchiveListeningCurve(
                 val target = ChronoUnit.WEEKS.between(firstWeek, requestedWeek).toInt().coerceIn(0, weekCount - 1)
                 if (policy.animationsEnabled) {
                     val distance = (target - list.firstVisibleItemIndex) * itemWidth - list.firstVisibleItemScrollOffset
-                    list.animateScrollBy(distance.toFloat(), animationSpec = policy.spatialSpring())
+                    if (kotlin.math.abs(distance) < itemWidth * 2) {
+                        list.animateScrollBy(distance.toFloat(), animationSpec = policy.spatialSpring())
+                    } else {
+                        list.scrollToItem(target)
+                    }
                 } else list.scrollToItem(target)
             }
             LazyRow(state = list, userScrollEnabled = active,

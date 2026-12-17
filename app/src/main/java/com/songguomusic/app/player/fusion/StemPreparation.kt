@@ -3,6 +3,10 @@ package com.songguomusic.app.player.fusion
 import android.content.Context
 import com.songguomusic.app.ai.StemModel
 import com.songguomusic.app.ai.StemSignal
+import java.util.concurrent.Future
+import java.util.concurrent.LinkedBlockingQueue
+import java.util.concurrent.ThreadPoolExecutor
+import java.util.concurrent.TimeUnit
 import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
@@ -10,6 +14,16 @@ import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.runInterruptible
+
+/** Bounded 1-thread async stem disk writer so 11 MB .stem writes never stall the inference receive loop. */
+private val stemDiskWriteExecutor: ThreadPoolExecutor by lazy {
+    ThreadPoolExecutor(1, 1, 15L, TimeUnit.SECONDS, LinkedBlockingQueue()) { task ->
+        Thread({
+            runCatching { android.os.Process.setThreadPriority(5) }
+            task.run()
+        }, "SONG-StemDiskWrite").apply { isDaemon = true }
+    }.apply { allowCoreThreadTimeOut(true) }
+}
 
 internal class StemResult(val offer: FusionOffer?, val label: String, private val full: Boolean = false,
                           val note: String = "") {
@@ -65,8 +79,16 @@ internal suspend fun prepareStems(
     class Missing(val piece: StemPair.Piece, var id: String?, var precomputedInput: FloatArray? = null)
     // Calls to accept() are sequential, including cache hits. Reuse one
     // restore buffer across the entire job, never across concurrent pairs.
-    val modelRevision = StemModel.activeRevision(context.noBackupFilesDir)
-    val resampled = FloatArray(2*StemSignal.INPUT)
+    val modelRevision = runInterruptible(Dispatchers.IO) { StemModel.activeRevision(context.noBackupFilesDir) }
+    val resampled = runInterruptible(Dispatchers.Default) { FloatArray(2*StemSignal.INPUT) }
+    val freeNow = runtime.maxMemory() - (runtime.totalMemory() - runtime.freeMemory())
+    var parallelRestoreBuffers: Array<FloatArray>? = if (
+        runtime.availableProcessors() >= 4 && freeNow >= 120L * 1024 * 1024
+    ) {
+        runInterruptible(Dispatchers.Default) {
+            arrayOf(resampled, FloatArray(2 * StemSignal.INPUT), FloatArray(2 * StemSignal.INPUT))
+        }
+    } else null
     val missing = ArrayList<Missing>()
     val canHitDiskStems = job.key != null && job.cacheRevision == disk.revision &&
         runInterruptible(Dispatchers.IO) { disk.hasCachedStems() }
@@ -74,7 +96,6 @@ internal suspend fun prepareStems(
     fun vacant(i: Int) = slots[i] ?: FloatArray(StemBlocks.COUNT).also { slots[i] = it }
     var restored: Array<FloatArray>? = null
     var retainedInputs = 0
-    val freeNow = runtime.maxMemory() - (runtime.totalMemory() - runtime.freeMemory())
     val maxRetained = if (freeNow >= 160L * 1024 * 1024) 4 else 2
     if (!canHitDiskStems) {
         for (piece in pair.pieces) {
@@ -114,7 +135,11 @@ internal suspend fun prepareStems(
                 val (input, id) = hashed[j]
                 val accepted = runInterruptible(Dispatchers.IO) {
                     val cached = disk.readStems(id, restored, job.cacheRevision)?.also { restored = it }
-                    cached != null && piece.accept(input, cached, resampled, altPair)
+                    cached != null && piece.accept(
+                        input, cached, resampled, altPair,
+                        alreadyVerified = false,
+                        parallelBuffers = parallelRestoreBuffers,
+                    )
                 }
                 if (accepted) {
                     probePool.addLast(input)
@@ -149,61 +174,115 @@ internal suspend fun prepareStems(
         var failure = ""
         var failureStatus = StemStatus.UNKNOWN
         var received = 0
-        val ok = finishStemBatch(missing.size, { !rejected && current() && canRetry() }) { first, accepted ->
-            if (first > 0) resumed = first
-            coroutineScope {
-                var prefetch: Deferred<FloatArray>? = null
-                var prefetchIndex = -1
-                fun schedulePrefetch(target: Int) {
-                    if (target >= missing.size || !current()) return
-                    if (missing[target].precomputedInput != null) return
-                    val slot = vacant(target % 2)
-                    prefetchIndex = target
-                    prefetch = async(Dispatchers.Default) {
-                        missing[target].piece.input(slot)
+        val canCacheStems = job.key != null && job.cacheRevision == disk.revision
+        val freeForWrite = runtime.maxMemory() - (runtime.totalMemory() - runtime.freeMemory())
+        var asyncWriteParts: Array<FloatArray>? = if (canCacheStems && freeForWrite >= 160L * 1024 * 1024) {
+            Array(4) { FloatArray(StemBlocks.COUNT) }
+        } else null
+        var asyncWritePcm: FloatArray? = if (asyncWriteParts != null) FloatArray(StemBlocks.COUNT) else null
+        val ok = try {
+            finishStemBatch(missing.size, { !rejected && current() && canRetry() }) { first, accepted ->
+                if (first > 0) resumed = first
+                coroutineScope {
+                    var prefetch: Deferred<FloatArray>? = null
+                    var prefetchIndex = -1
+                    var pendingWrite: Future<*>? = null
+                    fun awaitPendingWrite(cancelIfStale: Boolean) {
+                        val running = pendingWrite ?: return
+                        pendingWrite = null
+                        if (cancelIfStale && !current()) {
+                            running.cancel(true)
+                        }
+                        runCatching { running.get() }
                     }
-                }
-                try {
-                    StemClient.split(context, missing.size - first, { offset ->
-                        val i = first + offset
-                        val item = missing[i]
-                        val precomputed = item.precomputedInput
-                        item.precomputedInput = null
-                        val pcm = when {
-                            precomputed != null -> precomputed
-                            prefetchIndex == i && prefetch != null -> {
-                                val nextJob = prefetch!!
-                                prefetch = null
-                                prefetchIndex = -1
-                                nextJob.await()
-                            }
-                            else -> item.piece.input(vacant(i % 2))
+                    fun schedulePrefetch(target: Int) {
+                        if (target >= missing.size || !current()) return
+                        if (missing[target].precomputedInput != null) return
+                        val slot = vacant(target % 2)
+                        prefetchIndex = target
+                        prefetch = async(Dispatchers.Default) {
+                            missing[target].piece.input(slot)
                         }
-                        if (offset == 0) schedulePrefetch(i + 1)
-                        pcm
-                    }, current = current, onStatus = { failureStatus = it }, failed = { failure = it }) { offset, pcm, parts ->
-                        val i = first + offset
-                        val item = missing[i]
-                        if (!current()) return@split false
-                        if (!item.piece.accept(pcm, parts, resampled, altPair)) {
-                            rejected = true
-                            return@split false
-                        }
-                        accepted()
-                        received++
-                        if (job.key != null && job.cacheRevision == disk.revision) {
-                            val id = item.id ?: StemBlocks.digest(pcm, modelRevision, digestScratch)
-                            synchronized(disk) {
-                                if (current()) disk.writeStems(id, parts, job.cacheRevision)
-                            }
-                        }
-                        schedulePrefetch(i + 2)
-                        current()
                     }
-                } finally {
-                    prefetch?.cancel()
+                    try {
+                        StemClient.split(context, missing.size - first, { offset ->
+                            val i = first + offset
+                            val item = missing[i]
+                            val precomputed = item.precomputedInput
+                            item.precomputedInput = null
+                            val pcm = when {
+                                precomputed != null -> precomputed
+                                prefetchIndex == i && prefetch != null -> {
+                                    val nextJob = prefetch!!
+                                    prefetch = null
+                                    prefetchIndex = -1
+                                    nextJob.await()
+                                }
+                                else -> item.piece.input(vacant(i % 2))
+                            }
+                            if (offset == 0) schedulePrefetch(i + 1)
+                            pcm
+                        }, current = current, onStatus = { failureStatus = it }, failed = { failure = it }) { offset, pcm, parts ->
+                            val i = first + offset
+                            val item = missing[i]
+                            if (!current()) return@split false
+                            if (!item.piece.accept(
+                                    pcm, parts, resampled, altPair,
+                                    alreadyVerified = true,
+                                    parallelBuffers = parallelRestoreBuffers,
+                                )
+                            ) {
+                                rejected = true
+                                return@split false
+                            }
+                            accepted()
+                            received++
+                            if (job.key != null && job.cacheRevision == disk.revision) {
+                                val writeParts = asyncWriteParts
+                                val writePcm = asyncWritePcm
+                                if (writeParts != null && writePcm != null) {
+                                    awaitPendingWrite(cancelIfStale = true)
+                                    if (!current()) return@split false
+                                    val knownId = item.id
+                                    for (lane in 0 until 4) {
+                                        System.arraycopy(parts[lane], 0, writeParts[lane], 0, StemBlocks.COUNT)
+                                    }
+                                    if (knownId == null) {
+                                        System.arraycopy(pcm, 0, writePcm, 0, StemBlocks.COUNT)
+                                    }
+                                    pendingWrite = stemDiskWriteExecutor.submit {
+                                        runCatching {
+                                            if (!current() || job.cacheRevision != disk.revision) return@runCatching
+                                            val id = knownId ?: StemBlocks.digest(writePcm, modelRevision, digestScratch)
+                                            synchronized(disk) {
+                                                if (current() && job.cacheRevision == disk.revision) {
+                                                    disk.writeStems(id, writeParts, job.cacheRevision)
+                                                }
+                                            }
+                                        }
+                                    }
+                                } else {
+                                    val id = item.id ?: StemBlocks.digest(pcm, modelRevision, digestScratch)
+                                    synchronized(disk) {
+                                        if (current()) disk.writeStems(id, parts, job.cacheRevision)
+                                    }
+                                }
+                            }
+                            if (!current()) return@split false
+                            // Schedule prefetch for (i + 2) only AFTER `pcm` (slot `i % 2`) has been
+                            // copied/digested above, because `(i + 2) % 2 == i % 2` reuses the same slot.
+                            schedulePrefetch(i + 2)
+                            true
+                        }
+                    } finally {
+                        prefetch?.cancel()
+                        awaitPendingWrite(cancelIfStale = true)
+                    }
                 }
             }
+        } finally {
+            asyncWriteParts = null
+            asyncWritePcm = null
         }
         if (!ok) {
             val transientResource = !rejected && failureStatus in setOf(
@@ -219,28 +298,32 @@ internal suspend fun prepareStems(
             return StemResult(null, label, note = "$why（$received/${missing.size} 块）")
         }
     }
+    parallelRestoreBuffers = null
     if (!current()) return null
+    val total = pair.pieces.size
+    var primaryPair: StemPair? = pair
     val reasons = StringBuilder()
-    val primaryResult = runInterruptible(Dispatchers.Default) {
-        StemMixer.mix(base, pair) { note ->
+    val primaryResult = runInterruptible(fusionBackgroundDispatcher) {
+        StemMixer.mix(base, checkNotNull(primaryPair)) { note ->
             val candidate = note.substringBefore(':')
             if (candidate != "std" && candidate != "classic") {
                 reasons.append('-').append(candidate).append('-').append(note.substringAfterLast('-'))
             }
         }
     }
+    // Release primary's ~65 MB stem lanes before evaluating altPair to avoid dual peak-RAM retention.
+    primaryPair = null
     val altResult = if (altOffer != null && altPair != null && current()) {
-        runInterruptible(Dispatchers.Default) {
+        runInterruptible(fusionBackgroundDispatcher) {
             StemMixer.mix(altOffer, altPair)
         }
     } else null
     val choseAlt = altResult != null && (primaryResult == null || altResult.score >= primaryResult.score + 0.012)
     val result = (if (choseAlt) altResult else primaryResult)
-        ?: return StemResult(null, "review$reasons", full, "分轨 ${pair.pieces.size} 块，成品复评保留标准智能")
-    runInterruptible(Dispatchers.Default) { result.offer.prepareOutput() }
+        ?: return StemResult(null, "review$reasons", full, "分轨 $total 块，成品复评保留标准智能")
+    runInterruptible(fusionBackgroundDispatcher) { result.offer.prepareOutput() }
     val expected = if (choseAlt) checkNotNull(altOffer) else base
     check(result.offer.time === expected.time && result.offer.samples.size == expected.samples.size)
-    val total = pair.pieces.size
     val roles = result.evidence?.let { "-x${it.arrangedMs}-v${it.sungMs}" }.orEmpty()
     val detail = "${result.changedMs}ms-w$total-c${total-missing.size}-d${result.dualMs}" +
         (if (resumed > 0) "-resumed$resumed" else "") +

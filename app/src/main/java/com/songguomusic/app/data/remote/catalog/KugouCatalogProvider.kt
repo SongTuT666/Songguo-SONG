@@ -297,13 +297,12 @@ class KugouCatalogProvider @Inject constructor(
                 ?: throw CatalogLoadException("酷狗返回的列表资料不完整，请稍后重试"))
         } else firstRows
         val selected = rows.drop(skip).take(size)
-        val consumed = start.toLong() + selected.size
-        val next = when {
-            selected.isEmpty() || consumed > Int.MAX_VALUE -> null
-            total != null -> consumed.toInt().takeIf { it < total }
-            selected.size == size -> consumed.toInt()
-            else -> null
+        val nextBoundary = if (skip == 0) page * size else start.toLong() + selected.size
+        val hasMore = selected.isNotEmpty() && when {
+            total != null -> nextBoundary < total
+            else -> firstRows.size >= size
         }
+        val next = nextBoundary.takeIf { hasMore && it <= Int.MAX_VALUE }?.toInt()
         val parsed = selected.mapNotNull { (it as? JsonObject)?.let(parse) }
         if (selected.isNotEmpty() && parsed.isEmpty()) throw CatalogLoadException("酷狗返回的列表资料不完整，请稍后重试")
         return CatalogPage(parsed, next, total)
@@ -349,13 +348,14 @@ internal fun parseKugouAlbumSearchPage(root: JsonObject, offset: Int, limit: Int
         else throw CatalogLoadException("酷狗返回的专辑搜索资料不完整，请稍后重试")
     val start = offset.coerceAtLeast(0)
     val size = limit.coerceIn(1, 100)
+    val page = start.toLong() / size + 1L
     val selected = rows.drop(start % size)
     val albums = selected.mapNotNull { (it as? JsonObject)?.let(::parseKugouCatalogAlbum)?.takeIf { it.name.isNotBlank() } }
         .distinctBy(CatalogAlbum::stableKey)
     if (selected.isNotEmpty() && albums.isEmpty()) throw CatalogLoadException("酷狗返回的专辑搜索资料不完整，请稍后重试")
-    val end = start.toLong() + selected.size
-    val more = selected.isNotEmpty() && (total?.let { end < it } ?: (rows.size >= size))
-    return CatalogPage(albums, end.takeIf { more && it <= Int.MAX_VALUE }?.toInt(), total)
+    val nextSlot = page * size
+    val more = selected.isNotEmpty() && (total?.let { nextSlot < it } ?: (rows.size >= size))
+    return CatalogPage(albums, nextSlot.takeIf { more && it <= Int.MAX_VALUE }?.toInt(), total)
 }
 
 internal fun <T> kugouCatalogSlice(items: List<T>, offset: Int, limit: Int): CatalogPage<T> {
@@ -511,8 +511,9 @@ internal fun parseKugouCatalogSong(
     val albumAudioId = kgNumericId(item.kgText("album_audio_id", "MixSongID", "mixsongid", "AlbumAudioID"))
     val artwork = kgArtwork(item.kgText("Image", "imgurl", "cover", "album_img")
         ?: item.kgObject("trans_param")?.kgText("union_cover")) ?: album?.artworkUrl
-    val rawDuration = item.kgLong("duration", "Duration", "timelen", "time_length") ?: 0
-    val duration = if (item.containsKey("timelen") || item.containsKey("time_length")) rawDuration else rawDuration * 1_000L
+    val duration = item.kgLong("timelen", "time_length")
+        ?: item.kgLong("duration", "Duration")?.times(1_000L)
+        ?: 0L
     val privilege = item.kgText("privilege", "Privilege", "media_privilege")
     return Song(
         id = albumAudioId?.toLongOrNull() ?: kgStableId("KUGOU:$hash"),

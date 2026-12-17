@@ -1,5 +1,7 @@
 package com.songguomusic.app.ui.screens.mine
 
+import android.app.Activity
+import android.content.ContextWrapper
 import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.animateContentSize
@@ -66,6 +68,7 @@ import androidx.compose.ui.input.pointer.changedToUp
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.platform.testTag
@@ -286,10 +289,18 @@ internal fun MusicSourceSwitcher(
         if ((pluginRequest != null && pluginRequest.token != pending.token) ||
             (!busy && !pluginState.loginInProgress)) refreshingPrompt = null
     }
-    DisposableEffect(viewModel, pluginViewModel) {
+    val hostContext = LocalContext.current
+    val hostActivity = remember(hostContext) {
+        generateSequence(hostContext) { (it as? ContextWrapper)?.baseContext }
+            .filterIsInstance<Activity>()
+            .firstOrNull()
+    }
+    DisposableEffect(viewModel, pluginViewModel, hostActivity) {
         onDispose {
-            viewModel.cancelPendingOpen()
-            pluginViewModel.leaveSection()
+            if (hostActivity?.isChangingConfigurations != true) {
+                viewModel.cancelPendingOpen()
+                pluginViewModel.leaveSection()
+            }
             latestHandlerChanged(null)
             latestBackStateChanged(false)
         }
@@ -473,22 +484,36 @@ internal fun MusicSourceSwitcher(
                             val tagPrefix = if (complete) "source_select" else "source_quick"
                             val rowKey = row.key.replace(':', '_')
                             val confirmingLogout = complete && armedLogout == row.key
-                            val refreshLabel = "刷新${row.sourceName}账号"
-                            val refreshEnabled = rowEnabled && builtin?.loading != true
+                            val sessionExpired = builtin?.sessionExpired == true
+                            val refreshLabel = if (sessionExpired) "重新登录${row.sourceName}账号" else "刷新${row.sourceName}账号"
+                            val refreshEnabled = rowEnabled && (sessionExpired || builtin?.loading != true)
                             val avatarRefresh = if (complete) Modifier
                                 .testTag("source_refresh_avatar_$rowKey")
                                 .clickable(enabled = refreshEnabled, role = Role.Button, onClickLabel = refreshLabel, onClick = {
-                                    if (builtin != null) onRefresh(builtin.source)
-                                    else if (pluginId != null) pluginViewModel.select(pluginId)
+                                    if (builtin != null) {
+                                        if (sessionExpired) onLogin(builtin.source) else onRefresh(builtin.source)
+                                    } else if (pluginId != null) pluginViewModel.select(pluginId)
                                 })
                                 .then(if (rowEnabled && !refreshEnabled) Modifier.pointerInput(Unit) {
                                     detectTapGestures(onTap = {})
                                 } else Modifier)
                             else Modifier
+                            val signedInSubtitle = when {
+                                sessionExpired && complete -> "登录已过期 · 点击头像重登"
+                                sessionExpired -> "登录已过期，请重新登录"
+                                builtin?.checkedInToday == true -> "今日已签到"
+                                else -> null
+                            }
+                            val signedInSourceLabel = when {
+                                sessionExpired -> "${row.sourceName} · 登录已过期"
+                                builtin?.checkedInToday == true -> "${row.sourceName} · 今日已签到"
+                                else -> row.sourceName
+                            }
                             SourceRow(
                                 title = row.nickname,
-                                subtitle = "今日已签到".takeIf { builtin?.checkedInToday == true },
-                                sourceLabel = if (builtin?.checkedInToday == true) "${row.sourceName} · 今日已签到" else row.sourceName,
+                                subtitle = signedInSubtitle,
+                                subtitleError = sessionExpired,
+                                sourceLabel = signedInSourceLabel,
                                 modifier = rowModifier,
                                 selected = selected,
                                 enabled = rowEnabled,
@@ -705,6 +730,7 @@ private fun SourceRow(
     title: String,
     modifier: Modifier = Modifier,
     subtitle: String? = null,
+    subtitleError: Boolean = false,
     sourceLabel: String = title,
     selected: Boolean,
     enabled: Boolean,
@@ -738,7 +764,7 @@ private fun SourceRow(
                 maxLines = 1, overflow = TextOverflow.Ellipsis)
             val rowSubtitle = if (confirmingLogout) "确认退出？" else subtitle
             if (rowSubtitle != null) {
-                Text(rowSubtitle, color = if (confirmingLogout) logoutInk else SettingsReferenceGlassSecondaryInk,
+                Text(rowSubtitle, color = if (confirmingLogout || subtitleError) logoutInk else SettingsReferenceGlassSecondaryInk,
                     style = MaterialTheme.typography.bodySmall,
                     maxLines = 2, overflow = TextOverflow.Ellipsis)
             }

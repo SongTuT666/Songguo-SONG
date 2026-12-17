@@ -8,9 +8,10 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.draw.drawWithContent
+import androidx.compose.ui.draw.drawWithCache
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.*
+import androidx.compose.ui.graphics.drawscope.translate
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.liveRegion
@@ -97,14 +98,25 @@ internal fun PlayerMixCue(viewModel: NowPlayingViewModel) {
                 cue.second,
                 modifier = if (!shimmer) Modifier else Modifier
                     .graphicsLayer { compositingStrategy = CompositingStrategy.Offscreen }
-                    .drawWithContent {
-                        drawContent()
+                    .drawWithCache {
                         val radius = size.width * .38f
-                        if (radius > 0f) {
-                            val x = (size.width + 2 * radius) * phase.value - radius
-                            val dim = Color.White.copy(alpha = .68f)
-                            drawRect(Brush.horizontalGradient(listOf(dim, Color.White, dim), x - radius, x + radius),
-                                blendMode = BlendMode.DstIn)
+                        val dim = Color.White.copy(alpha = .68f)
+                        val shimmerBrush = if (radius > 0f) {
+                            Brush.horizontalGradient(listOf(dim, Color.White, dim), -radius, radius)
+                        } else null
+                        onDrawWithContent {
+                            drawContent()
+                            if (shimmerBrush != null) {
+                                val x = (size.width + 2f * radius) * phase.value - radius
+                                translate(left = x) {
+                                    drawRect(
+                                        brush = shimmerBrush,
+                                        topLeft = Offset(-x, 0f),
+                                        size = size,
+                                        blendMode = BlendMode.DstIn,
+                                    )
+                                }
+                            }
                         }
                     },
                 style = MaterialTheme.typography.labelSmall,

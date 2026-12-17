@@ -211,6 +211,9 @@ fun PlaylistScreen(
                                     }
                                 }
                             },
+                            isCurrentTrack = controls.isCurrentRow(originalIndex),
+                            isPlaying = controls.playing,
+                            playbackPhase = controls::playbackPhase,
                         )
                         }
                         }

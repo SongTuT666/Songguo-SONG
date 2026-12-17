@@ -30,10 +30,26 @@
   function prepare(f,url){
     f.url=url;
     EmilyScene.setCover(url,{transaction:true,preview:true,onPrepared:function(commit,token,canvas){
-      if(flow!==f||f.owner!==f.from||f.url!==url)return;
+      if(flow!==f||(f.owner!==f.from&&f.owner!==f.to)||f.url!==url)return;
       f.commit=commit;
       if(root.SongDuetPalette)root.SongDuetPalette.prepare(f.to,canvas);
-    },onError:function(){/* The ordinary host packet will supply B if possible. */}});
+      if(!f.live&&(f.target>0||f.owner===f.to)){
+        if(!begin(f,f.commit,true))f.commit=null;
+        else if(f.owner===f.to){
+          f.old=null;
+          if(EmilyScene.onCoverReady)EmilyScene.onCoverReady();
+          if(root.EmilyHost&&root.EmilyHost.onPreviewStateChange)root.EmilyHost.onPreviewStateChange(f.to,true);
+        }
+      }
+    },onError:function(){
+      if(flow===f&&f.url===url){
+        f.url='';
+        if(f.owner===f.to&&root.EmilyHost&&root.EmilyHost.onPreviewStateChange){
+          root.EmilyHost.onPreviewStateChange(f.to,false);
+        }
+      }
+      /* The ordinary host packet will supply B if possible. */
+    }});
   }
   // Called once per accepted transport, including the title change half way through a mix.
   // Return true on a change when the old field should be held until the real cover is ready.
@@ -69,6 +85,7 @@
   }
   function holding(key){return !!flow&&flow.owner===key&&flow.to===key;}
   function ownsPreview(key){return holding(key)&&flow.live&&flow.preview;}
+  function preparing(key){return !!flow&&flow.to===key&&!flow.live&&!!flow.url&&!flow.commit;}
   function commitCurrent(key,commit){
     if(!holding(key)||flow.live)return false;
     return begin(flow,commit,false);
@@ -90,6 +107,6 @@
   function state(){
     return flow?{live:flow.live,clock:flow.clock,progress:flow.progress,target:flow.target}:null;
   }
-  root.SongCoverHandoff={transport:transport,holding:holding,ownsPreview:ownsPreview,
+  root.SongCoverHandoff={transport:transport,holding:holding,ownsPreview:ownsPreview,preparing:preparing,
     commitCurrent:commitCurrent,step:step,reset:function(){finish(false);},state:state};
 })(window);

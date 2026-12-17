@@ -137,7 +137,7 @@ internal object QishuiSongProvider {
         val client = playbackClient(calls)
         val normalizedQuality = normalizePlaybackQuality(MusicSource.QISHUI, requestedQuality)
         val authCookie = cookie?.trim()?.takeIf(String::isNotBlank)
-        val attempts = buildList {
+        val attempts = ArrayDeque<Pair<okhttp3.HttpUrl, String?>>().apply {
             if (authCookie != null) add(authorizedPlaybackEndpoint to authCookie)
             if (System.currentTimeMillis() >= trackV2CooldownUntilMs) {
                 add(trackV2PlaybackEndpoint to authCookie)
@@ -148,7 +148,10 @@ internal object QishuiSongProvider {
         var lastResolution: RemoteMusicRepository.PlaybackResolution? = null
         var preview: RemoteMusicRepository.PlaybackResolution? = null
         var encryptedOnly: RemoteMusicRepository.PlaybackResolution? = null
-        for ((endpoint, endpointCookie) in attempts) {
+        var retriedAccount = false
+        while (attempts.isNotEmpty()) {
+            val (endpoint, endpointCookie) = attempts.removeFirst()
+            val accountRequest = endpoint == authorizedPlaybackEndpoint && endpointCookie != null
             if (endpoint == fallbackPlaybackEndpoint && (preview != null || encryptedOnly != null)) break
             val url = endpoint.newBuilder()
                 .addQueryParameter("device_platform", "web")
@@ -165,6 +168,7 @@ internal object QishuiSongProvider {
                 .header("Accept", "application/json,text/plain,*/*")
                 .header("User-Agent", WEB_USER_AGENT)
                 .apply {
+                    if (accountRequest) header("Cache-Control", "no-cache, no-store")
                     // Only attach Qishui cookies to first-party api.qishui.com.
                     if (endpointCookie != null && endpoint.host == "api.qishui.com") {
                         header("Cookie", endpointCookie)
@@ -175,26 +179,35 @@ internal object QishuiSongProvider {
             var playerInfoFallbackUrl: String? = null
             var observedRoot: JsonObject? = null
             var terminal = false
+            var temporaryFailure = false
             val parsed = try {
                 client.newCall(request).readCancellable { response ->
                     val code = response.code
                     if (!response.isSuccessful) {
                         terminal = code == 401 || code == 403 || code == 429
+                        temporaryFailure = code == 408 || code in 500..599
                         logResolution(
                             trackId = trackId, host = endpoint.host, path = endpoint.encodedPath,
                             httpCode = code, requested = normalizedQuality,
                             resolved = null, bitrate = null, codec = null, preview = false,
                             authPresent = endpointCookie != null, result = "http_error",
                         )
-                        val message = when (code) {
-                            429 -> "汽水音乐请求频率受限，请稍后重试"
+                        val message = when {
+                            code == 401 && endpointCookie != null -> "汽水音乐登录已过期，请重新扫码登录"
+                            code == 429 -> "汽水音乐请求频率受限，请稍后重试"
                             else -> "汽水音乐播放地址获取失败（HTTP $code）"
                         }
-                        return@readCancellable RemoteMusicRepository.PlaybackResolution(null, message)
+                        val failureKind = when {
+                            code == 401 && endpointCookie != null -> PlaybackFailureKind.SESSION
+                            code == 429 -> PlaybackFailureKind.RATE_LIMIT
+                            else -> null
+                        }
+                        return@readCancellable RemoteMusicRepository.PlaybackResolution(null, message, failureKind = failureKind)
                     }
                     val body = response.body.string()
                     val root = runCatching { json.parseToJsonElement(body) as? JsonObject }.getOrNull()
                     if (root == null) {
+                        temporaryFailure = true
                         if (endpoint == trackV2PlaybackEndpoint) {
                             val failures = ++trackV2ConsecutiveFailures
                             if (body.isBlank() || failures >= TRACK_V2_FAILURE_THRESHOLD) {
@@ -213,7 +226,7 @@ internal object QishuiSongProvider {
                         trackV2CooldownUntilMs = 0L
                         trackV2ConsecutiveFailures = 0
                     }
-                    trackRejection(song, root, requireReceipt = endpoint == authorizedPlaybackEndpoint)?.let { rejection ->
+                    trackRejection(song, root, accountRequest = accountRequest)?.let { rejection ->
                         terminal = rejection.observedSong != null
                         logResolution(
                             trackId = trackId, host = endpoint.host, path = endpoint.encodedPath,
@@ -229,7 +242,7 @@ internal object QishuiSongProvider {
                         ?: ((root["seo_track"] as? JsonObject)?.get("track_player") as? JsonObject)
                     playerInfoFallbackUrl = tp?.primitiveText("url_player_info")?.takeIf(::isAllowedPlayerInfoUrl)
                     parseValidatedTrack(song, normalizedQuality, root, json,
-                        accountGrant = endpoint == authorizedPlaybackEndpoint && endpointCookie != null,
+                        accountGrant = accountRequest,
                     ).also { resolution ->
                         val resolvedSong = resolution.song
                         logResolution(
@@ -258,7 +271,8 @@ internal object QishuiSongProvider {
                 }
             } catch (cancelled: CancellationException) {
                 throw cancelled
-            } catch (_: Exception) {
+            } catch (error: Exception) {
+                temporaryFailure = error is java.io.IOException
                 logResolution(
                     trackId = trackId, host = endpoint.host, path = endpoint.encodedPath,
                     httpCode = 0, requested = normalizedQuality,
@@ -268,11 +282,20 @@ internal object QishuiSongProvider {
                 RemoteMusicRepository.PlaybackResolution(null, "汽水音乐连接失败，请稍后重试")
             }
             if (terminal) return parsed
+            // A transient failure on the account route must not immediately turn into a public preview.
+            // Never retry a refusal, a rate limit or a real preview decision here.
+            if (accountRequest && temporaryFailure && !retriedAccount) {
+                retriedAccount = true
+                kotlinx.coroutines.delay(180L)
+                attempts.addFirst(endpoint to endpointCookie)
+                continue
+            }
             val parsedSong = parsed.song
             val parsedRank = parsedSong?.platformData?.get("playback_resolved_quality")
                 ?.let { runCatching { PlaybackQuality.valueOf(it) }.getOrNull()?.rank }
             if (parsedSong != null && !parsedSong.isTrial &&
-                (parsedRank == null || parsedRank >= normalizedQuality.rank || playerInfoFallbackUrl == null || observedRoot == null)
+                (parsedSong.qishuiPlayback != null || parsedRank == null || parsedRank >= normalizedQuality.rank ||
+                    playerInfoFallbackUrl == null || observedRoot == null)
             ) {
                 return parsed
             }
@@ -462,7 +485,7 @@ internal object QishuiSongProvider {
     private fun trackRejection(
         song: Song,
         root: JsonObject,
-        requireReceipt: Boolean = false,
+        accountRequest: Boolean = false,
     ): RemoteMusicRepository.PlaybackResolution? {
         fun refused(reason: String) = RemoteMusicRepository.PlaybackResolution(null, reason, observedSong = song)
         val trackId = song.remoteId?.takeIf(::isQishuiCatalogId)
@@ -472,6 +495,13 @@ internal object QishuiSongProvider {
         val confirmed = try {
             qishuiBusinessSuccess(root)
         } catch (rejected: QishuiBusinessRejection) {
+            // Only the signed-in track request can expire this login. A preview is not an auth error.
+            if (accountRequest && isQishuiAuthExpiredError(rejected)) {
+                return RemoteMusicRepository.PlaybackResolution(
+                    null, "汽水音乐登录已过期，请重新扫码登录",
+                    observedSong = song, failureKind = PlaybackFailureKind.SESSION,
+                )
+            }
             return refused(rejected.message ?: AUDIO_UNAVAILABLE)
         } catch (_: IllegalStateException) {
             return refused("汽水音乐返回的播放状态无效，请重试")
@@ -497,7 +527,7 @@ internal object QishuiSongProvider {
         // /luna/track omits default-valued status_code=0 on success. Its status_info
         // includes a request receipt; only accept that envelope with a matching track.
         val receipt = (root["status_info"] as? JsonObject)?.primitiveText("log_id")
-        if ((requireReceipt && !confirmed && receipt == null) || tracks.none { it.primitiveText("id") == trackId }) {
+        if ((accountRequest && !confirmed && receipt == null) || tracks.none { it.primitiveText("id") == trackId }) {
             return RemoteMusicRepository.PlaybackResolution(null, "汽水音乐返回的播放资料不完整，请重试")
         }
         return null

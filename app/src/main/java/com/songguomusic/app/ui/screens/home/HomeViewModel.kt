@@ -880,24 +880,106 @@ class HomeViewModel @Inject constructor(
 
     private fun observePlatformDiscovery() {
         viewModelScope.launch {
-            runCatching { platformDiscoveryRepository.restoreDiskCaches() }
-            browsingSource
-                .map { it?.key }
+            try {
+                platformDiscoveryRepository.restoreDiskCaches()
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (_: Exception) {
+            }
+            val accountKeys = combine(
+                platformAccountRepository.session(MusicSource.KUGOU)
+                    .map { s -> s?.takeIf { it.loggedIn }?.userId.orEmpty() },
+                platformAccountRepository.session(MusicSource.QQ)
+                    .map { s -> s?.takeIf { it.loggedIn }?.userId.orEmpty() },
+                platformAccountRepository.session(MusicSource.BODIAN)
+                    .map { s -> s?.takeIf { it.loggedIn }?.userId.orEmpty() },
+            ) { kugou, qq, bodian ->
+                mapOf(
+                    MusicSource.KUGOU to kugou,
+                    MusicSource.QQ to qq,
+                    MusicSource.BODIAN to bodian,
+                )
+            }
+            val lastObservedAccount = mutableMapOf<MusicSource, String>()
+            combine(
+                browsingSource.map { it?.key },
+                accountKeys,
+            ) { sourceKey, accounts ->
+                val activeSource = when (sourceKey) {
+                    "builtin:KUGOU" -> MusicSource.KUGOU
+                    "builtin:QQ" -> MusicSource.QQ
+                    "builtin:BODIAN" -> MusicSource.BODIAN
+                    else -> null
+                }
+                sourceKey to (activeSource?.let { accounts[it].orEmpty() }.orEmpty())
+            }
                 .distinctUntilChanged()
-                .collectLatest { sourceKey ->
-                    when (sourceKey) {
-                        "builtin:KUGOU" -> coroutineScope {
-                            launch { runCatching { platformDiscoveryRepository.loadKugouRecommendedPlaylists(forceRefresh = false) } }
-                            launch { runCatching { platformDiscoveryRepository.ensureKugouScenesLoaded() } }
-                            launch { runCatching { platformDiscoveryRepository.warmKugouModeCovers() } }
+                .collectLatest { (sourceKey, activeAccount) ->
+                    val activeSource = when (sourceKey) {
+                        "builtin:KUGOU" -> MusicSource.KUGOU
+                        "builtin:QQ" -> MusicSource.QQ
+                        "builtin:BODIAN" -> MusicSource.BODIAN
+                        else -> null
+                    } ?: return@collectLatest
+                    val previousAccount = lastObservedAccount.put(activeSource, activeAccount)
+                    val accountChanged = previousAccount != null && previousAccount != activeAccount
+                    if (accountChanged) {
+                        platformDiscoveryRepository.clearForAccountChange(activeSource)
+                    }
+                    when (activeSource) {
+                        MusicSource.KUGOU -> coroutineScope {
+                            launch {
+                                try {
+                                    platformDiscoveryRepository.loadKugouRecommendedPlaylists(forceRefresh = accountChanged)
+                                } catch (cancelled: CancellationException) {
+                                    throw cancelled
+                                } catch (_: Exception) {
+                                }
+                            }
+                            launch {
+                                try {
+                                    platformDiscoveryRepository.ensureKugouScenesLoaded()
+                                } catch (cancelled: CancellationException) {
+                                    throw cancelled
+                                } catch (_: Exception) {
+                                }
+                            }
+                            launch {
+                                try {
+                                    platformDiscoveryRepository.warmKugouModeCovers()
+                                } catch (cancelled: CancellationException) {
+                                    throw cancelled
+                                } catch (_: Exception) {
+                                }
+                            }
                         }
-                        "builtin:QQ" -> coroutineScope {
-                            launch { runCatching { platformDiscoveryRepository.loadQqRecommendedPlaylists(forceRefresh = false) } }
-                            launch { runCatching { platformDiscoveryRepository.warmQqModeCovers() } }
+                        MusicSource.QQ -> coroutineScope {
+                            launch {
+                                try {
+                                    platformDiscoveryRepository.loadQqRecommendedPlaylists(forceRefresh = accountChanged)
+                                } catch (cancelled: CancellationException) {
+                                    throw cancelled
+                                } catch (_: Exception) {
+                                }
+                            }
+                            launch {
+                                try {
+                                    platformDiscoveryRepository.warmQqModeCovers()
+                                } catch (cancelled: CancellationException) {
+                                    throw cancelled
+                                } catch (_: Exception) {
+                                }
+                            }
                         }
-                        "builtin:BODIAN" -> {
-                            runCatching { platformDiscoveryRepository.warmBodianModeCovers() }
+                        MusicSource.BODIAN -> {
+                            try {
+                                platformDiscoveryRepository.warmBodianModeCovers()
+                            } catch (cancelled: CancellationException) {
+                                throw cancelled
+                            } catch (_: Exception) {
+                            }
                         }
+                        else -> Unit
                     }
                 }
         }

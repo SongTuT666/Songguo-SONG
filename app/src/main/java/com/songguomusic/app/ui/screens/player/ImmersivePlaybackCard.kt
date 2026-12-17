@@ -591,6 +591,7 @@ internal fun ImmersivePlaybackCard(
             loadingMore = stateMatchesSong && commentsUiState.loadingMore,
             hasMore = stateMatchesSong && commentsUiState.hasMore,
             posting = stateMatchesSong && commentsUiState.posting,
+            postedRevision = if (stateMatchesSong) commentsUiState.postedRevision else 0,
             errorMessage = commentsUiState.errorMessage.takeIf { stateMatchesSong },
             paginationErrorMessage = commentsUiState.paginationErrorMessage.takeIf { stateMatchesSong },
             replyThreads = if (stateMatchesSong) commentsUiState.replyThreads else emptyMap(),

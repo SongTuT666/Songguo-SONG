@@ -488,9 +488,10 @@ private fun DailyShelfPlayButton(
                         )
                     }
                     DailyShelfPlayState.PLAYING -> {
-                        DailyShelfPlayingWave(
+                        SongPlayingWaveIndicator(
                             color = SoftLiquidPearlWhite,
-                            animate = motion.animationsEnabled,
+                            animate = motion.animationsEnabled &&
+                                com.songguomusic.app.ui.motion.LocalDecorativeMotionAllowed.current,
                             modifier = Modifier.size(width = 20.dp, height = 18.dp),
                         )
                     }
@@ -513,54 +514,6 @@ private fun DailyShelfPlayButton(
                     maxLines = 1,
                 )
             }
-        }
-    }
-}
-
-@Composable
-private fun DailyShelfPlayingWave(
-    color: Color,
-    animate: Boolean,
-    modifier: Modifier = Modifier,
-) {
-    val phase = if (animate) {
-        val infinite = rememberInfiniteTransition(label = "dailyShelfPlayingWave")
-        infinite.animateFloat(
-            initialValue = 0f,
-            targetValue = (2.0 * PI).toFloat(),
-            animationSpec = infiniteRepeatable(
-                animation = tween(durationMillis = 1150, easing = LinearEasing),
-                repeatMode = RepeatMode.Restart,
-            ),
-            label = "wavePhase",
-        ).value
-    } else 0.9f
-
-    Canvas(modifier) {
-        val bars = 4
-        val gap = size.width * 0.11f
-        val barWidth = (size.width - gap * (bars - 1)) / bars
-        val radius = CornerRadius(barWidth * 0.5f, barWidth * 0.5f)
-        val speeds = floatArrayOf(1.0f, 1.5f, 1.25f, 0.85f)
-        val offsets = floatArrayOf(0f, 1.4f, 2.8f, 4.1f)
-        val mins = floatArrayOf(0.30f, 0.42f, 0.34f, 0.26f)
-        val maxs = floatArrayOf(0.86f, 1.00f, 0.92f, 0.76f)
-        for (i in 0 until bars) {
-            val wave = if (animate) {
-                (sin(phase * speeds[i] + offsets[i]) * 0.5f + 0.5f)
-            } else {
-                floatArrayOf(0.55f, 0.95f, 0.72f, 0.45f)[i]
-            }
-            val frac = mins[i] + (maxs[i] - mins[i]) * wave
-            val h = (size.height * frac).coerceAtLeast(barWidth)
-            val x = i * (barWidth + gap)
-            val y = (size.height - h) * 0.5f
-            drawRoundRect(
-                color = color,
-                topLeft = Offset(x, y),
-                size = Size(barWidth, h),
-                cornerRadius = radius,
-            )
         }
     }
 }

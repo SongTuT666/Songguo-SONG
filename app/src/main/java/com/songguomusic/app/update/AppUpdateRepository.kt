@@ -69,8 +69,10 @@ class AppUpdateRepository @Inject constructor(
                 currentCoroutineContext().ensureActive()
                 val release = UpdatePolicy.parse(bytes.toString(Charsets.UTF_8))
                 if (!UpdatePolicy.isNewer(release.versionCode, BuildConfig.VERSION_CODE.toLong())) {
+                    pruneStaleUpdates(keepVersionCode = null)
                     UpdateCheckResult.UpToDate
                 } else {
+                    pruneStaleUpdates(keepVersionCode = release.versionCode)
                     val reason = when {
                         release.minSdk > Build.VERSION.SDK_INT -> "此版本需要 Android API ${release.minSdk} 或更高版本"
                         installedSigners() != setOf(RELEASE_CERTIFICATE_SHA256) ->
@@ -83,14 +85,20 @@ class AppUpdateRepository @Inject constructor(
         }
     }
 
-    suspend fun download(release: UpdateManifest, onProgress: (Int) -> Unit): File = withContext(Dispatchers.IO) {
+    private val downloadMutex = Mutex()
+    @Volatile private var activeDownloadFile: File? = null
+
+    suspend fun download(release: UpdateManifest, onProgress: (Int) -> Unit): File = downloadMutex.withLock {
+        withContext(Dispatchers.IO) {
+        pruneStaleUpdates(keepVersionCode = release.versionCode)
         val folder = File(context.filesDir, "updates").apply { mkdirs() }
         val destination = File(folder, "SONG-${release.versionCode}.apk")
         if (destination.exists()) {
             if (runCatching { verifyFile(destination, release) }.isSuccess) return@withContext destination
             destination.delete() // Only this updater's invalid cached payload.
         }
-        val temporary = File(folder, "SONG-${release.versionCode}.apk.part")
+        val temporary = File(folder, "SONG-${release.versionCode}-${java.util.UUID.randomUUID()}.apk.part")
+        activeDownloadFile = temporary
         val call = client.newCall(request(release.apkUrl)).apply { timeout().timeout(8, TimeUnit.MINUTES) }
         downloadCall = call
         try {
@@ -119,18 +127,40 @@ class AppUpdateRepository @Inject constructor(
                     }
                 }
             }
-            currentCoroutineContext().ensureActive()
-            verifyFile(temporary, release)
+            val coroutineCtx = currentCoroutineContext()
+            coroutineCtx.ensureActive()
+            verifyFile(temporary, release) { coroutineCtx.ensureActive() }
+            coroutineCtx.ensureActive()
             check(temporary.renameTo(destination)) { "无法保存安装包，请检查剩余空间" }
             destination
         } finally {
             call.cancel()
             if (downloadCall === call) downloadCall = null
+            if (activeDownloadFile === temporary) activeDownloadFile = null
             temporary.delete()
+        }
         }
     }
 
     fun cancelDownload() { downloadCall?.cancel() }
+
+    private fun pruneStaleUpdates(keepVersionCode: Long?) {
+        val folder = File(context.filesDir, "updates")
+        if (!folder.isDirectory) return
+        val keepName = keepVersionCode?.let { "SONG-$it.apk" }
+        val keepPart = keepVersionCode?.let { "SONG-$it.apk.part" }
+        val activeFile = activeDownloadFile
+        folder.listFiles()?.forEach { child ->
+            if (!child.isFile) return@forEach
+            if (activeFile != null && child.path == activeFile.path) return@forEach
+            val name = child.name
+            if ((name.startsWith("SONG-") && (name.endsWith(".apk") || name.endsWith(".apk.part"))) &&
+                name != keepName && name != keepPart
+            ) {
+                runCatching { child.delete() }
+            }
+        }
+    }
 
     /** Returns an already-downloaded and fully verified APK for [release], or null if missing/invalid. */
     suspend fun verifiedDownloadOrNull(release: UpdateManifest): File? = withContext(Dispatchers.IO) {
@@ -172,20 +202,33 @@ class AppUpdateRepository @Inject constructor(
             .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
     }
 
-    private fun verifyFile(file: File, release: UpdateManifest) {
+    private fun verifyFile(file: File, release: UpdateManifest, checkActive: () -> Unit = {}) {
         require(file.length() == release.sizeBytes) { "安装包下载不完整，请重试" }
         val digest = MessageDigest.getInstance("SHA-256")
         file.inputStream().use { input ->
             val buffer = ByteArray(32 * 1024)
-            while (true) { val n = input.read(buffer); if (n < 0) break; digest.update(buffer, 0, n) }
+            while (true) {
+                checkActive()
+                val n = input.read(buffer)
+                if (n < 0) break
+                digest.update(buffer, 0, n)
+            }
         }
+        checkActive()
         require(digest.digest().hex().equals(release.sha256, true)) { "安装包校验失败，请重新下载" }
-        val archive = context.packageManager.getPackageArchiveInfo(file.path, signingFlags())
+        @Suppress("DEPRECATION")
+        val archive = context.packageManager.getPackageArchiveInfo(file.path, archiveSigningFlags())
             ?: throw IOException("安装包无法识别，请重新下载")
         require(archive.applicationInfo?.minSdkVersion == release.minSdk) { "安装包系统要求与发布信息不一致" }
         require(release.minSdk <= Build.VERSION.SDK_INT) { "当前系统版本不支持此更新" }
         val code = if (Build.VERSION.SDK_INT >= 28) archive.longVersionCode else archive.versionCode.toLong()
-        UpdatePolicy.verifyIdentity(release, archive.packageName, code, signatures(archive), installedSigners())
+        val archiveSigners = signatures(archive).ifEmpty {
+            if (Build.VERSION.SDK_INT >= 28) {
+                context.packageManager.getPackageArchiveInfo(file.path, PackageManager.GET_SIGNATURES)
+                    ?.let(::signatures).orEmpty()
+            } else emptySet()
+        }
+        UpdatePolicy.verifyIdentity(release, archive.packageName, code, archiveSigners, installedSigners())
     }
 
     private fun installedSigners(): Set<String> = signatures(
@@ -194,12 +237,24 @@ class AppUpdateRepository @Inject constructor(
 
     @Suppress("DEPRECATION")
     private fun signatures(info: PackageInfo): Set<String> {
-        val values = if (Build.VERSION.SDK_INT >= 28) info.signingInfo?.apkContentsSigners else info.signatures
+        val values = if (Build.VERSION.SDK_INT >= 28) {
+            info.signingInfo?.let {
+                if (it.hasMultipleSigners()) it.apkContentsSigners else it.signingCertificateHistory
+            } ?: info.signatures
+        } else {
+            info.signatures
+        }
         return values.orEmpty().map { MessageDigest.getInstance("SHA-256").digest(it.toByteArray()).hex() }.toSet()
     }
 
     @Suppress("DEPRECATION")
     private fun signingFlags(): Int = if (Build.VERSION.SDK_INT >= 28) PackageManager.GET_SIGNING_CERTIFICATES else PackageManager.GET_SIGNATURES
+
+    // AOSP #159537841 (API 28-29) & #243324820 (API 33): getPackageArchiveInfo omits signingInfo unless GET_SIGNATURES is also set.
+    @Suppress("DEPRECATION")
+    private fun archiveSigningFlags(): Int =
+        if (Build.VERSION.SDK_INT >= 28) PackageManager.GET_SIGNING_CERTIFICATES or PackageManager.GET_SIGNATURES
+        else PackageManager.GET_SIGNATURES
     private fun ByteArray.hex(): String = joinToString("") { "%02x".format(it.toInt() and 0xff) }
     private fun request(url: String): Request = Request.Builder().url(url)
         .header("User-Agent", "SongguoSONG/${BuildConfig.VERSION_NAME}").build()

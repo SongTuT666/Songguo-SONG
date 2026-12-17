@@ -38,6 +38,10 @@ internal class SharedAudioFocusState {
     fun shouldRequestOsFocus(allowConcurrentPlayback: Boolean): Boolean =
         !allowConcurrentPlayback && !hasFocus
 
+    /** Passive track swaps reuse an active OS grant while preserving active OS ducking until GAIN. */
+    fun shouldReuseExistingGrant(allowConcurrentPlayback: Boolean, forceRequest: Boolean): Boolean =
+        !forceRequest && !shouldRequestOsFocus(allowConcurrentPlayback)
+
     fun onOsFocusGranted() {
         hasFocus = true
         transientlyPaused = false
@@ -47,6 +51,11 @@ internal class SharedAudioFocusState {
     fun onOsFocusDelayed() {
         hasFocus = false
         transientlyPaused = true
+        duckScale = 1f
+    }
+
+    fun onOsFocusFailed() {
+        hasFocus = false
         duckScale = 1f
     }
 
@@ -193,11 +202,7 @@ internal class SharedAudioFocusManager(
      */
     fun acquireFocus(forceRequest: Boolean = false): Boolean {
         if (allowConcurrentPlayback) return true
-        if (!forceRequest && !state.shouldRequestOsFocus(allowConcurrentPlayback)) {
-            if (state.duckScale != 1f) {
-                state.onOsFocusGranted()
-                onDuckScaleChanged(1f)
-            }
+        if (state.shouldReuseExistingGrant(allowConcurrentPlayback, forceRequest)) {
             return true
         }
         val result = runCatching {
@@ -217,6 +222,8 @@ internal class SharedAudioFocusManager(
             }
             else -> {
                 Log.w("SongAudioFocus", "requestAudioFocus failed result=$result")
+                state.onOsFocusFailed()
+                onDuckScaleChanged(1f)
                 false
             }
         }

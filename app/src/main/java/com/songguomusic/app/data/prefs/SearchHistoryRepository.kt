@@ -21,6 +21,9 @@ import kotlinx.serialization.json.Json
 internal val Context.searchPreferencesStore: DataStore<Preferences> by
     preferencesDataStore(
         name = "search_preferences",
+        corruptionHandler = androidx.datastore.core.handlers.ReplaceFileCorruptionHandler {
+            androidx.datastore.preferences.core.emptyPreferences()
+        },
         produceMigrations = { listOf(SearchHistoryLimitMigration) },
     )
 

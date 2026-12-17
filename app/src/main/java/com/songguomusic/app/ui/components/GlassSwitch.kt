@@ -137,6 +137,8 @@ internal fun computeSettingsSwitchThumbPose(
     )
 }
 
+internal fun settingsSwitchVisualAlpha(visuallyEnabled: Boolean): Float = if (visuallyEnabled) 1f else 0.44f
+
 /** Material's existing 52 x 32 geometry and palette, with an interruptible thumb spring.
  * A null callback leaves semantics to the containing settings row, just like Material Switch.
  */
@@ -146,6 +148,7 @@ internal fun GlassSwitch(
     onCheckedChange: ((Boolean) -> Unit)?,
     modifier: Modifier = Modifier,
     enabled: Boolean = true,
+    visuallyEnabled: Boolean = enabled,
     colors: SwitchColors = SwitchDefaults.colors(),
     interactionSource: MutableInteractionSource? = null,
     settingsStyle: Boolean = false,
@@ -159,13 +162,14 @@ internal fun GlassSwitch(
             onDragToggle = onDragToggle,
             modifier = modifier,
             enabled = enabled,
+            visuallyEnabled = visuallyEnabled,
             interactionSource = interactionSource,
         )
         return
     }
     val parameters = LocalGlassConfiguration.current?.effective(GlassComponent.SWITCH)
     if (parameters != null) {
-        DemoGlassSwitch(checked, onCheckedChange, modifier, enabled, colors, interactionSource,
+        DemoGlassSwitch(checked, onCheckedChange, modifier, enabled, visuallyEnabled, colors, interactionSource,
             parameters, false, steadyThumb)
         return
     }
@@ -183,12 +187,12 @@ internal fun GlassSwitch(
         .toggleable(checked, source, null, enabled, Role.Switch, onCheckedChange)
     Canvas(modifier.then(input).requiredSize(52.dp, 32.dp)) {
         val tint = position.value.coerceIn(0f, 1f)
-        val track = lerp(if (enabled) colors.uncheckedTrackColor else colors.disabledUncheckedTrackColor,
-            if (enabled) colors.checkedTrackColor else colors.disabledCheckedTrackColor, tint)
-        val border = lerp(if (enabled) colors.uncheckedBorderColor else colors.disabledUncheckedBorderColor,
-            if (enabled) colors.checkedBorderColor else colors.disabledCheckedBorderColor, tint)
-        val thumb = lerp(if (enabled) colors.uncheckedThumbColor else colors.disabledUncheckedThumbColor,
-            if (enabled) colors.checkedThumbColor else colors.disabledCheckedThumbColor, tint)
+        val track = lerp(if (visuallyEnabled) colors.uncheckedTrackColor else colors.disabledUncheckedTrackColor,
+            if (visuallyEnabled) colors.checkedTrackColor else colors.disabledCheckedTrackColor, tint)
+        val border = lerp(if (visuallyEnabled) colors.uncheckedBorderColor else colors.disabledUncheckedBorderColor,
+            if (visuallyEnabled) colors.checkedBorderColor else colors.disabledCheckedBorderColor, tint)
+        val thumb = lerp(if (visuallyEnabled) colors.uncheckedThumbColor else colors.disabledUncheckedThumbColor,
+            if (visuallyEnabled) colors.checkedThumbColor else colors.disabledCheckedThumbColor, tint)
         drawRoundRect(track, cornerRadius = CornerRadius(16.dp.toPx()))
         val stroke = 2.dp.toPx()
         drawRoundRect(border, Offset(stroke / 2, stroke / 2),
@@ -250,6 +254,7 @@ private fun SettingsLiquidGlassSwitch(
     onDragToggle: ((Boolean) -> Unit)?,
     modifier: Modifier,
     enabled: Boolean,
+    visuallyEnabled: Boolean,
     interactionSource: MutableInteractionSource?,
 ) {
     val source = interactionSource ?: remember { MutableInteractionSource() }
@@ -352,7 +357,7 @@ private fun SettingsLiquidGlassSwitch(
     val pose = rawPose.copy(
         lensLift = if (motion.spatialMotionEnabled && enabled) smoothLensLift.coerceIn(0f, 1f) else 0f,
     )
-    val lensActive by remember {
+    val lensActive by remember(motion.spatialMotionEnabled, enabled) {
         derivedStateOf {
             motion.spatialMotionEnabled && enabled && smoothLensLift > 0.008f
         }
@@ -380,9 +385,12 @@ private fun SettingsLiquidGlassSwitch(
         Modifier
     } else {
         Modifier.pointerInput(enabled, isLtr, slidePx) {
+            val velocityTracker = androidx.compose.ui.input.pointer.util.VelocityTracker()
             detectHorizontalDragGestures(
                 onDragStart = {
-                    val start = position.value.coerceIn(0f, 1f)
+                    val start = (if (!pendingSnapPosition.isNaN()) pendingSnapPosition else position.value).coerceIn(0f, 1f)
+                    pendingSnapPosition = Float.NaN
+                    velocityTracker.resetTracking()
                     rawDrag = start
                     dragProgress = start
                     dragVelocity = 0f
@@ -390,19 +398,21 @@ private fun SettingsLiquidGlassSwitch(
                 },
                 onHorizontalDrag = { change, dragAmount ->
                     change.consume()
+                    velocityTracker.addPosition(change.uptimeMillis, change.position)
                     val delta = (if (isLtr) dragAmount else -dragAmount) / slidePx
                     rawDrag = (rawDrag + delta).coerceIn(-0.45f, 1.45f)
                     dragProgress = rubberBandSwitchDrag(rawDrag)
-                    dragVelocity = (delta * 45f).coerceIn(-14f, 14f)
                 },
                 onDragEnd = {
+                    val rawVelPx = velocityTracker.calculateVelocity().x
+                    val logicalVel = ((if (isLtr) rawVelPx else -rawVelPx) / slidePx).coerceIn(-14f, 14f)
                     val startChecked = currentChecked
                     val targetChecked = when {
-                        abs(dragVelocity) > 2.4f -> dragVelocity > 0f
+                        abs(logicalVel) > 2.4f -> logicalVel > 0f
                         else -> rawDrag >= 0.5f
                     }
                     val releasePos = dragProgress
-                    val releaseVel = dragVelocity * 0.65f
+                    val releaseVel = logicalVel * 0.65f
                     pendingSnapPosition = releasePos
                     dragging = false
                     dragVelocity = 0f
@@ -419,6 +429,7 @@ private fun SettingsLiquidGlassSwitch(
                     }
                 },
                 onDragCancel = {
+                    velocityTracker.resetTracking()
                     pendingSnapPosition = dragProgress
                     dragging = false
                     dragVelocity = 0f
@@ -430,7 +441,7 @@ private fun SettingsLiquidGlassSwitch(
 
     val logicalThumbLeftDp = insetDp + slideDp * pose.centerFraction
     val physicalThumbLeftDp = if (isLtr) logicalThumbLeftDp else trackWidthDp - thumbWidthDp - logicalThumbLeftDp
-    val disabledAlpha = if (enabled) 1f else 0.44f
+    val disabledAlpha = settingsSwitchVisualAlpha(visuallyEnabled)
 
     CompositionLocalProvider(LocalGlassComponent provides GlassComponent.SWITCH) {
         Box(
@@ -541,7 +552,8 @@ private fun SettingsLiquidGlassSwitch(
                 modifier = Modifier
                     .align(Alignment.CenterStart)
                     .offset {
-                        IntOffset(with(density) { physicalThumbLeftDp.dp.toPx() }.roundToInt(), 0)
+                        // Alignment.CenterStart + Modifier.offset already mirror in RTL; use logical coordinate.
+                        IntOffset(with(density) { logicalThumbLeftDp.dp.toPx() }.roundToInt(), 0)
                     }
                     .width(thumbWidthDp.dp)
                     .height(thumbHeightDp.dp)
@@ -709,7 +721,7 @@ private fun SettingsSwitchActiveLensOverlay(
 
 @Composable
 private fun DemoGlassSwitch(checked: Boolean, onCheckedChange: ((Boolean) -> Unit)?, modifier: Modifier,
-    enabled: Boolean, colors: SwitchColors, interactionSource: MutableInteractionSource?,
+    enabled: Boolean, visuallyEnabled: Boolean, colors: SwitchColors, interactionSource: MutableInteractionSource?,
     parameters: GlassParameters, settingsStyle: Boolean, steadyThumb: Boolean) {
     val source = interactionSource ?: remember { MutableInteractionSource() }
     val pressed by source.collectIsPressedAsState()
@@ -770,12 +782,12 @@ private fun DemoGlassSwitch(checked: Boolean, onCheckedChange: ((Boolean) -> Uni
     CompositionLocalProvider(LocalGlassComponent provides GlassComponent.SWITCH) {
         Box(modifier.then(input).requiredSize(trackWidth.dp, trackHeight.dp)) {
             Canvas(Modifier.matchParentSize()) {
-                val track = lerp(if (enabled) colors.uncheckedTrackColor else colors.disabledUncheckedTrackColor,
-                    if (enabled) colors.checkedTrackColor else colors.disabledCheckedTrackColor, progress)
-                val border = lerp(if (enabled) colors.uncheckedBorderColor else colors.disabledUncheckedBorderColor,
-                    if (enabled) colors.checkedBorderColor else colors.disabledCheckedBorderColor, progress)
-                val thumb = lerp(if (enabled) colors.uncheckedThumbColor else colors.disabledUncheckedThumbColor,
-                    if (enabled) colors.checkedThumbColor else colors.disabledCheckedThumbColor, progress)
+                val track = lerp(if (visuallyEnabled) colors.uncheckedTrackColor else colors.disabledUncheckedTrackColor,
+                    if (visuallyEnabled) colors.checkedTrackColor else colors.disabledCheckedTrackColor, progress)
+                val border = lerp(if (visuallyEnabled) colors.uncheckedBorderColor else colors.disabledUncheckedBorderColor,
+                    if (visuallyEnabled) colors.checkedBorderColor else colors.disabledCheckedBorderColor, progress)
+                val thumb = lerp(if (visuallyEnabled) colors.uncheckedThumbColor else colors.disabledUncheckedThumbColor,
+                    if (visuallyEnabled) colors.checkedThumbColor else colors.disabledCheckedThumbColor, progress)
                 drawRoundRect(track, cornerRadius = CornerRadius(size.height / 2f))
                 val stroke = (if (settingsStyle) 1.dp else 2.dp).toPx()
                 val rim = if (settingsStyle) border.copy(alpha = border.alpha * .60f) else border

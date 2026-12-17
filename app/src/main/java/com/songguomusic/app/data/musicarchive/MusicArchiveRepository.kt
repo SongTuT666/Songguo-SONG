@@ -17,6 +17,7 @@ import java.util.concurrent.atomic.AtomicLong
 import javax.inject.Inject
 import javax.inject.Singleton
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.channels.awaitClose
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.callbackFlow
@@ -165,7 +166,11 @@ class MusicArchiveRepository @Inject constructor(
             }
             trySend(revision.get())
             awaitClose()
-        } finally { database.invalidationTracker.removeObserver(observer) }
+        } finally {
+            withContext(NonCancellable + Dispatchers.IO) {
+                database.invalidationTracker.removeObserver(observer)
+            }
+        }
     }.conflate()
 
     suspend fun saveMemory(draft: MusicArchiveMemoryDraft): MusicArchiveMemory = withContext(Dispatchers.IO) {

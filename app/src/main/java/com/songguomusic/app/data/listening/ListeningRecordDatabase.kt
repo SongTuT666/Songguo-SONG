@@ -75,13 +75,24 @@ interface ListeningRecordDao {
     suspend fun lastOrder(): Long
     @Query("""SELECT e.* FROM listening_events e
         WHERE e.recordedOrder <= :upperOrder AND e.recordedOrder < :beforeOrder
-          AND (:source IS NULL OR (:source = 'LOCAL' AND e.trackKey LIKE 'LOCAL:%')
-               OR e.trackKey LIKE ('ONLINE:' || :source || ':%')
-               OR e.trackKey LIKE ('FALLBACK:' || :source || ':%'))
+          AND (:source IS NULL OR (:source = 'LOCAL' AND instr(e.trackKey, 'LOCAL:') = 1)
+               OR instr(e.trackKey, 'ONLINE:' || :source || ':') = 1
+               OR instr(e.trackKey, 'FALLBACK:' || :source || ':') = 1)
           AND EXISTS (SELECT 1 FROM listening_segments s WHERE s.eventId = e.eventId
                AND (:from IS NULL OR s.date >= :from) AND (:to IS NULL OR s.date <= :to))
         ORDER BY e.recordedOrder DESC LIMIT :limit""")
     suspend fun historyPage(from: String?, to: String?, source: String?, upperOrder: Long, beforeOrder: Long, limit: Int): List<ListeningEventEntity>
+    @Query("""SELECT e.* FROM listening_events e
+        WHERE e.eventId IN (
+            SELECT DISTINCT s.eventId FROM listening_segments s
+            WHERE s.date >= :from AND s.date <= :to
+        )
+          AND e.recordedOrder <= :upperOrder AND e.recordedOrder < :beforeOrder
+          AND (:source IS NULL OR (:source = 'LOCAL' AND instr(e.trackKey, 'LOCAL:') = 1)
+               OR instr(e.trackKey, 'ONLINE:' || :source || ':') = 1
+               OR instr(e.trackKey, 'FALLBACK:' || :source || ':') = 1)
+        ORDER BY e.recordedOrder DESC LIMIT :limit""")
+    suspend fun historyPageInDateRange(from: String, to: String, source: String?, upperOrder: Long, beforeOrder: Long, limit: Int): List<ListeningEventEntity>
     @Query("""SELECT
         (SELECT COUNT(DISTINCT eventId) FROM listening_segments WHERE date = :date) AS eventCount,
         (SELECT COALESCE(SUM(listenedMs), 0) FROM listening_segments WHERE date = :date) AS recordedListenedMs,

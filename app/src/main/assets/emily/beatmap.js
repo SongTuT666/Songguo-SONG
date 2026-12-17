@@ -14,9 +14,9 @@
  * See the bundled LICENSE and NOTICE for upstream attribution and redistribution terms.
  */
 'use strict';
-var beatMapBusy = false, beatMapToken = 0, beatMapNextIdx = 0, beatAnalysisTimer = null;
+var beatMapBusy = false, beatMapToken = 0, emilyStageToken = 0, beatMapNextIdx = 0, beatAnalysisTimer = null;
 var djBeatMapNextIdx = 0, djBeatPulseNextIdx = 0;
-var emilyBeatAbortController = null, emilyTempoCancel = null, emilyHandoffTimer = null, emilyHandoffResolve = null;
+var emilyBeatAbortController = null, emilyTempoCancel = null, emilyBandWorkerCancel = null, emilyHandoffTimer = null, emilyHandoffResolve = null;
 var emilyBeatGeneration = 0, emilyLastMapTime = -1;
 // Keep no extra strong reference to a decoded song after the beat analysis. A user may enable
 // the stage while that analysis is running. Reuse its buffer and its exact byte identity.
@@ -250,6 +250,28 @@ function getMusicTempoWorkerUrl() {
     'var d=e.data||{};',
     'try{',
     'importScripts(d.scriptUrl||"/vendor/music-tempo.min.js");',
+    'if(d.spectralFlux){',
+    'var sf=Array.from(new Float32Array(d.spectralFlux));',
+    'var opts={timeStep:0.010,minBeatInterval:0.36,maxBeatInterval:0.95,expiryTime:8};',
+    'var OD=self.OnsetDetection,TI=self.TempoInduction,BT=self.BeatTracking;',
+    'if(!OD||!TI||!BT)throw new Error("MusicTempo modules unavailable");',
+    'OD.normalize(sf);',
+    'var peaks=OD.findPeaks(sf,opts);',
+    'var events=peaks.map(function(p){return p*0.010;});',
+    'var iois=TI.processRhythmicEvents(events,opts);',
+    'iois=TI.mergeClusters(iois,opts);',
+    'var scores=TI.calculateScore(iois,opts);',
+    'var tempoList=TI.createTempoList({clIntervals:iois.clIntervals,clSizes:iois.clSizes,clScores:scores.clScores,clScoresIdxs:scores.clScoresIdxs},opts);',
+    'var minSf=sf.reduce(function(a,b){return Math.min(a,b);},Infinity);',
+    'var weights=peaks.map(function(p){return sf[p]-minSf;});',
+    'var agents=BT.trackBeat(events,weights,tempoList,opts);',
+    'var bestScore=-1,bestIdx=-1;',
+    'for(var gi=0;gi<agents.length;gi++){if(agents[gi].score>bestScore){bestScore=agents[gi].score;bestIdx=gi;}}',
+    'if(bestIdx<0||!agents[bestIdx])throw new Error("Tempo extraction failed");',
+    'var best=agents[bestIdx];best.fillBeats();',
+    'self.postMessage({ok:true,tempo:(60/best.beatInterval).toFixed(3),beats:best.events||[]});',
+    'return;',
+    '}',
     'var C=self.MusicTempo||(typeof MusicTempo!=="undefined"?MusicTempo:null);',
     'if(!C)throw new Error("MusicTempo unavailable");',
     'var mono=new Float32Array(d.mono);',
@@ -262,34 +284,207 @@ function getMusicTempoWorkerUrl() {
   return musicTempoWorkerUrl;
 }
 
-async function analyzeMusicTempoInWorker(buffer, token) {
+async function analyzeMusicTempoFromFluxInWorker(fluxArray, token) {
+  if (typeof Worker === 'undefined' || typeof Blob === 'undefined' || typeof URL === 'undefined' || !fluxArray || !fluxArray.length) return null;
+  try {
+    showBeatChip('后台锁定电影主拍…');
+    if (token !== beatMapToken) return null;
+    var fluxCopy = new Float32Array(fluxArray);
+    var worker = new Worker(getMusicTempoWorkerUrl());
+    return await new Promise(function (resolve) {
+      var prevCancel = emilyTempoCancel;
+      if (prevCancel) { try { prevCancel(); } catch (_) {} }
+      var done = false;
+      emilyTempoCancel = function () { if (done) return; done = true; clearTimeout(timer); worker.terminate(); emilyTempoCancel = null; resolve(null); };
+      var timer = setTimeout(function () {
+        if (done) return;
+        done = true; worker.terminate(); emilyTempoCancel = null; resolve(null);
+      }, 8000);
+      worker.onmessage = function (ev) {
+        if (done) return;
+        done = true; clearTimeout(timer); worker.terminate(); emilyTempoCancel = null;
+        var data = ev.data || {};
+        resolve(data.ok ? data : null);
+      };
+      worker.onerror = function () {
+        if (done) return;
+        done = true; clearTimeout(timer); worker.terminate(); emilyTempoCancel = null; resolve(null);
+      };
+      worker.postMessage({
+        spectralFlux: fluxCopy.buffer,
+        scriptUrl: new URL('vendor/music-tempo.min.js', location.href).href
+      }, [fluxCopy.buffer]);
+    });
+  } catch (ignored) {
+    return null;
+  }
+}
+
+function parseNativeStageBands(ab) {
+  if (!ab || ab.byteLength < 88) return null;
+  var dv = new DataView(ab);
+  if (dv.getUint32(0, true) !== 0x424E4753 || dv.getUint32(4, true) !== 2) return null;
+  var sr = dv.getUint32(8, true);
+  var monoFrames = dv.getUint32(12, true);
+  var nBands = dv.getUint32(16, true);
+  var nFlux = dv.getUint32(20, true);
+  if (sr < 8000 || sr > 192000 || monoFrames <= 0 || nBands <= 0 || nFlux <= 0) return null;
+  if (ab.byteLength !== 88 + (4 * nBands + nFlux) * 4) return null;
+  var digestBytes = new Uint8Array(ab, 24, 64);
+  var digest = '';
+  for (var di = 0; di < 64; di++) digest += String.fromCharCode(digestBytes[di]);
+  if (!/^[0-9a-f]{64}$/.test(digest)) return null;
+  var bandBytes = nBands * 4;
+  var e0 = new Float32Array(ab, 88, nBands);
+  var e1 = new Float32Array(ab, 88 + bandBytes, nBands);
+  var e2 = new Float32Array(ab, 88 + bandBytes * 2, nBands);
+  var e3 = new Float32Array(ab, 88 + bandBytes * 3, nBands);
+  var sf = new Float32Array(ab, 88 + bandBytes * 4, nFlux);
+  return {
+    sampleRate: sr,
+    monoFrames: monoFrames,
+    duration: monoFrames / sr,
+    digest: digest,
+    bands: [e0, e1, e2, e3],
+    spectralFlux: sf
+  };
+}
+
+var beatBandWorkerUrl = null;
+function getBeatBandWorkerUrl() {
+  if (beatBandWorkerUrl) return beatBandWorkerUrl;
+  var code = [
+    'function mkBiq(hp, freq, sr, qDb) {',
+    '  var f = Math.min(freq, sr * 0.45);',
+    '  var w0 = 6.283185307179586 * f / sr;',
+    '  var c = Math.cos(w0), s = Math.sin(w0);',
+    '  var alpha = s / (2 * Math.pow(10, qDb * 0.05));',
+    '  var invA0 = 1 / (1 + alpha);',
+    '  var b0 = (hp ? (1 + c) : (1 - c)) * 0.5 * invA0;',
+    '  var b1 = (hp ? -(1 + c) : (1 - c)) * invA0;',
+    '  return { b0: b0, b1: b1, b2: b0, a1: (-2 * c) * invA0, a2: (1 - alpha) * invA0, z1: 0, z2: 0 };',
+    '}',
+    'function stepBiq(f, x) {',
+    '  var y = f.b0 * x + f.z1;',
+    '  f.z1 = f.b1 * x - f.a1 * y + f.z2;',
+    '  f.z2 = f.b2 * x - f.a2 * y;',
+    '  return y;',
+    '}',
+    'self.onmessage = function(e) {',
+    '  try {',
+    '    var d = e.data, sr = d.sampleRate, winSize = d.winSize, len = d.length;',
+    '    var chs = d.channels, nCh = chs.length;',
+    '    var mono = new Float32Array(chs[0]);',
+    '    if (nCh === 2) {',
+    '      var c1 = new Float32Array(chs[1]);',
+    '      for (var i = 0; i < len; i++) mono[i] = (mono[i] + c1[i]) * 0.5;',
+    '      c1 = null;',
+    '    } else if (nCh > 2) {',
+    '      var views = []; for (var k = 1; k < nCh; k++) views.push(new Float32Array(chs[k]));',
+    '      var scale = 1 / nCh;',
+    '      for (var i2 = 0; i2 < len; i2++) { var acc = mono[i2]; for (var k2 = 0; k2 < views.length; k2++) acc += views[k2][i2]; mono[i2] = acc * scale; }',
+    '      views = null;',
+    '    }',
+    '    chs = null;',
+    '    var frames = Math.floor(len / winSize);',
+    '    var e0 = new Float32Array(frames), e1 = new Float32Array(frames), e2 = new Float32Array(frames), e3 = new Float32Array(frames);',
+    '    var h0 = mkBiq(true, 38, sr, 0.85), l0 = mkBiq(false, 155, sr, 0.90);',
+    '    var h1 = mkBiq(true, 130, sr, 0.85), l1 = mkBiq(false, 420, sr, 0.90);',
+    '    var h2 = mkBiq(true, 420, sr, 0.85), l2 = mkBiq(false, 2600, sr, 0.90);',
+    '    var h3 = mkBiq(true, 1800, sr, 0.85), l3 = mkBiq(false, 9000, sr, 0.90);',
+    '    var invWin = 1 / winSize;',
+    '    for (var f = 0; f < frames; f++) {',
+    '      var s0 = 0, s1 = 0, s2 = 0, s3 = 0, base = f * winSize;',
+    '      for (var j = 0; j < winSize; j++) {',
+    '        var x = mono[base + j];',
+    '        var y0 = stepBiq(l0, stepBiq(h0, x)); s0 += y0 * y0;',
+    '        var y1 = stepBiq(l1, stepBiq(h1, x)); s1 += y1 * y1;',
+    '        var y2 = stepBiq(l2, stepBiq(h2, x)); s2 += y2 * y2;',
+    '        var y3 = stepBiq(l3, stepBiq(h3, x)); s3 += y3 * y3;',
+    '      }',
+    '      e0[f] = Math.sqrt(s0 * invWin);',
+    '      e1[f] = Math.sqrt(s1 * invWin);',
+    '      e2[f] = Math.sqrt(s2 * invWin);',
+    '      e3[f] = Math.sqrt(s3 * invWin);',
+    '    }',
+    '    var payload = { ok: true, mono: mono.buffer, e0: e0.buffer, e1: e1.buffer, e2: e2.buffer, e3: e3.buffer };',
+    '    self.postMessage(payload, [mono.buffer, e0.buffer, e1.buffer, e2.buffer, e3.buffer]);',
+    '  } catch (err) {',
+    '    self.postMessage({ ok: false, error: (err && err.message) || String(err) });',
+    '  }',
+    '};'
+  ].join('\n');
+  beatBandWorkerUrl = URL.createObjectURL(new Blob([code], { type: 'application/javascript' }));
+  return beatBandWorkerUrl;
+}
+
+async function computeBeatBandsInWorker(buffer, winSize, token) {
+  if (typeof Worker === 'undefined' || typeof Blob === 'undefined' || typeof URL === 'undefined') return null;
+  try {
+    var chCount = Math.max(1, buffer.numberOfChannels);
+    var chBufs = [];
+    for (var c = 0; c < chCount; c++) {
+      var copy = new Float32Array(buffer.getChannelData(c));
+      chBufs.push(copy.buffer);
+    }
+    var worker = new Worker(getBeatBandWorkerUrl());
+    return await new Promise(function (resolve) {
+      if (emilyBandWorkerCancel) { try { emilyBandWorkerCancel(); } catch (_) {} }
+      var done = false;
+      emilyBandWorkerCancel = function () {
+        if (done) return;
+        done = true; clearTimeout(timer); worker.terminate(); emilyBandWorkerCancel = null; resolve(null);
+      };
+      var timer = setTimeout(function () {
+        if (done) return;
+        done = true; worker.terminate(); emilyBandWorkerCancel = null; resolve(null);
+      }, 15000);
+      worker.onmessage = function (ev) {
+        if (done) return;
+        done = true; clearTimeout(timer); worker.terminate(); emilyBandWorkerCancel = null;
+        var d = ev.data || {};
+        if (!d.ok || token !== beatMapToken) { resolve(null); return; }
+        resolve({
+          mono: new Float32Array(d.mono),
+          bands: [new Float32Array(d.e0), new Float32Array(d.e1), new Float32Array(d.e2), new Float32Array(d.e3)]
+        });
+      };
+      worker.onerror = function () {
+        if (done) return;
+        done = true; clearTimeout(timer); worker.terminate(); emilyBandWorkerCancel = null; resolve(null);
+      };
+      worker.postMessage({ channels: chBufs, sampleRate: buffer.sampleRate, winSize: winSize, length: buffer.length }, chBufs);
+    });
+  } catch (ignored) {
+    return null;
+  }
+}
+
+async function analyzeMusicTempoInWorker(buffer, token, precomputedMono) {
   if (typeof Worker === 'undefined' || typeof Blob === 'undefined' || typeof URL === 'undefined') return null;
   try {
     showBeatChip('后台锁定电影主拍…');
-    await yieldToIdle(isHiddenForBackgroundOptimization() ? 20 : 180);
     if (token !== beatMapToken) return null;
-    var channels = buffer.numberOfChannels;
-    var len = buffer.length;
-    var mono = new Float32Array(len);
-    var chDataList = [];
-    for (var ch = 0; ch < channels; ch++) chDataList.push(buffer.getChannelData(ch));
-    var chScale = 1 / Math.max(1, channels);
-    var monoChunk = Math.max(4096, Math.floor(buffer.sampleRate * 0.70));
-    for (var monoStart = 0; monoStart < len; monoStart += monoChunk) {
-      var monoEnd = Math.min(len, monoStart + monoChunk);
-      for (var mi = monoStart; mi < monoEnd; mi++) {
+    var mono = precomputedMono;
+    if (!mono) {
+      var channels = buffer.numberOfChannels;
+      var len = buffer.length;
+      mono = new Float32Array(len);
+      var chDataList = [];
+      for (var ch = 0; ch < channels; ch++) chDataList.push(buffer.getChannelData(ch));
+      var chScale = 1 / Math.max(1, channels);
+      for (var mi = 0; mi < len; mi++) {
         var sum = 0;
         for (var ci = 0; ci < channels; ci++) sum += chDataList[ci][mi] * chScale;
         mono[mi] = sum;
       }
-      if ((monoStart / monoChunk) % 2 === 1) {
-        await yieldToIdle(isHiddenForBackgroundOptimization() ? 10 : 60);
-        if (token !== beatMapToken) return null;
-      }
     }
     var worker = new Worker(getMusicTempoWorkerUrl());
     return await new Promise(function (resolve) {
-      var done = false; emilyTempoCancel = function () { if (done) return; done = true; clearTimeout(timer); worker.terminate(); emilyTempoCancel = null; resolve(null); };
+      var prevCancel = emilyTempoCancel;
+      if (prevCancel) { try { prevCancel(); } catch (_) {} }
+      var done = false;
+      emilyTempoCancel = function () { if (done) return; done = true; clearTimeout(timer); worker.terminate(); emilyTempoCancel = null; resolve(null); };
       var timer = setTimeout(function () {
         if (done) return;
         done = true;
@@ -335,61 +530,125 @@ async function analyzeAudioBeats(audioUrl, durationSec, token, options) {
   var softGrooveAnalysis = !!(analysisProfile && analysisProfile.softGroove);
   try {
     beatMapBusy = true;
-    if (options.prefetch) showBeatChip('预热下一首节奏…');
-    else if (options.background) showBeatChip('后台缓冲节奏…');
-    await yieldToIdle(beatAnalysisYieldMs(options, 140, 760));
+    if (options.prefetch) {
+      showBeatChip('预热下一首节奏…');
+      await yieldToIdle(beatAnalysisYieldMs(options, 140, 760));
+    } else if (options.background) {
+      showBeatChip('后台缓冲节奏…');
+    }
     if (token !== beatMapToken) { hideBeatChip(); if (token === beatMapToken) beatMapBusy = false; return null; }
     showBeatChip('正在分析节奏…');
+    var buffer = null;
+    var musicTempoBeats = [];
+    var musicTempoGridStep = 0;
+    var musicTempoTask = null;
+    var frameBands = null;
+    var usedNativeBands = false;
+
+    // Native fast path: reuse verified 4-band Biquad RMS + 2048-pt spectral flux computed
+    // alongside the 50 Hz vocal/stage curve by libsongvocal.so (skips 30-40 MB fetch + AudioContext decode).
+    if (typeof audioUrl === 'string' && audioUrl.indexOf('/emily/media/') >= 0 && !options.disableNativeStage) {
+      try {
+        var nativeUrl = audioUrl.replace('/emily/media/', '/emily/native-stage/');
+        var fetchOpts = emilyBeatAbortController ? { signal: emilyBeatAbortController.signal } : undefined;
+        var nativePromise = fetch(nativeUrl, fetchOpts);
+        // Fire progressive ~40 s prefix preview in parallel so slower/larger cold tracks light up AI Stage within ~1 s.
+        if (window.SongStage && SongStage.selected() && typeof SongStage.loadPreview === 'function') {
+          var previewUrl = audioUrl.replace('/emily/media/', '/emily/stage-preview/');
+          var previewEpoch = options.emilyCacheContext ? options.emilyCacheContext.analysisEpoch : 0;
+          SongStage.loadPreview(previewUrl, emilyBeatGeneration, previewEpoch, emilyBeatAbortController ? emilyBeatAbortController.signal : undefined);
+        }
+        var nativeResp = await nativePromise;
+        if (token !== beatMapToken || (options.stageOnly && options.stageToken !== emilyStageToken)) { hideBeatChip(); return null; }
+        if (nativeResp && nativeResp.ok && nativeResp.status === 200) {
+          var nativeAb = await nativeResp.arrayBuffer();
+          if (token !== beatMapToken || (options.stageOnly && options.stageToken !== emilyStageToken)) { hideBeatChip(); return null; }
+          var parsedNative = parseNativeStageBands(nativeAb);
+          if (parsedNative) {
+            cacheIdentity = emilyBeatResultCache.identityFromDigest(parsedNative.digest, options, parsedNative.sampleRate);
+            var earlyNativeMap = emilyBeatResultCache.lookup(cacheIdentity, cacheEpoch);
+            var nativeStageReady = !window.SongStage || !SongStage.selected() || await SongStage.restore(cacheIdentity);
+            if (token !== beatMapToken || (options.stageOnly && options.stageToken !== emilyStageToken)) return null;
+            if (options.stageOnly && nativeStageReady) return null;
+            if (earlyNativeMap && nativeStageReady) {
+              showBeatChip('节奏缓冲中…');
+              return earlyNativeMap;
+            }
+            if (!options.stageOnly && nativeStageReady) {
+              buffer = { sampleRate: parsedNative.sampleRate, length: parsedNative.monoFrames, duration: parsedNative.duration, numberOfChannels: 1 };
+              frameBands = parsedNative.bands;
+              musicTempoTask = options.skipMusicTempo ? Promise.resolve(null) : analyzeMusicTempoFromFluxInWorker(parsedNative.spectralFlux, token);
+              usedNativeBands = true;
+            }
+          }
+        }
+      } catch (nativeErr) {
+        if (token !== beatMapToken || (options.stageOnly && options.stageToken !== emilyStageToken)) { hideBeatChip(); return null; }
+        // Optional native fast path; fall through to standard AudioContext decode seamlessly.
+      }
+    }
+
+    if (!usedNativeBands) {
     var resp = await fetch(audioUrl, emilyBeatAbortController ? { signal: emilyBeatAbortController.signal } : undefined); if (!resp.ok) throw new Error("Audio fetch failed: " + resp.status);
-    if (token !== beatMapToken) { hideBeatChip(); return null; }
+    if (token !== beatMapToken || (options.stageOnly && options.stageToken !== emilyStageToken)) { hideBeatChip(); return null; }
     var proofDigest = null;
     if (resp.headers && resp.headers.get('Content-Type') === 'application/vnd.song.analysis-proof+json') {
       var proof = await resp.json().catch(function () { return null; });
-      if (token !== beatMapToken) return null;
+      if (token !== beatMapToken || (options.stageOnly && options.stageToken !== emilyStageToken)) return null;
       var input = options.emilyCacheContext;
       var validProof = input && proof && proof.version === 1 && proof.generation === input.generation &&
         proof.analysisEpoch === input.analysisEpoch && typeof proof.digest === 'string' && /^[0-9a-f]{64}$/.test(proof.digest) &&
         Number.isSafeInteger(proof.bytes) && proof.bytes > 0 && proof.bytes <= 100663296 &&
         typeof proof.url === 'string' && /^https:\/\/appassets\.androidplatform\.net\/emily\/verified\/[0-9a-f-]{36}$/.test(proof.url);
       if (validProof) {
-        var ProofCtx = window.AudioContext || window.webkitAudioContext;
-        if (ProofCtx) preparedDecodeContext = new ProofCtx();
-        cacheIdentity = emilyBeatResultCache.identityFromDigest(proof.digest, options, preparedDecodeContext && preparedDecodeContext.sampleRate);
+        var proofRate = (typeof audioCtx !== 'undefined' && audioCtx && audioCtx.state !== 'closed' && audioCtx.sampleRate > 0)
+          ? audioCtx.sampleRate : 0;
+        if (!proofRate) {
+          var ProofCtx = window.AudioContext || window.webkitAudioContext;
+          if (ProofCtx) { preparedDecodeContext = new ProofCtx(); proofRate = preparedDecodeContext.sampleRate; }
+        }
+        cacheIdentity = emilyBeatResultCache.identityFromDigest(proof.digest, options, proofRate || undefined);
         var earlyMap = emilyBeatResultCache.lookup(cacheIdentity, cacheEpoch);
         var stageHit = (earlyMap || options.stageOnly) && (!window.SongStage || await SongStage.restore(cacheIdentity));
-        if (stageHit || token !== beatMapToken) {
+        var staleStage = options.stageOnly && options.stageToken !== emilyStageToken;
+        if (stageHit || token !== beatMapToken || staleStage) {
           // Release the unused private-file pin; this same-origin request never reads audio.
           fetch(proof.url + '?release=1').catch(function () {});
-          if (token !== beatMapToken) return null;
+          if (token !== beatMapToken || staleStage) return null;
           emilyClosePreparedBeatDecode(preparedDecodeContext); preparedDecodeContext = null; return earlyMap;
         }
         try { resp = await fetch(proof.url, emilyBeatAbortController ? { signal: emilyBeatAbortController.signal } : undefined); }
-        catch (ticketError) { if (token !== beatMapToken) return null; resp = { ok: false }; }
-        if (token !== beatMapToken) return null;
+        catch (ticketError) { if (token !== beatMapToken || (options.stageOnly && options.stageToken !== emilyStageToken)) return null; resp = { ok: false }; }
+        if (token !== beatMapToken || (options.stageOnly && options.stageToken !== emilyStageToken)) return null;
         if (resp.ok) proofDigest = proof.digest;
       }
       if (!validProof || !resp.ok) {
+        if (token !== beatMapToken || (options.stageOnly && options.stageToken !== emilyStageToken)) return null;
         // An expired ticket must not make an optional map fatal or hash a JSON receipt.
         resp = await fetch(audioUrl + (audioUrl.indexOf('?') < 0 ? '?' : '&') + 'full=1',
           emilyBeatAbortController ? { signal: emilyBeatAbortController.signal } : undefined);
-        if (token !== beatMapToken) return null;
+        if (token !== beatMapToken || (options.stageOnly && options.stageToken !== emilyStageToken)) return null;
         if (!resp.ok) throw new Error('Audio retry unavailable');
         cacheIdentity = null;
       }
     }
     var ab = await resp.arrayBuffer();
-    if (token !== beatMapToken) { hideBeatChip(); return null; }
+    if (token !== beatMapToken || (options.stageOnly && options.stageToken !== emilyStageToken)) { hideBeatChip(); return null; }
     if (options.emilyCacheContext) {
       // decodeAudioData resamples into this context. A changed device/default
       // decode rate must not borrow an old map, even for byte-identical content.
-      var CacheDecodeCtx = window.AudioContext || window.webkitAudioContext;
-      if (CacheDecodeCtx && !preparedDecodeContext) preparedDecodeContext = new CacheDecodeCtx();
-      cacheIdentity = proofDigest ? emilyBeatResultCache.identityFromDigest(proofDigest, options, preparedDecodeContext && preparedDecodeContext.sampleRate) :
-        await emilyBeatResultCache.identity(ab, options, preparedDecodeContext && preparedDecodeContext.sampleRate);
-      if (token !== beatMapToken) return null;
+      var cacheRate = (preparedDecodeContext && preparedDecodeContext.sampleRate) ||
+        ((typeof audioCtx !== 'undefined' && audioCtx && audioCtx.state !== 'closed' && audioCtx.sampleRate > 0) ? audioCtx.sampleRate : 0);
+      if (!cacheRate) {
+        var CacheDecodeCtx = window.AudioContext || window.webkitAudioContext;
+        if (CacheDecodeCtx) { preparedDecodeContext = new CacheDecodeCtx(); cacheRate = preparedDecodeContext.sampleRate; }
+      }
+      cacheIdentity = proofDigest ? emilyBeatResultCache.identityFromDigest(proofDigest, options, cacheRate || undefined) :
+        await emilyBeatResultCache.identity(ab, options, cacheRate || undefined);
+      if (token !== beatMapToken || (options.stageOnly && options.stageToken !== emilyStageToken)) return null;
       var remembered = emilyBeatResultCache.lookup(cacheIdentity, cacheEpoch);
       var readyForStage = (remembered || options.stageOnly) && (!window.SongStage || await SongStage.restore(cacheIdentity));
-      if (token !== beatMapToken) return null;
+      if (token !== beatMapToken || (options.stageOnly && options.stageToken !== emilyStageToken)) return null;
       if (readyForStage) { if (!options.stageOnly) showBeatChip('节奏缓冲中…'); return remembered; }
     }
 
@@ -411,92 +670,90 @@ async function analyzeAudioBeats(audioUrl, durationSec, token, options) {
       if (decoding && typeof decoding.then === 'function') decoding.then(resolve, reject);
     }).catch(function (e) { console.warn('decode failed:', e); return null; });
     emilyClosePreparedBeatDecode(dc);preparedDecodeContext = null;
-    if (token !== beatMapToken) return null;
+    if (token !== beatMapToken || (options.stageOnly && options.stageToken !== emilyStageToken)) return null;
     if (!buffer) { hideBeatChip(); return null; }
 
     // Use the same authorised decode as the beat engine. Errors in the optional
     // controls must never stop the PCM analyser or the real beat map.
     if (window.SongStage) {
       const decodeMs = decodeStart ? performance.now()-decodeStart : 0;
-      emilyStageInput = {token:token, key:cacheIdentity, buffer:buffer, decodeMs:decodeMs};
+      emilyStageInput = {token:token, stageToken:options.stageOnly ? options.stageToken : 0, key:cacheIdentity, buffer:buffer, decodeMs:decodeMs};
       try {
         if (window.SongLab && SongLab.observedDecode) SongLab.observedDecode(buffer);
         const restored = stageLookup ? await stageLookup : await SongStage.restore(cacheIdentity);
-        if (token !== beatMapToken) return null;
+        if (token !== beatMapToken || (options.stageOnly && options.stageToken !== emilyStageToken)) return null;
         if (!restored) SongStage.decoded(buffer, cacheIdentity, emilyBeatGeneration, decodeMs);
       } catch (ignored) {}
     }
     if (options.stageOnly) return null;
     if (remembered || earlyMap) return remembered || earlyMap;
-    var musicTempoBeats = [];
-    var musicTempoGridStep = 0;
-    var musicTempoTask = options.skipMusicTempo ? Promise.resolve(null) : analyzeMusicTempoInWorker(buffer, token);
-
-    // 用 OfflineAudioContext 分离低频重鼓 / 中频鼓身 / 高频敲击感.
     var sr = buffer.sampleRate;
     var winSize = Math.floor(sr * 0.010);
-    async function renderBandEnergy(hpFreq, lpFreq) {
-      var off = new TmpCtx(1, buffer.length, sr);
-      var src = off.createBufferSource(); src.buffer = buffer;
-      var node = src;
-      if (hpFreq) {
-        var hp = off.createBiquadFilter();
-        hp.type = 'highpass';
-        hp.frequency.value = Math.min(hpFreq, sr * 0.45);
-        hp.Q.value = 0.85;
-        node.connect(hp);
-        node = hp;
-      }
-      if (lpFreq) {
-        var lp = off.createBiquadFilter();
-        lp.type = 'lowpass';
-        lp.frequency.value = Math.min(lpFreq, sr * 0.45);
-        lp.Q.value = 0.9;
-        node.connect(lp);
-        node = lp;
-      }
-      node.connect(off.destination);
-      src.start(0);
-      var renderedBand = await off.startRendering();
-      if (token !== beatMapToken) return null;
-      await yieldToIdle(beatAnalysisYieldMs(options, 110, 620));
-      if (token !== beatMapToken) return null;
-      // Return compact energy frames. Full-band PCM stays local and becomes collectible
-      // before the next pass starts.
-      return makeFrameEnergy(renderedBand.getChannelData(0));
-    }
+    // Single-pass background Worker computes mono downmix + all 4 WebAudio-equivalent Biquad RMS bands
+    // in ~80-180 ms with zero main-thread stalls (replaces 4 serial OfflineAudioContexts & 400+ rAF yields).
+    var workerBands = await computeBeatBandsInWorker(buffer, winSize, token);
+    if (token !== beatMapToken) { hideBeatChip(); return null; }
+    musicTempoTask = options.skipMusicTempo ? Promise.resolve(null)
+      : analyzeMusicTempoInWorker(buffer, token, workerBands ? workerBands.mono : null);
 
-    // 帧化能量 (10ms 窗口)
-    async function makeFrameEnergy(pcm) {
-      var frames = Math.floor(pcm.length / winSize);
-      var out = new Float32Array(frames);
-      for (var f = 0; f < frames; f++) {
-        var s = 0;
-        var off2 = f * winSize;
-        for (var i = 0; i < winSize; i++) {
-          var v = pcm[off2 + i];
-          s += v * v;
+    frameBands = workerBands ? workerBands.bands : null;
+    if (!frameBands) {
+      // Fallback for environments without Web Workers.
+      async function renderBandEnergy(hpFreq, lpFreq) {
+        var off = new TmpCtx(1, buffer.length, sr);
+        var src = off.createBufferSource(); src.buffer = buffer;
+        var node = src;
+        if (hpFreq) {
+          var hp = off.createBiquadFilter();
+          hp.type = 'highpass';
+          hp.frequency.value = Math.min(hpFreq, sr * 0.45);
+          hp.Q.value = 0.85;
+          node.connect(hp);
+          node = hp;
         }
-        out[f] = Math.sqrt(s / winSize);
-        if (f > 0 && f % 240 === 0) {
-          await yieldToPaint();
-          if (token !== beatMapToken) return null;
+        if (lpFreq) {
+          var lp = off.createBiquadFilter();
+          lp.type = 'lowpass';
+          lp.frequency.value = Math.min(lpFreq, sr * 0.45);
+          lp.Q.value = 0.9;
+          node.connect(lp);
+          node = lp;
         }
+        node.connect(off.destination);
+        src.start(0);
+        var renderedBand = await off.startRendering();
+        if (token !== beatMapToken) return null;
+        return makeFrameEnergy(renderedBand.getChannelData(0));
       }
-      return out;
+      async function makeFrameEnergy(pcm) {
+        var frames = Math.floor(pcm.length / winSize);
+        var out = new Float32Array(frames);
+        for (var f = 0; f < frames; f++) {
+          var s = 0;
+          var off2 = f * winSize;
+          for (var i = 0; i < winSize; i++) {
+            var v = pcm[off2 + i];
+            s += v * v;
+          }
+          out[f] = Math.sqrt(s / winSize);
+          if (f > 0 && f % 2000 === 0) {
+            await yieldToPaint();
+            if (token !== beatMapToken) return null;
+          }
+        }
+        return out;
+      }
+      frameBands = [];
+      frameBands.push(await renderBandEnergy(38, 155));
+      if (token !== beatMapToken || !frameBands[0]) { hideBeatChip(); return null; }
+      frameBands.push(await renderBandEnergy(130, 420));
+      if (token !== beatMapToken || !frameBands[1]) { hideBeatChip(); return null; }
+      frameBands.push(await renderBandEnergy(420, 2600));
+      if (token !== beatMapToken || !frameBands[2]) { hideBeatChip(); return null; }
+      frameBands.push(await renderBandEnergy(1800, 9000));
+      if (token !== beatMapToken || !frameBands[0] || !frameBands[1] || !frameBands[2] || !frameBands[3]) { hideBeatChip(); return null; }
     }
-    var frameBands = [];
-    frameBands.push(await renderBandEnergy(38, 155));
-    if (token !== beatMapToken || !frameBands[0]) { hideBeatChip(); return null; }
-    await yieldToIdle(beatAnalysisYieldMs(options, 90, 520));
-    frameBands.push(await renderBandEnergy(130, 420));
-    if (token !== beatMapToken || !frameBands[1]) { hideBeatChip(); return null; }
-    await yieldToIdle(beatAnalysisYieldMs(options, 90, 520));
-    frameBands.push(await renderBandEnergy(420, 2600));
-    if (token !== beatMapToken || !frameBands[2]) { hideBeatChip(); return null; }
-    await yieldToIdle(beatAnalysisYieldMs(options, 90, 520));
-    frameBands.push(await renderBandEnergy(1800, 9000));
-    if (token !== beatMapToken || !frameBands[0] || !frameBands[1] || !frameBands[2] || !frameBands[3]) { hideBeatChip(); return null; }
+    }
     var energy = frameBands[0];
     var bodyEnergy = frameBands[1];
     var vocalEnergy = frameBands[2];
@@ -836,9 +1093,21 @@ async function analyzeAudioBeats(audioUrl, durationSec, token, options) {
     var candidates = [];
     var lastKickFrame = -winN;
     var minIntervalFrames = 12;  // 120ms, 粒子可响应较密集的低频瞬态.
+    var sum = 0, sqSum = 0;
+    if (nFrames > winN) {
+      for (var k0 = 0; k0 < winN; k0++) { var v0 = onset[k0]; sum += v0; sqSum += v0 * v0; }
+    }
     for (var f = winN; f < nFrames - 5; f++) {
-      var sum = 0, sqSum = 0;
-      for (var k = f - winN; k < f; k++) { sum += onset[k]; sqSum += onset[k] * onset[k]; }
+      if (f > winN) {
+        if ((f & 511) === 0) {
+          sum = 0; sqSum = 0;
+          for (var kr = f - winN; kr < f; kr++) { var vr = onset[kr]; sum += vr; sqSum += vr * vr; }
+        } else {
+          var vOut = onset[f - winN - 1], vIn = onset[f - 1];
+          sum += vIn - vOut;
+          sqSum += vIn * vIn - vOut * vOut;
+        }
+      }
       var mean = sum / winN;
       var std = Math.sqrt(Math.max(0, sqSum / winN - mean * mean));
       var thresh = mean + std * 2.35 + 0.0045;
@@ -1163,11 +1432,12 @@ async function analyzeAudioBeats(audioUrl, durationSec, token, options) {
     return null;
   } finally {
     emilyClosePreparedBeatDecode(preparedDecodeContext);
-    if (emilyStageInput && emilyStageInput.token===token && emilyStageInput.buffer) {
+    if (emilyStageInput && emilyStageInput.token===token &&
+        (!options.stageOnly || emilyStageInput.stageToken === options.stageToken) && emilyStageInput.buffer) {
       if(typeof WeakRef==='function')emilyStageInput.weak=new WeakRef(emilyStageInput.buffer);
       emilyStageInput.buffer=null;
     }
-    if (token === beatMapToken) beatMapBusy = false;
+    if (token === beatMapToken && (!options.stageOnly || options.stageToken === emilyStageToken)) beatMapBusy = false;
   }
 }
 
@@ -1277,11 +1547,14 @@ function triggerScheduledBeat(beat) {
   }
   function reset() {
     beatMapToken++;
+    emilyStageToken++;
     emilyStageInput=null;emilyStagePending=null;
     if (emilyBeatAbortController) emilyBeatAbortController.abort();
     emilyBeatAbortController = null;
     if (emilyTempoCancel) emilyTempoCancel();
     emilyTempoCancel = null;
+    if (emilyBandWorkerCancel) emilyBandWorkerCancel();
+    emilyBandWorkerCancel = null;
     if (emilyHandoffTimer != null) clearTimeout(emilyHandoffTimer);
     emilyHandoffTimer = null;
     if (emilyHandoffResolve) emilyHandoffResolve();
@@ -1314,8 +1587,12 @@ function triggerScheduledBeat(beat) {
       // (e.g. entered mid-song or after a transient read failure), kick off a full load.
       if (emilyBeatStatus.phase==='ready' || emilyBeatStatus.phase==='buffering') {
         const title=window.EmilyAudio?EmilyAudio.state().title:'';
+        const stageToken=++emilyStageToken;
+        if (!emilyBeatAbortController || emilyBeatAbortController.signal.aborted) {
+          emilyBeatAbortController = typeof AbortController!=='undefined'?new AbortController():null;
+        }
         await analyzeAudioBeats(url,audio&&audio.duration,owner,{
-          background:true,stageOnly:true,song:{name:title},emilyCacheContext:emilyBeatResultCache.context(context)
+          background:true,stageOnly:true,stageToken:stageToken,song:{name:title},emilyCacheContext:emilyBeatResultCache.context(context)
         });
       } else if (emilyBeatStatus.phase==='idle' || emilyBeatStatus.phase==='unavailable') {
         if (job===emilyStagePending) emilyStagePending=null;
@@ -1326,11 +1603,21 @@ function triggerScheduledBeat(beat) {
   }
   function suspendStage() {
     if(!emilyStagePending)return;
-    if(emilyBeatStatus.phase==='ready'&&emilyBeatAbortController){
+    emilyStageToken++;
+    if(emilyBeatAbortController){
       emilyBeatAbortController.abort();
-      emilyBeatAbortController=typeof AbortController!=='undefined'?new AbortController():null;
-      emilyStagePending=null;
+      emilyBeatAbortController=null;
     }
+    if(emilyTempoCancel){
+      try{emilyTempoCancel();}catch(_){}
+      emilyTempoCancel=null;
+    }
+    if(emilyBandWorkerCancel){
+      try{emilyBandWorkerCancel();}catch(_){}
+      emilyBandWorkerCancel=null;
+    }
+    if(emilyBeatStatus.phase==='ready')beatMapBusy=false;
+    emilyStagePending=null;
   }
   async function load(url, audioGeneration, context) {
     reset();
@@ -1352,7 +1639,7 @@ function triggerScheduledBeat(beat) {
       }
       // Same momentum-aware handoff delay as smoothBeatMapHandoff, without desktop/cache hooks.
       emilyBeatStatus.phase = 'buffering';
-      var wait = Math.max(260, Math.min(720, 340 + (beatPulse + beatCam.punch) * 260));
+      var wait = Math.max(80, Math.min(220, 100 + (beatPulse + beatCam.punch) * 120));
       await new Promise(function (resolve) {
         emilyHandoffResolve = resolve;
         emilyHandoffTimer = setTimeout(function () {

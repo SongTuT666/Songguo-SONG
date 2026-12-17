@@ -10,6 +10,7 @@ import com.songguomusic.app.lyrics.computeLyricsSettingsFluidPose
 import com.songguomusic.app.ui.components.SoftLiquidGlyph
 import com.songguomusic.app.ui.components.computeSettingsSwitchThumbPose
 import com.songguomusic.app.ui.components.rubberBandSwitchDrag
+import com.songguomusic.app.ui.components.settingsSwitchVisualAlpha
 import com.songguomusic.app.ui.components.softLiquidDrawableFor
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -144,5 +145,11 @@ class SettingsUiPolishTest {
         val rightOver = rubberBandSwitchDrag(1.4f)
         assertTrue("left over-drag should be slightly negative and bounded", leftOver < 0f && leftOver > -0.14f)
         assertTrue("right over-drag should exceed 1 and stay bounded", rightOver > 1f && rightOver < 1.14f)
+    }
+
+    @Test
+    fun settingsSwitchVisualAlphaSeparatesTransientInputLockFromDisabledState() {
+        assertEquals(1f, settingsSwitchVisualAlpha(visuallyEnabled = true), 1e-5f)
+        assertEquals(0.44f, settingsSwitchVisualAlpha(visuallyEnabled = false), 1e-5f)
     }
 }

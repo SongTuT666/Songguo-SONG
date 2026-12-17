@@ -140,84 +140,106 @@ function updateRipples(dt) {
   if (active || hadActive || isBassHit) rippleTex.needsUpdate = true;
   uniforms.uRippleCount.value = active;
 }
+var _edgeDepthScratch = null;
 function buildEdgeAndDepth(srcCanvas) {
-  var W = 256, H = 256, N = W * H;
-  var normalized = document.createElement('canvas');
-  normalized.width = W;
-  normalized.height = H;
-  var sctx = normalized.getContext('2d');
+  // Particle grid is at most 149x149 sampled via LinearFilter on a smoothed field.
+  // 128x128 with blur radius 2 keeps identical spatial relief while cutting GPU->CPU
+  // readback, JS loops, and texImage2D upload cost by 4x on track/mix handoffs.
+  var W = 128, H = 128, N = W * H;
+  if (!_edgeDepthScratch) {
+    var normCanvas = document.createElement('canvas');
+    normCanvas.width = W;
+    normCanvas.height = H;
+    var centerBiasLut = new Float32Array(N);
+    for (var cyi = 0; cyi < H; cyi++) {
+      var cy = (cyi / (H - 1) - 0.5) * 2.0;
+      for (var cxi = 0; cxi < W; cxi++) {
+        var cx = (cxi / (W - 1) - 0.5) * 2.0;
+        var rr = Math.sqrt(cx * cx + cy * cy);
+        centerBiasLut[cyi * W + cxi] = (1.0 - Math.min(1, rr * 0.75)) * 0.55;
+      }
+    }
+    _edgeDepthScratch = {
+      normCtx: normCanvas.getContext('2d', { willReadFrequently: true }),
+      lum: new Float32Array(N),
+      blur: new Float32Array(N),
+      tmp: new Float32Array(N),
+      edge: new Float32Array(N),
+      depth: new Float32Array(N),
+      fg: new Float32Array(N),
+      centerBiasLut: centerBiasLut,
+    };
+  }
+  var sctx = _edgeDepthScratch.normCtx;
+  sctx.clearRect(0, 0, W, H);
   sctx.drawImage(srcCanvas, 0, 0, W, H);
   var src = sctx.getImageData(0, 0, W, H).data;
-  var lum = new Float32Array(N), blur = new Float32Array(N), tmp = new Float32Array(N);
+  var lum = _edgeDepthScratch.lum, blur = _edgeDepthScratch.blur, tmp = _edgeDepthScratch.tmp;
   // 1) Luminance
   for (var i = 0; i < N; i++) {
     var di = i * 4;
-    lum[i] = (src[di] * 0.299 + src[di + 1] * 0.587 + src[di + 2] * 0.114) / 255;
+    lum[i] = (src[di] * 0.299 + src[di + 1] * 0.587 + src[di + 2] * 0.114) * (1 / 255);
   }
-  // 2) Box blur 2 次 (深度基础)
+  // 2) Box blur (深度基础)
   function blurH(s, d, r) {
+    var inv = 1 / (2 * r + 1);
     for (var y = 0; y < H; y++) {
-      var sum = 0;
-      for (var x = -r; x <= r; x++) sum += s[y * W + Math.max(0, Math.min(W - 1, x))];
+      var row = y * W, sum = 0;
+      for (var x = -r; x <= r; x++) sum += s[row + Math.max(0, Math.min(W - 1, x))];
       for (var x = 0; x < W; x++) {
-        d[y * W + x] = sum / (2 * r + 1);
-        var xR = Math.min(W - 1, x + r + 1), xL = Math.max(0, x - r);
-        sum += s[y * W + xR] - s[y * W + xL];
+        d[row + x] = sum * inv;
+        var xR = x + r + 1 < W ? x + r + 1 : W - 1;
+        var xL = x - r > 0 ? x - r : 0;
+        sum += s[row + xR] - s[row + xL];
       }
     }
   }
   function blurV(s, d, r) {
+    var inv = 1 / (2 * r + 1);
     for (var x = 0; x < W; x++) {
       var sum = 0;
       for (var y = -r; y <= r; y++) sum += s[Math.max(0, Math.min(H - 1, y)) * W + x];
       for (var y = 0; y < H; y++) {
-        d[y * W + x] = sum / (2 * r + 1);
-        var yD = Math.min(H - 1, y + r + 1), yU = Math.max(0, y - r);
+        d[y * W + x] = sum * inv;
+        var yD = y + r + 1 < H ? y + r + 1 : H - 1;
+        var yU = y - r > 0 ? y - r : 0;
         sum += s[yD * W + x] - s[yU * W + x];
       }
     }
   }
-  blurH(lum, tmp, 4); blurV(tmp, blur, 4);
+  blurH(lum, tmp, 2); blurV(tmp, blur, 2);
 
   // 3) Sobel 边缘 (在 blur 上做 - 减少噪声)
-  var edge = new Float32Array(N);
-  for (var y = 1; y < H - 1; y++) for (var x = 1; x < W - 1; x++) {
-    var gx = -blur[(y - 1) * W + (x - 1)] - 2 * blur[y * W + (x - 1)] - blur[(y + 1) * W + (x - 1)]
-      + blur[(y - 1) * W + (x + 1)] + 2 * blur[y * W + (x + 1)] + blur[(y + 1) * W + (x + 1)];
-    var gy = -blur[(y - 1) * W + (x - 1)] - 2 * blur[(y - 1) * W + x] - blur[(y - 1) * W + (x + 1)]
-      + blur[(y + 1) * W + (x - 1)] + 2 * blur[(y + 1) * W + x] + blur[(y + 1) * W + (x + 1)];
-    edge[y * W + x] = Math.min(1.0, Math.sqrt(gx * gx + gy * gy) * 1.4);
+  var edge = _edgeDepthScratch.edge;
+  edge.fill(0);
+  for (var y = 1; y < H - 1; y++) {
+    var rPrev = (y - 1) * W, rCur = y * W, rNext = (y + 1) * W;
+    for (var x = 1; x < W - 1; x++) {
+      var gx = -blur[rPrev + x - 1] - 2 * blur[rCur + x - 1] - blur[rNext + x - 1]
+        + blur[rPrev + x + 1] + 2 * blur[rCur + x + 1] + blur[rNext + x + 1];
+      var gy = -blur[rPrev + x - 1] - 2 * blur[rPrev + x] - blur[rPrev + x + 1]
+        + blur[rNext + x - 1] + 2 * blur[rNext + x] + blur[rNext + x + 1];
+      var e = Math.sqrt(gx * gx + gy * gy) * 1.4;
+      edge[rCur + x] = e < 1.0 ? e : 1.0;
+    }
   }
-  // 4) 启发式深度:亮度 + 中心 mask + 边缘累积
-  var depth = new Float32Array(N);
-  for (var y = 0; y < H; y++) for (var x = 0; x < W; x++) {
-    var i = y * W + x;
-    var cx = (x / (W - 1) - 0.5) * 2.0;
-    var cy = (y / (H - 1) - 0.5) * 2.0;
-    var rr = Math.sqrt(cx * cx + cy * cy);
-    var centerBias = 1.0 - Math.min(1, rr * 0.75);
-    var bright = blur[i];
-    depth[i] = Math.min(1.0, bright * 0.45 + centerBias * 0.55);
-  }
-  // 5) fg-mask: 中心 + 高对比区
-  var fg = new Float32Array(N);
-  for (var i = 0; i < N; i++) {
-    var d = depth[i];
-    var e = edge[i];
-    fg[i] = Math.min(1.0, d * 0.6 + e * 0.5);
-  }
-
-  // 输出 256×256 RGBA
+  // 4) 启发式深度 + 5) fg-mask + 输出 128×128 RGBA (单次合流写回)
+  var centerBiasLut = _edgeDepthScratch.centerBiasLut;
   var out = document.createElement('canvas'); out.width = W; out.height = H;
-  var octx = out.getContext('2d'), imgOut = octx.createImageData(W, H);
+  var octx = out.getContext('2d'), imgOut = octx.createImageData(W, H), outData = imgOut.data;
   for (var i = 0; i < N; i++) {
+    var d = blur[i] * 0.45 + centerBiasLut[i];
+    if (d > 1.0) d = 1.0;
+    var e = edge[i];
+    var fg = d * 0.6 + e * 0.5;
+    if (fg > 1.0) fg = 1.0;
     var di = i * 4;
-    imgOut.data[di] = Math.round(depth[i] * 255);
-    imgOut.data[di + 1] = Math.round(edge[i] * 255);
-    imgOut.data[di + 2] = Math.round(fg[i] * 255);
+    outData[di] = (d * 255 + 0.5) | 0;
+    outData[di + 1] = (e * 255 + 0.5) | 0;
+    outData[di + 2] = (fg * 255 + 0.5) | 0;
     // Alpha was unused in the material. Opaque storage keeps low-luminance
     // relief from vanishing through Canvas' premultiplied colour round trip.
-    imgOut.data[di + 3] = 255;
+    outData[di + 3] = 255;
   }
   octx.putImageData(imgOut, 0, 0);
   return out;
@@ -252,6 +274,11 @@ function backgroundStarRiverTargetAlpha() {
 
 function updateBackgroundStarRiverState(dt, immediate) {
   if (!backgroundStarRiverParticles || !backgroundStarRiverUniforms) return;
+  if (!backgroundStarRiverParticles.geometry || !backgroundStarRiverParticles.geometry.attributes ||
+      !backgroundStarRiverParticles.geometry.attributes.position) {
+    backgroundStarRiverParticles.visible = false;
+    return;
+  }
   var target = backgroundStarRiverTargetAlpha();
   if (immediate) {
     backgroundStarRiverUniforms.uAlpha.value = target;
@@ -487,14 +514,18 @@ prevCoverEdgeTex.image = coverEdgeTex.image; prevCoverEdgeTex.needsUpdate = true
 function emilyCaptureCoverField() {
   if (!emilyCoverFlow) emilyCoverFlow = EmilyCoverFlow.create(renderer, (geo && geo.userData.grid) || GRID_X);
   var field = emilyCoverFlow.capture(uniforms);
-  // Immutable Canvas references are shared, never the Texture object that will
-  // receive the next image. Baked render-target textures remain GPU endpoints.
-  if (field.color === coverTex || field.color === prevCoverTex) {
-    prevCoverTex.image = field.color.image; prevCoverTex.needsUpdate = true;
+  // Swap already GPU-resident coverTex <-> prevCoverTex instead of copying image & re-uploading
+  // the outgoing artwork via gl.texImage2D on every AutoMix/track transition.
+  if (field.color === coverTex) {
+    var swapColor = prevCoverTex;
+    prevCoverTex = coverTex;
+    coverTex = swapColor;
     field.color = prevCoverTex;
   }
-  if (field.edge === coverEdgeTex || field.edge === prevCoverEdgeTex) {
-    prevCoverEdgeTex.image = field.edge.image; prevCoverEdgeTex.needsUpdate = true;
+  if (field.edge === coverEdgeTex) {
+    var swapEdge = prevCoverEdgeTex;
+    prevCoverEdgeTex = coverEdgeTex;
+    coverEdgeTex = swapEdge;
     field.edge = prevCoverEdgeTex;
   }
   uniforms.uPrevCoverTex.value = field.color; uniforms.uPrevEdgeTex.value = field.edge;
@@ -554,7 +585,7 @@ function emilySetCover(dataUrl, options) {
   image.onload = function() {
     if (token !== emilyCoverToken) return;
     var resolution = emilyFxNumber('coverResolution',1.55);
-    var size = resolution >= 1.32 ? 512 : resolution >= 1.10 ? 384 : 256;
+    var size = resolution >= 1.32 ? 384 : 256;
     var canvas = document.createElement('canvas'); canvas.width=canvas.height=size;
     var sourceSize = Math.min(image.naturalWidth || image.width,image.naturalHeight || image.height);
     canvas.getContext('2d').drawImage(image,((image.naturalWidth||image.width)-sourceSize)/2,((image.naturalHeight||image.height)-sourceSize)/2,sourceSize,sourceSize,0,0,size,size);

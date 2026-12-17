@@ -198,11 +198,12 @@ internal class PlayerLyricBridge(
         }
         val a = docs.a ?: return
         val b = docs.b ?: return
-        val progressMs = (mix.progress * mix.lengthMs).toLong()
+        val finiteProgress = mix.progress.isFinite() && mix.progress in 0f..1f &&
+            mix.fromWeight.isFinite() && mix.toWeight.isFinite()
+        val progressMs = if (finiteProgress) (mix.progress * mix.lengthMs).toLong() else -1L
         val voiceA = mix.lyricVoice(0)
         val voiceB = mix.lyricVoice(1)
-        val continuous = mix.progress.isFinite() && mix.progress in 0f..1f &&
-            mix.fromWeight.isFinite() && mix.toWeight.isFinite() && progressMs + 80L >= docs.lastMs
+        val continuous = finiteProgress && progressMs + 80L >= docs.lastMs
         // The title can switch in the middle of A's last word. Withdraw only
         // its neighbours ahead of that specific cut. This projection must never
         // start a lane, advance a word, or mark B as already heard.
@@ -219,7 +220,7 @@ internal class PlayerLyricBridge(
             rows = null
             docs.lastBoth = -1L
             docs.heardB = false
-            docs.lastMs = progressMs
+            docs.lastMs = if (finiteProgress) progressMs else -1L
             return
         }
         if (!playing) {

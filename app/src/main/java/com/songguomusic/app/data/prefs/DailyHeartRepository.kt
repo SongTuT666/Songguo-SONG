@@ -106,7 +106,7 @@ class DailyHeartRepository @Inject constructor(
                 }
             }
         } catch (_: Exception) {
-            recordingFailed.value = true
+            // Transient initialization failures did not lose a confirmed heart event.
         }
     }
 
@@ -122,6 +122,7 @@ class DailyHeartRepository @Inject constructor(
                 } ?: StoredDailyHearts(date.toString())
                 prefs[historyKey] = json.encodeToString(updateDailyHearts(previous, date, key, liked))
             }
+            recordingFailed.value = false
         } catch (_: Exception) {
             recordingFailed.value = true
         }

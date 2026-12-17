@@ -247,6 +247,7 @@ internal fun HomeArchiveCoverCalendar(
     onOpenTrack: (MusicArchiveTrackReference, String) -> Unit, onBounds: ((String, Rect) -> Unit)?,
     loading: Boolean, error: String?, onRetry: () -> Unit,
     onBrowseMonth: (YearMonth) -> Unit, snapshotMonth: YearMonth?,
+    snapshotToday: LocalDate? = null,
     includeShortListening: Boolean = false,
     excludedSources: Set<String> = emptySet(),
     onOpenDay: () -> Unit,
@@ -382,9 +383,10 @@ internal fun HomeArchiveCoverCalendar(
     val rootArchiveCalendar = registerArchiveReadiness && LocalRootArchiveRetentionSlot.current != null
     var cache by remember(includeShortListening, excludedSources) { mutableStateOf(HomeArchiveCoverCache()) }
     val currentCache by rememberUpdatedState(cache)
-    LaunchedEffect(snapshotMonth, covers, includeShortListening, excludedSources) {
-        val window = homeArchiveCoverPrefetchWindow(snapshotMonth, today) ?: return@LaunchedEffect
-        cache = cache.merge(window, covers, firstWeek, today)
+    LaunchedEffect(snapshotMonth, snapshotToday, covers, includeShortListening, excludedSources) {
+        val effectiveToday = snapshotToday ?: today
+        val window = homeArchiveCoverPrefetchWindow(snapshotMonth, effectiveToday) ?: return@LaunchedEffect
+        cache = cache.merge(window, covers, firstWeek, effectiveToday)
     }
     val selectedWeek = homeArchiveWeekStart(date)
     var heldWeek by remember { mutableStateOf(selectedWeek) }
@@ -393,7 +395,7 @@ internal fun HomeArchiveCoverCalendar(
     var locateRequest by remember { mutableIntStateOf(0) }
     var handledLocateRequest by remember { mutableIntStateOf(0) }
     var locateJob by remember { mutableStateOf<Job?>(null) }
-    var wallBounds by remember { mutableStateOf(Rect.Zero) }
+    val wallBoundsState = remember { mutableStateOf(Rect.Zero) }
     val containWallScroll = rememberHomeWallScrollContainment(wall, !expanded && allAtSource)
     // Each new viewport month requests once while moving. A null in-flight snapshot never
     // resets this token, so its parent's cancelled read cannot be repeatedly restarted.
@@ -501,7 +503,7 @@ internal fun HomeArchiveCoverCalendar(
             val omitFoldedWeekdays = rootArchiveCalendar && collapsedBoundary
             // Folded tiles only select a date. Register detail origins when the
             // interactive week opens, and keep them through the cover handoff.
-            val sourceViewport = if (registerTrackOrigins && !collapsedBoundary) wallBounds else Rect.Zero
+            val sourceViewport = if (registerTrackOrigins && !collapsedBoundary) wallBoundsState.value else Rect.Zero
             val legacyMonthInteractive = monthInput == null && monthInteractive
             val legacyArtworkHandoff = monthArtworkOwner == null && !allAtSource
             val monthRegistersSource = registerTrackOrigins && !collapsedBoundary
@@ -522,7 +524,11 @@ internal fun HomeArchiveCoverCalendar(
                 if (animate && policy.animationsEnabled) {
                     val distance = (index - wall.firstVisibleItemIndex) * itemPitch -
                         wall.firstVisibleItemScrollOffset + itemPitch - viewportWidth
-                    wall.animateScrollBy(distance.toFloat(), animationSpec = policy.spatialSpring())
+                    if (kotlin.math.abs(distance) < viewportWidth * 2) {
+                        wall.animateScrollBy(distance.toFloat(), animationSpec = policy.spatialSpring())
+                    } else {
+                        wall.scrollToItem(index, itemPitch - viewportWidth)
+                    }
                 } else wall.scrollToItem(index, itemPitch - viewportWidth)
             }
             // Only the host's explicit month changes position the wall. Prefetch never writes month.
@@ -552,14 +558,16 @@ internal fun HomeArchiveCoverCalendar(
                     return@LaunchedEffect
                 }
                 if (!active || !initialAligned || !collapsedBoundary || revealDate == handledReveal) return@LaunchedEffect
-                val index = ChronoUnit.WEEKS.between(firstWeek, homeArchiveWeekStart(revealDate)).toInt()
+                val clampedDate = revealDate.coerceIn(firstWeek, today)
+                val index = ChronoUnit.WEEKS.between(firstWeek, homeArchiveWeekStart(clampedDate)).toInt()
+                    .coerceIn(0, (weekCount - 1).coerceAtLeast(0))
                 val info = wall.layoutInfo
                 val visible = info.visibleItemsInfo.any {
                     it.index == index && it.offset >= info.viewportStartOffset && it.offset + it.size <= info.viewportEndOffset
                 }
                 if (!visible) {
                     locateJob?.cancel()
-                    requestMonth(YearMonth.from(revealDate))
+                    requestMonth(YearMonth.from(clampedDate))
                     val scrollOffset = (itemPitch - viewportWidth) / 2
                     if (policy.animationsEnabled) wall.animateScrollToItem(index, scrollOffset)
                     else wall.scrollToItem(index, scrollOffset)
@@ -595,7 +603,7 @@ internal fun HomeArchiveCoverCalendar(
                 .then(if (optimizeLtrMotion) timelineTag else Modifier.clipToBounds())
                 .onGloballyPositioned {
                     // Do not feed the changing clip height back into the whole composition.
-                    wallBounds = Rect(it.positionInWindow(), Size(it.size.width.toFloat(), gridHeight))
+                    wallBoundsState.value = Rect(it.positionInWindow(), Size(it.size.width.toFloat(), gridHeight))
                     if (monthOwnsCovers) calendarInViewport = !it.boundsInWindow().isEmpty
                 }
                 .layout { measurable, incoming ->
@@ -675,7 +683,7 @@ internal fun HomeArchiveCoverCalendar(
                     HomeWallSelectedDayVisual(
                         weekSwipe, wall, selectedWeekIndex, selectedRow, progress, horizontalProgress,
                         width, labelWidth, headerHeight, itemPitch, rowPitch, heatSide, coverPitch, coverSide,
-                        wallBounds, active, showReplay = date <= today && canPlayDay, dayShowsPause = dayShowsPause,
+                        { wallBoundsState.value }, active, showReplay = date <= today && canPlayDay, dayShowsPause = dayShowsPause,
                         modifier = Modifier.matchParentSize(),
                     )
                 }
@@ -1351,7 +1359,7 @@ internal fun homeWallSelectionBreath(phase: Float): Float =
 private fun HomeWallSelectedDayVisual(
     swipe: ArchiveWeekSwipeState, wall: LazyListState, selectedWeek: Int, selectedRow: Int,
     progress: () -> Float, horizontalProgress: (Float) -> Float, width: Float, labelWidth: Float, headerHeight: Float, itemPitch: Int,
-    rowPitch: Float, heatSide: Float, coverPitch: Float, coverSide: Float, viewport: Rect,
+    rowPitch: Float, heatSide: Float, coverPitch: Float, coverSide: Float, viewportProvider: () -> Rect,
     active: Boolean, showReplay: Boolean, dayShowsPause: State<Boolean>, modifier: Modifier,
 ) {
     val density = LocalDensity.current
@@ -1368,8 +1376,9 @@ private fun HomeWallSelectedDayVisual(
             Offset(sourceX + (targetX - sourceX) * horizontalProgress(q), headerHeight + selectedRow * rowPitch * (1f - q))
         }
     }
-    val isVisible by remember(topLeft, viewport, width, windowBottom, labelWidth, heatSide, coverSide, progress) {
+    val isVisible by remember(topLeft, width, windowBottom, labelWidth, heatSide, coverSide, progress) {
         derivedStateOf {
+            val viewport = viewportProvider()
             val q = progress()
             val origin = topLeft(q)
             val side = heatSide + (coverSide - heatSide) * q

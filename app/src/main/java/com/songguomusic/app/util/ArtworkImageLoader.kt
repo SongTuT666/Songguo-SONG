@@ -15,7 +15,6 @@ import coil3.network.HttpException
 import coil3.network.NetworkHeaders
 import coil3.network.NetworkRequest
 import coil3.network.NetworkResponse
-import coil3.network.cachecontrol.CacheControlCacheStrategy
 import coil3.network.httpHeaders
 import coil3.request.CachePolicy
 import coil3.request.ErrorResult
@@ -28,6 +27,9 @@ import coil3.request.maxBitmapSize
 import coil3.size.Dimension
 import coil3.size.Size
 import com.songguomusic.app.network.artworkHttpClient
+import java.time.ZonedDateTime
+import java.time.format.DateTimeFormatter
+import java.util.concurrent.TimeUnit
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import okhttp3.CacheControl
@@ -91,28 +93,209 @@ private object SongArtworkDiskCache {
         .also { instance = it }
 }
 
-/** Coil 2 rejected failed responses before writing them to disk. */
+/**
+ * Native API 26+ RFC 7234 Cache-Control strategy backed by OkHttp's [CacheControl] and `java.time`.
+ * Replaces `coil-network-cache-control` (dropping 153 `kotlinx-datetime` classes) while retaining
+ * exact Coil 2/3 HTTP freshness, conditional validation (ETag / Last-Modified), 304 header merge,
+ * and rejection of non-2xx responses before writing to disk.
+ */
 @OptIn(ExperimentalCoilApi::class)
 internal class ArtworkCacheStrategy(
-    private val delegate: CacheStrategy = CacheControlCacheStrategy(),
+    private val nowMs: () -> Long = System::currentTimeMillis,
 ) : CacheStrategy {
-    override suspend fun read(cacheResponse: NetworkResponse, networkRequest: NetworkRequest, options: Options) =
-        delegate.read(
-            cacheResponse.copy(headers = cacheResponse.headers.forCacheStrategy()),
-            networkRequest.copy(headers = networkRequest.headers.forCacheStrategy()),
-            options,
-        )
+    override suspend fun read(
+        cacheResponse: NetworkResponse,
+        networkRequest: NetworkRequest,
+        options: Options,
+    ): CacheStrategy.ReadResult = evaluateRead(cacheResponse, networkRequest)
+
+    internal fun evaluateRead(
+        cacheResponse: NetworkResponse,
+        networkRequest: NetworkRequest,
+    ): CacheStrategy.ReadResult {
+        val respHeaders = cacheResponse.headers.forCacheStrategy()
+        val reqHeaders = networkRequest.headers.forCacheStrategy()
+        val reqCc = parseCacheControl(reqHeaders)
+        val respCc = parseCacheControl(respHeaders)
+
+        if (reqCc.noCache || hasConditions(reqHeaders)) {
+            return CacheStrategy.ReadResult(networkRequest)
+        }
+        if (respCc.noCache) {
+            return CacheStrategy.ReadResult(conditionalRequest(networkRequest, respHeaders))
+        }
+
+        val now = nowMs()
+        val servedDateMs = parseHttpDateMs(respHeaders["Date"])
+        val receivedMs = cacheResponse.responseMillis.takeIf { it > 0L } ?: servedDateMs ?: now
+        val sentMs = cacheResponse.requestMillis.takeIf { it > 0L } ?: receivedMs
+        val apparentAgeMs = if (servedDateMs != null) (receivedMs - servedDateMs).coerceAtLeast(0L) else 0L
+        val ageHeaderMs = respHeaders["Age"]?.toLongOrNull()?.coerceAtLeast(0L)?.times(1000L) ?: 0L
+        val responseDelayMs = (receivedMs - sentMs).coerceAtLeast(0L)
+        val residentTimeMs = (now - receivedMs).coerceAtLeast(0L)
+        val ageMs = maxOf(apparentAgeMs, ageHeaderMs) + responseDelayMs + residentTimeMs
+
+        var freshLifetimeMs = computeFreshnessLifetimeMs(respHeaders, respCc, servedDateMs, receivedMs)
+        if (reqCc.maxAgeSeconds != -1) {
+            freshLifetimeMs = minOf(freshLifetimeMs, TimeUnit.SECONDS.toMillis(reqCc.maxAgeSeconds.toLong()))
+        }
+        val minFreshMs = if (reqCc.minFreshSeconds != -1) {
+            TimeUnit.SECONDS.toMillis(reqCc.minFreshSeconds.toLong())
+        } else 0L
+        val maxStaleMs = if (!respCc.mustRevalidate && reqCc.maxStaleSeconds != -1) {
+            TimeUnit.SECONDS.toMillis(reqCc.maxStaleSeconds.toLong())
+        } else 0L
+
+        if (!respCc.noCache && ageMs + minFreshMs < freshLifetimeMs + maxStaleMs) {
+            return CacheStrategy.ReadResult(cacheResponse)
+        }
+        return CacheStrategy.ReadResult(conditionalRequest(networkRequest, respHeaders))
+    }
 
     override suspend fun write(
-        cacheResponse: NetworkResponse?, networkRequest: NetworkRequest, networkResponse: NetworkResponse, options: Options,
-    ): CacheStrategy.WriteResult = if (networkResponse.code !in 200 until 300 && networkResponse.code != 304) {
-        CacheStrategy.WriteResult.DISABLED
-    } else delegate.write(
-        cacheResponse?.copy(headers = cacheResponse.headers.forCacheStrategy()),
-        networkRequest.copy(headers = networkRequest.headers.forCacheStrategy()),
-        networkResponse.copy(headers = networkResponse.headers.forCacheStrategy()),
-        options,
-    )
+        cacheResponse: NetworkResponse?,
+        networkRequest: NetworkRequest,
+        networkResponse: NetworkResponse,
+        options: Options,
+    ): CacheStrategy.WriteResult = evaluateWrite(cacheResponse, networkRequest, networkResponse)
+
+    internal fun evaluateWrite(
+        cacheResponse: NetworkResponse?,
+        networkRequest: NetworkRequest,
+        networkResponse: NetworkResponse,
+    ): CacheStrategy.WriteResult {
+        if (networkResponse.code == 304) {
+            if (cacheResponse == null) return CacheStrategy.WriteResult.DISABLED
+            val reqCc = parseCacheControl(networkRequest.headers.forCacheStrategy())
+            val respCc = parseCacheControl(networkResponse.headers.forCacheStrategy())
+            if (reqCc.noStore || respCc.noStore) return CacheStrategy.WriteResult.DISABLED
+            val combined = combineHeaders(cacheResponse.headers, networkResponse.headers)
+            return CacheStrategy.WriteResult(
+                cacheResponse.copy(
+                    requestMillis = networkResponse.requestMillis,
+                    responseMillis = networkResponse.responseMillis,
+                    headers = combined,
+                ),
+            )
+        }
+        if (networkResponse.code != 200 && networkResponse.code != 203) {
+            return CacheStrategy.WriteResult.DISABLED
+        }
+        val reqCc = parseCacheControl(networkRequest.headers.forCacheStrategy())
+        val respCc = parseCacheControl(networkResponse.headers.forCacheStrategy())
+        if (reqCc.noStore || respCc.noStore) {
+            return CacheStrategy.WriteResult.DISABLED
+        }
+        return CacheStrategy.WriteResult(networkResponse)
+    }
+
+    private fun parseCacheControl(headers: NetworkHeaders): CacheControl {
+        val okHeaders = Headers.Builder().apply {
+            for ((name, values) in headers.asMap()) {
+                if (name.equals("Cache-Control", true) || name.equals("Pragma", true)) {
+                    values.forEach { addUnsafeNonAscii(name, it) }
+                }
+            }
+        }.build()
+        return CacheControl.parse(okHeaders)
+    }
+
+    private fun computeFreshnessLifetimeMs(
+        headers: NetworkHeaders,
+        cc: CacheControl,
+        servedDateMs: Long?,
+        receivedMs: Long,
+    ): Long {
+        if (cc.maxAgeSeconds != -1) return TimeUnit.SECONDS.toMillis(cc.maxAgeSeconds.toLong())
+        val expiresHeader = headers["Expires"]
+        if (expiresHeader != null) {
+            val expiresMs = parseHttpDateMs(expiresHeader) ?: return 0L
+            val referenceMs = servedDateMs ?: receivedMs
+            return (expiresMs - referenceMs).coerceAtLeast(0L)
+        }
+        val lastModifiedMs = parseHttpDateMs(headers["Last-Modified"])
+        if (lastModifiedMs != null) {
+            val referenceMs = servedDateMs ?: receivedMs
+            val delta = referenceMs - lastModifiedMs
+            if (delta > 0L) return delta / 10L
+        }
+        return 0L
+    }
+
+    private fun hasConditions(headers: NetworkHeaders): Boolean =
+        headers["If-Modified-Since"] != null || headers["If-None-Match"] != null
+
+    private fun conditionalRequest(request: NetworkRequest, cacheHeaders: NetworkHeaders): NetworkRequest {
+        val etag = cacheHeaders["ETag"]
+        val lastModified = cacheHeaders["Last-Modified"] ?: cacheHeaders["Date"]
+        if (etag == null && lastModified == null) return request
+        val nextHeaders = request.headers.newBuilder().apply {
+            if (etag != null) this["If-None-Match"] = etag
+            else if (lastModified != null) this["If-Modified-Since"] = lastModified
+        }.build()
+        return request.copy(headers = nextHeaders)
+    }
+
+    private fun combineHeaders(cached: NetworkHeaders, network: NetworkHeaders): NetworkHeaders {
+        val builder = NetworkHeaders.Builder()
+        for ((name, values) in cached.asMap()) {
+            if (name.equals("Content-Length", true) ||
+                name.equals("Content-Encoding", true) ||
+                name.equals("Content-Type", true) ||
+                !isEndToEndHeader(name) ||
+                network[name] == null
+            ) {
+                builder[name] = values
+            }
+        }
+        for ((name, values) in network.asMap()) {
+            if (!name.equals("Content-Length", true) &&
+                !(name.equals("Content-Encoding", true) && cached[name] != null) &&
+                !(name.equals("Content-Type", true) && cached[name] != null) &&
+                isEndToEndHeader(name)
+            ) {
+                builder[name] = values
+            }
+        }
+        return builder.build()
+    }
+
+    private fun isEndToEndHeader(name: String): Boolean =
+        !name.equals("Connection", true) &&
+            !name.equals("Keep-Alive", true) &&
+            !name.equals("Proxy-Authenticate", true) &&
+            !name.equals("Proxy-Authorization", true) &&
+            !name.equals("TE", true) &&
+            !name.equals("Trailers", true) &&
+            !name.equals("Transfer-Encoding", true) &&
+            !name.equals("Upgrade", true)
+
+    private fun parseHttpDateMs(value: String?): Long? {
+        val raw = value?.trim()?.takeIf(String::isNotEmpty) ?: return null
+        val normalized = if (raw.endsWith(" UTC", ignoreCase = true)) {
+            raw.dropLast(4) + " GMT"
+        } else raw
+        runCatching {
+            return ZonedDateTime.parse(normalized, DateTimeFormatter.RFC_1123_DATE_TIME).toInstant().toEpochMilli()
+        }
+        runCatching {
+            return ZonedDateTime.parse(normalized, RFC_850_DATE_TIME).toInstant().toEpochMilli()
+        }
+        return runCatching {
+            java.time.LocalDateTime.parse(normalized, ASCTIME_DATE_TIME).toInstant(java.time.ZoneOffset.UTC).toEpochMilli()
+        }.getOrNull()
+    }
+
+    private companion object {
+        val RFC_850_DATE_TIME: DateTimeFormatter = DateTimeFormatter.ofPattern(
+            "EEEE, dd-MMM-yy HH:mm:ss zzz",
+            java.util.Locale.US,
+        )
+        val ASCTIME_DATE_TIME: DateTimeFormatter = DateTimeFormatter.ofPattern(
+            "EEE MMM [ ][d][dd] HH:mm:ss yyyy",
+            java.util.Locale.US,
+        )
+    }
 }
 
 /** Retain HTTP OWS semantics and all directives, including already-imported v2 headers. */
@@ -244,8 +427,17 @@ private class ArtworkRequestInterceptor(
         val loader = imageLoader()
         // Zero-IO memory fast path: when Coil already holds this resized/original key in memory,
         // skip the request gate and disk probes completely.
-        if (request.memoryCachePolicy.readEnabled && memoryCacheContains(loader, plan.download)) {
-            return chain.withRequest(request).proceed()
+        if (request.memoryCachePolicy.readEnabled) {
+            if (memoryCacheContains(loader, plan.download)) {
+                val hit = chain.withRequest(request).proceed() as? SuccessResult
+                if (hit != null) return hit
+            }
+            if (plan.resized && memoryCacheContains(loader, plan.original)) {
+                val hit = chain.withRequest(
+                    request.newBuilder().data(plan.original).networkCachePolicy(CachePolicy.DISABLED).build(),
+                ).proceed() as? SuccessResult
+                if (hit != null) return hit
+            }
         }
         return gate.withRequest(plan.download) {
             if (importer.mayHaveLegacyJournal() && request.allowsLegacyImport()) {
@@ -269,8 +461,9 @@ private class ArtworkRequestInterceptor(
         val loader = imageLoader()
         val inMemory = request.memoryCachePolicy.readEnabled && memoryCacheContains(loader, url)
         val onDisk = !inMemory && request.diskCachePolicy.readEnabled && withContext(Dispatchers.IO) {
-            if (importer.mayHaveLegacyJournal() && request.allowsLegacyImport()) importer.importIfAbsent(url)
-            loader.diskCache?.openSnapshot(url)?.use { true } ?: false
+            val imported = importer.mayHaveLegacyJournal() && request.allowsLegacyImport() &&
+                importer.importIfAbsent(url)
+            imported || (loader.diskCache?.openSnapshot(url)?.use { true } ?: false)
         }
         if (!inMemory && !onDisk) return null
         return chain.withRequest(

@@ -84,6 +84,7 @@ internal fun QishuiSongCommentsSheet(
             providerName = "汽水音乐",
             onRetryInitial = { viewModel.retry(song) },
             postedRevision = state?.postedRevision,
+            allowReply = false,
         )
     }
 }

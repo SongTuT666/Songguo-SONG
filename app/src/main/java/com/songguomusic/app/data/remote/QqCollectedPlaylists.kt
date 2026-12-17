@@ -35,7 +35,9 @@ internal fun qqPlaylistPageParams(dirId: Long, tid: Long, encryptedUin: String?,
 }
 
 internal fun qqCollectedCgiRequest(url: String, cookie: String): Request = Request.Builder().url(url)
-    .header("User-Agent", "SongguoMusic/${BuildConfig.VERSION_NAME}").header("Cookie", cookie).build()
+    .header("User-Agent", "SongguoMusic/${BuildConfig.VERSION_NAME}")
+    .apply { qqRequestCookie(cookie).takeIf(String::isNotBlank)?.let { header("Cookie", it) } }
+    .build()
 
 /** Sends the user's own music ticket under the app's identity. */
 internal fun qqAccountMusicuRequest(cookie: String, owner: String, module: String, method: String, params: JsonObject): Request {

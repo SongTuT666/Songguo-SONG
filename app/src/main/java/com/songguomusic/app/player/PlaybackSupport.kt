@@ -16,11 +16,23 @@ import androidx.media3.datasource.cache.Cache
 import androidx.media3.datasource.okhttp.OkHttpDataSource
 import androidx.media3.exoplayer.audio.AudioSink
 import androidx.media3.exoplayer.audio.ForwardingAudioSink
-import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
 import androidx.media3.exoplayer.source.MediaSource
+import androidx.media3.exoplayer.source.ProgressiveMediaSource
 import androidx.media3.exoplayer.upstream.DefaultLoadErrorHandlingPolicy
 import androidx.media3.exoplayer.upstream.LoadErrorHandlingPolicy
-import androidx.media3.extractor.DefaultExtractorsFactory
+import androidx.media3.extractor.ExtractorsFactory
+import androidx.media3.extractor.amr.AmrExtractor
+import androidx.media3.extractor.flac.FlacExtractor
+import androidx.media3.extractor.mkv.MatroskaExtractor
+import androidx.media3.extractor.mp3.Mp3Extractor
+import androidx.media3.extractor.mp4.FragmentedMp4Extractor
+import androidx.media3.extractor.mp4.Mp4Extractor
+import androidx.media3.extractor.ogg.OggExtractor
+import androidx.media3.extractor.text.SubtitleParser
+import androidx.media3.extractor.ts.Ac3Extractor
+import androidx.media3.extractor.ts.Ac4Extractor
+import androidx.media3.extractor.ts.AdtsExtractor
+import androidx.media3.extractor.wav.WavExtractor
 import com.songguomusic.app.BuildConfig
 import com.songguomusic.app.data.model.MusicSource
 import com.songguomusic.app.data.model.Song
@@ -574,6 +586,15 @@ internal fun sameQishuiPlaybackAccount(first: PlatformSession?, second: Platform
     first?.loggedIn == second?.loggedIn && first?.credentialGeneration == second?.credentialGeneration &&
         first?.userId == second?.userId
 
+/** A membership can become active without a new login. Never interrupt a full stream for a profile refresh. */
+internal fun gainedQishuiPlaybackAccess(previous: PlatformSession?, current: PlatformSession?): Boolean =
+    previous != null && current?.source == MusicSource.QISHUI && current.loggedIn &&
+        sameQishuiPlaybackAccount(previous, current) && current.vipKnown && current.vipType > 0 &&
+        (!previous.vipKnown || previous.vipType < current.vipType)
+
+internal fun Song.needsQishuiTrialRefresh(loggedIn: Boolean): Boolean =
+    source == MusicSource.QISHUI && isTrial && loggedIn
+
 internal fun sameQqPlaybackAccount(first: PlatformSession?, second: PlatformSession?): Boolean =
     first?.userId == second?.userId && first?.loggedIn == second?.loggedIn &&
         first?.credentialGeneration == second?.credentialGeneration && first?.vipKnown == second?.vipKnown &&
@@ -1065,14 +1086,39 @@ internal fun shouldEvictAudioCacheOnPlayerError(error: PlaybackException): Boole
         hasCacheExceptionCause = generateSequence<Throwable>(error) { it.cause }.any { it is Cache.CacheException },
     )
 
+/**
+ * Audio-only ExtractorsFactory supporting every audio container played across local & online
+ * sources (FLAC, MP3, MP4/M4A, fMP4, OGG/Opus/Vorbis, WAV, ADTS/AAC, Matroska/WebM/Opus,
+ * AC-3/E-AC-3, AC-4, AMR) while letting R8 strip unused video/image/subtitle extractors.
+ */
+@UnstableApi
+internal fun audioOnlyExtractorsFactory(): ExtractorsFactory = ExtractorsFactory {
+    val cbrFlags = Mp3Extractor.FLAG_ENABLE_CONSTANT_BITRATE_SEEKING or
+        Mp3Extractor.FLAG_ENABLE_CONSTANT_BITRATE_SEEKING_ALWAYS
+    val adtsCbrFlags = AdtsExtractor.FLAG_ENABLE_CONSTANT_BITRATE_SEEKING or
+        AdtsExtractor.FLAG_ENABLE_CONSTANT_BITRATE_SEEKING_ALWAYS
+    val amrCbrFlags = AmrExtractor.FLAG_ENABLE_CONSTANT_BITRATE_SEEKING or
+        AmrExtractor.FLAG_ENABLE_CONSTANT_BITRATE_SEEKING_ALWAYS
+    arrayOf(
+        FlacExtractor(),
+        Mp3Extractor(cbrFlags),
+        Mp4Extractor(SubtitleParser.Factory.UNSUPPORTED, Mp4Extractor.FLAG_EMIT_RAW_SUBTITLE_DATA),
+        FragmentedMp4Extractor(SubtitleParser.Factory.UNSUPPORTED, FragmentedMp4Extractor.FLAG_EMIT_RAW_SUBTITLE_DATA),
+        OggExtractor(),
+        WavExtractor(),
+        AdtsExtractor(adtsCbrFlags),
+        MatroskaExtractor(SubtitleParser.Factory.UNSUPPORTED, MatroskaExtractor.FLAG_DISABLE_SEEK_FOR_CUES.inv() and 0),
+        Ac3Extractor(),
+        Ac4Extractor(),
+        AmrExtractor(amrCbrFlags),
+    )
+}
+
 @UnstableApi
 internal fun playbackMediaSourceFactory(context: Context, clients: SongHttpClients): MediaSource.Factory {
     val loadErrorPolicy = SongLoadErrorHandlingPolicy()
-    val extractorsFactory = DefaultExtractorsFactory()
-        .setConstantBitrateSeekingEnabled(true)
-        .setConstantBitrateSeekingAlwaysEnabled(true)
-    val defaults = DefaultMediaSourceFactory(context, extractorsFactory)
-        .setDataSourceFactory(playbackDataSourceFactory(context, clients))
+    val extractorsFactory = audioOnlyExtractorsFactory()
+    val defaults = ProgressiveMediaSource.Factory(playbackDataSourceFactory(context, clients), extractorsFactory)
         .setLoadErrorHandlingPolicy(loadErrorPolicy)
     return object : MediaSource.Factory by defaults {
         override fun createMediaSource(mediaItem: MediaItem): MediaSource {
@@ -1090,8 +1136,7 @@ internal fun playbackMediaSourceFactory(context: Context, clients: SongHttpClien
                 return TransportScopedMediaSource(authorizedQishuiMediaSource(mediaItem, upstream, it), transport)
             }
             val source = if (cacheKey == null) upstream else neighborCachedPlaybackSource(context, cacheKey, upstream)
-            val created = DefaultMediaSourceFactory(context, extractorsFactory)
-                .setDataSourceFactory(source)
+            val created = ProgressiveMediaSource.Factory(source, extractorsFactory)
                 .setLoadErrorHandlingPolicy(loadErrorPolicy)
                 .createMediaSource(mediaItem)
             return if (transport != null) TransportScopedMediaSource(created, transport) else created

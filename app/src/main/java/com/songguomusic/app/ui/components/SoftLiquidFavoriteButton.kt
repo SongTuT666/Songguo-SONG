@@ -79,13 +79,13 @@ internal fun rememberFavoriteCelebration(itemKey: String?, isFavorite: Boolean?)
                 return@LaunchedEffect
             }
             if (confirmed) {
-                feedback.pendingCheck = false
                 val burst = Animatable(0f)
                 feedback.progress = burst
                 try {
                     burst.animateTo(1f, motion.optical(340))
                 } finally {
                     if (feedback.progress === burst) feedback.progress = null
+                    feedback.pendingCheck = false
                 }
             } else if (isFavorite != false) {
                 feedback.pendingCheck = false

@@ -637,11 +637,12 @@ internal fun PlaylistGlassListCard(
 ) {
     val header = LocalPlaylistHeaderCollapse.current
     val geometry = remember { GlassListGeometry() }
-    var height by remember { mutableFloatStateOf(0f) }
+    val heightState = remember { mutableFloatStateOf(0f) }
     val radius = with(LocalDensity.current) { 24.dp.toPx() }
-    val shape by remember(geometry, radius) { derivedStateOf {
-        ScrollingGlassShape(geometry.bounds(height, radius), radius, height)
-    } }
+    // Defer scrolling outline bounds to draw/layer phase so scrolling does not recompose the card at 120Hz.
+    val shape = remember(geometry, radius, heightState) {
+        DynamicScrollingGlassShape(geometry, radius) { heightState.floatValue }
+    }
     val playbackSurface = LocalGlassConfiguration.current != null
     val playlistViewport = LocalPlaylistHeaderCollapse.current != null && playbackSurface && !backgroundOnly
     val material = playbackGlassParameters()
@@ -667,7 +668,7 @@ internal fun PlaylistGlassListCard(
                 translationY = ((phase.coerceIn(0f, 1f) - phase) * 108.dp.toPx()).coerceIn(-5.dp.toPx(), 5.dp.toPx())
             }
             .onGloballyPositioned { geometry.cardTop = it.positionInRoot().y }
-            .onSizeChanged { height = it.height.toFloat() }
+            .onSizeChanged { heightState.floatValue = it.height.toFloat() }
             .clipToBounds()
             .then(if (playlistViewport && viewportClip != null)
                 Modifier.clip(viewportClip) else Modifier)
@@ -748,6 +749,33 @@ internal fun PlaylistSongDivider(
 
 internal fun playlistDetailGlassColors(palette: ListeningCardPalette): List<Color> =
     tintedGlassSurfaceColors(palette.backgroundColors)
+
+private class DynamicScrollingGlassShape(
+    private val geometry: GlassListGeometry,
+    private val radius: Float,
+    private val viewportHeight: () -> Float,
+) : Shape {
+    override fun createOutline(
+        size: androidx.compose.ui.geometry.Size,
+        layoutDirection: androidx.compose.ui.unit.LayoutDirection,
+        density: androidx.compose.ui.unit.Density,
+    ): androidx.compose.ui.graphics.Outline {
+        val h = viewportHeight()
+        val bounds = geometry.bounds(h, radius)
+        return androidx.compose.ui.graphics.Outline.Rounded(
+            androidx.compose.ui.geometry.RoundRect(
+                0f,
+                bounds.top,
+                size.width,
+                (bounds.bottom - (h - size.height)).coerceAtLeast(bounds.top),
+                androidx.compose.ui.geometry.CornerRadius(radius),
+                androidx.compose.ui.geometry.CornerRadius(radius),
+                androidx.compose.ui.geometry.CornerRadius(radius),
+                androidx.compose.ui.geometry.CornerRadius(radius),
+            ),
+        )
+    }
+}
 
 internal fun playlistVisibleSongs(songs: List<Song>, query: String): List<Pair<Int, Song>> {
     if (query.isBlank()) {
@@ -885,7 +913,7 @@ internal fun RemotePlaylistDetailScaffold(
     onReadMissingQqPrice: (suspend (Song) -> Unit)? = null,
 ) {
     val listState = rememberPlaylistSearchListState(searchQuery, searchActive)
-    val controls = rememberPlaylistPlaybackControls(playback, songs, listState, searchActive, onPlayAll)
+    val controls = rememberPlaylistPlaybackControls(playback, songs, listState, searchActive, onPlayAll = onPlayAll)
     val prewarmContext = LocalContext.current.applicationContext
     val prewarmKeys = remember(songs) { songs.take(16).map { it.albumArtUri } }
     LaunchedEffect(prewarmKeys) {
@@ -895,7 +923,7 @@ internal fun RemotePlaylistDetailScaffold(
             loader.enqueue(
                 ImageRequest.Builder(prewarmContext)
                     .data(ArtworkRequest(uri))
-                    .size(160)
+                    .size(192)
                     .scale(Scale.FILL)
                     .precision(Precision.INEXACT)
                     .crossfade(false)
@@ -1045,6 +1073,9 @@ internal fun RemotePlaylistDetailScaffold(
                                         onToggleFavorite = { onToggleFavoriteSong(song) },
                                         onAddToPlaylist = { onAddSongToPlaylist(song) },
                                         onRemoveFromCurrent = { onRemoveSongFromCurrent(song) },
+                                        isCurrentTrack = controls.isCurrentRow(originalIndex),
+                                        isPlaying = controls.playing,
+                                        playbackPhase = controls::playbackPhase,
                                     )
                                 }
                                 }

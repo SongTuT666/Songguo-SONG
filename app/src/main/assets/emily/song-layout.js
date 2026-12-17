@@ -78,8 +78,9 @@
   }
   // Latest SONG layout overrides the default read window only. Explicit single,
   // dual, triple and custom choices retain the complete original functions.
+  var SONG_CINEMA_OFFSETS = [-1, 0, 1, 2, 3, 4, 5];
   if (oldCount) lyricDisplayLineCountForMode = function (mode) { return profile(mode) ? 7 : oldCount(mode); };
-  if (oldOffsets) lyricDisplayOffsetsForMode = function (mode) { return profile(mode) ? [-1, 0, 1, 2, 3, 4, 5] : oldOffsets(mode); };
+  if (oldOffsets) lyricDisplayOffsetsForMode = function (mode) { return profile(mode) ? SONG_CINEMA_OFFSETS : oldOffsets(mode); };
   if (oldViewportFit) lyricRowLiveViewportScale = function (row, intendedScale) {
     var line = row && (row.isTranslation ? finite(row.parentIndex, row.lineIndex) : row.lineIndex);
     if (layout && (row && row.songDuet || rowMap[String(line)])) {
@@ -159,28 +160,34 @@
       visualRoot = null; visualScene = null;
     }
   }
+  function prepareWindowMesh(mesh) {
+    var data = mesh && mesh.userData && mesh.userData.lyric;
+    if (!data || !Array.isArray(data.rowLayers)) return;
+    var saved = windowProfiles.get(data);
+    if (!profile(data.displayMode || (typeof fx !== 'undefined' && fx.lyricDisplayMode))) {
+      if (saved && near(data.trackVisibleRadius, saved.applied)) data.trackVisibleRadius = saved.original;
+      windowProfiles.delete(data); return;
+    }
+    var active = finite(data.trackPresentationLineIndex, finite(data.trackTargetLineIndex, layout.activeIndex));
+    var center = typeof lyricPrimaryVirtualIndex === 'function' ? lyricPrimaryVirtualIndex(active) : active;
+    var radius = finite(data.trackVisibleRadius, 3);
+    var rows = data.rowLayers;
+    for (var i = 0; i < rows.length; i++) {
+      var row = rows[i];
+      var line = row.isTranslation ? finite(row.parentIndex, -1) : finite(row.lineIndex, -1);
+      if (line >= active - 1 && line <= active + 5)
+        radius = Math.max(radius, Math.abs(finite(row.virtualIndex, line) - center) + .10);
+    }
+    if (!saved) saved = { original: data.trackVisibleRadius, applied: radius };
+    saved.applied = radius; windowProfiles.set(data, saved); data.trackVisibleRadius = radius;
+  }
   function prepareWindow() {
     if (typeof stageLyrics === 'undefined' || !stageLyrics) return;
-    var meshes = [stageLyrics.current].concat(stageLyrics.outgoing || []);
-    meshes.forEach(function (mesh) {
-      var data = mesh && mesh.userData && mesh.userData.lyric;
-      if (!data || !Array.isArray(data.rowLayers)) return;
-      var saved = windowProfiles.get(data);
-      if (!profile(data.displayMode || (typeof fx !== 'undefined' && fx.lyricDisplayMode))) {
-        if (saved && near(data.trackVisibleRadius, saved.applied)) data.trackVisibleRadius = saved.original;
-        windowProfiles.delete(data); return;
-      }
-      var active = finite(data.trackPresentationLineIndex, finite(data.trackTargetLineIndex, layout.activeIndex));
-      var center = typeof lyricPrimaryVirtualIndex === 'function' ? lyricPrimaryVirtualIndex(active) : active;
-      var radius = finite(data.trackVisibleRadius, 3);
-      data.rowLayers.forEach(function (row) {
-        var line = row.isTranslation ? finite(row.parentIndex, -1) : finite(row.lineIndex, -1);
-        if (line >= active - 1 && line <= active + 5)
-          radius = Math.max(radius, Math.abs(finite(row.virtualIndex, line) - center) + .10);
-      });
-      if (!saved) saved = { original: data.trackVisibleRadius, applied: radius };
-      saved.applied = radius; windowProfiles.set(data, saved); data.trackVisibleRadius = radius;
-    });
+    if (stageLyrics.current) prepareWindowMesh(stageLyrics.current);
+    var outgoing = stageLyrics.outgoing;
+    if (outgoing && outgoing.length) {
+      for (var i = 0; i < outgoing.length; i++) prepareWindowMesh(outgoing[i]);
+    }
   }
   function projectionMap(matrix, sx, sy, ox, oy) {
     var e = matrix.elements;
@@ -590,7 +597,7 @@
   function adaptRows(mesh, calibration, diagnostics, duetRow, lane, shiftY) {
     var data = mesh && mesh.userData && mesh.userData.lyric;
     if (!data || !Array.isArray(data.rowLayers)) return;
-    var continuityKey = [layout.activeIndex, data.trackPresentationLineIndex, data.trackTargetLineIndex].join(':');
+    var continuityKey = layout.activeIndex + ':' + data.trackPresentationLineIndex + ':' + data.trackTargetLineIndex;
     if (duetRow) continuityKey += ':' + lane + ':' + shiftY;
     data.rowLayers.forEach(function (row) {
       var line = row.isTranslation ? finite(row.parentIndex, row.lineIndex) : row.lineIndex;
@@ -723,10 +730,8 @@
     }
     var e = camera.projectionMatrix.elements;
     for (var i = 0; i < 16; i++) projectionBase[i] = e[i];
-    inverseSaved = !!camera.projectionMatrixInverse;
-    if (inverseSaved) for (var j = 0; j < 16; j++) inverseBase[j] = camera.projectionMatrixInverse.elements[j];
+    inverseSaved = false;
     projectionMap(camera.projectionMatrix, mapping.scaleX, mapping.scaleY, mapping.offsetX, mapping.offsetY);
-    camera.projectionMatrixInverse.copy(camera.projectionMatrix).invert();
     for (var k = 0; k < 16; k++) projectionApplied[k] = camera.projectionMatrix.elements[k];
     projectionCamera = camera; projectionSaved = true;
     if (!diagnosticBaselineFrame) frameDiagnosticRows.length = 0;

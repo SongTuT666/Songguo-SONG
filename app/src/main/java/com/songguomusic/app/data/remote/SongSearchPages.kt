@@ -113,13 +113,25 @@ internal fun parseQqSongSearchPage(root: JsonObject, offset: Int, limit: Int): C
     val songs = rows.drop(offset % limit).mapNotNull { (it as? JsonObject)?.let(::parseQqCatalogSong) }
     val meta = data.obj("meta")
     val total = meta?.count("sum", source) ?: bucket.count("totalnum", source)
-    val nextPage = meta?.count("nextpage", source)
+    val nextPage = meta?.get("nextpage")?.let { element ->
+        val raw = (element as? JsonPrimitive)?.contentOrNull?.toLongOrNull() ?: throw invalidPage(source)
+        if (raw < -1L || raw > Int.MAX_VALUE) throw invalidPage(source)
+        raw.toInt()
+    }
     val next = nextPage?.takeIf { it > 0 }?.let { number ->
         ((number - 1L) * limit).takeIf { it <= Int.MAX_VALUE }?.toInt() ?: throw invalidPage(source)
     }
-    val hasMore = total?.let { (offset - offset % limit).toLong() + rows.size < it }
-        ?: false.takeIf { nextPage == 0 }
-    if (hasMore == true && nextPage == 0) throw invalidPage(source)
+    val boundary = (offset - offset % limit).toLong() + limit
+    val hasMore = when {
+        nextPage == -1 -> false
+        total != null -> boundary < total
+        nextPage != null -> nextPage > 0
+        else -> null
+    }
+    if (hasMore == true && nextPage != null && nextPage <= 0) throw invalidPage(source)
+    if (nextPage == -1 && rows.isEmpty()) {
+        return CatalogPage(emptyList(), null, total)
+    }
     return searchPage(source, songs, rows.size, offset, limit, total, hasMore, next, numberedPage = true)
 }
 
@@ -152,7 +164,9 @@ private fun kugouSearchSong(item: JsonObject): Song? {
         durationMs = (item.text("Duration")?.toLongOrNull() ?: 0L) * 1_000L,
         path = null, dateAddedSec = 0, track = 0, source = MusicSource.KUGOU, remoteId = hash,
         catalogArtists = catalog.artists, catalogAlbum = catalog.album,
-        remoteArtworkUrl = item.text("Image")?.replace("{size}", "500")?.replaceFirst(Regex("^http://"), "https://"),
+        remoteArtworkUrl = item.text("Image")?.replace("{size}", "500")?.let { raw ->
+            if (raw.startsWith("http://")) "https://${raw.substring(7)}" else raw
+        },
         platformData = buildMap {
             put("album_id", albumId)
             put("hash", hash)

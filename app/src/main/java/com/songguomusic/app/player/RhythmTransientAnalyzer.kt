@@ -111,6 +111,10 @@ internal class RhythmTransientAnalyzer(
     private fun finiteInput(sample: Float): Double =
         if (sample.isFinite()) sample.toDouble().coerceIn(-1.0, 1.0) else 0.0
 
+    private val frameDurationUs = 1_000_000L / sampleRate
+    private val clockToleranceUs = max(4L, 2_000_000L / sampleRate)
+    private val primeFrames = sampleRate * 30L / 1_000L
+
     private fun beginFrame(sourceFrame: Long, sampleTimeUs: Long, channels: Int): Boolean {
         require(sourceFrame >= 0L)
         if (inputChannels != 0 && inputChannels != channels) reset()
@@ -119,7 +123,7 @@ internal class RhythmTransientAnalyzer(
             if (separator?.channels != channels) separator = RhythmPercussiveSeparator(sampleRate, channels)
         } else separator = null
         val clockBroken = sampleTimeUs != Long.MIN_VALUE && previousTimeUs != Long.MIN_VALUE &&
-            kotlin.math.abs(sampleTimeUs - previousTimeUs - 1_000_000L / sampleRate) > max(4L, 2_000_000L / sampleRate)
+            kotlin.math.abs(sampleTimeUs - previousTimeUs - frameDurationUs) > clockToleranceUs
         if (expectedFrame != Long.MIN_VALUE && (sourceFrame != expectedFrame || clockBroken)) reset()
         // Gaining/losing the source clock is a boundary; do not publish a warmed
         // envelope as a newly synchronized attack when a timestamp first appears.
@@ -127,14 +131,14 @@ internal class RhythmTransientAnalyzer(
         expectedFrame = sourceFrame + 1L
         previousTimeUs = sampleTimeUs
         sinceReset++
-        return sinceReset <= sampleRate * 30L / 1_000L
+        return sinceReset <= primeFrames
     }
 
     private fun finishFrame(sourceFrame: Long, sampleTimeUs: Long): RhythmTransientFrame? {
         if (++hop < hopFrames) return null
         hop = 0
         val l = low.fastRms(); val w = wide.fastRms(); val h = high.fastRms()
-        val ready = sampleTimeUs != Long.MIN_VALUE && sinceReset > sampleRate * 30L / 1_000L
+        val ready = sampleTimeUs != Long.MIN_VALUE && sinceReset > primeFrames
         val attack = rawAttacks.current(sourceFrame)
         val attackId = attack?.id ?: 0L
         // A sustained accompaniment can mask the total-power rise of a real

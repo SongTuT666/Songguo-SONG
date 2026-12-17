@@ -87,15 +87,21 @@ internal class NeteaseXeapiClient(
             "XEAPI requires Android 13 or newer"
         }
         val firstState = currentPublicKey(forceRefresh = false)
-        runCatching {
+        try {
             postPlayback(firstState, ids, level, immerseType, sessionCookie)
-        }.getOrElse { firstError ->
+        } catch (cancelled: kotlinx.coroutines.CancellationException) {
+            throw cancelled
+        } catch (firstError: Exception) {
             // A rotated server key is indistinguishable from an invalid envelope at this layer.
             // Refresh exactly once; callers still retain the proven EAPI/plain fallback.
             val refreshed = currentPublicKey(forceRefresh = true)
-            runCatching {
+            try {
                 postPlayback(refreshed, ids, level, immerseType, sessionCookie)
-            }.getOrElse { throw firstError }
+            } catch (cancelled: kotlinx.coroutines.CancellationException) {
+                throw cancelled
+            } catch (_: Exception) {
+                throw firstError
+            }
         }
     }
 
@@ -135,38 +141,39 @@ internal class NeteaseXeapiClient(
             check(response.isSuccessful && body.isNotBlank()) {
                 "NetEase XEAPI key request HTTP ${response.code}"
             }
-            json.parseToJsonElement(body).jsonObject
+            (json.parseToJsonElement(body) as? JsonObject) ?: error("NetEase XEAPI key response invalid JSON")
         }
-        check(payload["code"]?.jsonPrimitive?.longOrNull == 200L) {
+        check((payload["code"] as? JsonPrimitive)?.longOrNull == 200L) {
             "NetEase XEAPI key request rejected"
         }
-        val data = payload["data"]?.jsonObject ?: error("NetEase XEAPI key response missing data")
-        val responseTimestamp = data["timestamp"]?.jsonPrimitive?.contentOrNull.orEmpty()
-        val responseSignature = data["signature"]?.jsonPrimitive?.contentOrNull.orEmpty()
+        val data = payload["data"] as? JsonObject ?: error("NetEase XEAPI key response missing data")
+        val responseTimestamp = (data["timestamp"] as? JsonPrimitive)?.contentOrNull.orEmpty()
+        val responseSignature = (data["signature"] as? JsonPrimitive)?.contentOrNull.orEmpty()
         check(responseTimestamp.isNotBlank() && MessageDigest.isEqual(
             xeapiSign(responseTimestamp, nonce).toByteArray(),
             responseSignature.toByteArray(),
         )) { "NetEase XEAPI key response signature mismatch" }
-        val encryptedData = data["encryptedData"]?.jsonPrimitive?.contentOrNull
+        val encryptedData = (data["encryptedData"] as? JsonPrimitive)?.contentOrNull
             ?: error("NetEase XEAPI key response missing encrypted data")
         val decrypted = aesEcb(
             key = XEAPI_STATIC_KEY,
             input = Base64.decode(encryptedData, Base64.DEFAULT),
             mode = Cipher.DECRYPT_MODE,
         ).toString(Charsets.UTF_8)
-        val state = json.parseToJsonElement(decrypted).jsonObject
+        val state = (json.parseToJsonElement(decrypted) as? JsonObject)
+            ?: error("NetEase XEAPI key state invalid JSON")
         val rawPublicKey = Base64.decode(
-            state["publicKey"]?.jsonPrimitive?.contentOrNull
+            (state["publicKey"] as? JsonPrimitive)?.contentOrNull
                 ?: error("NetEase XEAPI key response missing public key"),
             Base64.DEFAULT,
         )
         check(rawPublicKey.size == 32) { "NetEase XEAPI public key has invalid length" }
         return PublicKeyState(
-            version = state["version"]?.jsonPrimitive?.contentOrNull.orEmpty(),
+            version = (state["version"] as? JsonPrimitive)?.contentOrNull.orEmpty(),
             publicKey = rawPublicKey,
-            sk = state["sk"]?.jsonPrimitive?.contentOrNull
+            sk = (state["sk"] as? JsonPrimitive)?.contentOrNull
                 ?: error("NetEase XEAPI key response missing session token"),
-            nextUpdateTime = state["nextUpdateTime"]?.jsonPrimitive?.longOrNull ?: 0L,
+            nextUpdateTime = (state["nextUpdateTime"] as? JsonPrimitive)?.longOrNull ?: 0L,
         )
     }
 
@@ -199,6 +206,10 @@ internal class NeteaseXeapiClient(
             .add("S", envelope.second)
             .add("R", envelope.third)
             .build()
+        val safeCookieHeader = session.entries.joinToString("; ") { (k, v) ->
+            "${java.net.URLEncoder.encode(k, "UTF-8")}=${java.net.URLEncoder.encode(v, "UTF-8")}"
+        }
+        val safeMusicU = session["MUSIC_U"]?.takeIf { value -> value.isNotEmpty() && value.all { it.code in 0x20..0x7E } }
         val request = Request.Builder()
             .url(PLAYBACK_URL)
             .header("User-Agent", ANDROID_USER_AGENT)
@@ -210,8 +221,8 @@ internal class NeteaseXeapiClient(
             .header("x-osver", session.getValue("osver"))
             .header("x-appver", APP_VERSION)
             .header("x-buildver", session.getValue("buildver"))
-            .header("Cookie", session.entries.joinToString("; ") { "${it.key}=${it.value}" })
-            .apply { session["MUSIC_U"]?.let { header("x-music-u", it) } }
+            .header("Cookie", safeCookieHeader)
+            .apply { safeMusicU?.let { header("x-music-u", it) } }
             .post(form)
             .build()
         val encryptedResponse = executeCallBytesCancellable(client.newCall(request))

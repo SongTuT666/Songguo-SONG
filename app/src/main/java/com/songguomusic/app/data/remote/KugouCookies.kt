@@ -83,6 +83,7 @@ private fun isCookieOctet(c: Int): Boolean = c in 0x21..0x7e && c != 0x22 && c !
 // be sent raw in OkHttp Cookie headers (which throw IllegalArgumentException on non-ASCII).
 private val qqExcludedProfileCookieFields = setOf(
     "nick", "nickname", "name", "ptnick", "qq_nickname", "headpic", "avatar", "avatarurl", "headimg",
+    "qqmusic_avatar", "head_url",
 )
 
 /**

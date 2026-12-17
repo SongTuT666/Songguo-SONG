@@ -60,8 +60,25 @@ interface FavoriteDao {
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun insert(favorite: FavoriteEntity)
 
+    @Insert(onConflict = OnConflictStrategy.IGNORE)
+    suspend fun insertIgnore(favorite: FavoriteEntity): Long
+
+    @Query("SELECT EXISTS(SELECT 1 FROM favorites WHERE songId = :songId)")
+    suspend fun exists(songId: Long): Boolean
+
     @Query("DELETE FROM favorites WHERE songId = :songId")
     suspend fun deleteById(songId: Long)
+
+    @androidx.room.Transaction
+    suspend fun toggle(songId: Long, addedAt: Long): Boolean {
+        return if (exists(songId)) {
+            deleteById(songId)
+            false
+        } else {
+            insert(FavoriteEntity(songId, addedAt))
+            true
+        }
+    }
 }
 
 @Dao
@@ -81,14 +98,23 @@ interface PlaylistDao {
     @Query("DELETE FROM playlist_songs WHERE playlistId = :playlistId")
     suspend fun deleteSongsOfPlaylist(playlistId: Long)
 
+    @androidx.room.Transaction
+    suspend fun deletePlaylistAndSongs(id: Long) {
+        deleteSongsOfPlaylist(id)
+        deleteById(id)
+    }
+
     @Query("SELECT * FROM playlist_songs WHERE playlistId = :playlistId ORDER BY addedAt DESC")
     fun observeSongs(playlistId: Long): Flow<List<PlaylistSongEntity>>
 
     @Query("SELECT * FROM playlist_songs")
     fun observeAllSongs(): Flow<List<PlaylistSongEntity>>
 
-    @Insert(onConflict = OnConflictStrategy.REPLACE)
-    suspend fun addSong(entry: PlaylistSongEntity)
+    @Query("INSERT OR REPLACE INTO playlist_songs (playlistId, songId, addedAt) SELECT :playlistId, :songId, :addedAt WHERE EXISTS (SELECT 1 FROM playlists WHERE id = :playlistId)")
+    suspend fun insertSongIfPlaylistExists(playlistId: Long, songId: Long, addedAt: Long)
+
+    suspend fun addSong(entry: PlaylistSongEntity) =
+        insertSongIfPlaylistExists(entry.playlistId, entry.songId, entry.addedAt)
 
     @Query("DELETE FROM playlist_songs WHERE playlistId = :playlistId AND songId = :songId")
     suspend fun removeSong(playlistId: Long, songId: Long)

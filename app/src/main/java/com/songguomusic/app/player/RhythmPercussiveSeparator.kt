@@ -67,6 +67,8 @@ internal class RhythmPercussiveSeparator(val sourceRate: Int, val channels: Int)
     private var hop = 0
     private var historyWrite = 0
     private var historyCount = 0
+    private val frameDurationUs = if (sourceRate > 0) 1_000_000L / sourceRate else 0L
+    private val clockToleranceUs = if (sourceRate > 0) maxOf(4L, 2_000_000L / sourceRate) else 4L
     private var expectedFrame = Long.MIN_VALUE
     private var previousTimeUs = Long.MIN_VALUE
     var analysisFrames = 0L; private set
@@ -91,7 +93,7 @@ internal class RhythmPercussiveSeparator(val sourceRate: Int, val channels: Int)
         val discontinuous = expectedFrame != Long.MIN_VALUE && (sourceFrame != expectedFrame ||
             (sampleTimeUs == Long.MIN_VALUE) != (previousTimeUs == Long.MIN_VALUE) ||
             sampleTimeUs != Long.MIN_VALUE && previousTimeUs != Long.MIN_VALUE &&
-            kotlin.math.abs(sampleTimeUs - previousTimeUs - 1_000_000L / sourceRate) > maxOf(4L, 2_000_000L / sourceRate))
+            kotlin.math.abs(sampleTimeUs - previousTimeUs - frameDurationUs) > clockToleranceUs)
         if (discontinuous) reset()
         expectedFrame = sourceFrame + 1; previousTimeUs = sampleTimeUs
         if (sampleTimeUs == Long.MIN_VALUE) {
@@ -105,7 +107,9 @@ internal class RhythmPercussiveSeparator(val sourceRate: Int, val channels: Int)
         }
         var result: RhythmPercussiveEvidence? = null
         if (!havePrevious) {
-            filtered.copyInto(previous); havePrevious = true
+            previous[0] = filtered[0]
+            if (activeChannels > 1) previous[1] = filtered[1]
+            havePrevious = true
             result = push(1.0, sourceFrame, sampleTimeUs)
             phase = resampleStep
         } else {
@@ -114,7 +118,8 @@ internal class RhythmPercussiveSeparator(val sourceRate: Int, val channels: Int)
                 result = push((1.0 + phase).coerceIn(0.0, 1.0), sourceFrame, sampleTimeUs)
                 phase += resampleStep
             }
-            filtered.copyInto(previous)
+            previous[0] = filtered[0]
+            if (activeChannels > 1) previous[1] = filtered[1]
         }
         return result
     }
@@ -130,17 +135,44 @@ internal class RhythmPercussiveSeparator(val sourceRate: Int, val channels: Int)
     }
 
     private fun analyze(sourceFrame: Long, timeUs: Long): RhythmPercussiveEvidence {
-        powers.fill(0f)
-        for (channel in 0 until activeChannels) {
+        val reBuf = real[0]
+        val imBuf = imaginary[0]
+        if (activeChannels == 2) {
+            // Pack real L and R into a single complex FFT via conjugate symmetry:
+            // (|L[k]|^2 + |R[k]|^2) / 2 = 0.25 * (|Z[k]|^2 + |Z[N-k]|^2), halving FFT CPU identically.
+            val ringL = ring[0]
+            val ringR = ring[1]
             var cursor = write
             for (i in 0 until windowSize) {
-                real[channel][i] = ring[channel][cursor] * hann[i]; imaginary[channel][i] = 0f
+                val w = hann[i]
+                reBuf[i] = ringL[cursor] * w
+                imBuf[i] = ringR[cursor] * w
                 cursor++; if (cursor == windowSize) cursor = 0
             }
-            Fft.fft(real[channel], imaginary[channel]); fftTransforms++
+            Fft.fft(reBuf, imBuf); fftTransforms++
+            val dcRe = reBuf[0]; val dcIm = imBuf[0]
+            powers[0] = 0.5f * (dcRe * dcRe + dcIm * dcIm)
+            val nyq = bins - 1
+            val nyqRe = reBuf[nyq]; val nyqIm = imBuf[nyq]
+            powers[nyq] = 0.5f * (nyqRe * nyqRe + nyqIm * nyqIm)
+            for (bin in 1 until nyq) {
+                val r1 = reBuf[bin]; val i1 = imBuf[bin]
+                val mirror = windowSize - bin
+                val r2 = reBuf[mirror]; val i2 = imBuf[mirror]
+                powers[bin] = 0.25f * (r1 * r1 + i1 * i1 + r2 * r2 + i2 * i2)
+            }
+        } else {
+            val ring0 = ring[0]
+            var cursor = write
+            for (i in 0 until windowSize) {
+                reBuf[i] = ring0[cursor] * hann[i]
+                imBuf[i] = 0f
+                cursor++; if (cursor == windowSize) cursor = 0
+            }
+            Fft.fft(reBuf, imBuf); fftTransforms++
             for (bin in 0 until bins) {
-                val re = real[channel][bin]; val im = imaginary[channel][bin]
-                powers[bin] += (re * re + im * im) / activeChannels
+                val re = reBuf[bin]; val im = imBuf[bin]
+                powers[bin] = re * re + im * im
             }
         }
         analysisFrames++
@@ -190,12 +222,54 @@ internal class RhythmPercussiveSeparator(val sourceRate: Int, val channels: Int)
     }
 
     private fun median(values: FloatArray, count: Int): Float {
+        if (count == 5) return median5(values)
+        if (count == 9) return median9(values)
         for (i in 1 until count) {
             val next = values[i]; var j = i - 1
             while (j >= 0 && values[j] > next) { values[j + 1] = values[j]; j-- }
             values[j + 1] = next
         }
         return if (count % 2 == 1) values[count / 2] else (values[count / 2 - 1] + values[count / 2]) * .5f
+    }
+
+    /** Fixed branchless-friendly 6-compare median-of-5 network. */
+    private fun median5(v: FloatArray): Float {
+        var a = v[0]; var b = v[1]; var c = v[2]; var d = v[3]; var e = v[4]
+        var t: Float
+        if (a > b) { t = a; a = b; b = t }
+        if (c > d) { t = c; c = d; d = t }
+        if (a > c) { t = a; a = c; c = t; t = b; b = d; d = t }
+        if (b > e) { t = b; b = e; e = t }
+        if (b > c) { t = b; b = c; c = t; t = e; e = d; d = t }
+        return if (c < e) c else e
+    }
+
+    /** Optimal 19-compare Paeth median-of-9 network. */
+    private fun median9(v: FloatArray): Float {
+        var x0 = v[0]; var x1 = v[1]; var x2 = v[2]
+        var x3 = v[3]; var x4 = v[4]; var x5 = v[5]
+        var x6 = v[6]; var x7 = v[7]; var x8 = v[8]
+        var t: Float
+        if (x1 > x2) { t = x1; x1 = x2; x2 = t }
+        if (x4 > x5) { t = x4; x4 = x5; x5 = t }
+        if (x7 > x8) { t = x7; x7 = x8; x8 = t }
+        if (x0 > x1) { t = x0; x0 = x1; x1 = t }
+        if (x3 > x4) { t = x3; x3 = x4; x4 = t }
+        if (x6 > x7) { t = x6; x6 = x7; x7 = t }
+        if (x1 > x2) { t = x1; x1 = x2; x2 = t }
+        if (x4 > x5) { t = x4; x4 = x5; x5 = t }
+        if (x7 > x8) { t = x7; x7 = x8; x8 = t }
+        if (x0 > x3) { t = x0; x0 = x3; x3 = t }
+        if (x5 > x8) { t = x5; x5 = x8; x8 = t }
+        if (x4 > x7) { t = x4; x4 = x7; x7 = t }
+        if (x3 > x6) { t = x3; x3 = x6; x6 = t }
+        if (x1 > x4) { t = x1; x1 = x4; x4 = t }
+        if (x2 > x5) { t = x2; x2 = x5; x5 = t }
+        if (x4 > x7) { t = x4; x4 = x7; x7 = t }
+        if (x4 > x2) { t = x4; x4 = x2; x2 = t }
+        if (x6 > x4) { t = x6; x6 = x4; x4 = t }
+        if (x4 > x2) { t = x4; x4 = x2; x2 = t }
+        return x4
     }
 
     private class LowPass(rate: Int, cutoff: Double) {

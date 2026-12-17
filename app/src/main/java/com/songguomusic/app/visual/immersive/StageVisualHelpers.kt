@@ -34,21 +34,6 @@ internal object StagePlaybackGlass {
     }
 }
 
-/** One bounded compositor snapshot, not a retained EGL context or a background render loop. */
-internal object StagePreviewCache {
-    data class Preview(val songKey: String, val bitmap: Bitmap, val aspect: Float, val capturedAt: Long,
-                       val textColorArgb: Int? = null)
-    var latest by mutableStateOf<Preview?>(null)
-        private set
-    fun store(songKey: String, bitmap: Bitmap, aspect: Float, textColorArgb: Int? = null) {
-        latest = Preview(songKey, bitmap, aspect, android.os.SystemClock.uptimeMillis(), textColorArgb)
-    }
-    fun matching(songKey: String, aspect: Float, textColorArgb: Int? = null): Bitmap? = latest?.takeIf {
-        it.songKey == songKey && it.textColorArgb == textColorArgb && songKey.isNotBlank() && kotlin.math.abs(it.aspect - aspect) < .025f &&
-            android.os.SystemClock.uptimeMillis() - it.capturedAt < 60_000 && !it.bitmap.isRecycled
-    }?.bitmap
-}
-
 /**
  * Analytic attack/release pulse on the real audio clock. The two exponential states
  * retain both the displayed response and its derivative when another hit arrives.

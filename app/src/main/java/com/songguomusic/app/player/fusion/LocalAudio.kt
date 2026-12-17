@@ -237,7 +237,9 @@ internal object LocalAudio {
             if (edge.tail) check(kotlin.math.abs(end - duration) < .100) { "音频时长不匹配" }
             val samples = samples()
             val start = (end - samples.size.toDouble() / (RATE * 2)).coerceAtLeast(0.0)
-            return TrackClip(samples, start, if (edge.tail) end else duration, sourceRate, hasGaplessTrim)
+            val containerUs = (edge.durationUs / 1_000L) * 1_000L
+            return TrackClip(samples, start, if (edge.tail) end else duration, sourceRate, hasGaplessTrim,
+                containerDurationUs = containerUs)
         }
 
         private fun samples(): FloatArray {
@@ -252,14 +254,26 @@ internal object LocalAudio {
         }
     }
 
+    private val polyphaseKernelCache = java.util.concurrent.ConcurrentHashMap<Int, java.util.concurrent.atomic.AtomicReferenceArray<FloatArray>>()
+
     /** Linear-phase low-pass before decimation. Integer phase survives codec packet boundaries. */
     private class Converter(val rate: Int, private val sink: Window) {
         init { require(rate in 8_000..384_000) { "无法处理该采样率" } }
         private val radius = if (rate == RATE) 0 else ceil(24.0 * max(1.0, rate.toDouble() / RATE)).toInt()
         private val buf = FloatArray((sink.blockFrames + 2 * radius) * 2)
         private var shortScratch: ShortArray? = null
-        private val kernels = arrayOfNulls<FloatArray>(if (rate == RATE || rate == RATE * 2) 0 else PHASES)
-        private val halfBand = if (rate == 2 * RATE) kernel(0) else null
+        private val sharedKernels: java.util.concurrent.atomic.AtomicReferenceArray<FloatArray>? =
+            if (rate == RATE || rate == RATE * 2) null else polyphaseKernelCache.getOrPut(rate) {
+                java.util.concurrent.atomic.AtomicReferenceArray(PHASES)
+            }
+        private val localKernels: Array<FloatArray?> =
+            if (sharedKernels == null) emptyArray() else arrayOfNulls(PHASES)
+        private val halfBand = if (rate == 2 * RATE) {
+            val cached = polyphaseKernelCache.getOrPut(rate) {
+                java.util.concurrent.atomic.AtomicReferenceArray(1)
+            }
+            cached.get(0) ?: kernel(0).also { created -> cached.compareAndSet(0, null, created) }
+        } else null
         private var end = radius
         private var at = radius
         private var phase = 0
@@ -350,15 +364,35 @@ internal object LocalAudio {
                     }
                     else -> {
                         val idx = phase * PHASES / RATE
-                        val k = kernels[idx] ?: kernel(idx).also { kernels[idx] = it }
-                        var l = 0f
-                        var r = 0f
-                        var j = i - radius * 2
-                        for (coeff in k) {
-                            l += buf[j++] * coeff
-                            r += buf[j++] * coeff
+                        val k = localKernels[idx] ?: run {
+                            val shared = checkNotNull(sharedKernels)
+                            val loaded = shared.get(idx) ?: kernel(idx).also { created ->
+                                shared.compareAndSet(idx, null, created)
+                            }
+                            localKernels[idx] = loaded
+                            loaded
                         }
-                        sink.add(l, r)
+                        var l0 = 0f; var r0 = 0f
+                        var l1 = 0f; var r1 = 0f
+                        var j = i - radius * 2
+                        val kLen = k.size
+                        var t = 0
+                        val limit = kLen - 3
+                        while (t < limit) {
+                            val c0 = k[t]; val c1 = k[t + 1]; val c2 = k[t + 2]; val c3 = k[t + 3]
+                            l0 += buf[j] * c0 + buf[j + 2] * c1
+                            r0 += buf[j + 1] * c0 + buf[j + 3] * c1
+                            l1 += buf[j + 4] * c2 + buf[j + 6] * c3
+                            r1 += buf[j + 5] * c2 + buf[j + 7] * c3
+                            j += 8
+                            t += 4
+                        }
+                        while (t < kLen) {
+                            val coeff = k[t++]
+                            l0 += buf[j++] * coeff
+                            r0 += buf[j++] * coeff
+                        }
+                        sink.add(l0 + l1, r0 + r1)
                     }
                 }
                 phase += rate

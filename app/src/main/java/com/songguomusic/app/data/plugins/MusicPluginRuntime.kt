@@ -63,11 +63,13 @@ class MusicPluginRuntime @Inject constructor(
     private val json = Json { ignoreUnknownKeys = true }
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
     private val sessions = mutableMapOf<String, Session>()
-    private val client = clients.api.newBuilder()
-        .followRedirects(false).followSslRedirects(false)
-        .retryOnConnectionFailure(false)
-        .connectTimeout(15, TimeUnit.SECONDS).readTimeout(20, TimeUnit.SECONDS)
-        .callTimeout(30, TimeUnit.SECONDS).build()
+    private val client by lazy {
+        clients.api.newBuilder()
+            .followRedirects(false).followSslRedirects(false)
+            .retryOnConnectionFailure(false)
+            .connectTimeout(15, TimeUnit.SECONDS).readTimeout(20, TimeUnit.SECONDS)
+            .callTimeout(30, TimeUnit.SECONDS).build()
+    }
     private val loginReplies = ConcurrentHashMap<String, CompletableDeferred<JsonElement>>()
     private val _loginRequest = kotlinx.coroutines.flow.MutableStateFlow<PluginLoginRequest?>(null)
     val loginRequest: kotlinx.coroutines.flow.StateFlow<PluginLoginRequest?> = _loginRequest
@@ -88,12 +90,18 @@ class MusicPluginRuntime @Inject constructor(
         try {
             withTimeout(30_000) { session.ready.await() }
         } catch (_: TimeoutCancellationException) {
-            store.updateRuntimeState(id, emptySet(), "插件加载超时，请重新启用后重试", session.hash)
+            withContext(Dispatchers.IO) {
+                store.updateRuntimeState(id, emptySet(), "插件加载超时，请重新启用后重试", session.hash)
+            }
             closeSession(session)
             throw MusicPluginException("插件加载超时，请重新启用后重试", "timeout")
+        } catch (cancelled: CancellationException) {
+            throw cancelled
         } catch (error: Exception) {
             closeSession(session)
             throw error
+        } finally {
+            if (session.active) session.scheduleIdleCheck()
         }
     }
 
@@ -145,7 +153,13 @@ class MusicPluginRuntime @Inject constructor(
                     } finally {
                         if (requiresExclusive) {
                             val prompt = _loginRequest.value
-                            if (prompt != null && prompt.token in session.loginTokens) _loginRequest.value = null
+                            if (prompt != null && prompt.token in session.loginTokens) {
+                                _loginRequest.value = null
+                            }
+                            if (session.loginTokens.isNotEmpty()) {
+                                session.loginTokens.clear()
+                                session.scheduleIdleCheck()
+                            }
                         }
                     }
                 }
@@ -176,8 +190,9 @@ class MusicPluginRuntime @Inject constructor(
         session.active = false
         session.idleJob?.cancel()
         session.idleJob = null
-        session.ready.cancel()
-        session.calls.values.forEach { it.cancel() }
+        val closedError = MusicPluginException("音源会话已关闭，请重试", "closed")
+        session.ready.completeExceptionally(closedError)
+        session.calls.values.forEach { it.completeExceptionally(closedError) }
         session.jobs.values.forEach { it.cancel() }
         session.calls.clear()
         session.jobs.clear()
@@ -185,7 +200,7 @@ class MusicPluginRuntime @Inject constructor(
         session.view.stopLoading()
         session.view.destroy()
         session.loginTokens.forEach { token ->
-            loginReplies.remove(token)?.cancel()
+            loginReplies.remove(token)?.completeExceptionally(closedError)
         }
         if (_loginRequest.value?.token?.let { it in session.loginTokens } == true) {
             _loginRequest.value = null
@@ -197,11 +212,14 @@ class MusicPluginRuntime @Inject constructor(
         scope.launch {
             val request = _loginRequest.value?.takeIf { it.token == token } ?: return@launch
             val reply = loginReplies.remove(token)
+            val session = sessions[request.pluginId]
+            session?.loginTokens?.remove(token)
             if (cancelled) {
                 reply?.completeExceptionally(MusicPluginException("登录已取消", "cancelled"))
-                sessions[request.pluginId]?.let(::closeSession)
+                session?.let(::closeSession)
             } else {
                 reply?.complete(buildJsonObject { put("cookie", cookie.orEmpty()) })
+                session?.scheduleIdleCheck()
             }
             if (_loginRequest.value?.token == token) _loginRequest.value = null
         }
@@ -295,6 +313,13 @@ class MusicPluginRuntime @Inject constructor(
                     }
                     return response("text/html", "<!doctype html><meta http-equiv=\"Content-Security-Policy\" content=\"default-src 'none'; script-src 'self'; connect-src 'none'\"><script src=\"/host.js\"></script>")
                 }
+                override fun onRenderProcessGone(
+                    view: WebView?,
+                    detail: android.webkit.RenderProcessGoneDetail?,
+                ): Boolean {
+                    closeSession(this@Session)
+                    return true
+                }
             }
             view.loadUrl("https://$ORIGIN_HOST/")
         }
@@ -314,8 +339,8 @@ class MusicPluginRuntime @Inject constructor(
             require(message.length <= MAX_MESSAGE) { "插件消息过大" }
             val data = json.parseToJsonElement(message).jsonObject
             val args = data["args"]!!.jsonObject
-            val key = args["key"]?.jsonPrimitive?.content.orEmpty()
-            when (data["op"]?.jsonPrimitive?.content) {
+            val key = (args["key"] as? JsonPrimitive)?.contentOrNull.orEmpty()
+            when ((data["op"] as? JsonPrimitive)?.contentOrNull) {
                 "setting" -> JsonPrimitive(store.setting(session.id, key))
                 "storageGet" -> store.storageGet(session.id, key) ?: JsonNull
                 "storageSet" -> { store.storageSet(session.id, key, args["value"] ?: JsonNull); JsonNull }
@@ -339,6 +364,7 @@ class MusicPluginRuntime @Inject constructor(
                 if (!session.active) return@launch
                 if (op == "cancel") {
                     session.jobs.remove(token)?.cancel()
+                    session.scheduleIdleCheck()
                     return@launch
                 }
                 if (op == "ready") {
@@ -346,13 +372,18 @@ class MusicPluginRuntime @Inject constructor(
                     if (error != null) {
                         val reason = (error["message"] as? JsonPrimitive)?.contentOrNull ?: "插件加载失败"
                         session.ready.completeExceptionally(MusicPluginException(reason))
-                        store.updateRuntimeState(session.id, emptySet(), reason, session.hash)
+                        withContext(Dispatchers.IO) {
+                            store.updateRuntimeState(session.id, emptySet(), reason, session.hash)
+                        }
                         closeSession(session)
                     } else {
                         val capabilities = (data["value"] as? JsonArray).orEmpty()
                             .mapNotNull { (it as? JsonPrimitive)?.contentOrNull }.toSet()
                         session.ready.complete(capabilities)
-                        store.updateRuntimeState(session.id, capabilities, null, session.hash)
+                        session.scheduleIdleCheck()
+                        withContext(Dispatchers.IO) {
+                            store.updateRuntimeState(session.id, capabilities, null, session.hash)
+                        }
                     }
                     return@launch
                 }
@@ -390,13 +421,17 @@ class MusicPluginRuntime @Inject constructor(
                             }) }
                         }
                         if (session.active) {
-                            session.view.evaluateJavascript(
-                                "window.__songNativeResult(${payload.toString().escapeJsLineSeparators()})",
-                                null,
-                            )
+                            // Serialize & escape potentially large (up to 16 MB) plugin payloads off Main thread.
+                            val script = withContext(Dispatchers.Default) {
+                                "window.__songNativeResult(${payload.toString().escapeJsLineSeparators()})"
+                            }
+                            if (session.active) {
+                                session.view.evaluateJavascript(script, null)
+                            }
                         }
                     } finally {
                         session.jobs.remove(token)
+                        session.scheduleIdleCheck()
                     }
                 }
                 session.jobs[token] = job
@@ -414,6 +449,9 @@ class MusicPluginRuntime @Inject constructor(
             validateNetwork(session.plugin.manifest, args["cookiesOf"]!!.jsonPrimitive.content)
         }
         val loginToken = "${session.id}:${session.generation}:$token"
+        if (!web) {
+            session.loginTokens.removeAll { !loginReplies.containsKey(it) }
+        }
         session.loginTokens += loginToken
         val reply = CompletableDeferred<JsonElement>()
         if (web) loginReplies[loginToken] = reply
@@ -421,16 +459,24 @@ class MusicPluginRuntime @Inject constructor(
         return try {
             if (web) reply.await() else JsonNull
         } finally {
-            if (web) loginReplies.remove(loginToken)
+            if (web) {
+                loginReplies.remove(loginToken)
+                session.loginTokens.remove(loginToken)
+                if (_loginRequest.value?.token == loginToken) _loginRequest.value = null
+                session.scheduleIdleCheck()
+            }
         }
     }
 
-    private suspend fun fetch(manifest: PluginManifest, args: JsonObject): JsonElement = withContext(Dispatchers.Default) {
-        var url = args["url"]!!.jsonPrimitive.content
-        var method = args["method"]?.jsonPrimitive?.content?.uppercase() ?: "GET"
-        var headers = args["headers"]?.jsonObject?.mapValues { it.value.jsonPrimitive.content }.orEmpty()
-        var body = args["bodyBase64"]?.jsonPrimitive?.content?.let { Base64.decode(it, Base64.DEFAULT) }
-            ?: args["body"]?.takeUnless { it is JsonNull }?.jsonPrimitive?.content?.toByteArray(Charsets.UTF_8)
+    private suspend fun fetch(manifest: PluginManifest, args: JsonObject): JsonElement = withContext(Dispatchers.IO) {
+        var url = (args["url"] as? JsonPrimitive)?.contentOrNull
+            ?: throw MusicPluginException("插件请求地址无效")
+        var method = (args["method"] as? JsonPrimitive)?.contentOrNull?.uppercase() ?: "GET"
+        var headers = (args["headers"] as? JsonObject)?.mapNotNull { (k, v) ->
+            (v as? JsonPrimitive)?.contentOrNull?.let { k to it }
+        }?.toMap().orEmpty()
+        var body = (args["bodyBase64"] as? JsonPrimitive)?.contentOrNull?.let { Base64.decode(it, Base64.DEFAULT) }
+            ?: (args["body"] as? JsonPrimitive)?.contentOrNull?.toByteArray(Charsets.UTF_8)
         repeat(6) {
             validateNetwork(manifest, url)
             val request = Request.Builder().url(url).apply {

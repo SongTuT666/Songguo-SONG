@@ -27,11 +27,17 @@ import kotlinx.coroutines.flow.emitAll
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.flow.flowOf
+import kotlinx.coroutines.flow.flowOn
 import kotlinx.coroutines.flow.map
 import javax.inject.Inject
 import javax.inject.Singleton
 
-internal val Context.dataStore: DataStore<Preferences> by preferencesDataStore(name = "settings")
+internal val Context.dataStore: DataStore<Preferences> by preferencesDataStore(
+    name = "settings",
+    corruptionHandler = androidx.datastore.core.handlers.ReplaceFileCorruptionHandler {
+        androidx.datastore.preferences.core.emptyPreferences()
+    },
+)
 
 internal const val LYRICS_OFFSET_LIMIT_MS = 5_000L
 internal const val MIN_LYRICS_FONT_SIZE_SP = 18f
@@ -298,11 +304,13 @@ class SettingsRepository internal constructor(
     /** An untouched install uses its configured feature; explicit user choices stay intact. */
     val privatePlaybackAccountEnabled: Flow<Boolean> = store.data.map {
         it.asMap()[Keys.PRIVATE_PLAYBACK_ACCOUNT] as? Boolean ?: defaultPrivatePlaybackEnabled()
-    }.distinctUntilChanged()
+    }.distinctUntilChanged().flowOn(kotlinx.coroutines.Dispatchers.IO)
 
     /** Speed reads never rewrite missing, unknown or incorrectly typed values. */
     val animationSpeed: Flow<AnimationSpeed> = store.data.map { preferences ->
         AnimationSpeed.fromStored(preferences.asMap()[Keys.ANIMATION_SPEED] as? String)
+    }.catch { error ->
+        if (error is java.io.IOException) emit(AnimationSpeed.fromStored(null)) else throw error
     }.distinctUntilChanged()
 
     suspend fun setAnimationSpeed(speed: AnimationSpeed) {
@@ -339,7 +347,7 @@ class SettingsRepository internal constructor(
         emitAll(store.data.map { preferences ->
             EmilyVisualSettings.fromStored(preferences.asMap()[Keys.EMILY_VISUAL_SETTINGS] as? String)
         }.distinctUntilChanged())
-    }
+    }.flowOn(kotlinx.coroutines.Dispatchers.IO)
 
     internal val emilyEditor = EmilySettingsEditor(storedEmilyVisualSettings, ::setEmilyVisualSettings)
     val emilyVisualSettings: Flow<EmilyVisualSettings> = emilyEditor.settings
@@ -351,6 +359,8 @@ class SettingsRepository internal constructor(
     /** Reads retain the original default and never migrate missing or invalid color choices. */
     val fontColor: Flow<FontColorPreference> = store.data.map { preferences ->
         FontColorPreference.fromStored(preferences.asMap()[Keys.FONT_COLOR])
+    }.catch { error ->
+        if (error is java.io.IOException) emit(FontColorPreference.fromStored(null)) else throw error
     }.distinctUntilChanged()
 
     suspend fun setFontColor(preference: FontColorPreference) {
@@ -407,6 +417,7 @@ class SettingsRepository internal constructor(
             read.document
         }
         .distinctUntilChanged()
+        .flowOn(kotlinx.coroutines.Dispatchers.IO)
 
     suspend fun setPrivatePlaybackAccountEnabled(enabled: Boolean) {
         store.edit { it[Keys.PRIVATE_PLAYBACK_ACCOUNT] = enabled }
@@ -527,7 +538,16 @@ class SettingsRepository internal constructor(
             val previous = (prefs[field] ?: 0L).coerceIn(-LYRICS_OFFSET_LIMIT_MS, LYRICS_OFFSET_LIMIT_MS)
             val updated = delta?.let { previous + it.coerceIn(-500L, 500L) } ?: 0L
             if (updated == 0L) prefs.remove(field)
-            else prefs[field] = updated.coerceIn(-LYRICS_OFFSET_LIMIT_MS, LYRICS_OFFSET_LIMIT_MS)
+            else {
+                prefs[field] = updated.coerceIn(-LYRICS_OFFSET_LIMIT_MS, LYRICS_OFFSET_LIMIT_MS)
+                // Keep per-track lyric timing overrides bounded so `settings` never exceeds
+                // LocalBackupRepository.validate()'s 2000-entry DataStore ceiling.
+                val perTrackKeys = prefs.asMap().keys.filter { it.name.startsWith("player_lyric_v1_") && it != field }
+                val excess = perTrackKeys.size - 1_200
+                if (excess > 0) {
+                    perTrackKeys.take(excess).forEach { prefs.remove(it) }
+                }
+            }
         }
     }
 

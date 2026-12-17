@@ -69,6 +69,18 @@ internal fun InterludeState.indicatorAlphas(nowMs: Long, animate: Boolean): Int 
     return alphas
 }
 
+/** Packs 3 dot alphas (bits 0..23) and 8-bit coalesce progress (bits 24..31) so Canvas never reads the raw clock. */
+internal fun InterludeState.indicatorAndCoalesce(nowMs: Long, animate: Boolean): Int {
+    val alphas = indicatorAlphas(nowMs, animate)
+    val remainingBeforePrepare = (endMs - PREPARE_MS) - nowMs
+    val coalesceByte = if (animate && remainingBeforePrepare in 0L..600L) {
+        ((remainingBeforePrepare / 600f).coerceIn(0f, 1f) * 255f).roundToInt().coerceIn(0, 255)
+    } else {
+        255
+    }
+    return (alphas and 0x00FFFFFF) or (coalesceByte shl 24)
+}
+
 /**
  * Tiny ensembles use ordinary immutable sets. Keep large overlaps as views on the same
  * immutable windows. Membership stays constant-time even for thousands of concurrent
@@ -179,14 +191,23 @@ internal class LyricTimeline(document: LyricDocument) {
         }
     }
 
-    fun at(positionMs: Long): LyricTimelineState {
+    fun at(positionMs: Long): LyricTimelineState = states[intervalIndexAt(positionMs)]
+
+    internal fun intervalIndexAt(positionMs: Long): Int {
         val hit = times.binarySearch(positionMs)
-        return states[if (hit >= 0) hit else (-hit - 2).coerceAtLeast(0)]
+        return if (hit >= 0) hit else (-hit - 2).coerceAtLeast(0)
     }
+
+    internal fun stateAtIndex(index: Int): LyricTimelineState = states[index]
+
+    internal fun intervalStartMs(index: Int): Long = times[index]
+
+    internal fun intervalEndMs(index: Int): Long =
+        if (index + 1 < times.size) times[index + 1] else Long.MAX_VALUE
 
     private fun reliableEnd(line: LyricLine): Long? {
         val start = line.sungStartMs
-        val last = line.words.takeUnless { line.wordTimingsEstimated }?.maxOfOrNull {
+        val last = line.words.takeUnless { line.wordTimingsEstimated || line.wordTimingsVocalGuided }?.maxOfOrNull {
             safeAdd(it.timeMs, it.durationMs.coerceAtLeast(0L))
         }
         return last?.takeIf { it > start } ?: line.durationMs?.takeIf { it > 0 }

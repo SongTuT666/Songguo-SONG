@@ -158,9 +158,10 @@ class ImmersiveViewModel @Inject constructor(
     private fun withImmersiveVocalGuidedFallback(
         targetSong: Song,
         document: com.songguomusic.app.data.model.LyricDocument?,
+        curveOverride: com.songguomusic.app.visual.emily.SongVocalCurve? = null,
     ): com.songguomusic.app.data.model.LyricDocument? {
         if (document == null) return null
-        val curve = runCatching { vocalCurveService.currentCurveFor(targetSong) }.getOrNull()
+        val curve = curveOverride ?: runCatching { vocalCurveService.currentCurveFor(targetSong) }.getOrNull()
         val duration = targetSong.durationMs.takeIf { it > 0L } ?: player.durationMs.value
         return VocalGuidedWordTiming.buildOverlay(
             original = document,
@@ -173,12 +174,16 @@ class ImmersiveViewModel @Inject constructor(
     private val duet = StageDuet(viewModelScope) { other ->
         val loaded = lyricsRepository.peekCachedLyrics(other, preserveEmptyCues = true, includeWordTimings = true, preferNativeWordLines = true)
             ?: lyricsRepository.loadLyrics(other, preserveEmptyCues = true, includeWordTimings = true, preferNativeWordLines = true)
-        val afterCross = if (loaded != null && CrossSourceWordTimingAligner.needsCrossSourceEnrichment(loaded)) {
+        val afterCross = if (loaded != null &&
+            !crossSourceLyricsEnricher.isOriginalOnlyOverride(other) &&
+            CrossSourceWordTimingAligner.needsCrossSourceEnrichment(loaded)
+        ) {
             crossSourceLyricsEnricher.peekCached(other, loaded)
                 ?: crossSourceLyricsEnricher.enrich(other, loaded)
                 ?: loaded
         } else {
-            crossSourceLyricsEnricher.peekCached(other, loaded) ?: loaded
+            if (crossSourceLyricsEnricher.isOriginalOnlyOverride(other)) loaded
+            else crossSourceLyricsEnricher.peekCached(other, loaded) ?: loaded
         }
         withImmersiveVocalGuidedFallback(other, afterCross)
     }
@@ -220,13 +225,15 @@ class ImmersiveViewModel @Inject constructor(
                 if (current == null) return@request flowOf(PlayingLyricsState())
                 val key = current.stableKey
                 flow {
+                    val initialCurve = runCatching { vocalCurveService.currentCurveFor(current) }.getOrNull()
                     val cached = lyricsRepository.peekCachedLyrics(
                         current, preserveEmptyCues = true, includeWordTimings = true, preferNativeWordLines = true,
                     )
                     val loaded = if (cached != null) {
-                        val quickEnriched = crossSourceLyricsEnricher.peekCached(current, cached)
-                        emit(PlayingLyricsState(key, quickEnriched ?: cached))
-                        quickEnriched ?: cached
+                        val quickBase = crossSourceLyricsEnricher.peekCached(current, cached) ?: cached
+                        val quickFinal = withImmersiveVocalGuidedFallback(current, quickBase, initialCurve)
+                        emit(PlayingLyricsState(key, quickFinal))
+                        quickBase
                     } else {
                         emit(PlayingLyricsState(key, loading = true))
                         val fetched = loadLyricsWithSingleRetry(current.source) {
@@ -234,9 +241,10 @@ class ImmersiveViewModel @Inject constructor(
                                 current, preserveEmptyCues = true, includeWordTimings = true, preferNativeWordLines = true,
                             )
                         }
-                        val quickEnriched = crossSourceLyricsEnricher.peekCached(current, fetched)
-                        emit(PlayingLyricsState(key, quickEnriched ?: fetched))
-                        quickEnriched ?: fetched
+                        val quickBase = crossSourceLyricsEnricher.peekCached(current, fetched) ?: fetched
+                        val quickFinal = withImmersiveVocalGuidedFallback(current, quickBase, initialCurve)
+                        emit(PlayingLyricsState(key, quickFinal))
+                        quickBase
                     }
                     val afterTier2 = if (loaded != null &&
                         !crossSourceLyricsEnricher.isOriginalOnlyOverride(current) &&
@@ -248,9 +256,36 @@ class ImmersiveViewModel @Inject constructor(
                     }
                     // Tier-3 fallback for Immersive Stage: upgrade any remaining line-only / estimated
                     // lines using 50Hz vocal curve / prosodic model so particle lyrics sing word-by-word too.
-                    val finalDoc = withImmersiveVocalGuidedFallback(current, afterTier2)
-                    if (finalDoc != null && finalDoc !== loaded) {
-                        emit(PlayingLyricsState(key, finalDoc))
+                    // Only re-emit when Tier-2 actually upgraded the base document; cached tracks already
+                    // received their vocal-guided overlay above so Emily never tears down & rebuilds 3D meshes twice.
+                    if (afterTier2 != null && afterTier2 !== loaded) {
+                        val finalDoc = withImmersiveVocalGuidedFallback(current, afterTier2, initialCurve)
+                        if (finalDoc != null) {
+                            emit(PlayingLyricsState(key, finalDoc))
+                        }
+                    }
+                    // If line-only rows fell back without a 50Hz curve, observe vocalCurveService
+                    // reactively so Immersive lyrics upgrade once the real 50Hz curve becomes available.
+                    val needsCurveUpgrade = initialCurve == null && afterTier2 != null &&
+                        afterTier2.lines.any {
+                            it.text.isNotBlank() &&
+                                (it.timingSource == com.songguomusic.app.data.model.LyricTimingSource.LINE_ONLY ||
+                                    it.timingSource == com.songguomusic.app.data.model.LyricTimingSource.ESTIMATED)
+                        }
+                    if (needsCurveUpgrade) {
+                        var appliedCurve: com.songguomusic.app.visual.emily.SongVocalCurve? = null
+                        val observed = kotlinx.coroutines.flow.channelFlow {
+                            vocalCurveService.observe(current, capture = false) { light ->
+                                light?.curve?.let { trySend(it) }
+                            }
+                        }
+                        observed.collect { curve ->
+                            if (curve !== appliedCurve) {
+                                appliedCurve = curve
+                                val upgraded = withImmersiveVocalGuidedFallback(current, afterTier2, curve)
+                                if (upgraded != null) emit(PlayingLyricsState(key, upgraded))
+                            }
+                        }
                     }
                 }.catch { error ->
                     if (error is CancellationException || error !is Exception) throw error

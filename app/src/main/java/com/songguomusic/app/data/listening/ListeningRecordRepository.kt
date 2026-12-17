@@ -18,6 +18,8 @@ class ListeningRecordRepository @Inject constructor(
 ) {
     private val dao get() = database.listeningRecordDao()
     private val json = Json { ignoreUnknownKeys = false }
+    @Volatile
+    private var cachedCompletedState: ListeningRecordState? = null
     val history: ListeningHistoryReader by lazy {
         ListeningHistoryReader(RoomListeningHistorySource(database) { initializeAndImportLegacy(); Unit })
     }
@@ -27,8 +29,11 @@ class ListeningRecordRepository @Inject constructor(
     fun observeRecordedPluginSources(): Flow<Set<String>> = dao.observeRecordedPluginSources().map { it.toSet() }
 
     suspend fun initializeAndImportLegacy(): ListeningRecordState {
+        cachedCompletedState?.let { return it }
         val existing = dao.state()
-        if (existing?.migrationCompleted == true) return existing.toState()
+        if (existing?.migrationCompleted == true) {
+            return existing.toState().also { cachedCompletedState = it }
+        }
         val days = legacySource.readDays()
         val scope = legacySource.deviceScopeId()
         require(scope.isNotBlank())
@@ -36,10 +41,11 @@ class ListeningRecordRepository @Inject constructor(
         require(days.map { it.date }.distinct().size == days.size)
         return database.withTransaction {
             val state = dao.state()?.toState() ?: ListeningRecordState()
-            if (state.migrationCompleted) return@withTransaction state
+            if (state.migrationCompleted) return@withTransaction state.also { cachedCompletedState = it }
             dao.putLegacy(days.map { ListeningLegacyDayEntity(it.date, it.listenedMs, json.encodeToString(it.songKeys)) })
             val imported = state.copy(migrationCompleted = true, cutoverEpochMs = legacySource.nowEpochMs(), legacyDeviceScopeId = scope)
             dao.putState(imported.toEntity())
+            cachedCompletedState = imported
             imported
         }
     }
@@ -53,7 +59,10 @@ class ListeningRecordRepository @Inject constructor(
             if (state.recordingEnabled == enabled) state else state.copy(
                 recordingEnabled = enabled,
                 mutationEpoch = Math.incrementExact(state.mutationEpoch),
-            ).also { dao.putState(it.toEntity()) }
+            ).also {
+                dao.putState(it.toEntity())
+                cachedCompletedState = it
+            }
         }
     }
 
@@ -106,6 +115,7 @@ class ListeningRecordRepository @Inject constructor(
     /** Intended for isolated restore validation; production restore stages replacement files. */
     suspend fun restoreForBackup(records: ListeningRecordBackup) {
         ListeningRecordCodec.validateBackup(records)
+        cachedCompletedState = null
         database.withTransaction {
             ListeningRecordSchema.restoreInto(database.openHelper.writableDatabase, records)
         }

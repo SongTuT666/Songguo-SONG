@@ -10,9 +10,10 @@ internal class TrackClip(
     val sourceRate: Int,
     val hasGaplessTrim: Boolean,
     val phrases: SungPhrases = SungPhrases.NONE,
+    val containerDurationUs: Long = 0L,
 ) {
     fun withPhrases(sheet: SungPhrases) = if (sheet.present) TrackClip(
-        pcm,startSec,durationSec,sourceRate,hasGaplessTrim,sheet) else this
+        pcm, startSec, durationSec, sourceRate, hasGaplessTrim, sheet, containerDurationUs) else this
 }
 
 /** Bridge-relative interval [firstMs, lastMs) and time with energy from both sources. */
@@ -96,6 +97,14 @@ internal class StemJob(
         val alt = alternate ?: return null
         alternate = null
         return alt
+    }
+
+    fun rekey(newKey: String?, newBaseKey: String?): StemJob {
+        val alt = alternate
+        val load = edges
+        alternate = null
+        edges = null
+        return StemJob(newKey, revision, newBaseKey, recheckHeadroom, cacheRevision, alt, load)
     }
 }
 

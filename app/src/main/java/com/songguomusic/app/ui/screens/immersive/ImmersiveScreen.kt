@@ -213,8 +213,16 @@ fun ImmersiveScreen(
         onDispose { viewModel.setActive(false) }
     }
     DisposableEffect(Unit) { onDispose { interactionCallback(false) } }
-    DisposableEffect(active, context) {
-        val window = (context as? Activity)?.window
+    DisposableEffect(active, activity, context) {
+        val window = (activity ?: run {
+            var current = context
+            while (current is ContextWrapper && current !is Activity) {
+                val base = current.baseContext
+                if (base === current) break
+                current = base
+            }
+            current as? Activity
+        })?.window
         val controller = window?.let { WindowCompat.getInsetsController(it, it.decorView) }
         val lightStatus = controller?.isAppearanceLightStatusBars
         val lightNav = controller?.isAppearanceLightNavigationBars
@@ -249,6 +257,11 @@ fun ImmersiveScreen(
     val translated by viewModel.translation.collectAsStateWithLifecycle()
     val lyricOffset by viewModel.lyricOffset.collectAsStateWithLifecycle()
     val emilySettings by viewModel.emilySettings.collectAsStateWithLifecycle()
+    com.songguomusic.app.visual.emily.RememberStageCurvePrewarm(
+        song = song,
+        active = active && emilySettings.stageEnabled,
+        immediate = true,
+    )
     var emilyFailure by remember { mutableStateOf<String?>(null) }
     var emilyReload by remember { mutableIntStateOf(0) }
     var emilyAutoRecovered by rememberSaveable { mutableStateOf(false) }
@@ -362,21 +375,34 @@ fun ImmersiveScreen(
     BoxWithConstraints(Modifier.fillMaxSize().testTag("immersive_page")) {
         val sceneHeight = maxHeight
         val sceneWidth = maxWidth
+        val safeWidthDp = sceneWidth.value.coerceAtLeast(1f)
+        val safeHeightDp = sceneHeight.value.coerceAtLeast(1f)
         val bottomInset = (contentBottomPadding - 24.dp).coerceAtLeast(0.dp) + WindowInsets.navigationBars.asPaddingValues().calculateBottomPadding()
-        val rail = stageShelfLayout(sceneHeight.value, bottomInset.value)
+        val rail = stageShelfLayout(safeHeightDp, bottomInset.value)
         val stageTouchTop = maxOf(100.dp, sceneHeight * 0.12f)
         val closedStageBottom = sceneHeight - bottomInset - sceneHeight * 0.018f
         val openStageBottom = minOf(rail.headerTop.dp,
             (rail.cardCenter - rail.cardHeight / 2f).dp - sceneHeight * 0.02f)
         val stageTouchBottom = if (shelfOpen || shelfRevealVisible) openStageBottom else closedStageBottom
-        val stageTopFraction = (WindowInsets.statusBars.asPaddingValues().calculateTopPadding() + 32.dp).value / sceneHeight.value
+        val stageTopFraction = ((WindowInsets.statusBars.asPaddingValues().calculateTopPadding() + 32.dp).value / safeHeightDp)
+            .coerceIn(0f, 1f)
+        val horizontalInsetFraction = (StageHorizontalInset.value / safeWidthDp).coerceIn(0f, 0.45f)
+        val shelfWidthFraction = (1f - horizontalInsetFraction * 2f).coerceIn(0.1f, 1f)
         val density = LocalDensity.current
-        val layoutGeometry = remember(sceneWidth, sceneHeight, stageTopFraction, bottomInset, density) {
-            with(density) { EmilyStageLayout.geometry(sceneWidth.toPx(), sceneHeight.toPx(), stageTopFraction,
-                rail.bottomInsetFraction, StageHorizontalInset.value / sceneWidth.value) }
+        val layoutGeometry = remember(sceneWidth, sceneHeight, stageTopFraction, bottomInset, horizontalInsetFraction, density) {
+            with(density) { EmilyStageLayout.geometry(
+                sceneWidth.toPx().coerceAtLeast(1f),
+                sceneHeight.toPx().coerceAtLeast(1f),
+                stageTopFraction,
+                rail.bottomInsetFraction,
+                horizontalInsetFraction,
+            ) }
         }
-        val emilyTouchBounds = with(density) { Rect(24.dp.toPx(), stageTouchTop.toPx(),
-            (sceneWidth - 24.dp).toPx(), stageTouchBottom.toPx()) }
+        val emilyTouchBounds = remember(sceneWidth, stageTouchTop, stageTouchBottom, density) {
+            with(density) {
+                Rect(24.dp.toPx(), stageTouchTop.toPx(), (sceneWidth - 24.dp).toPx(), stageTouchBottom.toPx())
+            }
+        }
         // The real GPU stage is the producer. The filters and their completed
         // carrier/lens stay outside this capture, preventing recursive sampling.
         val glassModeActive = LocalLiquidGlassMaterialMode.current != null
@@ -405,10 +431,10 @@ fun ImmersiveScreen(
                         shelfInteractionEnabled && (shelfMotion.isDragging || shelfMotion.isSettling),
                         shelfOpen, detail != null, shelfRevealState, detailRevealState, orbitX, orbitY, stageScale,
                         rail.bottomInsetFraction, rail.centerFraction, rail.heightFraction,
-                        1f - StageHorizontalInset.value * 2f / sceneWidth.value,
+                        shelfWidthFraction,
                         0f,
                         stageTopFraction,
-                        StageHorizontalInset.value / sceneWidth.value, artworkTint, playingCardKey,
+                        horizontalInsetFraction, artworkTint, playingCardKey,
                         onError = { renderError = true },
                     )
                 }
@@ -459,8 +485,8 @@ fun ImmersiveScreen(
             // samples that body and covers its lyrics without shrinking their viewport.
             IsolatedShelfGlassFacesHost(cards, shelfPosition, shelfRevealState, detailRevealState,
                 rail.centerFraction, rail.heightFraction,
-                1f - StageHorizontalInset.value * 2f / sceneWidth.value,
-                StageHorizontalInset.value / sceneWidth.value, playingCardKey, reducedMotion,
+                shelfWidthFraction,
+                horizontalInsetFraction, playingCardKey, reducedMotion,
                 modifier = Modifier.fillMaxSize(), active = active,
                 prepare = shelfOpen && started,
                 onReadyChanged = { if (it) shelfPrepared = true })
@@ -636,14 +662,14 @@ private fun StageScene(
         RenderPipelineDiagnostics.mark(RenderPipelineDiagnostics.Role.STAGE_COMMIT)
     }
     val playing by viewModel.playing.collectAsStateWithLifecycle()
-    val context = LocalContext.current
     val lifecycleOwner = LocalLifecycleOwner.current
-    val scene = remember(context) { ImmersiveSceneView(context).apply { handoff = backdropMix } }
+    var scene by remember { mutableStateOf<ImmersiveSceneView?>(null) }
     val renderErrorCallback by rememberUpdatedState(onError)
     LaunchedEffect(scene, lifecycleOwner, viewModel, active) {
-        if (!active) return@LaunchedEffect
+        val currentScene = scene
+        if (!active || currentScene == null) return@LaunchedEffect
         lifecycleOwner.lifecycle.repeatOnLifecycle(Lifecycle.State.STARTED) {
-            viewModel.features.collect { scene.submitAudio(it) }
+            viewModel.features.collect { currentScene.submitAudio(it) }
         }
     }
     val glassMaterialMode = when (com.songguomusic.app.ui.components.LocalLiquidGlassMaterialMode.current) {
@@ -676,12 +702,21 @@ private fun StageScene(
     )
     BoxWithConstraints(Modifier.fillMaxSize()) {
     AndroidView(
-        factory = { scene.apply { onRenderError = { renderErrorCallback() } } },
+        factory = { viewContext ->
+            ImmersiveSceneView(viewContext).apply {
+                handoff = backdropMix
+                onRenderError = { renderErrorCallback() }
+                scene = this
+            }
+        },
         modifier = Modifier.fillMaxSize().semantics {
             contentDescription = "沉浸背景与歌单架"
         },
         onReset = null,
-        onRelease = { it.release() },
+        onRelease = {
+            if (scene === it) scene = null
+            it.release()
+        },
         update = { view ->
             RenderPipelineDiagnostics.section(RenderPipelineDiagnostics.Role.STAGE_UPDATE) {
                 view.setArtwork(artwork); view.submit(frame); view.setActive(active)
@@ -758,6 +793,7 @@ private fun EmilyStage(
         view.onError = { failure(it) }
         view.onInteraction = { lock(it) }
         view.onToggleShelf = { toggle() }
+        view.currentSongProvider = { viewModel.song.value }
         view.analysisAuthorityProvider = { viewModel.emilyAnalysisAuthority.value }
         view.stageBridgeProvider = viewModel::emilyStageBridge
         view.handoffProvider = { viewModel.visualHandoff(layoutGeometry) }
@@ -769,6 +805,7 @@ private fun EmilyStage(
             RenderPipelineDiagnostics.section(RenderPipelineDiagnostics.Role.EMILY_UPDATE) {
                 view.pausedSessionSnapshot = viewModel::emilyPausedVisualSnapshot
                 view.currentPlayerProvider = { viewModel.emilyPlayer }
+                view.currentSongProvider = { viewModel.song.value }
                 view.stageBridgeProvider = viewModel::emilyStageBridge
                 view.handoffProvider = { viewModel.visualHandoff(layoutGeometry) }
                 view.backdropMix = backdropMix

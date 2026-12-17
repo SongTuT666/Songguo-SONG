@@ -115,9 +115,9 @@ android {
 
         targetSdk = 34
 
-        versionCode = 44
+        versionCode = 45
 
-        versionName = "1.0.40"
+        versionName = "1.0.41"
 
         buildConfigField("boolean", "SONG_RENDER_OBSERVATION",
             providers.gradleProperty("song.renderTracing")
@@ -265,6 +265,9 @@ android {
     packaging {
         // The optional stem runtime stays compressed in the universal offline APK.
         jniLibs.useLegacyPackaging = true
+        jniLibs.excludes += listOf(
+            "**/libdatastore_shared_counter.so",
+        )
 
         resources {
 
@@ -273,6 +276,7 @@ android {
                 "/META-INF/*.version",
                 "/META-INF/*.kotlin_module",
                 "/META-INF/com/android/build/gradle/aar-metadata.properties",
+                "/kotlin/**",
                 "DebugProbesKt.bin",
                 "kotlin-tooling-metadata.json",
             )
@@ -309,6 +313,91 @@ tasks.withType<org.jetbrains.kotlin.gradle.tasks.KotlinCompile>().configureEach 
 // Keep offline builds self-contained without needing the optional Play Console compose-group-mapping artifact.
 tasks.matching { it.name.contains("ComposeMapping") }.configureEach {
     enabled = false
+}
+
+// Strip unused OkHttp PublicSuffixDatabase.list (zero Cookie.parse/topPrivateDomain callers)
+// and trim non-license comments/whitespace from merged Release/Benchmark JS assets without
+// modifying readable GPL-3.0 sources in app/src/main/assets or hash-pinned model weights.
+tasks.matching { it.name == "mergeReleaseAssets" || it.name == "mergeBenchmarkAssets" }.configureEach {
+    doLast {
+        outputs.files.files.forEach { outDir ->
+            if (!outDir.isDirectory) return@forEach
+            val psl = outDir.resolve("PublicSuffixDatabase.list")
+            if (psl.isFile) psl.delete()
+            val jsTargets = buildList {
+                outDir.resolve("emily").listFiles()?.forEach { f ->
+                    if (f.isFile && f.extension == "js" &&
+                        f.name != "three.min.js" &&
+                        f.name != "song-stage-model.js"
+                    ) add(f)
+                }
+                val cdRenderer = outDir.resolve("daily_cd/renderer.js")
+                if (cdRenderer.isFile) add(cdRenderer)
+            }
+            jsTargets.forEach { jsFile ->
+                val raw = jsFile.readText(Charsets.UTF_8)
+                val slim = slimMergedJsPreserveLicenses(raw)
+                if (slim.length < raw.length) jsFile.writeText(slim, Charsets.UTF_8)
+            }
+        }
+    }
+}
+
+fun slimMergedJsPreserveLicenses(source: String): String {
+    val lines = source.replace("\r\n", "\n").replace('\r', '\n').split('\n')
+    val out = StringBuilder(source.length)
+    var inBlock = false
+    val blockBuf = StringBuilder()
+    fun appendLine(line: String) {
+        out.append(line).append('\n')
+    }
+    for (raw in lines) {
+        val t = raw.trim()
+        if (inBlock) {
+            val endIdx = raw.indexOf("*/")
+            if (endIdx >= 0) {
+                if (blockBuf.isNotEmpty()) blockBuf.append('\n')
+                blockBuf.append(raw.substring(0, endIdx + 2))
+                val blockText = blockBuf.toString()
+                if (blockText.contains("Copyright", ignoreCase = true) ||
+                    blockText.contains("GPL", ignoreCase = true) ||
+                    blockText.contains("License", ignoreCase = true)
+                ) {
+                    appendLine(blockText)
+                }
+                val trailing = raw.substring(endIdx + 2).trim()
+                if (trailing.isNotEmpty()) appendLine(trailing)
+                blockBuf.setLength(0)
+                inBlock = false
+            } else {
+                if (blockBuf.isNotEmpty()) blockBuf.append('\n')
+                blockBuf.append(raw)
+            }
+            continue
+        }
+        if (t.isEmpty() || t.startsWith("//")) continue
+        if (t.startsWith("/*")) {
+            val endIdx = t.indexOf("*/", 2)
+            if (endIdx >= 0) {
+                val blockText = t.substring(0, endIdx + 2)
+                if (blockText.contains("Copyright", ignoreCase = true) ||
+                    blockText.contains("GPL", ignoreCase = true) ||
+                    blockText.contains("License", ignoreCase = true)
+                ) {
+                    appendLine(blockText)
+                }
+                val trailing = t.substring(endIdx + 2).trim()
+                if (trailing.isNotEmpty()) appendLine(trailing)
+            } else {
+                inBlock = true
+                blockBuf.setLength(0)
+                blockBuf.append(raw)
+            }
+            continue
+        }
+        appendLine(t)
+    }
+    return out.toString()
 }
 
 
@@ -382,17 +471,14 @@ dependencies {
 
     implementation(libs.coil.compose)
     implementation(libs.coil.network.okhttp)
-    implementation(libs.coil.network.cache.control)
 
 
 
-    implementation(libs.retrofit)
 
     implementation(libs.okhttp)
 
     implementation(libs.kotlinx.serialization.json)
 
-    implementation(libs.retrofit.kotlinx.serialization)
 
 
 

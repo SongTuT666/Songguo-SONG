@@ -1,5 +1,7 @@
 package com.songguomusic.app.ui.screens.home
 
+import androidx.lifecycle.compose.currentStateAsState
+
 import android.graphics.Bitmap
 import android.net.Uri
 import android.os.SystemClock
@@ -136,6 +138,7 @@ import com.songguomusic.app.ui.screens.playlist.PlaylistSelectableSongRow
 import com.songguomusic.app.ui.screens.playlist.PlaylistSongDivider
 import com.songguomusic.app.ui.screens.playlist.TopBarMorphGlass
 import com.songguomusic.app.ui.screens.playlist.playlistDetailGlassColors
+import com.songguomusic.app.ui.screens.playlist.rememberTopBarRefreshPullDriver
 import com.songguomusic.app.ui.screens.playlist.playlistHeroTitleStyle
 import com.songguomusic.app.ui.screens.playlist.rememberPlaylistBatchSelection
 import com.songguomusic.app.ui.screens.playlist.rememberPlaylistPlaybackControls
@@ -194,6 +197,7 @@ class RecommendedPlaylistsViewModel @Inject constructor(
         else -> MusicSource.NETEASE
     }
     val isRadar: Boolean = kind == RECOMMENDED_KIND_RADAR
+    val canCollectPlaylist: Boolean = source == MusicSource.NETEASE
     val screenTitle: String = when (kind) {
         RECOMMENDED_KIND_RADAR -> "雷达歌单"
         RECOMMENDED_KIND_KUGOU, RECOMMENDED_KIND_QQ -> "推荐歌单"
@@ -237,6 +241,8 @@ class RecommendedPlaylistsViewModel @Inject constructor(
     val writablePlaylistsError = MutableStateFlow<String?>(null)
 
     private val inFlightLoads = mutableSetOf<Long>()
+    private var writableJob: kotlinx.coroutines.Job? = null
+    private var writableRequest = 0L
 
     init {
         viewModelScope.launch {
@@ -258,6 +264,22 @@ class RecommendedPlaylistsViewModel @Inject constructor(
             }
             if (playlists.value.isEmpty()) {
                 refreshPlaylists(forceRefresh = false)
+            }
+        }
+        viewModelScope.launch {
+            var initialized = false
+            var lastAccount: String? = null
+            accountId.collect { owner ->
+                if (initialized && lastAccount != owner) {
+                    writableRequest++
+                    writableJob?.cancel()
+                    writableJob = null
+                    writablePlaylistsLoading.value = false
+                    writablePlaylists.value = emptyList()
+                    writablePlaylistsError.value = null
+                }
+                initialized = true
+                lastAccount = owner
             }
         }
     }
@@ -301,7 +323,7 @@ class RecommendedPlaylistsViewModel @Inject constructor(
 
     /** Pull-to-refresh reloads both the recommended playlist shelf and the active playlist's tracks without collapsing the glass song card. */
     fun pullRefresh(currentPlaylistId: Long?) {
-        if (pullRefreshing.value) return
+        if (pullRefreshing.value || playlistsLoading.value || batchBusy.value) return
         pullRefreshing.value = true
         playlistsError.value = null
         viewModelScope.launch {
@@ -512,7 +534,13 @@ class RecommendedPlaylistsViewModel @Inject constructor(
             try {
                 for (song in tracks) {
                     currentCoroutineContext().ensureActive()
-                    val res = runCatching { remoteMusicRepository.resolvePlayback(song) }.getOrNull()
+                    val res = try {
+                        remoteMusicRepository.resolvePlayback(song)
+                    } catch (cancelled: CancellationException) {
+                        throw cancelled
+                    } catch (_: Exception) {
+                        null
+                    }
                     res?.song?.let { ready += it }
                 }
                 currentCoroutineContext().ensureActive()
@@ -571,6 +599,7 @@ class RecommendedPlaylistsViewModel @Inject constructor(
     }
 
     fun toggleCollectPlaylist(playlist: NeteaseRecommendedPlaylist) {
+        if (!canCollectPlaylist) return
         if (accountId.value == null) {
             AppNoticeCenter.post("请先登录${source.displayName}账号", failure = true)
             return
@@ -601,15 +630,18 @@ class RecommendedPlaylistsViewModel @Inject constructor(
     }
 
     fun loadWritablePlaylists(forceRefresh: Boolean = false) {
-        if (accountId.value == null) {
+        val owner = accountId.value
+        if (owner == null) {
             AppNoticeCenter.post("请先登录${source.displayName}账号", failure = true)
             return
         }
+        val request = ++writableRequest
+        writableJob?.cancel()
         writablePlaylistsLoading.value = true
         writablePlaylistsError.value = null
-        viewModelScope.launch {
+        writableJob = viewModelScope.launch {
             try {
-                writablePlaylists.value = when (source) {
+                val loaded = when (source) {
                     MusicSource.NETEASE -> neteaseAccountRepository.loadPlaylists(forceRefresh = forceRefresh)
                         .filter { it.owned }
                         .map { row ->
@@ -628,12 +660,19 @@ class RecommendedPlaylistsViewModel @Inject constructor(
                     else -> platformAccountRepository.loadPlaylists(source, forceRefresh = forceRefresh)
                         .filter { it.writable }
                 }
+                if (request == writableRequest && accountId.value == owner) {
+                    writablePlaylists.value = loaded
+                }
             } catch (cancelled: CancellationException) {
                 throw cancelled
             } catch (error: Exception) {
-                writablePlaylistsError.value = error.message ?: "加载可写入歌单失败"
+                if (request == writableRequest && accountId.value == owner) {
+                    writablePlaylistsError.value = error.message ?: "加载可写入歌单失败"
+                }
             } finally {
-                writablePlaylistsLoading.value = false
+                if (request == writableRequest) {
+                    writablePlaylistsLoading.value = false
+                }
             }
         }
     }
@@ -652,14 +691,22 @@ class RecommendedPlaylistsViewModel @Inject constructor(
                         MusicSource.NETEASE -> {
                             val playlistId = target.id.toLongOrNull() ?: continue
                             val songId = song.neteaseServiceId() ?: continue
-                            runCatching {
+                            try {
                                 neteaseAccountRepository.addSongToPlaylist(playlistId, songId, expectedOwner = owner)
-                            }.onSuccess { done++ }
+                                done++
+                            } catch (cancelled: CancellationException) {
+                                throw cancelled
+                            } catch (_: Exception) {
+                            }
                         }
                         else -> {
-                            runCatching {
+                            try {
                                 platformAccountRepository.addToPlaylist(target, song, expectedOwner = owner)
-                            }.onSuccess { done++ }
+                                done++
+                            } catch (cancelled: CancellationException) {
+                                throw cancelled
+                            } catch (_: Exception) {
+                            }
                         }
                     }
                 }
@@ -796,6 +843,15 @@ fun RecommendedPlaylistsScreen(
                 }
                 if (prepared != null) {
                     preparedAtmospheres[currentUrl] = prepared
+                    if (preparedAtmospheres.size > 10) {
+                        val keep = buildSet {
+                            add(currentUrl)
+                            playlists.getOrNull(currentPage + 1)?.coverUrl?.let(::add)
+                            playlists.getOrNull(currentPage - 1)?.coverUrl?.let(::add)
+                        }
+                        preparedAtmospheres.keys.filter { it !in keep }.take(preparedAtmospheres.size - 8)
+                            .forEach { preparedAtmospheres.remove(it) }
+                    }
                     activeBarColor = prepared.first
                     activeDiffuse = prepared.second
                 }
@@ -844,34 +900,10 @@ fun RecommendedPlaylistsScreen(
         }
     }
 
-    val refreshSpin = remember { Animatable(0f) }
-    LaunchedEffect(pullRefreshing, motion.animationsEnabled) {
-        if (!motion.animationsEnabled) {
-            refreshSpin.snapTo(0f)
-            return@LaunchedEffect
-        }
-        if (pullRefreshing) {
-            while (true) {
-                refreshSpin.animateTo(
-                    targetValue = refreshSpin.value + 360f,
-                    animationSpec = tween(
-                        durationMillis = motion.durationMillis(760).coerceAtLeast(1),
-                        easing = LinearEasing,
-                    ),
-                )
-            }
-        } else {
-            val current = refreshSpin.value % 360f
-            if (current > 0.5f) {
-                refreshSpin.snapTo(current)
-                refreshSpin.animateTo(
-                    targetValue = 360f,
-                    animationSpec = motion.spatialSpring(dampingRatio = 0.78f, stiffness = 360f),
-                )
-            }
-            refreshSpin.snapTo(0f)
-        }
-    }
+    val refreshDriver = rememberTopBarRefreshPullDriver(
+        pullProgress = { pullRefreshState.distanceFraction },
+        refreshing = pullRefreshing,
+    )
 
     val palette = animateListeningCardPalette(
         remember(activeBarColor) { deriveAmbientCollectionPalette(activeBarColor) },
@@ -882,6 +914,7 @@ fun RecommendedPlaylistsScreen(
     val visibleSongs = remember(loadedSongs) { loadedSongs.mapIndexed { idx, s -> idx to s } }
     val selection = rememberPlaylistBatchSelection(loadedSongs, resetKey = active?.id)
     var addTargetSongs by remember { mutableStateOf<Pair<List<Song>, Boolean>?>(null) }
+    LaunchedEffect(accountId) { addTargetSongs = null }
 
     val playbackBinding = remember(active?.id) {
         active?.let { viewModel.playbackBinding(it.id) }
@@ -893,7 +926,14 @@ fun RecommendedPlaylistsScreen(
         }
     }
     val playbackControls = playbackBinding?.let { binding ->
-        rememberPlaylistPlaybackControls(binding, loadedSongs, listState, searchActive = false, onPlayAll = playAllAction)
+        rememberPlaylistPlaybackControls(
+            binding = binding,
+            songs = loadedSongs,
+            list = listState,
+            searchActive = false,
+            onPlayAll = playAllAction,
+            itemIndexOffset = 2,
+        )
     }
 
     val songRowKeys = remember(active?.id, loadedSongs) {
@@ -975,13 +1015,22 @@ fun RecommendedPlaylistsScreen(
                                     )
                                 }
 
+                                val canRefresh = !pullRefreshing && !playlistsLoading && !selection.active &&
+                                    !batchBusy && resolvingSongKey == null && collectingPlaylistId == null
                                 GlassIconButton(
                                     onClick = {
                                         viewModel.pullRefresh(active?.id)
                                     },
+                                    enabled = canRefresh,
                                     modifier = Modifier
                                         .align(Alignment.CenterEnd)
                                         .size(PageHeaderMetrics.TouchSize)
+                                        .graphicsLayer {
+                                            val pose = refreshDriver.currentPose()
+                                            translationY = pose.buttonTranslationYDp.dp.toPx()
+                                            scaleX = pose.buttonScaleX
+                                            scaleY = pose.buttonScaleY
+                                        }
                                         .testTag("recommended_playlists_refresh"),
                                     elasticTap = true,
                                 ) {
@@ -994,8 +1043,10 @@ fun RecommendedPlaylistsScreen(
                                             modifier = Modifier
                                                 .size(20.dp)
                                                 .graphicsLayer {
-                                                    val pullDeg = pullRefreshState.distanceFraction.coerceIn(0f, 1.4f) * 180f
-                                                    rotationZ = refreshSpin.value + pullDeg
+                                                    val pose = refreshDriver.currentPose()
+                                                    rotationZ = pose.iconRotationZ
+                                                    scaleX = pose.iconScale
+                                                    scaleY = pose.iconScale
                                                 },
                                         )
                                     }
@@ -1029,8 +1080,10 @@ fun RecommendedPlaylistsScreen(
                                 }
                             }
                         } else {
+                            val canRefresh = !pullRefreshing && !playlistsLoading && !selection.active &&
+                                !batchBusy && resolvingSongKey == null && collectingPlaylistId == null
                             val onPullRefresh = {
-                                viewModel.pullRefresh(active?.id)
+                                if (canRefresh) viewModel.pullRefresh(active?.id)
                             }
                             // Unified edge-bounce + pull-to-refresh viewport: BOTH RecommendedSongsGlassCarrier
                             // (the liquid-glass song list card) AND LazyColumn (carousel + title + action bar + songs)
@@ -1050,11 +1103,11 @@ fun RecommendedPlaylistsScreen(
                                         .pullToRefresh(
                                             isRefreshing = pullRefreshing,
                                             state = pullRefreshState,
-                                            enabled = !pullRefreshing,
+                                            enabled = canRefresh,
                                             onRefresh = onPullRefresh,
                                         )
                                         .semantics {
-                                            if (!pullRefreshing) {
+                                            if (canRefresh) {
                                                 customActions = listOf(
                                                     CustomAccessibilityAction("刷新${viewModel.screenTitle}") {
                                                         onPullRefresh()
@@ -1110,30 +1163,28 @@ fun RecommendedPlaylistsScreen(
                                                     .fillMaxWidth()
                                                     .testTag("recommended_playlists_pager"),
                                             ) { page ->
-                                                val item = playlists[page]
-                                                val pageOffset = ((pagerState.currentPage - page) + pagerState.currentPageOffsetFraction)
-                                                    .absoluteValue.coerceIn(0f, 1f)
-                                                val cardScale = lerp(1f, 0.87f, pageOffset)
-                                                val cardAlpha = lerp(1f, 0.58f, pageOffset)
-                                                val cardDrop = lerp(0f, 10f, pageOffset)
+                                                val item = playlists.getOrNull(page) ?: return@HorizontalPager
                                                 val coverUri = remember(item.coverUrl) {
                                                     item.coverUrl.takeIf(String::isNotBlank)?.let(Uri::parse)
                                                 }
-                                                val cardShape = RoundedCornerShape(22.dp)
+                                                val cardShape = remember { RoundedCornerShape(22.dp) }
                                                 Box(
                                                     modifier = Modifier
                                                         .fillMaxWidth()
                                                         .aspectRatio(1f)
                                                         .graphicsLayer {
+                                                            val pageOffset = ((pagerState.currentPage - page) + pagerState.currentPageOffsetFraction)
+                                                                .absoluteValue.coerceIn(0f, 1f)
+                                                            val cardScale = lerp(1f, 0.87f, pageOffset)
                                                             scaleX = cardScale
                                                             scaleY = cardScale
-                                                            alpha = cardAlpha
-                                                            translationY = cardDrop.dp.toPx()
+                                                            alpha = lerp(1f, 0.58f, pageOffset)
+                                                            translationY = lerp(0f, 10f, pageOffset).dp.toPx()
                                                         }
                                                         .clip(cardShape)
                                                         .border(
                                                             width = 0.9.dp,
-                                                            color = Color.White.copy(alpha = lerp(0.42f, 0.16f, pageOffset)),
+                                                            color = Color.White.copy(alpha = 0.34f),
                                                             shape = cardShape,
                                                         )
                                                         .testTag("recommended_playlist_card_$page"),
@@ -1290,7 +1341,7 @@ fun RecommendedPlaylistsScreen(
                                             },
                                             canCollect = accountId != null,
                                             playback = playbackControls,
-                                            restingLeadingAction = if (accountId != null) {
+                                            restingLeadingAction = if (accountId != null && viewModel.canCollectPlaylist) {
                                                 { slotEnabled ->
                                                     if (collecting) {
                                                         CircularProgressIndicator(
@@ -1429,6 +1480,9 @@ fun RecommendedPlaylistsScreen(
                                                                         viewModel.loadWritablePlaylists(forceRefresh = false)
                                                                     },
                                                                     onRemoveFromCurrent = {},
+                                                                    isCurrentTrack = playbackControls?.isCurrentRow(idx) == true,
+                                                                    isPlaying = playbackControls?.playing == true,
+                                                                    playbackPhase = { playbackControls?.playbackPhase() ?: 0f },
                                                                 )
                                                             }
                                                         }

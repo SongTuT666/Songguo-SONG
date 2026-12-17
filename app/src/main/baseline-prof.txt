@@ -1,67 +1,51 @@
 # ART Baseline Profile (HRF) for 松果 SONG
-# Pre-compiles startup, Compose layout/draw/animation, real-time Backdrop glass,
-# Coil image loading, horizontal pager & list scrolling, and Media3 playback paths
-# so ART runs AOT-compiled native code instead of [status=verify] interpreter mode.
+# Focuses HSPL (Hot+Startup+Post-startup) strictly on Frame-0 cold-start paths
+# and HPL (Hot+Post-startup) on runtime-hot playback, lyrics, glass & scroll engines
+# to keep on-device .odex lean, improve I-cache locality and speed install-time dex2oat.
 
-# Application entry & root UI
+# Frame-0 application & root startup (HSPL)
 HSPLcom/songguomusic/app/SongguoMusicApp;->**(**)**
 HSPLcom/songguomusic/app/MainActivity;->**(**)**
 Lcom/songguomusic/app/SongguoMusicApp;
 Lcom/songguomusic/app/MainActivity;
-
-# Root navigation, pager, chrome, liquid glass & artwork
 HSPLcom/songguomusic/app/ui/AppRootKt;->**(**)**
-HSPLcom/songguomusic/app/ui/components/**;->**(**)**
 HSPLcom/songguomusic/app/ui/components/chrome/**;->**(**)**
 HSPLcom/songguomusic/app/ui/glass/**;->**(**)**
 HSPLcom/songguomusic/app/ui/motion/**;->**(**)**
 HSPLcom/songguomusic/app/ui/theme/**;->**(**)**
-
-# Top-level tabs & hot browsing/player screens
 HSPLcom/songguomusic/app/ui/screens/home/**;->**(**)**
-HSPLcom/songguomusic/app/ui/screens/mine/**;->**(**)**
-HSPLcom/songguomusic/app/ui/screens/archive/**;->**(**)**
-HSPLcom/songguomusic/app/ui/screens/settings/**;->**(**)**
-HSPLcom/songguomusic/app/ui/screens/player/**;->**(**)**
-HSPLcom/songguomusic/app/ui/screens/search/**;->**(**)**
-HSPLcom/songguomusic/app/ui/screens/playlist/**;->**(**)**
-HSPLcom/songguomusic/app/ui/screens/library/**;->**(**)**
-HSPLcom/songguomusic/app/ui/screens/catalog/**;->**(**)**
-HSPLcom/songguomusic/app/ui/screens/daily/**;->**(**)**
 
-# Playback, lyrics, database, visual rendering & artwork pipeline
-HSPLcom/songguomusic/app/player/**;->**(**)**
-HSPLcom/songguomusic/app/lyrics/**;->**(**)**
-HSPLcom/songguomusic/app/network/**;->**(**)**
-HSPLcom/songguomusic/app/data/db/**;->**(**)**
-HSPLcom/songguomusic/app/data/listening/**;->**(**)**
-HSPLcom/songguomusic/app/data/musicarchive/**;->**(**)**
-HSPLcom/songguomusic/app/util/**;->**(**)**
-HSPLcom/songguomusic/app/visual/**;->**(**)**
-HSPLcom/songguomusic/app/data/model/**;->**(**)**
-
-# Media3 playback & local cache pipeline
-HSPLandroidx/media3/exoplayer/**;->**(**)**
-HSPLandroidx/media3/datasource/**;->**(**)**
-
-# Kyant Backdrop real-time liquid glass & shapes
+# Kyant Backdrop real-time liquid glass & Coil startup image path (HSPL)
 HSPLcom/kyant/backdrop/**;->**(**)**
 HSPLcom/kyant/shapes/**;->**(**)**
-
-# Coil 3 image pipeline
 HSPLcoil3/**;->**(**)**
 HSPLcoil3/compose/**;->**(**)**
 
-# Jetpack Compose hot runtime, UI, layout, draw, animation & lazy lists
+# Core Jetpack Compose startup & 120Hz frame pipeline (HSPL)
 HSPLandroidx/compose/runtime/**;->**(**)**
 HSPLandroidx/compose/ui/node/**;->**(**)**
 HSPLandroidx/compose/ui/graphics/**;->**(**)**
 HSPLandroidx/compose/ui/layout/**;->**(**)**
-HSPLandroidx/compose/ui/input/pointer/**;->**(**)**
 HSPLandroidx/compose/ui/platform/**;->**(**)**
 HSPLandroidx/compose/animation/core/**;->**(**)**
-HSPLandroidx/compose/foundation/lazy/**;->**(**)**
-HSPLandroidx/compose/foundation/pager/**;->**(**)**
-HSPLandroidx/compose/foundation/gestures/**;->**(**)**
-HSPLandroidx/compose/material3/**;->**(**)**
-HSPLandroidx/navigation/compose/**;->**(**)**
+
+# Runtime-hot post-startup screens, playback, lyrics, audio & scrolling (HPL)
+HPLcom/songguomusic/app/ui/components/**;->**(**)**
+HPLcom/songguomusic/app/ui/screens/player/**;->**(**)**
+HPLcom/songguomusic/app/ui/screens/mine/**;->**(**)**
+HPLcom/songguomusic/app/ui/screens/archive/**;->**(**)**
+HPLcom/songguomusic/app/ui/screens/playlist/**;->**(**)**
+HPLcom/songguomusic/app/player/**;->**(**)**
+HPLcom/songguomusic/app/lyrics/**;->**(**)**
+HPLcom/songguomusic/app/util/**;->**(**)**
+HPLcom/songguomusic/app/visual/**;->**(**)**
+HPLcom/songguomusic/app/data/db/**;->**(**)**
+HPLcom/songguomusic/app/data/listening/**;->**(**)**
+HPLcom/songguomusic/app/data/musicarchive/**;->**(**)**
+HPLandroidx/media3/exoplayer/**;->**(**)**
+HPLandroidx/media3/datasource/**;->**(**)**
+HPLandroidx/compose/ui/input/pointer/**;->**(**)**
+HPLandroidx/compose/foundation/lazy/**;->**(**)**
+HPLandroidx/compose/foundation/pager/**;->**(**)**
+HPLandroidx/compose/foundation/gestures/**;->**(**)**
+HPLandroidx/navigation/compose/**;->**(**)**

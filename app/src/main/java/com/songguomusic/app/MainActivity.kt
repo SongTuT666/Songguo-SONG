@@ -52,7 +52,9 @@ class MainActivity : ComponentActivity() {
             // Edge-to-edge 底部由 Compose 自己绘制，禁止系统补一层导航栏对比色矩形。
             window.isNavigationBarContrastEnforced = false
         }
-        requestNotificationPermissionIfNeeded()
+        if (savedInstanceState == null) {
+            requestNotificationPermissionIfNeeded()
+        }
         setContent {
             // Keep business startup concurrent; the existing AppRoot first-draw gate waits for
             // these disk settings so its first visible frame uses the saved speed and text color.
@@ -121,7 +123,11 @@ class MainActivity : ComponentActivity() {
             ContextCompat.checkSelfPermission(this, Manifest.permission.POST_NOTIFICATIONS)
             != PackageManager.PERMISSION_GRANTED
         ) {
-            requestPermissions(arrayOf(Manifest.permission.POST_NOTIFICATIONS), 1001)
+            val prefs = getSharedPreferences("song_permission_prompts", MODE_PRIVATE)
+            if (!prefs.getBoolean("post_notifications_requested", false)) {
+                prefs.edit().putBoolean("post_notifications_requested", true).apply()
+                requestPermissions(arrayOf(Manifest.permission.POST_NOTIFICATIONS), 1001)
+            }
         }
     }
 }

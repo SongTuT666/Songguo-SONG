@@ -21,7 +21,7 @@ internal fun stageSungLine(document: LyricDocument?, at: Long): LyricLine? {
     val index = document.indexAt(at)
     val line = document.lines.getOrNull(index) ?: return null
     if (line.text.isBlank() || LrcParser.isLyricCreditLine(line.text)) return null
-    val wordEnd = line.words.lastOrNull()?.takeUnless { line.wordTimingsEstimated }
+    val wordEnd = line.words.lastOrNull()?.takeUnless { line.wordTimingsEstimated || line.wordTimingsVocalGuided }
         ?.let { it.timeMs + it.durationMs }?.takeIf { it > line.timeMs }
     val end = wordEnd ?: line.durationMs?.takeIf { it > 0 }?.let { line.timeMs + it }
         ?: minOf(line.timeMs + 6_500L, document.lines.getOrNull(index + 1)?.timeMs ?: Long.MAX_VALUE)
@@ -71,6 +71,9 @@ internal class StageDuet(private val scope: CoroutineScope, private val load: su
     private class PairDocs(val from: String, val to: String, val owner: Long) {
         var a: LyricDocument? = null
         var b: LyricDocument? = null
+        var attemptedFrom = false
+        var attemptedTo = false
+        var waitingQueue: List<Song>? = null
     }
     private var docs: PairDocs? = null
     private var job: Job? = null
@@ -96,25 +99,35 @@ internal class StageDuet(private val scope: CoroutineScope, private val load: su
         }
         val pair = docs?.takeIf { it.from == mix.from && it.to == mix.to && it.owner == owner } ?: run {
             clear()
-            val next = PairDocs(mix.from, mix.to, owner)
-            docs = next
-            val other = queue.firstOrNull { it.stableKey == if (key == mix.from) mix.to else mix.from }
-            if (other != null) job = scope.launch {
-                try {
-                    val result = load(other)
-                    if (docs === next && result != null) {
-                        if (other.stableKey == next.from) next.a = result else next.b = result
-                    }
-                } catch (cancel: CancellationException) {
-                    throw cancel
-                } catch (_: Exception) {
-                    // Unavailable companion lyrics leave the regular single-song stage in charge.
-                }
-            }
-            next
+            PairDocs(mix.from, mix.to, owner).also { docs = it }
         }
         if (visible != null) {
             if (key == pair.from) pair.a = visible else pair.b = visible
+        }
+        val companionKey = if (key == pair.from) pair.to else pair.from
+        val missingCompanion = if (companionKey == pair.from) pair.a == null && !pair.attemptedFrom else pair.b == null && !pair.attemptedTo
+        if (job == null && missingCompanion && pair.waitingQueue !== queue) {
+            val other = queue.firstOrNull { it.stableKey == companionKey }
+            if (other == null) {
+                pair.waitingQueue = queue
+            } else {
+                pair.waitingQueue = null
+                if (companionKey == pair.from) pair.attemptedFrom = true else pair.attemptedTo = true
+                job = scope.launch {
+                    try {
+                        val result = load(other)
+                        if (docs === pair && result != null) {
+                            if (other.stableKey == pair.from) pair.a = result else pair.b = result
+                        }
+                    } catch (cancel: CancellationException) {
+                        throw cancel
+                    } catch (_: Exception) {
+                        // Unavailable companion lyrics leave the regular single-song stage in charge.
+                    } finally {
+                        if (docs === pair) job = null
+                    }
+                }
+            }
         }
         val time = (mix.progress * mix.lengthMs).toLong()
         val a = mix.fromPositionMs.takeIf { it >= 0L }?.plus(offset) ?: -1L

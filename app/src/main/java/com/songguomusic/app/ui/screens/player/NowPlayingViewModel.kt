@@ -340,8 +340,12 @@ class NowPlayingViewModel @Inject constructor(
         }
     }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000L), null)
 
-    internal suspend fun searchLyricMatchCandidates(customQuery: String? = null): List<LyricMatchCandidate> {
+    internal suspend fun searchLyricMatchCandidates(
+        expectedSongKey: String? = null,
+        customQuery: String? = null,
+    ): List<LyricMatchCandidate> {
         val song = currentSong.value ?: return emptyList()
+        if (expectedSongKey != null && song.stableKey != expectedSongKey) return emptyList()
         val primary = lyricsRepository.peekCachedLyrics(
             song,
             includeWordTimings = true,
@@ -350,8 +354,13 @@ class NowPlayingViewModel @Inject constructor(
         return crossSourceLyricsEnricher.searchMatchCandidates(song, primary, customQuery)
     }
 
-    internal fun selectLyricMatchCandidate(candidateId: String, candidate: LyricMatchCandidate? = null) {
+    internal fun selectLyricMatchCandidate(
+        expectedSongKey: String? = null,
+        candidateId: String,
+        candidate: LyricMatchCandidate? = null,
+    ) {
         val song = currentSong.value ?: return
+        if (expectedSongKey != null && song.stableKey != expectedSongKey) return
         viewModelScope.launch {
             crossSourceLyricsEnricher.applyManualSelection(song, candidateId, candidate)
         }
@@ -901,13 +910,15 @@ class NowPlayingViewModel @Inject constructor(
         }
         commentFeedCache.store(optimistic)
         viewModelScope.launch {
-            runCatching {
+            try {
                 neteaseAccountRepository.setSongCommentLiked(
                     songId = checkNotNull(song.neteaseServiceId()) { "缺少有效的网易云歌曲 ID" },
                     commentId = commentId,
                     liked = liked,
                 )
-            }.onFailure { error ->
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (error: Exception) {
                 val current = _commentsUiState.value
                 if (current.songKey == song.stableKey) {
                     val reverted = current.copy(
@@ -932,7 +943,7 @@ class NowPlayingViewModel @Inject constructor(
                     }
                     commentFeedCache.store(reverted)
                 }
-            }.also {
+            } finally {
                 commentLikeRequests.remove(requestKey)
             }
         }

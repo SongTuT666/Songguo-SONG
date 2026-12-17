@@ -287,11 +287,16 @@ class MusicPluginStore @Inject constructor(
         filename: String,
     ) {
         val current = pluginMapLocked(id, cache, filename)
+        if (value == null) {
+            if (key !in current) return
+        } else if (current[key] == value) {
+            return
+        }
         val next = current.toMutableMap()
         if (value == null) next.remove(key) else next[key] = value
-        val text = JsonObject(next).toString()
-        require(text.toByteArray(Charsets.UTF_8).size <= MAX_STORAGE_BYTES) { "插件存储超过16MB" }
-        writeAtomic(AtomicFile(File(child(data, id), filename)), text)
+        val bytes = JsonObject(next).toString().toByteArray(Charsets.UTF_8)
+        require(bytes.size <= MAX_STORAGE_BYTES) { "插件存储超过16MB" }
+        writeAtomicBytes(AtomicFile(File(child(data, id), filename)), bytes)
         cache[id] = next
     }
 
@@ -303,11 +308,14 @@ class MusicPluginStore @Inject constructor(
     private fun writeObject(file: AtomicFile, value: Map<String, JsonElement>) =
         writeAtomic(file, JsonObject(value).toString())
 
-    private fun writeAtomic(file: AtomicFile, value: String) {
+    private fun writeAtomic(file: AtomicFile, value: String) =
+        writeAtomicBytes(file, value.toByteArray(Charsets.UTF_8))
+
+    private fun writeAtomicBytes(file: AtomicFile, bytes: ByteArray) {
         file.baseFile.parentFile?.let { check(it.mkdirs() || it.isDirectory) { "无法创建插件数据目录" } }
         val output = file.startWrite()
         try {
-            output.write(value.toByteArray(Charsets.UTF_8))
+            output.write(bytes)
             file.finishWrite(output)
         } catch (error: Throwable) {
             file.failWrite(output)

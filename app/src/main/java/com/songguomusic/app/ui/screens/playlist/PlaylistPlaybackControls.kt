@@ -14,6 +14,8 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.songguomusic.app.data.model.Song
 import com.songguomusic.app.data.model.matchesPlatformTrack
 import com.songguomusic.app.player.PlayerController
+import com.songguomusic.app.ui.components.rememberQueuePlaybackPhase
+import com.songguomusic.app.ui.components.shouldAnimateQueuePlayback
 import com.songguomusic.app.ui.motion.LocalSongMotion
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.launch
@@ -28,6 +30,9 @@ internal fun playlistCurrentRow(songs: List<Song>, current: Song?, preferred: In
 
 internal fun playlistIsPlaying(key: String, origin: String?, playing: Boolean, row: Int) =
     playing && key == origin && row >= 0
+
+internal fun playlistActivePlaybackRow(key: String, origin: String?, row: Int): Int =
+    if (key == origin && row >= 0) row else -1
 
 internal class PlaylistPlaybackBinding(private val player: PlayerController, val key: String) {
     val song = player.currentSong
@@ -49,7 +54,14 @@ internal class PlaylistPlaybackControls(
     val locate: (() -> Unit)?,
     private val row: Int,
     private val flash: Animatable<Float, androidx.compose.animation.core.AnimationVector1D>,
+    private val playbackPhaseState: State<Float>,
 ) {
+    val activeRow: Int = if (ownsQueue && row >= 0) row else -1
+
+    fun isCurrentRow(index: Int): Boolean = activeRow >= 0 && index == activeRow
+
+    fun playbackPhase(): Float = playbackPhaseState.value
+
     fun highlight(index: Int): Modifier = if (index != row) Modifier else Modifier.drawBehind {
         val amount = flash.value
         if (amount > 0f) {
@@ -68,6 +80,7 @@ internal fun rememberPlaylistPlaybackControls(
     songs: List<Song>,
     list: LazyListState,
     searchActive: Boolean,
+    itemIndexOffset: Int = 0,
     onPlayAll: () -> Unit,
 ): PlaylistPlaybackControls {
     val current by binding.song.collectAsStateWithLifecycle()
@@ -94,19 +107,40 @@ internal fun rememberPlaylistPlaybackControls(
                 val safeHeight = (info.viewportSize.height - info.afterContentPadding).coerceAtLeast(0)
                 val itemHeight = info.visibleItemsInfo.firstOrNull()?.size ?: 0
                 val inset = ((safeHeight - itemHeight) / 2).coerceAtLeast(0)
-                val visible = info.visibleItemsInfo.firstOrNull { it.index == row }
+                val targetIndex = (row + itemIndexOffset).coerceAtLeast(0)
+                val visible = info.visibleItemsInfo.firstOrNull { it.index == targetIndex }
                 if (visible == null || visible.offset < 0 || visible.offset + visible.size > safeHeight) {
-                    if (motion.spatialMotionEnabled) list.animateScrollToItem(row, -inset)
-                    else list.scrollToItem(row, -inset)
+                    if (motion.spatialMotionEnabled) list.animateScrollToItem(targetIndex, -inset)
+                    else list.scrollToItem(targetIndex, -inset)
                 }
                 flash.animateTo(1f, motion.optical(150))
                 flash.animateTo(0f, motion.optical(680))
             }
         }
     }
-    val ownsQueue = origin == binding.key && row >= 0
+    val activeRow = playlistActivePlaybackRow(binding.key, origin, row)
+    val ownsQueue = activeRow >= 0
+    val activeRowVisible by remember(list, activeRow, searchActive, itemIndexOffset) {
+        derivedStateOf {
+            if (activeRow < 0) false
+            else if (searchActive) list.layoutInfo.visibleItemsInfo.isNotEmpty()
+            else {
+                val targetIndex = activeRow + itemIndexOffset
+                list.layoutInfo.visibleItemsInfo.any { it.index == targetIndex }
+            }
+        }
+    }
+    val playbackPhase = rememberQueuePlaybackPhase(
+        animate = shouldAnimateQueuePlayback(
+            currentItemVisible = activeRowVisible,
+            isPlaying = active,
+            scrolling = list.isScrollInProgress,
+            motionAllowed = motion.animationsEnabled,
+        ),
+        songKey = track?.stableKey,
+    )
     return PlaylistPlaybackControls(active, ownsQueue, {
         if (ownsQueue && track != null) binding.toggleIfCurrent(track, active)
         else if (binding.origin.value == origin && binding.song.value == track) onPlayAll()
-    }, locate, row, flash)
+    }, locate, row, flash, playbackPhase)
 }

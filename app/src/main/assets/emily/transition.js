@@ -63,9 +63,11 @@ function tweenLoading(to, durationMs, onComplete) {
   loadingTween = { raf: requestAnimationFrame(step), velocity: 0 };
 }
 
-// The Android host has no desktop optimization layer. Its document visibility
-// still goes through the original isDeepBackgroundMode() boundary in base.js.
-function isHiddenForBackgroundOptimization() { return false; }
+// The Android host has no desktop optimization layer. Keep beatmap.js's
+// visibility helper when loaded so backgrounded analysis does not stall on rAF.
+if (typeof isHiddenForBackgroundOptimization !== 'function') {
+  window.isHiddenForBackgroundOptimization = function isHiddenForBackgroundOptimization() { return !!document.hidden; };
+}
 
 function triggerPresetParticleTransition(fromPreset, toPreset) {
   presetTransition.active = true;
@@ -329,6 +331,8 @@ function syncFxUniforms() { emilySyncUniforms(); }
     phase='idle';
     if (loadingTween) cancelAnimationFrame(loadingTween.raf);
     loadingTween=null;
+    if (alphaTween) cancelAnimationFrame(alphaTween.raf);
+    alphaTween=null;
     trackMotion=null;
     if (!(options&&options.preserveLoading)&&uniforms && uniforms.uLoading) uniforms.uLoading.value=0;
     trackActive=false;trackIdentity='';trackPeak=false;trackPrepared=null;trackCommitted=false;pendingTrack=false;

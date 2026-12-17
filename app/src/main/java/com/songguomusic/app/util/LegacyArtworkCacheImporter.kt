@@ -32,6 +32,9 @@ internal class LegacyArtworkCacheImporter(
     private val indexLock = Any()
     @Volatile private var index: Index? = null
     @Volatile private var legacyJournalKnown: Boolean? = null
+    @Volatile private var cachedCanonicalLegacyDir: File? = null
+    @Volatile private var overlapCheckedTarget: File? = null
+    @Volatile private var overlapSafe: Boolean = false
 
     /** Non-blocking Main-thread check: avoids disk stat() syscalls after first IO verification. */
     fun mayHaveLegacyJournal(): Boolean =
@@ -52,11 +55,22 @@ internal class LegacyArtworkCacheImporter(
                 context.ensureActive()
                 val cache = destination() ?: return@withContext false
                 try {
-                    val oldPath = checkNotNull(legacyDirectory).canonicalFile.toPath()
-                    val newPath = cache.directory.toFile().canonicalFile.toPath()
-                    if (oldPath.startsWith(newPath) || newPath.startsWith(oldPath)) return@withContext false
-                    if (cache.openSnapshot(key)?.use { true } == true) return@withContext true
-                    importEntry(key, cache, context)
+                    val targetDir = cache.directory.toFile()
+                    val directory = cachedCanonicalLegacyDir ?: checkNotNull(legacyDirectory).canonicalFile.also {
+                        cachedCanonicalLegacyDir = it
+                    }
+                    val safe = if (overlapCheckedTarget == targetDir) {
+                        overlapSafe
+                    } else {
+                        val oldPath = directory.toPath()
+                        val newPath = targetDir.canonicalFile.toPath()
+                        val nonOverlapping = !oldPath.startsWith(newPath) && !newPath.startsWith(oldPath)
+                        overlapSafe = nonOverlapping
+                        overlapCheckedTarget = targetDir
+                        nonOverlapping
+                    }
+                    if (!safe) return@withContext false
+                    importEntry(key, cache, context, directory)
                 } catch (canceled: CancellationException) {
                     throw canceled
                 } catch (_: IOException) {
@@ -70,8 +84,7 @@ internal class LegacyArtworkCacheImporter(
         }
     }
 
-    private fun importEntry(key: String, cache: DiskCache, context: CoroutineContext): Boolean {
-        val directory = checkNotNull(legacyDirectory).canonicalFile
+    private fun importEntry(key: String, cache: DiskCache, context: CoroutineContext, directory: File): Boolean {
         val journal = File(directory, "journal")
         if (!journal.isFile) return false
         val before = Stamp(journal.length(), journal.lastModified())
@@ -84,6 +97,7 @@ internal class LegacyArtworkCacheImporter(
         if (Stamp(journal.length(), journal.lastModified()) != before) return false
         val hash = key.encodeUtf8().sha256().hex()
         val entry = entries[hash] ?: return false
+        if (cache.openSnapshot(key)?.use { true } == true) return true
         val metadata = File(directory, "$hash.0").canonicalFile
         val image = File(directory, "$hash.1").canonicalFile
         if (metadata.parentFile != directory || image.parentFile != directory ||

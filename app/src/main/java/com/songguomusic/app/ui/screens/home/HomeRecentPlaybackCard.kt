@@ -1,5 +1,7 @@
 package com.songguomusic.app.ui.screens.home
 
+import androidx.lifecycle.compose.currentStateAsState
+
 import android.net.Uri
 import android.view.HapticFeedbackConstants
 import androidx.compose.animation.animateColorAsState
@@ -200,7 +202,7 @@ internal fun HomeMoreRecommendationsCard(
                         .fillMaxWidth()
                         .nestedScroll(containHorizontal),
                 ) { index ->
-                    val playlist = playlists[index]
+                    val playlist = playlists.getOrNull(index) ?: return@HorizontalMultiBrowseCarousel
                     key(playlist.id) {
                         val drawInfo = carouselItemDrawInfo
                         val expanded by remember(carousel, drawInfo) {
@@ -248,9 +250,16 @@ private fun HomePlaylistShelfHeader(
     val haptics = LocalHapticFeedback.current
     val view = LocalView.current
     val refreshSpin = remember { Animatable(0f) }
+    val lifecycleState by androidx.lifecycle.compose.LocalLifecycleOwner.current.lifecycle.currentStateAsState()
+    val windowFocused = androidx.compose.ui.platform.LocalWindowInfo.current.isWindowFocused
+    val decorativeMotionAllowed = com.songguomusic.app.ui.motion.LocalDecorativeMotionAllowed.current
+    val spinAllowed = motion.animationsEnabled &&
+        decorativeMotionAllowed &&
+        windowFocused &&
+        lifecycleState.isAtLeast(androidx.lifecycle.Lifecycle.State.RESUMED)
 
-    LaunchedEffect(refreshing, motion.animationsEnabled) {
-        if (!motion.animationsEnabled) {
+    LaunchedEffect(refreshing, spinAllowed) {
+        if (!spinAllowed) {
             refreshSpin.snapTo(0f)
             return@LaunchedEffect
         }

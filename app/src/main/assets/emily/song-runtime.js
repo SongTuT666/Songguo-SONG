@@ -5,7 +5,7 @@
  */
 (function () {
   'use strict';
-  var ready=false,disposed=false,nativeRequested=false,visible=false,motion=true,raf=0,last=0,lastState=0,lastPcm=0,targetFps=0,lastUserTouchMs=0;
+  var ready=false,disposed=false,contextLostEver=false,nativeRequested=false,visible=false,motion=true,raf=0,last=0,lastState=0,lastPcm=0,targetFps=0,lastUserTouchMs=0;
   var current=null,settingsValue=null,lyricValue=null,coverValue=null,sourceUrl='',lastSeek=-1;
   var pendingBeatLoad=null;
   var intent=false,resumePending=false,resumePendingOwner=null,hostSeed=true,fps=0,fpsFrames=0,fpsStart=0;
@@ -58,7 +58,7 @@
   };
   function pollPcm(now){
     if(pcmWireReply){var reply=pcmWireReply;pcmWireReply=null;EmilyAudio.feedExternalPcm(reply,false);}
-    if(now-lastPcm<24||pcmPausedDrained&&!(current&&current.playing))return;
+    if(now-lastPcm<36||pcmPausedDrained&&!(current&&current.playing))return;
     if(pcmWire&&!pcmWireDisabled){
       if(pcmWirePending){if(now-pcmWirePending.at>1000)fallbackPcmWire();return;}
       lastPcm=now;
@@ -225,7 +225,7 @@
       }else{
         lyricOptionsTimer=setTimeout(function(){
           lyricOptionsTimer=0;
-          if(disposed||!ready||!pendingLyricOptions)return;
+          if(disposed||!ready||!visible||document.hidden||!pendingLyricOptions)return;
           var next=pendingLyricOptions;pendingLyricOptions=null;
           EmilyLyrics.setOptions(next);
         },56);
@@ -394,9 +394,19 @@
     ensureEntryLoading();
     var packet=coverValue;
     if(SongCoverHandoff.ownsPreview(packet.key)){
-      if(packet.url&&loadedCover)loadedCover.revision=packet.revision;
+      if(!loadedCover||loadedCover.key!==packet.key){
+        loadedCover={key:packet.key,revision:packet.url?packet.revision:-1,missing:false,epoch:visualEpoch,previewAccepted:true};
+      }else{
+        loadedCover.previewAccepted=true;
+        if(packet.url)loadedCover.revision=packet.revision;
+      }
       return;
     }
+    if(loadedCover&&loadedCover.key===packet.key&&loadedCover.previewAccepted&&!packet.missing){
+      if(packet.url)loadedCover.revision=packet.revision;
+      return;
+    }
+    if(SongCoverHandoff.preparing&&SongCoverHandoff.preparing(packet.key)&&!packet.missing)return;
     if(packet.usedEpoch!=null&&packet.usedEpoch!==visualEpoch)return;
     var signature=packet.key+'\n'+packet.revision+'\n'+(packet.url||'')+'\n'+!!packet.missing;
     if(coverRequest&&coverRequest.signature===signature)return;
@@ -430,9 +440,13 @@
     coverLatestRevision=packet.revision;coverValue=packet;applyCover();
   }
   function mixBusyForBeatAnalysis(value){
-    // progress == 0 is a prefetched/armed future AutoMix offer that may precede the actual transition
-    // by minutes; only treat an actively overlapping handoff (progress > 0) as busy for beat/AI stage analysis.
-    if(value&&((value.visualMix&&value.visualMix.progress>0)||(value.stageMix&&value.stageMix.progress>0)))return true;
+    // Defer heavy offline beatmap/audio decode while any AutoMix bridge or particle cover handoff
+    // is actively sweeping across screen (stageMix uses `ms >= 0`, not `progress`).
+    // progress === 0 is a prefetched future AutoMix offer and must not block the current song.
+    var hasStageMix=!!(value&&value.stageMix&&
+      ((typeof value.stageMix.ms==='number'&&value.stageMix.ms>=0)||value.stageMix.progress>0));
+    var hasVisualMix=!!(value&&value.visualMix&&value.visualMix.progress>0&&value.visualMix.progress<0.999);
+    if(hasStageMix||hasVisualMix)return true;
     var hs=window.SongCoverHandoff&&SongCoverHandoff.state&&SongCoverHandoff.state();
     return !!(hs&&hs.live);
   }
@@ -546,10 +560,14 @@
     if(SongCoverHandoff.transport(value,trackChanged,canBlend)){
       // Changing the native player (dual-deck) can also set seed. Preserve the shared field.
       hostSeed=false;intent=nextIntent;resumePending=false;resumePendingOwner=null;
-      visualEpoch++;trackVisual=null;invalidateCover();
+      visualEpoch++;trackVisual=null;
+      var previewActive=SongCoverHandoff.ownsPreview(value.key);
+      var previewInFlight=!!(SongCoverHandoff.preparing&&SongCoverHandoff.preparing(value.key));
+      if(!previewActive&&!previewInFlight)invalidateCover();
+      else coverRequest=null;
       EmilyTransitions.cancel();EmilyTransitions.seedPlayback(!!value.playing);
-      if(SongCoverHandoff.ownsPreview(value.key)){
-        loadedCover={key:value.key,revision:-1,missing:false,epoch:visualEpoch};
+      if(previewActive){
+        loadedCover={key:value.key,revision:-1,missing:false,epoch:visualEpoch,previewAccepted:true};
       }
       applyCover();
       return;
@@ -610,12 +628,21 @@
     if(window.SongStage)SongStage.suspend();
     if(window.EmilyBeatMap&&EmilyBeatMap.suspendStage)EmilyBeatMap.suspendStage();
     resetPcmWire();
+    if(lyricOptionsTimer){clearTimeout(lyricOptionsTimer);lyricOptionsTimer=0;}
+    if(pausedIdleTimer){clearTimeout(pausedIdleTimer);pausedIdleTimer=0;}
     if(raf){cancelAnimationFrame(raf);raf=0;}
     // Background lyric workers have their own timers; stopping only the host RAF is insufficient.
     if(ready)cleanupStep(function(){lyricHostActive(false);},'cleanup-lyric-workers');
     clockHostActive(false);
-    if(!visible)return;
     cancelEntryLoading(false);
+    if(!visible){
+      if(ready){
+        cleanupStep(function(){EmilyTransitions.cancel();},'cleanup-transition');
+        var pendingMap=EmilyBeatMap.state();
+        if(pendingMap&&(pendingMap.phase==='analyzing'||pendingMap.phase==='buffering'))EmilyBeatMap.reset();
+      }
+      return;
+    }
     visible=false;hostSeed=true;resumePending=false;resumePendingOwner=null;last=0;
     visualEpoch++;trackVisual=null;invalidateCover();
     if(coverValue)coverValue.usedEpoch=null;
@@ -707,6 +734,10 @@
     visible=true;hostSeed=true;last=0;fpsStart=0;fpsFrames=0;pcmPausedDrained=false;
     clockHostActive(true);
     if(ready)lyricHostActive(true);
+    if(ready&&pendingLyricOptions){
+      var queuedOpts=pendingLyricOptions;pendingLyricOptions=null;
+      EmilyLyrics.setOptions(queuedOpts);
+    }
     if(ready){
       if(window.EmilySongLayout&&settingsValue&&settingsValue.layout){
         EmilySongLayout.configure(settingsValue.layout);
@@ -719,7 +750,9 @@
     }
     requestFrame();
   }
+  var pausedIdleTimer=0;
   function requestFrame(){
+    if(pausedIdleTimer){clearTimeout(pausedIdleTimer);pausedIdleTimer=0;}
     if(preparingPresentation&&preparationDrawn)return;
     if(!raf&&ready&&nativeRequested&&visible&&!disposed&&!document.hidden)raf=requestAnimationFrame(step);
   }
@@ -808,17 +841,25 @@
     if(kind==='lyric'&&!lyricsLines.length){SongTuning.clear();return;}
     lastUserTouchMs=performance.now();
     SongTuning.show(kind,lastUserTouchMs);
+    requestFrame();
   }
   function step(now){
     raf=0;
     if(disposed)return;
     if(!ready||!visible||document.hidden)return;
     if(preparingPresentation&&now>=preparationDeadline){suspendScene();return;}
-    requestFrame();
     // Pace WebGL frames when an explicit target FPS cap is configured, OR smoothly pace down to 24fps
-    // while paused and idle (no playback, transition, loading, or recent touch) to cut GPU/CPU by ~80%.
+    // while paused and idle (no playback, transition, loading, or recent touch) using a timer
+    // instead of waking Chromium's 120Hz RAF callback on every vsync.
     var pausedIdle=!preparingPresentation&&current&&!current.playing&&!entryLoading&&!SongTuning.preview.kind&&
       !(EmilyTransitions.state().trackActive)&&(now-lastUserTouchMs)>1500;
+    if(pausedIdle){
+      if(!pausedIdleTimer&&ready&&nativeRequested&&visible&&!disposed&&!document.hidden){
+        pausedIdleTimer=setTimeout(function(){pausedIdleTimer=0;requestFrame();},42);
+      }
+    }else{
+      requestFrame();
+    }
     var effectiveFps=pausedIdle?(targetFps>0?Math.min(targetFps,24):24):targetFps;
     if(effectiveFps>0&&last&&!preparingPresentation&&(now-last)<(1000.0/effectiveFps-1.5))return;
     // Advance from elapsed time on every available display callback.
@@ -869,7 +910,7 @@
       framePhase='stage-motion';
       if(motion)EmilyStageMotion.step(dt);
       framePhase='render';
-      if(glContextLost())throw new Error('WebGLContextLost');
+      if(contextLostEver||glContextLost())throw new Error('WebGLContextLost');
       var neutralDraw=prepareParticleSampling();
       try{EmilyScene.render();}
       finally{restoreParticleSampling(false);}
@@ -892,6 +933,7 @@
     if(disposed)return;
     if(lyricOptionsTimer){clearTimeout(lyricOptionsTimer);lyricOptionsTimer=0;}
     pendingLyricOptions=null;
+    if(pausedIdleTimer){clearTimeout(pausedIdleTimer);pausedIdleTimer=0;}
     suspendScene();disposed=true;cancelAnimationFrame(raf);
     parkedDrawingBuffer=null;parkedResizePending=false;
     SongDuet.dispose();
@@ -918,8 +960,17 @@
     var n=Number(value);
     targetFps=isFinite(n)&&n>0?n:0;
   }
+  function onPreviewStateChange(key,accepted){
+    if(!current||current.key!==key)return;
+    if(accepted){
+      var rev=(coverValue&&coverValue.key===key&&coverValue.url)?coverValue.revision:-1;
+      loadedCover={key:key,revision:rev,missing:false,epoch:visualEpoch,previewAccepted:true};
+    }else{
+      applyCover();
+    }
+  }
   window.EmilyHost={transport:transport,settings:settings,lyrics:lyrics,cover:cover,resume:resume,prepare:prepare,suspend:suspendScene,analysisInvalidated:analysisInvalidated,
-    setTargetFps:setTargetFps,preview:preview,
+    setTargetFps:setTargetFps,preview:preview,onPreviewStateChange:onPreviewStateChange,
     dispose:dispose,state:state,subscribeState:subscribeState,requestPresentation:requestPresentation,
     parkDrawingBuffer:parkDrawingBuffer,restoreParkedDrawingBuffer:restoreParkedDrawingBuffer,
     recenter:function(){if(ready){if(window.EmilySongPose)EmilySongPose.recenter();else EmilyGestures.recenter();}}};
@@ -933,15 +984,21 @@
     // Circular presentation waves belong to the explicit play/track protocol.
     // Real music keeps driving particle relief, camera, lyrics and stage motion.
     if(EmilyScene.setMusicRipplesEnabled)EmilyScene.setMusicRipplesEnabled(false);
-    if(renderer.domElement&&typeof renderer.domElement.addEventListener==='function')renderer.domElement.addEventListener('webglcontextlost',function(event){
-      event.preventDefault();
-      if(!disposed)renderFailure(new Error('WebGLContextLost'),'context-lost');
-    });
+    if(renderer.domElement&&typeof renderer.domElement.addEventListener==='function'){
+      renderer.domElement.addEventListener('webglcontextlost',function(event){
+        contextLostEver=true;
+        if(!disposed)renderFailure(new Error('WebGLContextLost'),'context-lost');
+      });
+      renderer.domElement.addEventListener('webglcontextrestored',function(){
+        contextLostEver=true;
+        if(!disposed)renderFailure(new Error('WebGLContextRestored'),'context-restored');
+      });
+    }
     EmilyLyrics.init();lyricHostActive(nativeRequested&&visible&&!document.hidden);
     EmilyScene.onCoverReady=function(){EmilyLyrics.setCoverCanvas(coverTex.image);};
     EmilyGestures.init(renderer.domElement);EmilyTransitions.init();
     if(renderer.domElement&&typeof renderer.domElement.addEventListener==='function'){
-      var markTouch=function(){lastUserTouchMs=performance.now();};
+      var markTouch=function(){lastUserTouchMs=performance.now();requestFrame();};
       renderer.domElement.addEventListener('pointerdown',markTouch,{passive:true});
       renderer.domElement.addEventListener('pointermove',markTouch,{passive:true});
       renderer.domElement.addEventListener('touchstart',markTouch,{passive:true});

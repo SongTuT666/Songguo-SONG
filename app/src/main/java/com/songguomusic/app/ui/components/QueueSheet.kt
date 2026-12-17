@@ -387,7 +387,7 @@ private fun QueueSongList(
     val readabilityParameters = if (dragStyle == QueueDragStyle.PLAYBACK_BAR) playbackGlassParameters()
         else glassReadabilityParameters()
 
-    if (compactLayout != null) LaunchedEffect(currentIndex, currentItemKey, queue.size, compactLayout.visibleRows) {
+    if (compactLayout != null) LaunchedEffect(currentIndex, currentItemKey, compactLayout.visibleRows) {
         if (queue.isNotEmpty() && (listState.firstVisibleItemIndex != anchor || listState.firstVisibleItemScrollOffset != 0))
             listState.requestScrollToItem(anchor)
     }

@@ -200,7 +200,7 @@ internal fun HomeListeningWallSongGallery(
         userScrollEnabled = active,
         verticalArrangement = Arrangement.spacedBy(WallSongGridGap),
     ) {
-        itemsIndexed(rows, key = { _, row -> row.first().key }) { index, row ->
+        itemsIndexed(rows, key = { _, row -> row.first().key }, contentType = { _, _ -> "wall_song_row" }) { index, row ->
             val rowFocus = focus
             val geometry = remember(row.size, density) {
                 with(density) {
@@ -583,10 +583,12 @@ private fun WallCoverText(
     var measured by remember { mutableStateOf<TextLayoutResult?>(null) }
     Text(value, color = Color.White, fontSize = fontSize, fontWeight = weight, lineHeight = lineHeight,
         maxLines = 1, overflow = TextOverflow.Ellipsis, onTextLayout = { measured = it },
-        modifier = modifier.drawWithContent {
-            measured?.let { drawText(it, color = WallCoverInkEdge,
-                drawStyle = Stroke(width = 1.dp.toPx(), join = StrokeJoin.Round)) }
-            drawContent()
+        modifier = modifier.drawWithCache {
+            val stroke = Stroke(width = 1.dp.toPx(), join = StrokeJoin.Round)
+            onDrawWithContent {
+                measured?.let { drawText(it, color = WallCoverInkEdge, drawStyle = stroke) }
+                drawContent()
+            }
         })
 }
 

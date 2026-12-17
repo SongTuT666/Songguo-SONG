@@ -50,28 +50,32 @@ private const val PostUpdateReleaseNotesDialogKey = "post_update_release_notes_d
  * Keep [VERSION_CODE] and [VERSION_NAME] synchronized with `app/build.gradle.kts` on each release.
  */
 internal object CurrentVersionReleaseNotes {
-    const val VERSION_CODE = 44
-    const val VERSION_NAME = "1.0.40"
+    const val VERSION_CODE = 45
+    const val VERSION_NAME = "1.0.41"
 
     val MARKDOWN = """
-        ### 新功能
-        - **下一代播放页逐字歌词**：支持多行独立逐字演唱、长尾跨句延音与多声部同时起唱，Android 13+ 启用 AGSL 原位逐字高光渲染（低版本优化 Canvas 降级），新增逐字微浮起、长句折行优化与封面页单行逐字显示，动态/全高帧率模式支持 120Hz 歌词渲染。
-        - **原生 AI 人声强弱调光与结构化歌词**：内置原生 50Hz 人声曲线分析与缓存复用，歌词点亮强度随真实歌声起伏；支持网易云罗马音、跨源补全逐字/翻译/罗马音、TTML 多角色对唱与背景和声、按曲 50ms 细调（长按 500ms）及 AI 混音双曲同时显示。
-        - **多平台主页发现卡片与自由排版**：网易云主页升级为「雷达歌单」与可刷新 6 组的「专属歌单」；酷狗、QQ 音乐新增「刷歌」（全新液态玻璃模式/场景弹窗，切换后轻点卡片播放）、「猜你喜欢」与「推荐歌单」独立歌单页；波点音乐新增「私人推荐」「新鲜探索」「热歌熟悉」「AI DJ」（定制图标）四张小卡；全音源移除「最近播放」，全部发现小卡支持独立开关、二维拖拽与单卡半宽左置留空。
-        - **系统级流体云 / 灵动岛歌词**：在「设置 → 播放与搜索」新增「流体云与灵动岛歌词」开关，适配 ColorOS 15–17 流体云逐字/逐句歌词与双语翻译切换、HyperOS / 车机歌词、vivo 原子岛及 Flyme 状态栏歌词。
-        - **歌词交互精修**：简化长按多选歌词液态玻璃操作条（复制/分享/关闭），优化手动浏览时间胶囊与歌词匹配源图标 Q 弹展开动效，对齐「专属歌单 / 推荐歌单」刷新按钮与横滑视差焦点动效。
+        ### 新功能与体验优化
+        - **AI 沉浸舞台与 AI 智能混音大幅提速**：AI 沉浸舞台新增低码率渐进流式分析、邻曲后台预分析与本地特征缓存复用，并区分「缓存复用」与「实时分析」状态，告别进入沉浸页长时间等待；AI 混音同步支持低码率快读与缓存提速，大幅缩短双曲混音准备耗时。
+        - **沉浸页混音切歌粒子封面丝滑优化**：优化切歌边深图计算并改为 GPU 纹理句柄直接交换，混音交接期提升原生采样频率并错峰节拍/冷解码与双语歌词网格预算，消除混音跳到下一首歌时粒子封面卡顿与二次重绘。
+        - **下拉刷新与歌单播放动效升级**：每日推荐（CD 唱片架与列表）及推荐歌单页下拉刷新移除多余小图标，改为联动右上角液态玻璃刷新按钮 Q 弹缩放与旋转动效（无右上角刷新按钮的普通歌单仍保留小图标）；歌单正在播放的当前歌曲行取消外框、在封面展示 4 柱律动动画，且歌名与歌手名同步高亮。
+        - **多音源自动续期与账号健康检查**：新增 QQ 音乐官方 `musickey` 单飞自动续期、酷狗官方 `v5/login_by_token` 自动续期（概念版/标准版双支持），并接入切源与回前台全音源登录健康检查及过期提示；精简 QQ 音乐更多菜单（移除官方链接两项）。
+        - **全面性能优化与安装包瘦身**：完成五轮深度缺陷排查与性能/功耗优化，精简冗余依赖与合并打包资源并新增启动配置（`startup-prof`），进一步降低冷启动、滑动渲染及待机能耗，安装包体积更轻巧。
 
         ### 问题修复
-        - 修复 v1.0.39 更新后 QQ 音乐 VIP 曲目无法播放的问题（修正完整流与 30 秒试听同文件名误判、QQ/微信登录类型反转、多字段 UIN 校验及 Web VIP 回退）。
-        - 修复 QQ 音乐后台连续播放偶发触发「后台播放启动受限」自动停止播放的问题。
-        - 修复普通播放页切歌播放数秒后进入沉浸页，AI 舞台卡在「等待本曲音频」或未生效的问题，以及沉浸页播放中卡住无声、切下一首停在 0:00 无声的问题。
-        - 修复音乐库「近期」及歌手列表中部分歌手头像缺失的问题。
-        - 修复偶发账号按钮彩环消失、封面页单行逐字歌词偏暗与唱完跳亮、评论区与设置卡片异常阴影等问题。
+        - 修复更新后首次启动「版本更新说明」弹窗因首页首屏资源刷新导致先弹出、快速消失再弹出的闪烁问题。
+        - 修复 QQ 音乐《小情歌》等非 VIP 免费曲目仅播放 60 秒试听的问题，支持完整时长播放，并完善 VIP 曲目与多通道播放回退。
+        - 修复 QQ 音乐及酷狗后台静默续票后误报「QQ 音乐账号已切换，请返回音乐库重新打开」导致歌单被清空的问题。
+        - 修复汽水音乐已授权整曲播放、带独立文字轨 AAC 播放及旧试听误复用的问题。
+        - 修复歌单内点击歌曲播放后直接返回时底部播放条跳闪的问题，改为共享封面平滑回落至迷你播放条。
+        - 修复后台久回应用进入歌单首次点击歌曲偶发无反应的问题。
+        - 修复每日推荐 CD 唱片暂停合盒无动画、主页底栏变高跳动，以及设置开关在返回预测/右滑按住时变灰的问题。
 
         ### 实验性功能说明
-        - **AI 混音增强 / AI 沉浸舞台 / 端侧中文 AI 逐字对齐**均默认保持关闭，需手动开启或导入模型资源，仅作实验体验，不覆盖音源自带的真实逐字歌词。
+        - **AI 混音增强 / AI 沉浸舞台 / 端侧中文 AI 逐字对齐**均默认保持关闭，需手动开启或按需导入模型资源；其中 AI 混音效果仍处于实验打磨阶段且会额外占用性能与电量，仅供体验。
     """.trimIndent()
 }
+
+internal const val POST_UPDATE_NOTES_SETTLE_DELAY_MS = 180L
 
 internal fun shouldShowPostUpdateReleaseNotes(
     statementAcknowledged: Boolean?,
@@ -88,6 +92,17 @@ internal fun shouldShowPostUpdateReleaseNotes(
         notesVersionCode == currentVersionCode &&
         notesBody.isNotBlank()
 
+/**
+ * Keeps an already-presented post-update dialog mounted even if cold-start readiness signals
+ * (`startupReady` / `homeContentReady` / `settledMiniArtwork`) transiently flip false while
+ * home playlists or artwork hydrate, preventing a flash-open -> vanish -> reopen bounce.
+ */
+internal fun shouldKeepPostUpdateReleaseNotesVisible(
+    alreadyPresented: Boolean,
+    shouldShowNotes: Boolean,
+    statementDialogVisible: Boolean,
+): Boolean = alreadyPresented && shouldShowNotes && !statementDialogVisible
+
 @HiltViewModel
 class PostUpdateReleaseNotesViewModel @Inject constructor(
     private val settingsRepository: SettingsRepository,
@@ -100,7 +115,7 @@ class PostUpdateReleaseNotesViewModel @Inject constructor(
         dismissedInProcess,
     ) { stored, dismissed ->
         if (dismissed) maxOf(stored ?: 0, BuildConfig.VERSION_CODE) else stored
-    }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000L), null)
+    }.stateIn(viewModelScope, SharingStarted.Lazily, null)
 
     fun markSeen(versionCode: Int = BuildConfig.VERSION_CODE) {
         dismissedInProcess.value = true

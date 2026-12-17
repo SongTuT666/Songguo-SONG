@@ -288,7 +288,7 @@ internal class FusionAudioSink(sink: AudioSink, private val port: FusionPort) : 
     override fun handleBuffer(buffer: ByteBuffer, presentationTimeUs: Long, encodedAccessUnitCount: Int): Boolean {
         if (pending) return drain(buffer, encodedAccessUnitCount)
         // Never replace a partially consumed decoder buffer on an AudioSink retry.
-        if (bypassPending || inputBytes == 0 || sinkBytes == 0 || presentationTimeUs == C.TIME_UNSET || buffer.remaining() == 0) {
+        if (bypassPending || inputBytes == 0 || sinkBytes == 0 || presentationTimeUs == C.TIME_UNSET || buffer.remaining() < inputBytes) {
             if (!bypassPending && deferredConfig != null && (route == null || completed)) {
                 applyDeferredConfig()
             }
@@ -324,15 +324,17 @@ internal class FusionAudioSink(sink: AudioSink, private val port: FusionPort) : 
             // Observe energy only for a live handover. Do this once at first
             // submission, never on retries of a partially consumed buffer.
             port.pulse?.let { pulse ->
-                var at = buffer.position() + sampleOffset * inputBytes
+                val le = if (buffer.order() == ByteOrder.LITTLE_ENDIAN) buffer
+                else buffer.duplicate().order(ByteOrder.LITTLE_ENDIAN)
+                var at = le.position() + sampleOffset * inputBytes
                 val width = inputBytes / inputChannels
-                while (at <= buffer.limit()-inputBytes) {
-                    val l = sampleInput(buffer,at)
-                    val r = if (inputChannels == 2) sampleInput(buffer,at+width) else l
+                while (at <= le.limit()-inputBytes) {
+                    val l = sampleInput(le,at)
+                    val r = if (inputChannels == 2) sampleInput(le,at+width) else l
                     pulse.accept((l+r)*.5f,(l-r)*.5f,inputRate/8)
                     at += 8*inputBytes
                 }
-                sampleOffset = (at-buffer.limit())/inputBytes
+                sampleOffset = (at-le.limit())/inputBytes
                 port.pulseEndMs = (presentationTimeUs-streamUs+sizeUs)/1000
             }
             val offer = if (port.playable) port.offered.get() else null

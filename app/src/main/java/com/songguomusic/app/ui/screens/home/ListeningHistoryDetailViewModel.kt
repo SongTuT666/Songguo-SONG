@@ -43,6 +43,7 @@ data class ListeningHistoryDetailState(
 @androidx.annotation.OptIn(androidx.media3.common.util.UnstableApi::class)
 class ListeningHistoryDetailViewModel @Inject constructor(
     private val records: ListeningRecordRepository,
+    private val archive: com.songguomusic.app.data.musicarchive.MusicArchiveRepository,
     private val replay: ListeningHistoryReplay,
 ) : ViewModel() {
     private val mutableState = MutableStateFlow(ListeningHistoryDetailState())
@@ -168,9 +169,18 @@ class ListeningHistoryDetailViewModel @Inject constructor(
     fun enqueueNext(entry: ListeningHistoryEntry) = runReplay("正在加入下一首") { replay.enqueueNext(entry.eventId, entry.date) }
     fun playDay() = playDay(emptySet())
 
-    internal fun playDay(excludedSources: Set<String>) {
+    internal fun playDay(excludedSources: Set<String>, includeShortListening: Boolean = true) {
         val date = mutableState.value.date ?: return
-        runReplay("正在准备当天回听") { replay.playDay(date, excludedSources) }
+        runReplay("正在准备当天回听") {
+            replay.playArchiveDay(date) { maxEntries ->
+                archive.dayReplayEntries(
+                    date = date,
+                    limit = maxEntries + 1,
+                    includeShortListening = includeShortListening,
+                    excludedSources = excludedSources,
+                )
+            }
+        }
     }
 
     private fun runReplay(label: String, action: suspend () -> com.songguomusic.app.player.history.HistoryReplayResult) {

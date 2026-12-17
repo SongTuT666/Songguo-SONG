@@ -1,8 +1,8 @@
 package com.songguomusic.app.ui.screens.player
 
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.compose.runtime.key
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -152,7 +152,7 @@ internal fun <T> PlayerPlaylistPicker(
     val refreshes = remember { MutableSharedFlow<Unit>(extraBufferCapacity = 1) }
     val states = remember { directory(refreshes) }
     val pickerScope = rememberCoroutineScope()
-    val current by states.collectAsState(initial = PlayerPlaylistDirectory<T>(null, loading = true))
+    val current by states.collectAsStateWithLifecycle(initialValue = PlayerPlaylistDirectory<T>(null, loading = true))
     val displayed = current
     // The first shell claims the menu handoff. Switching accounts retires its rendered rows and editor together.
     key(displayed.accountRevision) {

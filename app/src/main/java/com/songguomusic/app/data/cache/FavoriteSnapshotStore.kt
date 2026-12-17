@@ -84,9 +84,9 @@ internal class FavoriteSnapshotFiles(private val directory: File, private val js
                     directory.mkdirs()
                     val target = file(source, accountId)
                     val temporary = File(directory, "${target.name}.tmp")
-                    val encoded = json.encodeToString(snapshot)
-                    if (encoded.toByteArray().size > MAX_BYTES) return@withLock
-                    temporary.writeText(encoded)
+                    val bytes = json.encodeToString(snapshot).toByteArray(Charsets.UTF_8)
+                    if (bytes.size > MAX_BYTES) return@withLock
+                    temporary.writeBytes(bytes)
                     try {
                         Files.move(temporary.toPath(), target.toPath(),
                             StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING)

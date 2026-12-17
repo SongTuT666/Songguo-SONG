@@ -14,7 +14,9 @@ import androidx.core.app.NotificationCompat
 import androidx.media3.common.HeartRating
 import androidx.media3.common.Player
 import androidx.media3.common.Rating
+import androidx.media3.common.util.BitmapLoader
 import androidx.media3.common.util.UnstableApi
+import androidx.media3.session.CacheBitmapLoader
 import androidx.media3.session.DefaultMediaNotificationProvider
 import androidx.media3.session.CommandButton
 import androidx.media3.session.MediaSession
@@ -26,6 +28,8 @@ import androidx.media3.session.SessionResult
 import androidx.media3.session.SessionError
 import com.songguomusic.app.MainActivity
 import com.songguomusic.app.R
+import coil3.asDrawable
+import coil3.request.allowHardware
 import com.google.common.collect.ImmutableList
 import com.google.common.util.concurrent.Futures
 import com.google.common.util.concurrent.ListenableFuture
@@ -72,6 +76,8 @@ class PlaybackService : MediaSessionService() {
     private var favoriteChanging = false
     private var onlineTransitionGrace: Job? = null
     private var releaseOnlineTransitionGrace = false
+    private var notificationUpdateSuppressed = false
+    private var startingForegroundPromoted = false
     private val artworkNotificationHandler = Handler(Looper.getMainLooper())
     private var pendingArtworkNotificationSession: MediaSession? = null
     private var favoriteCommandToken = java.util.UUID.randomUUID().toString()
@@ -84,6 +90,9 @@ class PlaybackService : MediaSessionService() {
     override fun onCreate() {
         super.onCreate()
         playerController.playbackServiceAttached = true
+        // Cold-started Bluetooth / MediaButton / OEM island binds may start PlaybackService before MainActivity;
+        // ensure saved queue restoration begins immediately so Play commands don't hit an empty timeline.
+        playerController.restoreSession()
         setListener(object : MediaSessionService.Listener {
             override fun onForegroundServiceStartNotAllowedException() {
                 playerController.onPlaybackServiceStartRejected()
@@ -103,6 +112,7 @@ class PlaybackService : MediaSessionService() {
         sessionPlayer = initialSessionPlayer
         val session = MediaSession.Builder(this, initialSessionPlayer)
             .setCallback(SessionCallback())
+            .setBitmapLoader(CacheBitmapLoader(SongMediaBitmapLoader(applicationContext, serviceScope)))
             .setMediaButtonPreferences(sessionControlButtons())
             .setSessionActivity(
                 PendingIntent.getActivity(
@@ -145,10 +155,11 @@ class PlaybackService : MediaSessionService() {
                     artworkNotificationHandler.post {
                         val active = mediaSession ?: return@post
                         if (!isSessionAdded(active)) return@post
-                        // When a non-empty item is already armed to play, Media3's own queued
-                        // MSG_PLAYER_INFO_CHANGED listener will update the notification atomically.
+                        // When a non-empty item is already armed to play and no earlier notification update
+                        // was suppressed, Media3's own queued MSG_PLAYER_INFO_CHANGED will update atomically.
                         val p = active.player
-                        if (p.mediaItemCount > 0 && p.playWhenReady &&
+                        if (!notificationUpdateSuppressed &&
+                            p.mediaItemCount > 0 && p.playWhenReady &&
                             (p.playbackState == Player.STATE_BUFFERING || p.playbackState == Player.STATE_READY) &&
                             !playerController.onlineTransitionPending.value &&
                             !playerController.crossfadeForegroundHold.value
@@ -227,8 +238,23 @@ class PlaybackService : MediaSessionService() {
             stopSelfResult(startId)
         }) {
         val session = mediaSession
-        if (session != null && !isPlaybackOngoing) {
+        val mediaKeyEvent = if (android.os.Build.VERSION.SDK_INT >= 33) {
+            intent?.getParcelableExtra(Intent.EXTRA_KEY_EVENT, android.view.KeyEvent::class.java)
+        } else {
+            @Suppress("DEPRECATION")
+            intent?.getParcelableExtra(Intent.EXTRA_KEY_EVENT)
+        }
+        val isDismissal = intent?.getBooleanExtra("androidx.media3.session.NOTIFICATION_DISMISSED_EVENT_KEY", false) == true
+        if (session != null && shouldPromoteStartingForegroundOnIntent(
+                hasIntent = intent != null,
+                action = intent?.action,
+                isNotificationDismissed = isDismissal,
+                mediaKeyCode = mediaKeyEvent?.keyCode,
+                alreadyForeground = isPlaybackOngoing || startingForegroundPromoted,
+            )
+        ) {
             startForeground(DefaultMediaNotificationProvider.DEFAULT_NOTIFICATION_ID, buildStartingNotification(session))
+            startingForegroundPromoted = true
         }
         // Media3 also starts this service when it posts a foreground notification. Calling
         // onUpdateNotification here would start it again and form an unbounded notify/start
@@ -254,12 +280,17 @@ class PlaybackService : MediaSessionService() {
         // between the old item's ENDED and the next item's BUFFERING/READY notification.
         // Otherwise Android can reject the next background start while the screen is locked.
         val crossfadeActive = playerController.crossfadeForegroundHold.value
+        val alreadyForeground = isPlaybackOngoing || startingForegroundPromoted
+        val replacementPending = playerController.onlineTransitionPending.value ||
+            playerController.hasPendingStartupPlayback
         if (!releaseOnlineTransitionGrace && retainForegroundForOnlineTransition(
-                isPlaybackOngoing, session.player.playWhenReady, session.player.playbackState,
+                alreadyForeground, session.player.playWhenReady, session.player.playbackState,
                 playerController.currentSong.value?.isLocal == false,
-                playerController.onlineTransitionPending.value,
+                replacementPending,
                 crossfadeActive = crossfadeActive,
+                mediaItemCount = session.player.mediaItemCount,
             )) {
+            notificationUpdateSuppressed = true
             if (onlineTransitionGrace == null) onlineTransitionGrace = serviceScope.launch {
                 delay(65_000)
                 onlineTransitionGrace = null
@@ -275,6 +306,8 @@ class PlaybackService : MediaSessionService() {
             }
             return Futures.immediateFuture(null)
         }
+        startingForegroundPromoted = false
+        notificationUpdateSuppressed = false
         onlineTransitionGrace?.cancel()
         onlineTransitionGrace = null
         // Focus loss is an interruption of ongoing playback, not an explicit user pause.
@@ -315,6 +348,7 @@ class PlaybackService : MediaSessionService() {
         val player = playerController.activePlayerOrNull()
         if (playerController.interruptionResumePending.value ||
             playerController.onlineTransitionPending.value ||
+            playerController.hasPendingStartupPlayback ||
             playerController.crossfadeForegroundHold.value ||
             (player != null && playerController.isExpectingInterruptionResume(player))
         ) return
@@ -328,6 +362,7 @@ class PlaybackService : MediaSessionService() {
     }
 
     override fun onDestroy() {
+        startingForegroundPromoted = false
         liveLyricsBridge.detach()
         pendingArtworkNotificationSession = null
         artworkNotificationHandler.removeCallbacksAndMessages(null)
@@ -531,12 +566,32 @@ class PlaybackService : MediaSessionService() {
     }
 }
 
+internal fun shouldPromoteStartingForegroundOnIntent(
+    hasIntent: Boolean,
+    action: String?,
+    isNotificationDismissed: Boolean,
+    mediaKeyCode: Int?,
+    alreadyForeground: Boolean,
+): Boolean {
+    if (alreadyForeground || !hasIntent) return false
+    if (action == null) return true
+    if (action != Intent.ACTION_MEDIA_BUTTON || isNotificationDismissed) return false
+    return mediaKeyCode == android.view.KeyEvent.KEYCODE_MEDIA_PLAY ||
+        mediaKeyCode == android.view.KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE ||
+        mediaKeyCode == android.view.KeyEvent.KEYCODE_HEADSETHOOK ||
+        mediaKeyCode == android.view.KeyEvent.KEYCODE_MEDIA_NEXT ||
+        mediaKeyCode == android.view.KeyEvent.KEYCODE_MEDIA_PREVIOUS
+}
+
 internal fun retainForegroundForOnlineTransition(
     alreadyForeground: Boolean, playWhenReady: Boolean, state: Int, online: Boolean,
     replacementPending: Boolean = false,
     crossfadeActive: Boolean = false,
+    mediaItemCount: Int = 1,
 ): Boolean = alreadyForeground && (
-    crossfadeActive || replacementPending ||
+    replacementPending ||
+        (crossfadeActive && (!playWhenReady || mediaItemCount == 0 ||
+            state == Player.STATE_IDLE || state == Player.STATE_ENDED)) ||
         (online && playWhenReady && (state == Player.STATE_ENDED || state == Player.STATE_IDLE))
 )
 
@@ -560,8 +615,7 @@ internal class ArtworkNotificationProvider(
         actionFactory: MediaNotification.ActionFactory,
         onNotificationChangedCallback: MediaNotification.Provider.Callback,
     ): MediaNotification {
-        val result = delegate.createNotification(mediaSession, mediaButtonPreferences, actionFactory) { updated ->
-            FlymeLyricBridge.decorateOnly(updated.notification)
+        val result = delegate.createNotification(mediaSession, mediaButtonPreferences, actionFactory) { _ ->
             onArtworkReady(mediaSession)
         }
         FlymeLyricBridge.attach(appContext, result.notificationId, result.notification)
@@ -609,6 +663,90 @@ internal fun orderNotificationMediaButtons(
 ): ImmutableList<CommandButton> = ImmutableList.copyOf(
     orderMediaNotificationItems(buttons) { it.sessionCommand != null },
 )
+
+/** Coil-backed MediaSession BitmapLoader reusing the app's OkHttp pool, disk/memory caches & 512px cap. */
+@UnstableApi
+private class SongMediaBitmapLoader(
+    private val appContext: Context,
+    private val scope: CoroutineScope,
+    private val maxSidePx: Int = 512,
+) : BitmapLoader {
+    override fun supportsMimeType(mimeType: String): Boolean =
+        mimeType.startsWith("image/", ignoreCase = true)
+
+    override fun decodeBitmap(data: ByteArray): ListenableFuture<android.graphics.Bitmap> {
+        val future = SettableFuture.create<android.graphics.Bitmap>()
+        scope.launch(Dispatchers.IO) {
+            try {
+                val bounds = android.graphics.BitmapFactory.Options().apply { inJustDecodeBounds = true }
+                android.graphics.BitmapFactory.decodeByteArray(data, 0, data.size, bounds)
+                var sampleSize = 1
+                val maxDim = maxOf(bounds.outWidth, bounds.outHeight)
+                while (maxDim > 0 && maxDim / (sampleSize * 2) >= maxSidePx) {
+                    sampleSize *= 2
+                }
+                val opts = android.graphics.BitmapFactory.Options().apply {
+                    inSampleSize = sampleSize
+                    inPreferredConfig = android.graphics.Bitmap.Config.ARGB_8888
+                }
+                val decoded = android.graphics.BitmapFactory.decodeByteArray(data, 0, data.size, opts)
+                if (decoded != null) {
+                    future.set(decoded)
+                } else {
+                    future.setException(IllegalArgumentException("Could not decode image data"))
+                }
+            } catch (t: Throwable) {
+                future.setException(t)
+            }
+        }
+        return future
+    }
+
+    override fun loadBitmap(uri: android.net.Uri): ListenableFuture<android.graphics.Bitmap> {
+        val future = SettableFuture.create<android.graphics.Bitmap>()
+        scope.launch(Dispatchers.IO) {
+            try {
+                val request = coil3.request.ImageRequest.Builder(appContext)
+                    .data(com.songguomusic.app.util.ArtworkRequest(uri))
+                    .size(maxSidePx)
+                    .scale(coil3.size.Scale.FIT)
+                    .allowHardware(false)
+                    .build()
+                val result = coil3.SingletonImageLoader.get(appContext).execute(request)
+                val drawable = (result as? coil3.request.SuccessResult)?.image?.asDrawable(appContext.resources)
+                val safe = when (drawable) {
+                    is android.graphics.drawable.BitmapDrawable -> {
+                        val bmp = drawable.bitmap
+                        if (bmp.isRecycled) null
+                        else if (bmp.config == android.graphics.Bitmap.Config.HARDWARE) {
+                            bmp.copy(android.graphics.Bitmap.Config.ARGB_8888, false)
+                        } else {
+                            bmp
+                        }
+                    }
+                    null -> null
+                    else -> {
+                        val w = drawable.intrinsicWidth.coerceIn(1, maxSidePx)
+                        val h = drawable.intrinsicHeight.coerceIn(1, maxSidePx)
+                        android.graphics.Bitmap.createBitmap(w, h, android.graphics.Bitmap.Config.ARGB_8888).also { out ->
+                            val c = android.graphics.Canvas(out)
+                            drawable.setBounds(0, 0, w, h)
+                            drawable.draw(c)
+                        }
+                    }
+                }
+                if (safe != null) {
+                    future.set(safe)
+                } else {
+                    future.setException(java.io.IOException("Coil failed to load notification artwork"))
+                }
+            } catch (t: Throwable) {
+                future.setException(t)
+            }
+        }
+        return future
+    }
+}
 
 /** Notification actions: previous, play/pause, next, heart. Compact slots stay [0, 1, 2]. */
 @UnstableApi

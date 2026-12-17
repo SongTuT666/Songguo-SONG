@@ -1,30 +1,18 @@
-# Keep source file and line numbers for readable stack traces.
--keepattributes SourceFile,LineNumberTable,Signature,InnerClasses,EnclosingMethod,*Annotation*
+# Keep line numbers and runtime-visible annotations needed by serialization/coroutines/Room/Hilt while stripping compile-time invisible annotations.
+-keepattributes SourceFile,LineNumberTable,Signature,InnerClasses,EnclosingMethod,RuntimeVisibleAnnotations,RuntimeVisibleParameterAnnotations,RuntimeVisibleTypeAnnotations,AnnotationDefault
+-renamesourcefileattribute SourceFile
 
-# kotlinx.serialization (library consumer rules already handle Companion/INSTANCE/serializer via -if)
+# kotlinx.serialization consumer rules already keep Companion/INSTANCE/serializer conditionally via -if.
 -dontnote kotlinx.serialization.AnnotationsKt
--keep,includedescriptorclasses class com.songguomusic.app.**$$serializer { *; }
--keepclassmembers @kotlinx.serialization.Serializable enum com.songguomusic.app.** {
-    public static **[] values();
-    public static ** valueOf(java.lang.String);
-}
 
 # WebView @JavascriptInterface bridges (Emily stage, Daily CD, Plugin runtime, Qishui login)
 -keepclassmembers class * {
     @android.webkit.JavascriptInterface <methods>;
 }
--keepclassmembers class com.songguomusic.app.data.plugins.MusicPluginRuntime$Bridge { *; }
--keepclassmembers class com.songguomusic.app.ui.screens.home.DailyCdSceneView$Bridge { *; }
--keepclassmembers class com.songguomusic.app.visual.emily.EmilySceneView$Bridge { *; }
--keepclassmembers class com.songguomusic.app.data.remote.QishuiPassportWebRuntime** { *; }
 
-# Retrofit API interfaces
--keep,allowobfuscation,allowshrinking interface com.songguomusic.app.data.remote.** { *; }
--keepattributes RuntimeVisibleAnnotations,RuntimeVisibleParameterAnnotations
-
-# Room entities, DAOs & generated implementations
--keep class * extends androidx.room.RoomDatabase { *; }
--keep class com.songguomusic.app.data.**_Impl { *; }
+# Room database & generated _Impl reflective instantiation (consumer rules keep live DAO methods).
+-keep class * extends androidx.room.RoomDatabase { <init>(); }
+-keep class com.songguomusic.app.data.**_Impl { <init>(); }
 
 # OkHttp / Okio / Conscrypt optional platform references
 -dontwarn okhttp3.**

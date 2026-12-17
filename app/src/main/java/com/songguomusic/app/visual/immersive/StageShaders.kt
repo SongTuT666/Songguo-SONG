@@ -75,7 +75,7 @@ internal object StageShaders {
             float light = sat((specular*(uMaterial.y>0.5 ? 0.82 : 1.0)+diffuse*(uMaterial.y>0.5 ? 0.40 : 1.0))*uEdge.z);
             float wallDepth = max(-distanceDp,0.0);
             float innerWall = smoothstep(0.10,0.55,wallDepth)*(1.0-smoothstep(0.85,1.45,wallDepth));
-            float shade = innerWall*(0.22+0.78*pow(sat(dot(n,vec2(0.5527708,0.8333458))),1.4));
+            float shade = innerWall*(0.22+0.78*pow(max(sat(dot(n,vec2(0.5527708,0.8333458))),0.0001),1.4));
             float outlineAlpha = shade*(uMaterial.y>0.5 ? 0.60 : 0.48)*uMaterial.z*uDetail.y;
             float highlightAlpha = light*uMaterial.z;
             vec3 lightColor = vec3(1.0);
@@ -449,8 +449,8 @@ internal object StageShaders {
             vec3 body = clamp(scene, 0.0, 1.0);
             if (uMaterialMode > 1.5) {
                 float pixelDp = uRefractionPx > 0.0 ? ${LiquidGlassMaterialOptics.RefractionDp} / uRefractionPx : 1.0;
-                float directional = pow(clamp((abs(normal.y) - 0.4713) / 0.5287, 0.0, 1.0), 1.25);
-                float diffuseDir = pow(clamp((abs(normal.y) - 0.7635) / 0.2365, 0.0, 1.0), 1.25);
+                float directional = pow(max(clamp((abs(normal.y) - 0.4713) / 0.5287, 0.0, 1.0), 0.0001), 1.25);
+                float diffuseDir = pow(max(clamp((abs(normal.y) - 0.7635) / 0.2365, 0.0, 1.0), 0.0001), 1.25);
                 float interior = max(-d, 0.0);
                 float specular = directional * (1.0 - smoothstep(0.0,
                     max(${LiquidGlassMaterialOptics.EdgeDp} * 0.05625, pixelDp) / heightDp, interior));

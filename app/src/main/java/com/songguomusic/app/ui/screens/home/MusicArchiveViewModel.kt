@@ -25,6 +25,7 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.catch
+import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.first
@@ -45,6 +46,7 @@ data class MusicArchiveState(
     val calendarDays: List<MusicArchiveCalendarDay> = emptyList(),
     val curveMonth: YearMonth = YearMonth.from(today),
     val curveSnapshotMonth: YearMonth? = null,
+    val curveSnapshotToday: LocalDate? = null,
     val curveLoading: Boolean = true,
     val curveError: String? = null,
     val collection: List<MusicArchiveTrackReference> = emptyList(),
@@ -157,6 +159,7 @@ class MusicArchiveViewModel @Inject constructor(
                             excludedSources = excludedSources,
                             calendarDays = emptyList(),
                             curveSnapshotMonth = null,
+                            curveSnapshotToday = null,
                             curveLoading = true,
                             curveError = null,
                         )
@@ -176,20 +179,22 @@ class MusicArchiveViewModel @Inject constructor(
             }
         }
         viewModelScope.launch {
-            while (true) {
-                val zone = java.time.ZoneId.systemDefault()
-                val nowMs = System.currentTimeMillis()
-                val nextMidnightMs = LocalDate.now(zone).plusDays(1).atStartOfDay(zone).toInstant().toEpochMilli()
-                delay((nextMidnightMs - nowMs).coerceAtLeast(1_000L))
-                activeForeground.first { it }
-                val today = LocalDate.now(zone)
-                if (today != mutableState.value.today) {
-                    mutableState.update { it.copy(today = today) }
-                    if (observedRevision.initialized) {
-                        refreshJob?.cancel()
-                        refresh()
-                        refreshCurve(quiet = true)
+            activeForeground.collectLatest { foreground ->
+                if (!foreground) return@collectLatest
+                while (true) {
+                    val zone = java.time.ZoneId.systemDefault()
+                    val today = LocalDate.now(zone)
+                    if (today != mutableState.value.today) {
+                        mutableState.update { it.copy(today = today) }
+                        if (observedRevision.initialized) {
+                            refreshJob?.cancel()
+                            refresh()
+                            refreshCurve(quiet = true)
+                        }
                     }
+                    val nowMs = System.currentTimeMillis()
+                    val nextMidnightMs = today.plusDays(1).atStartOfDay(zone).toInstant().toEpochMilli()
+                    delay((nextMidnightMs - nowMs).coerceAtLeast(1_000L))
                 }
             }
         }
@@ -243,6 +248,7 @@ class MusicArchiveViewModel @Inject constructor(
                         it.copy(
                             calendarDays = days,
                             curveSnapshotMonth = current.curveMonth,
+                            curveSnapshotToday = current.today,
                             curveLoading = false,
                             curveError = null,
                         )

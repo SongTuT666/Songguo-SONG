@@ -117,10 +117,11 @@ internal suspend fun shareLyricsCard(
             type = "image/png"
             putExtra(Intent.EXTRA_STREAM, uri)
             putExtra(Intent.EXTRA_TEXT, formatLyricsForClipboard(song, lines, includeSubtitle, roman))
+            clipData = android.content.ClipData.newRawUri(null, uri)
             addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
         }
         val chooser = Intent.createChooser(shareIntent, "分享歌词卡片").apply {
-            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_GRANT_READ_URI_PERMISSION)
         }
         context.startActivity(chooser)
         true
@@ -304,8 +305,13 @@ private fun renderLyricSharePoster(
     canvas.drawLine(innerLeft, y, cardRect.right - cardPad, y, dividerPaint)
     y += 42f
 
-    // 4. Selected lyric lines + subtitles.
+    // 4. Selected lyric lines + subtitles, strictly clipped above footer mark.
+    val footerY = cardRect.bottom - cardPad + 6f
+    val lyricsMaxBottom = (footerY - 48f).coerceAtLeast(y)
+    canvas.save()
+    canvas.clipRect(innerLeft, y, cardRect.right - cardPad, lyricsMaxBottom)
     for ((main, sub) in measuredRows) {
+        if (y >= lyricsMaxBottom) break
         canvas.save()
         canvas.translate(innerLeft, y)
         main.draw(canvas)
@@ -319,9 +325,9 @@ private fun renderLyricSharePoster(
         canvas.restore()
         y += 34f
     }
+    canvas.restore()
 
     // 5. Subtle 松果 SONG footer mark.
-    val footerY = cardRect.bottom - cardPad + 6f
     canvas.drawText("松果 SONG", innerLeft, footerY, brandPaint)
 
     return bitmap

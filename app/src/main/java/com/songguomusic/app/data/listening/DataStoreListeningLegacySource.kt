@@ -8,6 +8,10 @@ import com.songguomusic.app.data.prefs.StoredListeningDay
 import com.songguomusic.app.data.prefs.statsDataStore
 import dagger.hilt.android.qualifiers.ApplicationContext
 import java.io.File
+import java.io.FileOutputStream
+import java.nio.file.AtomicMoveNotSupportedException
+import java.nio.file.Files
+import java.nio.file.StandardCopyOption
 import java.time.LocalDate
 import java.util.UUID
 import javax.inject.Inject
@@ -48,14 +52,32 @@ class DataStoreListeningLegacySource @Inject constructor(
     /** The current device's random identity survives restore locally but is never copied in a backup. */
     override suspend fun deviceScopeId(): String = lock.withLock {
         withContext(Dispatchers.IO) {
-            val file = AtomicFile(File(context.noBackupFilesDir, "listening-device-scope"))
-            if (file.baseFile.exists()) {
+            val baseFile = File(context.noBackupFilesDir, "listening-device-scope")
+            val backupFile = File(baseFile.path + ".bak")
+            val file = AtomicFile(baseFile)
+            val incompleteFirstWrite = !backupFile.exists() && baseFile.isFile && baseFile.length() == 0L
+            if (!incompleteFirstWrite && (file.baseFile.exists() || backupFile.exists())) {
                 file.openRead().use { it.readBytes().toString(Charsets.UTF_8).trim() }.also { require(it.isNotBlank()) }
             } else {
                 val id = UUID.randomUUID().toString()
-                val stream = file.startWrite()
-                try { stream.write(id.toByteArray(Charsets.UTF_8)); file.finishWrite(stream) }
-                catch (error: Throwable) { file.failWrite(stream); throw error }
+                val parent = baseFile.parentFile ?: context.noBackupFilesDir
+                parent.mkdirs()
+                val temp = File(parent, "listening-device-scope.tmp")
+                try {
+                    FileOutputStream(temp).use { out ->
+                        out.write(id.toByteArray(Charsets.UTF_8))
+                        out.flush()
+                        out.fd.sync()
+                    }
+                    try {
+                        Files.move(temp.toPath(), baseFile.toPath(), StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING)
+                    } catch (_: AtomicMoveNotSupportedException) {
+                        Files.move(temp.toPath(), baseFile.toPath(), StandardCopyOption.REPLACE_EXISTING)
+                    }
+                } catch (error: Throwable) {
+                    runCatching { temp.delete() }
+                    throw error
+                }
                 id
             }
         }

@@ -1,5 +1,6 @@
 package com.songguomusic.app.ui.screens.mine
 
+import android.os.Build
 import android.util.Log
 import android.os.SystemClock
 import androidx.lifecycle.ViewModel
@@ -11,6 +12,7 @@ import com.songguomusic.app.data.repository.MusicRepository
 import com.songguomusic.app.data.prefs.MineLayoutRepository
 import com.songguomusic.app.data.prefs.MineModule
 import com.songguomusic.app.data.prefs.DEFAULT_MUSIC_ACCOUNT_ORDER
+import com.songguomusic.app.data.prefs.browsingBuiltinSource
 import com.songguomusic.app.data.remote.NeteaseAccountRepository
 import com.songguomusic.app.data.remote.KugouClientEdition
 import com.songguomusic.app.data.remote.NeteaseSession
@@ -30,6 +32,7 @@ import com.songguomusic.app.data.model.MusicSource
 import com.songguomusic.app.data.model.LibraryCategory
 import com.songguomusic.app.data.plugins.PluginAppRepository
 import com.songguomusic.app.ui.VisibilityWorkGate
+import com.songguomusic.app.ui.components.AppNoticeCenter
 import dagger.hilt.android.lifecycle.HiltViewModel
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -97,6 +100,9 @@ class MineViewModel @Inject constructor(
     private var accountSurfaceActive = false
     private val platformRefreshJobs = mutableMapOf<MusicSource, Job>()
     private val platformProfileJobs = mutableMapOf<MusicSource, Job>()
+    private val sourceHealthJobs = mutableMapOf<MusicSource, Job>()
+    private val sourceHealthCheckedAtMs = mutableMapOf<MusicSource, Long>()
+    private val notifiedExpiredCredentials = mutableSetOf<String>()
     private var qishuiCollectionJob: Job? = null
     private val platformRefreshGenerations = mutableMapOf<MusicSource, Long>()
     private var cloudRefreshGeneration = 0L
@@ -177,7 +183,24 @@ class MineViewModel @Inject constructor(
     private var playlistOrderSaveJob: Job? = null
 
     init {
-        viewModelScope.launch { browsingSourceSelection.collect { updateAccountVisibility() } }
+        viewModelScope.launch {
+            var previousSelection: String? = null
+            var seenInitial = false
+            browsingSourceSelection.collect { restored ->
+                updateAccountVisibility()
+                if (restored == null) return@collect
+                val selection = restored.selection
+                if (seenInitial && selection != previousSelection) {
+                    val switchedSource = browsingBuiltinSource(selection)
+                        ?: if (selection == null && neteaseSession.value != null) MusicSource.NETEASE else null
+                    if (switchedSource != null) {
+                        verifyBrowsingSourceAccount(switchedSource, fromSwitch = true)
+                    }
+                }
+                previousSelection = selection
+                seenInitial = true
+            }
+        }
         viewModelScope.launch {
             var previousIdentity: Triple<String, String, String>? = null
             activePluginSource.collectLatest { source ->
@@ -427,7 +450,14 @@ class MineViewModel @Inject constructor(
         when (work) {
             AccountWork.NETEASE_SESSION -> if (neteaseValidationJob?.isActive != true) {
                 neteaseValidationJob = viewModelScope.launch {
+                    val hadSession = neteaseSession.value != null
                     runCatching { neteaseAccountRepository.validateStoredSession() }
+                        .onSuccess { valid ->
+                            sourceHealthCheckedAtMs[MusicSource.NETEASE] = SystemClock.elapsedRealtime()
+                            if (hadSession && !valid) {
+                                AppNoticeCenter.post("网易云音乐登录已过期，请重新登录", failure = true)
+                            }
+                        }
                         .onFailure { if (it is CancellationException) throw it }
                 }
             }
@@ -477,13 +507,17 @@ class MineViewModel @Inject constructor(
                     }
                 }
             }.onSuccess {
-                notice.value = if (source == MusicSource.LOCAL) {
+                val message = if (source == MusicSource.LOCAL) {
                     "本地歌单已创建"
                 } else {
                     "已在${source.displayName}创建歌单"
                 }
+                notice.value = message
+                AppNoticeCenter.post(message)
             }.onFailure { error ->
-                notice.value = error.message ?: "歌单创建失败，请稍后重试"
+                val message = error.message ?: "歌单创建失败，请稍后重试"
+                notice.value = message
+                AppNoticeCenter.post(message, failure = true)
             }
         }
     }
@@ -496,17 +530,23 @@ class MineViewModel @Inject constructor(
                 if (activePluginSource.value?.let { it.id == source.id && it.scope == source.scope } == true) {
                     selectPluginCategory(LibraryCategory.CREATED, force = true)
                 }
-                notice.value = "已在${source.name}创建歌单"
+                val message = "已在${source.name}创建歌单"
+                notice.value = message
+                AppNoticeCenter.post(message)
             } catch (error: CancellationException) {
                 throw error
             } catch (error: Exception) {
-                notice.value = error.message ?: "歌单创建失败，请稍后重试"
+                val message = error.message ?: "歌单创建失败，请稍后重试"
+                notice.value = message
+                AppNoticeCenter.post(message, failure = true)
             }
         }
     }
 
     fun reportPlaylistCreationUnavailable(source: MusicSource) {
-        notice.value = "${source.displayName}暂不支持在应用内创建歌单"
+        val message = "${source.displayName}暂不支持在应用内创建歌单"
+        notice.value = message
+        AppNoticeCenter.post(message, failure = true)
     }
 
     fun renamePlaylist(id: Long, name: String) {
@@ -521,17 +561,26 @@ class MineViewModel @Inject constructor(
         loginPollingJob?.cancel()
         loginPollingJob = viewModelScope.launch {
             loginStatus.value = "正在生成二维码…"
-            val ticket = runCatching { neteaseAccountRepository.createQrTicket() }
-                .getOrElse {
-                    loginStatus.value = "二维码生成失败，请检查网络"
-                    return@launch
-                }
+            val ticket = try {
+                neteaseAccountRepository.createQrTicket()
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (_: Exception) {
+                loginStatus.value = "二维码生成失败，请检查网络"
+                return@launch
+            }
             loginTicket.value = ticket
             loginStatus.value = "请使用网易云音乐扫码并确认"
             repeat(90) {
                 delay(2_000)
-                when (val result = runCatching { neteaseAccountRepository.checkQrLogin(ticket) }
-                    .getOrElse { QrLoginResult.Failed("网络异常，正在重试…") }) {
+                val result = try {
+                    neteaseAccountRepository.checkQrLogin(ticket)
+                } catch (cancelled: CancellationException) {
+                    throw cancelled
+                } catch (_: Exception) {
+                    QrLoginResult.Failed("网络异常，正在重试…")
+                }
+                when (result) {
                     QrLoginResult.Waiting -> loginStatus.value = "等待扫码…"
                     QrLoginResult.Scanned -> loginStatus.value = "已扫码，请在网易云音乐中确认"
                     QrLoginResult.Expired -> {
@@ -541,7 +590,9 @@ class MineViewModel @Inject constructor(
                     is QrLoginResult.Success -> {
                         loginStatus.value = "登录成功"
                         loginTicket.value = null
-                        notice.value = "已登录 ${result.profile.nickname}"
+                        val message = "已登录 ${result.profile.nickname}"
+                        notice.value = message
+                        AppNoticeCenter.post(message)
                         refreshCloudPlaylists()
                         return@launch
                     }
@@ -583,11 +634,86 @@ class MineViewModel @Inject constructor(
         val zone = ZoneId.of("Asia/Shanghai")
         delay(500L)
         while (currentCoroutineContext().isActive) {
+            val activeSelection = browsingSourceSelection.value?.selection
+            val activeSource = browsingBuiltinSource(activeSelection)
+                ?: if (activeSelection == null && neteaseSession.value != null) MusicSource.NETEASE else null
+            if (activeSource != null) {
+                verifyBrowsingSourceAccount(activeSource, fromSwitch = false)
+            }
             platformAccountRepository.maintainKugouConceptBenefit()
             platformAccountRepository.maintainBodianDailyCheckIn()
             val now = ZonedDateTime.now(zone)
             val nextDay = now.toLocalDate().plusDays(1).atStartOfDay(zone)
             delay(Duration.between(now, nextDay).toMillis().coerceIn(1L, 20 * 60_000L))
+        }
+    }
+
+    internal fun verifyBrowsingSourceAccount(source: MusicSource, fromSwitch: Boolean) {
+        if (source !in setOf(MusicSource.NETEASE, MusicSource.QQ, MusicSource.KUGOU, MusicSource.BODIAN, MusicSource.QISHUI)) {
+            return
+        }
+        val nowMs = SystemClock.elapsedRealtime()
+        val lastCheckedAt = sourceHealthCheckedAtMs[source] ?: 0L
+        val minIntervalMs = if (fromSwitch) SOURCE_SWITCH_HEALTH_COOLDOWN_MS else FOREGROUND_HEALTH_COOLDOWN_MS
+        if (nowMs - lastCheckedAt < minIntervalMs) {
+            if (fromSwitch && source != MusicSource.NETEASE) {
+                val cached = currentPlatformSession(source)
+                if (cached?.loggedIn == true && cached.sessionExpired) {
+                    AppNoticeCenter.post(
+                        cached.message.ifBlank { "${source.displayName}登录已过期，请重新登录" },
+                        failure = true,
+                    )
+                }
+            }
+            return
+        }
+        if (sourceHealthJobs[source]?.isActive == true) return
+        sourceHealthJobs[source] = viewModelScope.launch {
+            if (source == MusicSource.NETEASE) {
+                if (neteaseSession.value == null) return@launch
+                val valid = runCatching { neteaseAccountRepository.validateStoredSession() }
+                    .onFailure { if (it is CancellationException) throw it }
+                    .getOrNull() ?: return@launch
+                sourceHealthCheckedAtMs[MusicSource.NETEASE] = SystemClock.elapsedRealtime()
+                if (!valid) {
+                    AppNoticeCenter.post("网易云音乐登录已过期，请重新登录", failure = true)
+                }
+                return@launch
+            }
+            val current = currentPlatformSession(source)
+            if (current?.loggedIn != true) return@launch
+            val checked = runCatching { platformAccountRepository.refreshSession(source) }
+                .onFailure { if (it is CancellationException) throw it }
+                .getOrNull() ?: return@launch
+            sourceHealthCheckedAtMs[source] = SystemClock.elapsedRealtime()
+            handlePlatformSessionHealthResult(source, checked, fromSwitch)
+        }
+    }
+
+    private fun currentPlatformSession(source: MusicSource): PlatformSession? = when (source) {
+        MusicSource.QQ -> qqSession.value
+        MusicSource.KUGOU -> kugouSession.value
+        MusicSource.QISHUI -> qishuiSession.value
+        MusicSource.BODIAN -> bodianSession.value
+        else -> null
+    }
+
+    private fun handlePlatformSessionHealthResult(
+        source: MusicSource,
+        session: PlatformSession,
+        fromSwitch: Boolean,
+    ) {
+        val prefix = "${source.name}:"
+        if (!session.sessionExpired) {
+            notifiedExpiredCredentials.removeAll { it.startsWith(prefix) }
+            return
+        }
+        val noticeKey = "$prefix${session.credentialGeneration}"
+        val newlyRecorded = notifiedExpiredCredentials.add(noticeKey)
+        if (fromSwitch || newlyRecorded) {
+            val message = session.message.ifBlank { "${source.displayName}登录已过期，请重新登录" }
+            notice.value = message
+            AppNoticeCenter.post(message, failure = true)
         }
     }
 
@@ -663,7 +789,9 @@ class MineViewModel @Inject constructor(
                     is PlatformQrLoginResult.Success -> {
                         platformQrStatus.value = "登录成功"
                         platformQrTicket.value = null
-                        notice.value = "${type.source.displayName}登录成功"
+                        val message = "${type.source.displayName}登录成功"
+                        notice.value = message
+                        AppNoticeCenter.post(message)
                         return@launch
                     }
                     is PlatformQrLoginResult.Failed -> {
@@ -718,7 +846,11 @@ class MineViewModel @Inject constructor(
                         if (it is CancellationException) throw it
                         // Automatic refreshes retain the restored catalogue on transient errors;
                         // only an explicit user refresh displays an error notice.
-                        if (forceRefresh) notice.value = "网易云歌单加载失败，请稍后重试"
+                        if (forceRefresh) {
+                            val message = "网易云歌单加载失败，请稍后重试"
+                            notice.value = message
+                            AppNoticeCenter.post(message, failure = true)
+                        }
                         else Log.w("MineViewModel", "Background NetEase playlist refresh failed (${it::class.java.simpleName})")
                     }
             } finally {
@@ -754,6 +886,12 @@ class MineViewModel @Inject constructor(
         if (platformProfileJobs[source]?.isActive == true) return
         platformProfileJobs[source] = viewModelScope.launch {
             runCatching { platformAccountRepository.refreshSession(source) }
+                .onSuccess { checked ->
+                    if (checked != null) {
+                        sourceHealthCheckedAtMs[source] = SystemClock.elapsedRealtime()
+                        handlePlatformSessionHealthResult(source, checked, fromSwitch = false)
+                    }
+                }
                 .onFailure { if (it is CancellationException) throw it }
         }
     }
@@ -779,7 +917,11 @@ class MineViewModel @Inject constructor(
                     }
                     .onFailure {
                         if (it is CancellationException) throw it
-                        if (forceRefresh) notice.value = it.message ?: "${source.displayName}歌单加载失败"
+                        if (forceRefresh) {
+                            val message = it.message ?: "${source.displayName}歌单加载失败"
+                            notice.value = message
+                            AppNoticeCenter.post(message, failure = true)
+                        }
                         else Log.w("MineViewModel", "Background ${source.name} playlist refresh failed (${it::class.java.simpleName})")
                     }
             } finally {
@@ -811,14 +953,24 @@ class MineViewModel @Inject constructor(
         }
     }
 
+    private var lastLocalLibraryReadyAtMs: Long = 0L
+
     internal fun refreshLocalLibrary(force: Boolean = false) {
         if (!musicRepository.canReadSongs) {
             localMusicJob?.cancel()
             musicRepository.invalidate()
+            lastLocalLibraryReadyAtMs = 0L
             mutableLocalMusic.value = LocalMusicReadState(LocalMusicReadStatus.PERMISSION_REQUIRED)
             return
         }
-        if (localMusicJob?.isActive == true && localMusic.value.status == LocalMusicReadStatus.LOADING && !force) return
+        if (!force && localMusicJob?.isActive == true) {
+            val currentStatus = localMusic.value.status
+            if (currentStatus == LocalMusicReadStatus.LOADING) return
+            if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R &&
+                currentStatus == LocalMusicReadStatus.READY &&
+                SystemClock.elapsedRealtime() - lastLocalLibraryReadyAtMs < 60_000L
+            ) return
+        }
         localMusicJob?.cancel()
         mutableLocalMusic.value = LocalMusicReadState(LocalMusicReadStatus.LOADING, localMusic.value.directory)
         localMusicJob = viewModelScope.launch {
@@ -829,9 +981,13 @@ class MineViewModel @Inject constructor(
                     val directory = previous?.takeIf { it.songs === songs } ?: withContext(Dispatchers.Default) {
                         LocalMusicDirectory(songs)
                     }
-                    mutableLocalMusic.value = if (musicRepository.canReadSongs) {
-                        LocalMusicReadState(LocalMusicReadStatus.READY, directory)
-                    } else LocalMusicReadState(LocalMusicReadStatus.PERMISSION_REQUIRED)
+                    if (musicRepository.canReadSongs) {
+                        lastLocalLibraryReadyAtMs = SystemClock.elapsedRealtime()
+                        mutableLocalMusic.value = LocalMusicReadState(LocalMusicReadStatus.READY, directory)
+                    } else {
+                        lastLocalLibraryReadyAtMs = 0L
+                        mutableLocalMusic.value = LocalMusicReadState(LocalMusicReadStatus.PERMISSION_REQUIRED)
+                    }
                 } catch (cancelled: CancellationException) {
                     throw cancelled
                 } catch (_: Exception) {
@@ -845,21 +1001,33 @@ class MineViewModel @Inject constructor(
 
     fun logoutNetease() {
         viewModelScope.launch {
+            sourceHealthCheckedAtMs.remove(MusicSource.NETEASE)
             neteaseAccountRepository.clearSession()
             neteasePlaylists.value = emptyList()
-            notice.value = "已退出网易云账号"
+            val message = "已退出网易云账号"
+            notice.value = message
+            AppNoticeCenter.post(message)
         }
     }
 
     fun logoutPlatform(source: MusicSource) {
         viewModelScope.launch {
+            sourceHealthCheckedAtMs.remove(source)
+            notifiedExpiredCredentials.removeAll { it.startsWith("${source.name}:") }
             platformAccountRepository.logout(source)
             if (source != MusicSource.QISHUI) platformPlaylists.value = platformPlaylists.value - source
-            notice.value = "已退出${source.displayName}"
+            val message = "已退出${source.displayName}"
+            notice.value = message
+            AppNoticeCenter.post(message)
         }
     }
 
     fun clearNotice() {
         notice.value = null
+    }
+
+    private companion object {
+        const val SOURCE_SWITCH_HEALTH_COOLDOWN_MS = 15_000L
+        const val FOREGROUND_HEALTH_COOLDOWN_MS = 3 * 60_000L
     }
 }

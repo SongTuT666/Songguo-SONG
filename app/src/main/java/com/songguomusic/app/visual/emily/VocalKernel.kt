@@ -22,6 +22,8 @@ internal object VocalKernel {
         handle: Long, pcm: ByteBuffer, offset: Int, bytes: Int, channels: Int, encoding: Int,
     ): Boolean
     private external fun finish(handle: Long): ByteArray?
+    private external fun enableBeatBands(handle: Long): Boolean
+    private external fun finishBeatBands(handle: Long): ByteArray?
     private external fun release(handle: Long)
 
     private val loaded by lazy { runCatching { System.loadLibrary("songvocal") }.isSuccess }
@@ -70,11 +72,38 @@ internal object VocalKernel {
         return result
     }
 
+    internal data class DecodeOutput(val rate: Int, val curve: ByteArray, val beatBands: ByteArray? = null)
+
     fun decode(
         context: Context, fd: FileDescriptor, offset: Long, length: Long,
         expectedMs: Long, recording: LyricPcm? = null, onlyPcm: Boolean = false, current: () -> Boolean,
-    ): Pair<Int, ByteArray> = Decoder(context, fd, offset, length, expectedMs, recording, onlyPcm, current)
-        .use { it.drain() }
+    ): Pair<Int, ByteArray> = Decoder(
+        context, fd, offset, length, expectedMs, recording,
+        onlyPcm = onlyPcm, captureBands = false, current = current,
+    ).use { it.drain() }
+
+    fun decodeWithBands(
+        context: Context, fd: FileDescriptor, offset: Long, length: Long,
+        expectedMs: Long, recording: LyricPcm? = null, captureBands: Boolean = true,
+        strictDuration: Boolean = false, current: () -> Boolean,
+    ): DecodeOutput = Decoder(
+        context, fd, offset, length, expectedMs, recording,
+        onlyPcm = false, captureBands = captureBands, strictDuration = strictDuration, current = current,
+    ).use { it.drainWithBands() }
+
+    /**
+     * Fast prefix-only decode (first ~42s, no beat bands) for progressive AI Stage startup on
+     * slow/large network tracks. Tolerates truncated container EOF after >= 10s of valid PCM.
+     */
+    fun decodePreview(
+        context: Context, fd: FileDescriptor, offset: Long, length: Long,
+        maxAudioMs: Long = 42_000L, current: () -> Boolean,
+    ): ByteArray? = runCatching {
+        Decoder(
+            context, fd, offset, length, expectedMs = maxAudioMs, recording = null,
+            onlyPcm = false, captureBands = false, previewMaxMs = maxAudioMs, current = current,
+        ).use { it.drainPreview() }
+    }.getOrNull()
 
     /**
      * One low-priority reader for both the original full curve and warm-curve alignment.
@@ -85,6 +114,9 @@ internal object VocalKernel {
         private val context: Context, private val fd: FileDescriptor,
         private val offset: Long, private val length: Long, private val expectedMs: Long,
         private val recording: LyricPcm?, private val onlyPcm: Boolean,
+        private val captureBands: Boolean = false,
+        private val strictDuration: Boolean = false,
+        private val previewMaxMs: Long = 0L,
         private val current: () -> Boolean,
     ) : java.io.Closeable {
         private var extractor: MediaExtractor? = null
@@ -100,7 +132,13 @@ internal object VocalKernel {
         private var ended = false
         private var session = 0L
         private var rate = 0
+        private var decodedFrames = 0L
+        private var cachedFormat: MediaFormat? = null
+        private var cachedHz = 0
+        private var cachedChannels = 0
+        private var cachedEncoding = AudioFormat.ENCODING_PCM_16BIT
         private var result: Pair<Int, ByteArray>? = null
+        private var beatBands: ByteArray? = null
         private var closed = false
         private val started = SystemClock.elapsedRealtime()
         private var last = started
@@ -110,18 +148,31 @@ internal object VocalKernel {
             check(current() && !Thread.currentThread().isInterrupted && SystemClock.elapsedRealtime() - started < 90_000)
         }
         private fun consume(buffer: ByteBuffer, start: Int, size: Int, format: MediaFormat) {
-            val hz = format.getInteger(MediaFormat.KEY_SAMPLE_RATE)
-            val channels = format.getInteger(MediaFormat.KEY_CHANNEL_COUNT)
-            val encoding = if (format.containsKey(MediaFormat.KEY_PCM_ENCODING))
-                format.getInteger(MediaFormat.KEY_PCM_ENCODING) else AudioFormat.ENCODING_PCM_16BIT
+            if (cachedFormat !== format) {
+                cachedFormat = format
+                cachedHz = format.getInteger(MediaFormat.KEY_SAMPLE_RATE)
+                cachedChannels = format.getInteger(MediaFormat.KEY_CHANNEL_COUNT)
+                cachedEncoding = if (format.containsKey(MediaFormat.KEY_PCM_ENCODING))
+                    format.getInteger(MediaFormat.KEY_PCM_ENCODING) else AudioFormat.ENCODING_PCM_16BIT
+            }
+            val hz = cachedHz
+            val channels = cachedChannels
+            val encoding = cachedEncoding
             check(channels in 1..8 && hz in 8000..192000 && size in 1..MAX_PACKET)
             val feedBuf: ByteBuffer
             val feedStart: Int
             val feedSize: Int
             val feedChannels: Int
+            val feedEncoding: Int
             if (channels > 2) {
-                check(encoding == AudioFormat.ENCODING_PCM_16BIT)
-                val frameBytes = channels * 2
+                val sampleBytes = when (encoding) {
+                    AudioFormat.ENCODING_PCM_8BIT -> 1
+                    AudioFormat.ENCODING_PCM_16BIT -> 2
+                    21 -> 3 // ENCODING_PCM_24BIT_PACKED
+                    AudioFormat.ENCODING_PCM_FLOAT, AudioFormat.ENCODING_PCM_32BIT -> 4
+                    else -> throw IllegalStateException("Unsupported PCM encoding $encoding for $channels ch")
+                }
+                val frameBytes = channels * sampleBytes
                 val frames = size / frameBytes
                 check(frames > 0)
                 val outBytes = frames * 4
@@ -129,13 +180,26 @@ internal object VocalKernel {
                     ?: ByteBuffer.allocateDirect(outBytes).order(java.nio.ByteOrder.LITTLE_ENDIAN).also { downmix = it }
                 scratch.clear()
                 val src = buffer.duplicate().order(java.nio.ByteOrder.LITTLE_ENDIAN)
+                fun readSamplePcm16(offset: Int): Int = when (encoding) {
+                    AudioFormat.ENCODING_PCM_8BIT -> ((src.get(offset).toInt() and 0xFF) - 128) shl 8
+                    AudioFormat.ENCODING_PCM_16BIT -> src.getShort(offset).toInt()
+                    21 -> {
+                        val b0 = src.get(offset).toInt() and 0xFF
+                        val b1 = src.get(offset + 1).toInt() and 0xFF
+                        val b2 = src.get(offset + 2).toInt() // signed MSB
+                        ((b2 shl 16) or (b1 shl 8) or b0) shr 8
+                    }
+                    AudioFormat.ENCODING_PCM_32BIT -> src.getInt(offset) shr 16
+                    AudioFormat.ENCODING_PCM_FLOAT -> (src.getFloat(offset).coerceIn(-1f, 1f) * 32767f).toInt()
+                    else -> 0
+                }
                 for (f in 0 until frames) {
                     val base = start + f * frameBytes
                     // Fold front L/R + center (if >=3ch) gently into stereo without clipping.
-                    var l = src.getShort(base).toInt()
-                    var r = src.getShort(base + 2).toInt()
+                    var l = readSamplePcm16(base)
+                    var r = readSamplePcm16(base + sampleBytes)
                     if (channels >= 3) {
-                        val c = (src.getShort(base + 4).toInt() * 7) / 10
+                        val c = (readSamplePcm16(base + 2 * sampleBytes) * 7) / 10
                         l = ((l + c) * 7) / 10
                         r = ((r + c) * 7) / 10
                     }
@@ -147,26 +211,33 @@ internal object VocalKernel {
                 feedStart = 0
                 feedSize = outBytes
                 feedChannels = 2
+                feedEncoding = AudioFormat.ENCODING_PCM_16BIT
             } else {
                 feedBuf = buffer
                 feedStart = start
                 feedSize = size
                 feedChannels = channels
+                feedEncoding = encoding
             }
             if (session == 0L) {
                 rate = hz
                 session = create(if (onlyPcm) null else network(context), rate, recording?.buffer)
+                if (session != 0L && captureBands && !onlyPcm) {
+                    runCatching { enableBeatBands(session) }
+                }
             }
-            check(session != 0L && rate == hz && feed(session, feedBuf, feedStart, feedSize, feedChannels, encoding))
+            check(session != 0L && rate == hz && feed(session, feedBuf, feedStart, feedSize, feedChannels, feedEncoding))
+            val width = when (feedEncoding) {
+                AudioFormat.ENCODING_PCM_8BIT -> 1
+                AudioFormat.ENCODING_PCM_16BIT -> 2
+                21 -> 3 // ENCODING_PCM_24BIT_PACKED from API 31
+                else -> 4 // PCM float or 32 bit integer
+            }
+            val addedFrames = feedSize / (width * feedChannels)
+            decodedFrames += addedFrames
             budget?.let {
                 // feed() has already checked the encoding and whole-frame alignment.
-                val width = when (encoding) {
-                    AudioFormat.ENCODING_PCM_8BIT -> 1
-                    AudioFormat.ENCODING_PCM_16BIT -> 2
-                    21 -> 3 // ENCODING_PCM_24BIT_PACKED from API 31
-                    else -> 4 // PCM float or 32 bit integer
-                }
-                if (!it.accept(SystemClock.elapsedRealtime(), feedSize / (width * feedChannels), hz)) {
+                if (!it.accept(SystemClock.elapsedRealtime(), addedFrames, hz)) {
                     throw SlowVocalDecode()
                 }
             }
@@ -185,7 +256,12 @@ internal object VocalKernel {
             val mime = requireNotNull(fmt.getString(MediaFormat.KEY_MIME))
             if (fmt.containsKey(MediaFormat.KEY_DURATION)) {
                 val duration = fmt.getLong(MediaFormat.KEY_DURATION) / 1000
-                check(duration in 1..900_000L && kotlin.math.abs(duration-expectedMs) < 1500L)
+                if (previewMaxMs > 0L) {
+                    check(duration in 1..900_000L)
+                } else {
+                    val toleranceMs = if (captureBands && !strictDuration) 5_000L else 1_500L
+                    check(duration in 1..900_000L && kotlin.math.abs(duration - expectedMs) < toleranceMs)
+                }
             }
             extractor.selectTrack(index)
             if (mime == MediaFormat.MIMETYPE_AUDIO_RAW) {
@@ -268,6 +344,36 @@ internal object VocalKernel {
             return requireNotNull(result)
         }
 
+        fun drainWithBands(): DecodeOutput {
+            val (hz, curve) = drain()
+            return DecodeOutput(hz, curve, beatBands)
+        }
+
+        fun drainPreview(): ByteArray? {
+            check(previewMaxMs > 0L && !closed)
+            try {
+                open(allowBatch = false)
+                val extractor = requireNotNull(extractor)
+                last = SystemClock.elapsedRealtime()
+                while (true) {
+                    checkCurrent()
+                    val reachedEos = try {
+                        step(extractor)
+                    } catch (_: Exception) {
+                        // Truncated prefix file may end mid-frame; keep any >=10s PCM decoded so far.
+                        true
+                    }
+                    if (reachedEos) break
+                    if (rate > 0 && decodedFrames * 1_000L >= previewMaxMs * rate) break
+                }
+                checkCurrent()
+                if (session == 0L || rate <= 0 || decodedFrames * 1_000L < MIN_PREVIEW_AUDIO_MS * rate) return null
+                return finish(session)?.takeIf { it.size >= MIN_PREVIEW_CURVE_BYTES && it.size % 8 == 0 }
+            } finally {
+                close()
+            }
+        }
+
         private fun advance(target: Int) {
             check(!closed)
             try {
@@ -309,6 +415,10 @@ internal object VocalKernel {
             checkCurrent()
             check(session != 0L)
             val curve = finish(session)
+            if (captureBands && !onlyPcm) {
+                beatBands = runCatching { finishBeatBands(session) }.getOrNull()
+                    ?.takeIf(StageBeatBandCache::validRawPayload)
+            }
             if (recording != null) recording.received = captured(session)
             result = rate to if (onlyPcm) ByteArray(0) else requireNotNull(curve)
             close()
@@ -321,22 +431,29 @@ internal object VocalKernel {
         }
 
         private fun releaseHandles() {
-            try {
-                codec?.release()
-            } finally {
-                if (android.os.Build.VERSION.SDK_INT >= 35) batch?.close()
-                batch = null
-                if (session != 0L) release(session)
-                extractor?.release()
-                session = 0L
-                extractor = null
-                codec = null
-                raw = null
-                downmix = null
+            val activeCodec = codec
+            val activeBatch = batch
+            val activeSession = session
+            val activeExtractor = extractor
+            codec = null
+            batch = null
+            session = 0L
+            extractor = null
+            raw = null
+            downmix = null
+            runCatching { activeCodec?.release() }
+            if (android.os.Build.VERSION.SDK_INT >= 35) {
+                runCatching { activeBatch?.close() }
             }
+            if (activeSession != 0L) {
+                runCatching { release(activeSession) }
+            }
+            runCatching { activeExtractor?.release() }
         }
     }
 
     private const val MAX_PACKET = 1024 * 1024
+    private const val MIN_PREVIEW_AUDIO_MS = 10_000L
+    private const val MIN_PREVIEW_CURVE_BYTES = 500 * 8
 }
 

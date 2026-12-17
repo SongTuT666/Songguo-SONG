@@ -117,6 +117,7 @@ internal fun ArchiveRecordsHeader(
             motion.capsuleSurface(searchOpen), initialVelocity = animation.velocity) {
             animation.velocity = velocity
         }
+        animation.velocity = 0f
     }
     LaunchedEffect(searchOpen) {
         if (searchOpen) {

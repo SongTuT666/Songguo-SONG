@@ -67,4 +67,14 @@ class DailyRecommendationShelfTest {
         assertEquals(0f, restoredDailyShelfPosition(listOf(second), 1f, first.stableKey), 0f)
         assertEquals(0f, restoredDailyShelfPosition(emptyList(), 1f, first.stableKey), 0f)
     }
+
+    @Test fun pausedCdCaseRetainsIntermediateClosingProgressWhileExtractedAndClosesBeforeReturn() {
+        assertEquals(1f, dailyCdRackItemOpening(opening = 1f, extraction = 1f), 1e-4f)
+        assertEquals(0.62f, dailyCdRackItemOpening(opening = 0.62f, extraction = 1f), 1e-4f)
+        assertEquals(0.18f, dailyCdRackItemOpening(opening = 0.18f, extraction = 1f), 1e-4f)
+        assertEquals(0f, dailyCdRackItemOpening(opening = 0f, extraction = 1f), 1e-4f)
+        assertTrue(dailyCdRackItemOpening(opening = 0.8f, extraction = 0.95f) in 0.1f..0.79f)
+        assertEquals(0f, dailyCdRackItemOpening(opening = 1f, extraction = 0.9f), 1e-4f)
+        assertEquals(0f, dailyCdRackItemOpening(opening = 1f, extraction = 0f), 1e-4f)
+    }
 }

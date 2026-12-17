@@ -22,23 +22,31 @@ internal const val ACTION_CYCLE_PLAY_MODE = "com.songguomusic.app.CYCLE_PLAY_MOD
 /** Binder IPC safety cap for whole-LRC metadata strings (leaves ample headroom for artwork & extras). */
 internal const val MAX_WHOLE_LRC_CHARS = 48_000
 
-/** Formats milliseconds into LRC line tag `[mm:ss.xxx]`. */
-internal fun formatLrcLineTag(ms: Long): String {
+private fun formatTimeTag(open: Char, close: Char, ms: Long): String {
     val safe = ms.coerceAtLeast(0L)
     val minutes = safe / 60_000L
-    val seconds = (safe % 60_000L) / 1_000L
-    val millis = safe % 1_000L
-    return "[%02d:%02d.%03d]".format(minutes, seconds, millis)
+    val seconds = ((safe % 60_000L) / 1_000L).toInt()
+    val millis = (safe % 1_000L).toInt()
+    val sb = StringBuilder(12)
+    sb.append(open)
+    if (minutes < 10L) sb.append('0')
+    sb.append(minutes)
+    sb.append(':')
+    sb.append(('0'.code + seconds / 10).toChar())
+    sb.append(('0'.code + seconds % 10).toChar())
+    sb.append('.')
+    sb.append(('0'.code + millis / 100).toChar())
+    sb.append(('0'.code + (millis / 10) % 10).toChar())
+    sb.append(('0'.code + millis % 10).toChar())
+    sb.append(close)
+    return sb.toString()
 }
 
+/** Formats milliseconds into LRC line tag `[mm:ss.xxx]`. */
+internal fun formatLrcLineTag(ms: Long): String = formatTimeTag('[', ']', ms)
+
 /** Formats milliseconds into ELRC word tag `<mm:ss.xxx>`. */
-internal fun formatElrcWordTag(ms: Long): String {
-    val safe = ms.coerceAtLeast(0L)
-    val minutes = safe / 60_000L
-    val seconds = (safe % 60_000L) / 1_000L
-    val millis = safe % 1_000L
-    return "<%02d:%02d.%03d>".format(minutes, seconds, millis)
-}
+internal fun formatElrcWordTag(ms: Long): String = formatTimeTag('<', '>', ms)
 
 private fun LyricLine.hasAuthenticWordTiming(): Boolean =
     words.isNotEmpty() && (timingSource == LyricTimingSource.NATIVE_WORD || timingSource == LyricTimingSource.AI_ALIGNED)
@@ -57,6 +65,10 @@ internal fun hasAnyTranslation(document: LyricDocument?): Boolean {
     return document.lines.any { !it.isBackground && it.text.isNotBlank() && !it.translation.isNullOrBlank() }
 }
 
+/** Replaces embedded CR/LF (e.g. from TTML `<br/>`) 1:1 with spaces so LRC/ELRC lines and UTF-16 word spans stay intact. */
+private fun sanitizeSingleLineLrc(value: String): String =
+    if ('\n' in value || '\r' in value) value.replace('\r', ' ').replace('\n', ' ') else value
+
 /** Builds plain `[mm:ss.xxx]text` LRC for `lyric`, `ucar.media.metadata.LYRICS_WHOLE`, and `android.media.metadata.LYRICS`. */
 internal fun buildPlainLrc(
     lines: List<LyricLine>,
@@ -67,14 +79,14 @@ internal fun buildPlainLrc(
     val buf = StringBuilder(lines.size * 36)
     for (line in lines) {
         if (line.isBackground) continue
-        val text = line.text.trim()
+        val text = sanitizeSingleLineLrc(line.text).trim()
         if (text.isEmpty()) continue
         val ts = formatLrcLineTag(shiftLyricMs(line.timeMs, offsetMs))
         val entryLen = ts.length + text.length + 1
         if (buf.length + entryLen > maxChars) break
         buf.append(ts).append(text).append('\n')
         if (includeInlineTranslation) {
-            val trans = line.translation?.trim().orEmpty()
+            val trans = sanitizeSingleLineLrc(line.translation.orEmpty()).trim()
             if (trans.isNotEmpty() && buf.length + ts.length + trans.length + 1 <= maxChars) {
                 buf.append(ts).append(trans).append('\n')
             }
@@ -98,9 +110,34 @@ internal fun buildAuthenticRawLyric(
         val lineBuf = StringBuilder()
         lineBuf.append(formatLrcLineTag(lineStart))
         if (line.hasAuthenticWordTiming()) {
-            for (word in line.words) {
-                lineBuf.append(formatElrcWordTag(shiftLyricMs(word.timeMs, offsetMs)))
-                lineBuf.append(word.text)
+            val text = sanitizeSingleLineLrc(line.text)
+            val validSpans = line.words.isNotEmpty() && run {
+                var prevEnd = 0
+                line.words.all { w ->
+                    val ok = w.startChar in prevEnd..text.length &&
+                        w.endChar in w.startChar..text.length
+                    if (ok) prevEnd = w.endChar
+                    ok
+                }
+            }
+            if (validSpans) {
+                var cursor = 0
+                for (word in line.words) {
+                    if (word.startChar > cursor) {
+                        lineBuf.append(text, cursor, word.startChar)
+                    }
+                    lineBuf.append(formatElrcWordTag(shiftLyricMs(word.timeMs, offsetMs)))
+                    lineBuf.append(text, word.startChar, word.endChar)
+                    cursor = word.endChar
+                }
+                if (cursor < text.length) {
+                    lineBuf.append(text, cursor, text.length)
+                }
+            } else {
+                for (word in line.words) {
+                    lineBuf.append(formatElrcWordTag(shiftLyricMs(word.timeMs, offsetMs)))
+                    lineBuf.append(sanitizeSingleLineLrc(word.text))
+                }
             }
             if (includeTrailingEndTag) {
                 val last = line.words.last()
@@ -109,7 +146,7 @@ internal fun buildAuthenticRawLyric(
                 }
             }
         } else {
-            lineBuf.append(line.text.trim())
+            lineBuf.append(sanitizeSingleLineLrc(line.text).trim())
         }
         lineBuf.append('\n')
         if (buf.length + lineBuf.length > maxChars) break
@@ -127,7 +164,7 @@ internal fun buildTranslationLrc(
     val buf = StringBuilder()
     for (line in lines) {
         if (line.isBackground || line.text.isBlank()) continue
-        val trans = line.translation?.trim().orEmpty()
+        val trans = sanitizeSingleLineLrc(line.translation.orEmpty()).trim()
         if (trans.isEmpty()) continue
         val ts = formatLrcLineTag(shiftLyricMs(line.timeMs, offsetMs))
         if (buf.length + ts.length + trans.length + 1 > maxChars) break
@@ -145,7 +182,7 @@ internal fun buildRomanizationLrc(
     val buf = StringBuilder()
     for (line in lines) {
         if (line.isBackground || line.text.isBlank()) continue
-        val roma = line.romanization?.trim().orEmpty()
+        val roma = sanitizeSingleLineLrc(line.romanization.orEmpty()).trim()
         if (roma.isEmpty()) continue
         val ts = formatLrcLineTag(shiftLyricMs(line.timeMs, offsetMs))
         if (buf.length + ts.length + roma.length + 1 > maxChars) break
@@ -171,21 +208,51 @@ internal fun buildLyricInfoJson(
     album: String? = null,
     trackKey: String? = null,
     sessionGeneration: Long = 0L,
+    precomputedPlainLrc: String? = null,
 ): String? {
     if (document == null || document.lines.isEmpty()) return null
     val trimmedTitle = songName.trim()
     val trimmedArtist = artist.trim()
     if (trimmedTitle.isEmpty()) return null
-    val lyric = buildPlainLrc(document.lines, offsetMs = offsetMs, includeInlineTranslation = false)
+    val lyric = precomputedPlainLrc ?: buildPlainLrc(document.lines, offsetMs = offsetMs, includeInlineTranslation = false)
     if (lyric.isEmpty()) return null
 
-    val rawLyric = buildAuthenticRawLyric(
+    val rawLyricFull = buildAuthenticRawLyric(
         lines = document.lines,
         offsetMs = offsetMs,
         includeTrailingEndTag = colorOsMode,
     )
-    val transLrc = if (includeTranslation) buildTranslationLrc(document.lines, offsetMs = offsetMs) else ""
-    val romaLrc = if (includeRoma) buildRomanizationLrc(document.lines, offsetMs = offsetMs) else ""
+    val transLrcFull = if (includeTranslation) buildTranslationLrc(document.lines, offsetMs = offsetMs) else ""
+    val romaLrcFull = if (includeRoma) buildRomanizationLrc(document.lines, offsetMs = offsetMs) else ""
+
+    // Keep total lyricInfo JSON safely within Binder IPC budget (~64k chars max) so long
+    // tracks with word-by-word ELRC + translation + roma never trigger TransactionTooLargeException.
+    val totalBudget = 60_000
+    var rawLyric = rawLyricFull
+    var transLrc = transLrcFull
+    var romaLrc = romaLrcFull
+    fun approxSize(): Int = lyric.length + rawLyric.length +
+        (if (colorOsMode) transLrc.length * 2 else transLrc.length) + romaLrc.length
+    if (approxSize() > totalBudget) romaLrc = ""
+    if (approxSize() > totalBudget) {
+        val rawBudget = (totalBudget - lyric.length - (if (colorOsMode) transLrc.length * 2 else transLrc.length))
+            .coerceAtLeast(0)
+        rawLyric = if (rawBudget >= 4_000) {
+            buildAuthenticRawLyric(
+                lines = document.lines,
+                offsetMs = offsetMs,
+                includeTrailingEndTag = colorOsMode,
+                maxChars = rawBudget,
+            )
+        } else ""
+    }
+    if (approxSize() > totalBudget) {
+        val transBudget = ((totalBudget - lyric.length - rawLyric.length) / (if (colorOsMode) 2 else 1))
+            .coerceAtLeast(0)
+        transLrc = if (transBudget >= 1_024) {
+            buildTranslationLrc(document.lines, offsetMs = offsetMs, maxChars = transBudget)
+        } else ""
+    }
 
     val obj = buildJsonObject {
         put("songName", trimmedTitle)
@@ -223,20 +290,22 @@ internal fun findActiveLyricLineText(
     includeTranslation: Boolean = false,
 ): String {
     if (document == null || document.lines.isEmpty()) return ""
-    val mainLines = document.lines.filter { !it.isBackground && it.text.isNotBlank() }
-    if (mainLines.isEmpty()) return ""
-    val adjustedMs = (positionMs + offsetMs).coerceAtLeast(0L)
-    var lo = 0
-    var hi = mainLines.lastIndex
-    if (adjustedMs < mainLines[0].timeMs) return ""
-    while (lo < hi) {
-        val mid = (lo + hi + 1) / 2
-        if (mainLines[mid].timeMs <= adjustedMs) lo = mid else hi = mid - 1
+    val adjustedMs = positionMs + offsetMs
+    var active: LyricLine? = null
+    for (line in document.lines) {
+        if (line.isBackground || line.text.isBlank()) continue
+        if (line.timeMs <= adjustedMs) {
+            active = line
+        } else if (active != null) {
+            break
+        } else {
+            return ""
+        }
     }
-    val line = mainLines[lo]
-    val text = line.text.trim()
+    val line = active ?: return ""
+    val text = sanitizeSingleLineLrc(line.text).trim()
     if (!includeTranslation) return text
-    val trans = line.translation?.trim().orEmpty()
+    val trans = sanitizeSingleLineLrc(line.translation.orEmpty()).trim()
     return if (trans.isNotEmpty() && trans != text) "$text  $trans" else text
 }
 
@@ -248,11 +317,17 @@ internal fun nextLyricBoundaryDelayMs(
     playbackSpeed: Float = 1f,
 ): Long? {
     if (document == null || document.lines.isEmpty()) return null
-    val mainLines = document.lines.filter { !it.isBackground && it.text.isNotBlank() }
-    if (mainLines.isEmpty()) return null
-    val adjustedMs = (positionMs + offsetMs).coerceAtLeast(0L)
-    val next = mainLines.firstOrNull { it.timeMs > adjustedMs } ?: return null
-    val deltaTrackMs = (next.timeMs - adjustedMs).coerceAtLeast(16L)
+    val adjustedMs = positionMs + offsetMs
+    var nextTimeMs: Long? = null
+    for (line in document.lines) {
+        if (line.isBackground || line.text.isBlank()) continue
+        if (line.timeMs > adjustedMs) {
+            nextTimeMs = line.timeMs
+            break
+        }
+    }
+    val targetMs = nextTimeMs ?: return null
+    val deltaTrackMs = (targetMs - adjustedMs).coerceAtLeast(16L)
     val speed = playbackSpeed.coerceIn(0.25f, 4f)
     return (deltaTrackMs / speed).toLong().coerceIn(25L, 60_000L)
 }

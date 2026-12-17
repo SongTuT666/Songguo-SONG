@@ -86,30 +86,33 @@ internal fun rememberQueueFollowMotion(
         // Keep the old footer until the viewport has moved off it. Shrinking it at
         // the start of a reverse skip would clamp the list to its endpoint instantly.
         follow.reservedAnchor = maxOf(follow.reservedAnchor, anchor)
-        val info = snapshotFlow { list.layoutInfo }.first { it.visibleItemsInfo.isNotEmpty() }
-        val step = queueFollowStep(anchor, list.firstVisibleItemIndex, list.firstVisibleItemScrollOffset,
-            info.visibleItemsInfo.first().size, info.viewportSize.height)
-        when {
-            previous == null || !motion.spatialMotionEnabled -> {
-                passage.snapTo(0f)
-                list.scrollToItem(anchor)
+        try {
+            val info = snapshotFlow { list.layoutInfo }.first { it.visibleItemsInfo.isNotEmpty() }
+            val step = queueFollowStep(anchor, list.firstVisibleItemIndex, list.firstVisibleItemScrollOffset,
+                info.visibleItemsInfo.first().size, info.viewportSize.height)
+            when {
+                previous == null || !motion.spatialMotionEnabled -> {
+                    passage.snapTo(0f)
+                    list.scrollToItem(anchor)
+                }
+                step.distant -> {
+                    // A shuffle can cross thousands of items. Exchange the real list
+                    // while transparent instead of composing every intermediate row.
+                    val direction = step.distance.sign
+                    val exit = if (passage.value == 0f) -direction else passage.value.sign
+                    passage.animateTo(exit, motion.optical(120))
+                    list.scrollToItem(anchor)
+                    passage.snapTo(direction)
+                    passage.animateTo(0f, motion.optical(235))
+                }
+                else -> {
+                    if (passage.value != 0f) passage.animateTo(0f, motion.optical(145))
+                    if (step.distance != 0f) list.animateScrollBy(step.distance, motion.optical(step.durationMs))
+                }
             }
-            step.distant -> {
-                // A shuffle can cross thousands of items. Exchange the real list
-                // while transparent instead of composing every intermediate row.
-                val direction = step.distance.sign
-                val exit = if (passage.value == 0f) -direction else passage.value.sign
-                passage.animateTo(exit, motion.optical(120))
-                list.scrollToItem(anchor)
-                passage.snapTo(direction)
-                passage.animateTo(0f, motion.optical(235))
-            }
-            else -> {
-                if (passage.value != 0f) passage.animateTo(0f, motion.optical(145))
-                if (step.distance != 0f) list.animateScrollBy(step.distance, motion.optical(step.durationMs))
-            }
+        } finally {
+            follow.reservedAnchor = anchor
         }
-        follow.reservedAnchor = anchor
     }
     return follow
 }

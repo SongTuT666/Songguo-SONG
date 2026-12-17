@@ -50,7 +50,7 @@ class QqLyricsIdentityTest {
         assertEquals("[00:01.00]Second read", lyrics?.originalLrc)
         assertEquals(listOf("POST", "POST"), requests.map { it.method })
         assertEquals(listOf(
-            Json.parseToJsonElement("""{"songId":42,"type":1,"crypt":1,"qrc":1,"trans":1}"""),
+            Json.parseToJsonElement("""{"songId":42,"type":1,"crypt":1,"qrc":1,"trans":1,"roma":1}"""),
             Json.parseToJsonElement("""{"songId":42}"""),
         ), requests.map(::params))
         assertEquals(1, cookieReads)
@@ -64,7 +64,7 @@ class QqLyricsIdentityTest {
         assertEquals("[00:01.00]Original line", lyrics?.originalLrc)
         assertEquals("[00:01.00]译文", lyrics?.translationLrc)
         assertEquals(listOf("POST", "GET"), requests.map { it.method })
-        assertEquals(Json.parseToJsonElement("""{"songMid":"003TrackABC","type":1,"crypt":1,"qrc":1,"trans":1}"""),
+        assertEquals(Json.parseToJsonElement("""{"songMid":"003TrackABC","type":1,"crypt":1,"qrc":1,"trans":1,"roma":1}"""),
             params(requests.first()))
         assertEquals("003TrackABC", requests.last().url.queryParameter("songmid"))
     }
@@ -73,7 +73,7 @@ class QqLyricsIdentityTest {
         val row = track("""{"id":42,"mid":"003TrackABC","name":"Song"}""")
         val provider = provider { """{"lyric":{"data":{"lyric":"[00:01.00]Line","trans":"[00:01.00]Translated"}}}""" }
         assertEquals("[00:01.00]Line", provider.fetch(row)?.originalLrc)
-        assertEquals(Json.parseToJsonElement("""{"songId":42,"songMid":"003TrackABC","type":1,"crypt":1,"qrc":1,"trans":1}"""),
+        assertEquals(Json.parseToJsonElement("""{"songId":42,"songMid":"003TrackABC","type":1,"crypt":1,"qrc":1,"trans":1,"roma":1}"""),
             params(requests.single()))
         for (invalid in listOf(
             row.copy(source = MusicSource.KUGOU),

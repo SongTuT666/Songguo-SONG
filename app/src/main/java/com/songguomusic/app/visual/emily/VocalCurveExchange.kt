@@ -13,7 +13,7 @@ import java.util.concurrent.atomic.AtomicReference
  * No I/O, application callback or wait runs under the registry lock.
  */
 internal class VocalCurveExchange(
-    private val stageBudgetMs: Long = 450L,
+    private val stageBudgetMs: Long = 12_000L,
     private val lyricBudgetMs: Long = 1_800L,
 ) {
     internal class Ticket(val key: String, val native: Boolean) {

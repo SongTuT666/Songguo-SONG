@@ -1,6 +1,8 @@
 package com.songguomusic.app.player.fusion
 
+import android.content.Context
 import android.media.MediaDataSource
+import android.net.Uri
 import com.songguomusic.app.data.model.MusicSource
 import com.songguomusic.app.data.model.Song
 import com.songguomusic.app.data.model.isQishuiCatalogId
@@ -10,6 +12,9 @@ import com.songguomusic.app.data.model.resolvedPlaybackQuality
 import com.songguomusic.app.data.remote.QishuiSongProvider
 import com.songguomusic.app.data.remote.usesPrivatePlaybackAccount
 import com.songguomusic.app.network.SongHttpClients
+import com.songguomusic.app.player.isAudioDiskCacheKey
+import com.songguomusic.app.player.openCachedFullAudioDataSource
+import com.songguomusic.app.player.readCachedAudioRange
 import com.songguomusic.app.player.scopedPlaybackRequestClient
 import java.io.IOException
 import java.io.InputStream
@@ -170,12 +175,13 @@ internal fun fusionRangeBurstEnd(
     return if (total > 0L) minOf(burstEnd, total - 1L) else burstEnd
 }
 
-/** Never persist or share original audio ranges with the playback cache. */
-private class FusionRangeSource(
+/** Never persist or write to the playback cache; may read already-cached pages read-only. */
+internal class FusionRangeSource(
     private val client: OkHttpClient,
     private val request: Request,
     private val tail: Boolean,
     private val compact: Boolean,
+    private val cachedPage: ((start: Long, pageBytes: Int, expectedTotal: Long, recycled: ByteArray?) -> Pair<ByteArray, Long>?)? = null,
 ) : MediaDataSource() {
     private val closed = AtomicBoolean()
     private val inFlight = AtomicReference<Call?>()
@@ -189,6 +195,9 @@ private class FusionRangeSource(
         private set
     @Volatile var readFailed = false
         private set
+    @Volatile var usedCache = false
+        private set
+    private var hasHttpVersion = false
     private var version: String? = null
     @Volatile private var total = -1L
 
@@ -246,6 +255,18 @@ private class FusionRangeSource(
 
     private fun fetch(start: Long, recycled: ByteArray?): ByteArray {
         checkOpen()
+        // Zero-network fast path: serve page directly from SimpleCache if already downloaded
+        // by live playback or neighbor head prefetch (read-only, never triggers upstream or writes).
+        val cacheLookup = cachedPage
+        if (cacheLookup != null) {
+            val hit = cacheLookup(start, pages.pageBytes, total, recycled)
+            if (hit != null) {
+                closeStream()
+                total = hit.second
+                usedCache = true
+                return hit.first
+            }
+        }
         // Fast path: continue reading sequentially off the already-open Range stream (0 HTTP RTT).
         val existing = streamInput
         if (existing != null && total > 0L && streamPos == start) {
@@ -284,8 +305,9 @@ private class FusionRangeSource(
                 throw IOException("无可用的音频范围")
             }
             val identity = reply.header("ETag") ?: reply.header("Last-Modified")
-            if (total > 0 && version != identity) throw IOException("音频已更新")
+            if (hasHttpVersion && version != identity) throw IOException("音频已更新")
             version = identity
+            hasHttpVersion = true
             total = length
             val actualEndExclusive = minOf(end + 1L, total)
             val totalSpan = actualEndExclusive - start
@@ -328,8 +350,41 @@ private class FusionRangeSource(
 internal class FusionEdgeFailure(val detail: String) : IOException("在线音频窗口不可用")
 
 private suspend fun decodeFusionEdge(
-    clients: SongHttpClients, song: Song, url: HttpUrl, tail: Boolean, compact: Boolean,
+    context: Context?,
+    clients: SongHttpClients,
+    song: Song,
+    url: HttpUrl,
+    tail: Boolean,
+    compact: Boolean,
+    cacheKey: String?,
 ): TrackClip = coroutineScope {
+    val validCacheKey = cacheKey?.takeIf(::isAudioDiskCacheKey)
+    val uri = if (context != null && validCacheKey != null) Uri.parse(url.toString()) else null
+    // Fast path 1: entire track already cached in Media3 SimpleCache (0 HTTP calls, ~15-40 ms).
+    if (context != null && validCacheKey != null && uri != null) {
+        val fullSource = openCachedFullAudioDataSource(context, uri, validCacheKey)
+        if (fullSource != null) {
+            val cancelFull = launch(start = CoroutineStart.UNDISPATCHED) {
+                try { awaitCancellation() } finally { runCatching { fullSource.close() } }
+            }
+            val cachedClip = try {
+                runInterruptible {
+                    LocalAudio.decode(fullSource, tail, compact).takeIf {
+                        fusionDurationMatches(it.durationSec, song.durationMs)
+                    }
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: Exception) {
+                ensureActive()
+                null
+            } finally {
+                runCatching { fullSource.close() }
+                cancelFull.cancel()
+            }
+            if (cachedClip != null) return@coroutineScope cachedClip
+        }
+    }
     val client = scopedPlaybackRequestClient(clients, song.remoteHeaders.keys).newBuilder()
         .cookieJar(CookieJar.NO_COOKIES)
         .cache(null)
@@ -341,39 +396,61 @@ private suspend fun decodeFusionEdge(
         song.remoteHeaders.forEach { (name, value) -> header(name, value) }
         header("Accept-Encoding", "identity")
     }.build()
-    val source = FusionRangeSource(client, request, tail, compact)
-    // Native extractor reads may run on a different thread from the decoder.
-    // Interrupting the worker alone would leave an in-flight call alive.
-    val cancellation = launch(start = CoroutineStart.UNDISPATCHED) {
-        try { awaitCancellation() } finally { source.close() }
-    }
-    var primed = false
-    try {
-        runInterruptible {
-            source.prime()
-            primed = true
-            LocalAudio.decode(source, tail, compact).also {
-                // Some extractors report an underlying read error as end of stream.
-                check(!source.readFailed)
-                if (!fusionDurationMatches(it.durationSec, song.durationMs))
-                    throw FusionEdgeFailure("录音时长与歌曲信息不符")
+    // Fast path 2: hybrid SimpleCache page hits (e.g. prefetched 2.5 MiB head of next track)
+    // falling back transparently to HTTP Range for any uncached spans.
+    val cachedReader: ((Long, Int, Long, ByteArray?) -> Pair<ByteArray, Long>?)? =
+        if (context != null && validCacheKey != null && uri != null) {
+            { start, pageBytes, expectedTotal, recycled ->
+                readCachedAudioRange(context, uri, validCacheKey, start, pageBytes, expectedTotal, recycled)
             }
+        } else null
+
+    suspend fun runSource(reader: ((Long, Int, Long, ByteArray?) -> Pair<ByteArray, Long>?)?): Pair<TrackClip?, Pair<Boolean, Exception?>> {
+        val source = FusionRangeSource(client, request, tail, compact, reader)
+        // Native extractor reads may run on a different thread from the decoder.
+        // Interrupting the worker alone would leave an in-flight call alive.
+        val cancellation = launch(start = CoroutineStart.UNDISPATCHED) {
+            try { awaitCancellation() } finally { source.close() }
         }
-    } catch (e: CancellationException) {
-        throw e
-    } catch (e: Exception) {
-        ensureActive()
-        val reason = source.failure ?: when {
-            e is FusionEdgeFailure -> e.detail
-            !primed || source.readFailed -> "音频分段读取失败"
-            e is IllegalArgumentException && e.message == "无法处理该声道数" -> "解码声道超过双声道"
-            else -> "音频窗口解码失败"
+        var primed = false
+        return try {
+            val clip = runInterruptible {
+                source.prime()
+                primed = true
+                LocalAudio.decode(source, tail, compact).also {
+                    // Some extractors report an underlying read error as end of stream.
+                    check(!source.readFailed)
+                    if (!fusionDurationMatches(it.durationSec, song.durationMs))
+                        throw FusionEdgeFailure("录音时长与歌曲信息不符")
+                }
+            }
+            clip to (source.usedCache to null)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            ensureActive()
+            val reason = source.failure ?: when {
+                e is FusionEdgeFailure -> e.detail
+                !primed || source.readFailed -> "音频分段读取失败"
+                e is IllegalArgumentException && e.message == "无法处理该声道数" -> "解码声道超过双声道"
+                else -> "音频窗口解码失败"
+            }
+            null to (source.usedCache to FusionEdgeFailure((if (tail) "前曲" else "后曲") + reason))
+        } finally {
+            source.close()
+            cancellation.cancel()
         }
-        throw FusionEdgeFailure((if (tail) "前曲" else "后曲") + reason)
-    } finally {
-        source.close()
-        cancellation.cancel()
     }
+
+    val (firstClip, firstOutcome) = runSource(cachedReader)
+    if (firstClip != null) return@coroutineScope firstClip
+    // If a partially cached page disagreed with a refreshed CDN mirror, retry once on pure HTTP.
+    if (cachedReader != null && firstOutcome.first) {
+        val (retryClip, retryOutcome) = runSource(null)
+        if (retryClip != null) return@coroutineScope retryClip
+        throw retryOutcome.second ?: FusionEdgeFailure((if (tail) "前曲" else "后曲") + "音频窗口解码失败")
+    }
+    throw firstOutcome.second ?: FusionEdgeFailure((if (tail) "前曲" else "后曲") + "音频窗口解码失败")
 }
 
 internal suspend fun decodeFusionClip(
@@ -381,10 +458,12 @@ internal suspend fun decodeFusionClip(
     song: Song,
     tail: Boolean,
     compact: Boolean = false,
+    context: Context? = null,
+    cacheKey: String? = null,
 ): TrackClip = withContext(Dispatchers.IO) {
     val url = requireNotNull(fusionStreamUrl(song, allowPrivatePlayback = true))
     try {
-        decodeFusionEdge(httpClients, song, url, tail, compact)
+        decodeFusionEdge(context, httpClients, song, url, tail, compact, cacheKey)
     } catch (cancelled: CancellationException) {
         throw cancelled
     } catch (e: FusionEdgeFailure) {

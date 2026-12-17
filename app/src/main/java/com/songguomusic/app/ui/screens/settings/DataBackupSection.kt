@@ -1,6 +1,7 @@
 package com.songguomusic.app.ui.screens.settings
 
 import android.app.Activity
+import android.content.ActivityNotFoundException
 import android.content.Context
 import android.content.ContextWrapper
 import android.content.Intent
@@ -213,11 +214,18 @@ class DataBackupViewModel @Inject constructor(
     private val player: PlayerController,
 ) : ViewModel() {
     var busy by mutableStateOf(false); private set
-    var feedback by mutableStateOf(repository.consumeResult().orEmpty()); private set
+    var feedback by mutableStateOf(""); private set
     var preview by mutableStateOf<String?>(null); private set
     var restartReady by mutableStateOf(false); private set
     private var inspected: LocalBackup? = null
     private var exportPassword: CharArray? = null
+
+    init {
+        viewModelScope.launch {
+            val message = runCatching { repository.consumeResult() }.getOrNull().orEmpty()
+            if (message.isNotEmpty() && feedback.isEmpty()) feedback = message
+        }
+    }
     fun prepareExport(password: String) { clearPassword(); exportPassword = password.toCharArray() }
     fun clearPassword() { exportPassword?.fill('\u0000'); exportPassword = null }
     fun export(uri: Uri?) {
@@ -444,11 +452,14 @@ internal fun rememberDataBackupSectionContent(
         }
     }
 
-    LaunchedEffect(showDialogs, viewModel.restartReady) {
+    LaunchedEffect(showDialogs, viewModel.restartReady, viewModel.preview, viewModel.busy) {
         if (!showDialogs) {
             if (fluidCard.present) fluidCard.finishImmediately()
             fallbackPasswordAction = null
-            if (viewModel.restartReady) viewModel.cancelPreview()
+            restoreUri = null
+            if (viewModel.restartReady || (viewModel.preview != null && !viewModel.busy)) {
+                viewModel.cancelPreview()
+            }
         }
     }
 
@@ -508,7 +519,11 @@ internal fun rememberDataBackupSectionContent(
                     surfaceSource.returnAnchor(BackupRestoreSource)?.let { a ->
                         surfaceSource.recordAnchor(a) { surfaceSource.returnAnchor(BackupRestoreSource) }
                     }
-                    open.launch(arrayOf("*/*"))
+                    try {
+                        open.launch(arrayOf("*/*"))
+                    } catch (_: ActivityNotFoundException) {
+                        com.songguomusic.app.ui.components.AppNoticeCenter.post("当前设备没有可用的文件选择器", failure = true)
+                    }
                 },
             )
             AnimatedVisibility(visible = viewModel.busy || viewModel.feedback.isNotBlank() || viewModel.restartReady) {
@@ -609,9 +624,14 @@ internal fun rememberDataBackupSectionContent(
                                         requestClose {
                                             if (export) {
                                                 viewModel.prepareExport(submitted)
-                                                create.launch(
-                                                    "SONG-${SimpleDateFormat("yyyyMMdd-HHmmss", Locale.US).format(Date())}.songbackup",
-                                                )
+                                                try {
+                                                    create.launch(
+                                                        "SONG-${SimpleDateFormat("yyyyMMdd-HHmmss", Locale.US).format(Date())}.songbackup",
+                                                    )
+                                                } catch (_: ActivityNotFoundException) {
+                                                    viewModel.export(null)
+                                                    com.songguomusic.app.ui.components.AppNoticeCenter.post("当前设备没有可用的文件选择器", failure = true)
+                                                }
                                             } else {
                                                 restoreUri?.let { viewModel.inspect(it, submitted) }
                                                 restoreUri = null
@@ -648,7 +668,7 @@ internal fun rememberDataBackupSectionContent(
                     }
                 }
             }
-        } else if (host == null) {
+        } else {
             CompositionLocalProvider(LocalSettingsDetailStyle provides false) {
                 fallbackPasswordAction?.let { action ->
                     val export = action == "export"
@@ -663,21 +683,28 @@ internal fun rememberDataBackupSectionContent(
                             canEdit = true,
                             autoFocusReady = true,
                             onSubmit = { submitted ->
+                                val targetUri = restoreUri
                                 fallbackPasswordAction = null
                                 dismiss()
                                 if (export) {
                                     viewModel.prepareExport(submitted)
-                                    create.launch(
-                                        "SONG-${SimpleDateFormat("yyyyMMdd-HHmmss", Locale.US).format(Date())}.songbackup",
-                                    )
+                                    try {
+                                        create.launch(
+                                            "SONG-${SimpleDateFormat("yyyyMMdd-HHmmss", Locale.US).format(Date())}.songbackup",
+                                        )
+                                    } catch (_: ActivityNotFoundException) {
+                                        viewModel.export(null)
+                                        com.songguomusic.app.ui.components.AppNoticeCenter.post("当前设备没有可用的文件选择器", failure = true)
+                                    }
                                 } else {
-                                    restoreUri?.let { viewModel.inspect(it, submitted) }
+                                    targetUri?.let { viewModel.inspect(it, submitted) }
                                     restoreUri = null
                                 }
                             },
                         )
                     }
                 }
+                if (host == null || surfaceSource.returnAnchor(BackupRestoreSource) == null) {
                 viewModel.preview?.let { summary ->
                     val canAct = !viewModel.busy && !viewModel.restartReady
                     BackupFallbackGlassCard(
@@ -705,6 +732,7 @@ internal fun rememberDataBackupSectionContent(
                             )
                         }
                     }
+                }
                 }
             }
         }

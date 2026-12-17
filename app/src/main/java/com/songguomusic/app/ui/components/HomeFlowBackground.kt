@@ -26,7 +26,9 @@ import androidx.lifecycle.compose.currentStateAsState
 import androidx.palette.graphics.Palette
 import com.songguomusic.app.ui.motion.LocalDecorativeMotionAllowed
 import com.songguomusic.app.ui.motion.LocalSongMotion
-import com.songguomusic.app.util.loadArtworkBitmap
+import com.songguomusic.app.util.SuspendingLruCache
+import com.songguomusic.app.util.artworkDisplayIdentity
+import com.songguomusic.app.util.withReadOnlyArtworkBitmap
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
@@ -34,6 +36,8 @@ import kotlin.math.cos
 import kotlin.math.pow
 import kotlin.math.sin
 import kotlin.math.sqrt
+
+private val HOME_FLOW_COLOR_UNIFORMS = arrayOf("color0", "color1", "color2")
 
 /** One Home-only scene; state is observed by drawing, never by the page's content composition. */
 internal class HomeFlowScene(initialColors: List<Color>) {
@@ -91,6 +95,8 @@ internal fun homeFlowColorsFromBitmap(bitmap: Bitmap): List<Color> {
     return homeFlowReadableColors(List(3) { Color(selected[it.coerceAtMost(selected.lastIndex)].rgb) })
 }
 
+private val homeFlowColorsCache = SuspendingLruCache<String, List<Color>>(32, 10 * 60_000L)
+
 @Composable
 internal fun HomeFlowBackgroundSurface(
     artworkUri: Uri?,
@@ -112,8 +118,11 @@ internal fun HomeFlowBackgroundSurface(
     LaunchedEffect(context, artworkUri, fallbackKey) {
         val prepared = if (artworkUri == null) null else withContext(Dispatchers.IO) {
             try {
-                loadArtworkBitmap(context.applicationContext, artworkUri, 96)?.let { bitmap ->
-                    try { homeFlowColorsFromBitmap(bitmap) } finally { bitmap.recycle() }
+                val key = artworkDisplayIdentity(artworkUri.toString())
+                homeFlowColorsCache.getOrLoad(key) {
+                    withReadOnlyArtworkBitmap(context.applicationContext, artworkUri, 192) { bitmap ->
+                        homeFlowColorsFromBitmap(bitmap)
+                    }
                 }
             } catch (cancelled: CancellationException) {
                 throw cancelled
@@ -216,12 +225,16 @@ internal fun Modifier.homeFlowBackground(): Modifier = composed {
                 shader.setFloatUniform("resolution", viewport.width, viewport.height)
                 shader.setFloatUniform("origin", position.x, position.y)
                 shader.setFloatUniform("phase", phase)
-                colors.forEachIndexed { index, color -> shader.setFloatUniform("color$index", color.red, color.green, color.blue) }
+                for (index in colors.indices) {
+                    val color = colors[index]
+                    shader.setFloatUniform(HOME_FLOW_COLOR_UNIFORMS[index], color.red, color.green, color.blue)
+                }
                 drawRect(shaderBrush)
             } else {
                 val t = phase * (2f * Math.PI).toFloat()
                 drawRect(Color(colors[0].red * .66f, colors[0].green * .66f, colors[0].blue * .66f))
                 val radius = maxOf(viewport.width, viewport.height) * .82f
+                if (radius <= 0f) return@onDrawBehind
                 if (cachedRadius != radius || cachedColor1 != colors[1] || cachedColor2 != colors[2] ||
                     cachedBrush1 == null || cachedBrush2 == null) {
                     cachedRadius = radius

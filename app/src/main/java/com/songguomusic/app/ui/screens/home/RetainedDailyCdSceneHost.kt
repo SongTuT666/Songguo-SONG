@@ -91,6 +91,7 @@ internal class RetainedDailyCdScene(private val layer: GraphicsLayer) {
         // Only the projection observes this signal. The producer never subscribes to its writes.
         frames.contentSignal
         if (lease.isCurrent && currentLease === lease && recordedLease === lease &&
+            !layer.isReleased &&
             layer.size.width.toFloat() == scope.size.width &&
             layer.size.height.toFloat() == scope.size.height) {
             with(scope) { drawLayer(layer) }

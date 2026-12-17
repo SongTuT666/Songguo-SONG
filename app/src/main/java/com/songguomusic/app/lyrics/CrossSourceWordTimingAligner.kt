@@ -471,9 +471,7 @@ internal object CrossSourceWordTimingAligner {
     private fun computeRowDuration(lineStartMs: Long, words: List<LyricWord>): Long? {
         val lastEnd = words.maxOfOrNull { it.timeMs + it.durationMs.coerceAtMost(Long.MAX_VALUE - it.timeMs) }
             ?: return null
-        val firstStart = words.minOfOrNull(LyricWord::timeMs) ?: lineStartMs
-        val base = minOf(lineStartMs, firstStart)
-        return (lastEnd - base).takeIf { it > 0L }
+        return (lastEnd - lineStartMs).takeIf { it > 0L }
     }
 
     private data class InkChar(val value: Char, val start: Int, val end: Int)
@@ -510,6 +508,45 @@ internal object CrossSourceWordTimingAligner {
                 endChar = end,
             )
             minTargetStart = end
+        }
+        if (mapped.isEmpty()) return emptyList()
+        // Absorb non-whitespace punctuation (leading, inter-word, trailing) into adjacent words so
+        // AGSL illuminates punctuation uniformly and preserves the completed-line GPU fast path.
+        var cursor = 0
+        for (i in mapped.indices) {
+            val w = mapped[i]
+            if (cursor < w.startChar) {
+                var firstInk = cursor
+                while (firstInk < w.startChar && targetText[firstInk].isWhitespace()) firstInk++
+                if (firstInk < w.startChar) {
+                    if (i == 0) {
+                        mapped[0] = w.copy(
+                            text = targetText.substring(firstInk, w.endChar),
+                            startChar = firstInk,
+                        )
+                    } else {
+                        val prev = mapped[i - 1]
+                        var lastInk = w.startChar
+                        while (lastInk > firstInk && targetText[lastInk - 1].isWhitespace()) lastInk--
+                        mapped[i - 1] = prev.copy(
+                            text = targetText.substring(prev.startChar, lastInk),
+                            endChar = lastInk,
+                        )
+                    }
+                }
+            }
+            cursor = mapped[i].endChar
+        }
+        if (cursor < targetText.length) {
+            var trailingEnd = targetText.length
+            while (trailingEnd > cursor && targetText[trailingEnd - 1].isWhitespace()) trailingEnd--
+            if (trailingEnd > cursor) {
+                val tail = mapped.last()
+                mapped[mapped.lastIndex] = tail.copy(
+                    text = targetText.substring(tail.startChar, trailingEnd),
+                    endChar = trailingEnd,
+                )
+            }
         }
         return mapped
     }

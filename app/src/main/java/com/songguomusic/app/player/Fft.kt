@@ -50,39 +50,64 @@ object Fft {
         var stage = 0
         val stages = Integer.numberOfTrailingZeros(n)
         var len = 2
-        while (stage < stages) {
-            val wRe: Float
-            val wIm: Float
-            if (plan != null) {
-                wRe = plan.real[stage]
-                wIm = plan.imaginary[stage]
-            } else {
-                val ang = (2.0 * PI / len).toFloat()
-                wRe = cos(ang)
-                wIm = -sin(ang)
-            }
-            var i = 0
-            while (i < n) {
-                var curRe = 1f
-                var curIm = 0f
+        if (plan != null) {
+            val twRe = plan.twiddleRe
+            val twIm = plan.twiddleIm
+            while (stage < stages) {
                 val half = len shr 1
-                for (k in 0 until half) {
-                    val uRe = re[i + k]
-                    val uIm = im[i + k]
-                    val vRe = re[i + k + half] * curRe - im[i + k + half] * curIm
-                    val vIm = re[i + k + half] * curIm + im[i + k + half] * curRe
-                    re[i + k] = uRe + vRe
-                    im[i + k] = uIm + vIm
-                    re[i + k + half] = uRe - vRe
-                    im[i + k + half] = uIm - vIm
-                    val t = curRe * wRe - curIm * wIm
-                    curIm = curRe * wIm + curIm * wRe
-                    curRe = t
+                val base = half - 1
+                var i = 0
+                while (i < n) {
+                    var k = 0
+                    while (k < half) {
+                        val twIdx = base + k
+                        val curRe = twRe[twIdx]
+                        val curIm = twIm[twIdx]
+                        val i1 = i + k
+                        val i2 = i1 + half
+                        val uRe = re[i1]
+                        val uIm = im[i1]
+                        val vRe = re[i2] * curRe - im[i2] * curIm
+                        val vIm = re[i2] * curIm + im[i2] * curRe
+                        re[i1] = uRe + vRe
+                        im[i1] = uIm + vIm
+                        re[i2] = uRe - vRe
+                        im[i2] = uIm - vIm
+                        k++
+                    }
+                    i += len
                 }
-                i += len
+                len = len shl 1
+                stage++
             }
-            len = len shl 1
-            stage++
+        } else {
+            while (stage < stages) {
+                val ang = (2.0 * PI / len).toFloat()
+                val wRe = cos(ang)
+                val wIm = -sin(ang)
+                var i = 0
+                while (i < n) {
+                    var curRe = 1f
+                    var curIm = 0f
+                    val half = len shr 1
+                    for (k in 0 until half) {
+                        val uRe = re[i + k]
+                        val uIm = im[i + k]
+                        val vRe = re[i + k + half] * curRe - im[i + k + half] * curIm
+                        val vIm = re[i + k + half] * curIm + im[i + k + half] * curRe
+                        re[i + k] = uRe + vRe
+                        im[i + k] = uIm + vIm
+                        re[i + k + half] = uRe - vRe
+                        im[i + k + half] = uIm - vIm
+                        val t = curRe * wRe - curIm * wIm
+                        curIm = curRe * wIm + curIm * wRe
+                        curRe = t
+                    }
+                    i += len
+                }
+                len = len shl 1
+                stage++
+            }
         }
     }
 
@@ -95,12 +120,12 @@ object Fft {
         }
     }
 
-    /** Immutable preparation only. Butterfly arithmetic keeps its original Float order. */
+    /** Immutable preparation with flat per-stage twiddles (at most ~128 KiB across all cached powers). */
     private class Plan(size: Int) {
         val swaps = IntArray(size)
         val swapCount: Int
-        val real = FloatArray(Integer.numberOfTrailingZeros(size))
-        val imaginary = FloatArray(real.size)
+        val twiddleRe = FloatArray(size - 1)
+        val twiddleIm = FloatArray(size - 1)
 
         init {
             var count = 0
@@ -119,10 +144,15 @@ object Fft {
             }
             swapCount = count
             var len = 2
-            for (stage in real.indices) {
-                val angle = (2.0 * PI / len).toFloat()
-                real[stage] = cos(angle)
-                imaginary[stage] = -sin(angle)
+            while (len <= size) {
+                val half = len shr 1
+                val base = half - 1
+                val step = -2.0 * PI / len
+                for (k in 0 until half) {
+                    val angle = step * k
+                    twiddleRe[base + k] = cos(angle).toFloat()
+                    twiddleIm[base + k] = sin(angle).toFloat()
+                }
                 len = len shl 1
             }
         }

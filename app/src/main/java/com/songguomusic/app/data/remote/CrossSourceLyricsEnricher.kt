@@ -16,16 +16,22 @@ import java.util.concurrent.ConcurrentHashMap
 import javax.inject.Inject
 import javax.inject.Singleton
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.serialization.json.Json
@@ -98,30 +104,52 @@ class CrossSourceLyricsEnricher @Inject constructor(
     }
 
     private val memoryHits = LinkedHashMap<String, CachedEnrichment>(64, 0.75f, true)
-    private val manualMemory = ConcurrentHashMap<String, ManualOverride>()
-    private val manualLoaded = ConcurrentHashMap<String, Boolean>()
+    private val manualLock = Any()
+    private val manualMemory = LinkedHashMap<String, ManualOverride>(64, 0.75f, true)
+    private val manualLoaded = LinkedHashSet<String>(128)
+    private val manualPreloadInFlight = ConcurrentHashMap.newKeySet<String>()
     private val sessionMisses = ConcurrentHashMap<String, Long>()
+    private val preloadScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val locks = Array(16) { Mutex() }
     private val cacheDir by lazy { File(context.cacheDir, CACHE_DIR_NAME) }
     private val manualDir by lazy { File(cacheDir, MANUAL_DIR_NAME) }
     private val _overrideRevision = MutableStateFlow(0L)
     val overrideRevision: StateFlow<Long> = _overrideRevision.asStateFlow()
 
-    internal fun isOriginalOnlyOverride(song: Song): Boolean = readManualOverride(song) is ManualOverride.OriginalOnly
+    internal fun isOriginalOnlyOverride(song: Song): Boolean = peekManualOverrideNonBlocking(song) is ManualOverride.OriginalOnly
 
-    internal fun manualModeLabel(song: Song): String? = when (val o = readManualOverride(song)) {
+    internal fun manualModeLabel(song: Song): String? = when (val o = peekManualOverrideNonBlocking(song)) {
         null -> null
         ManualOverride.OriginalOnly -> "原源"
         is ManualOverride.Pinned -> o.label
     }
 
-    internal fun manualModeSource(song: Song): MusicSource? = when (val o = readManualOverride(song)) {
+    internal fun manualModeSource(song: Song): MusicSource? = when (val o = peekManualOverrideNonBlocking(song)) {
         is ManualOverride.Pinned -> when (o.cached.format) {
             LyricWordTimingFormat.KRC -> MusicSource.KUGOU
             LyricWordTimingFormat.QRC -> MusicSource.QQ
             else -> null
         }
         else -> null
+    }
+
+    /** Memory-only lookup safe on Main thread; schedules background IO load and bumps overrideRevision if present. */
+    private fun peekManualOverrideNonBlocking(song: Song): ManualOverride? {
+        val key = songOverrideKey(song)
+        synchronized(manualLock) {
+            if (key in manualLoaded) return manualMemory[key]
+        }
+        if (manualPreloadInFlight.add(key)) {
+            preloadScope.launch {
+                try {
+                    val loaded = readManualOverride(song)
+                    if (loaded != null) _overrideRevision.update { it + 1L }
+                } finally {
+                    manualPreloadInFlight.remove(key)
+                }
+            }
+        }
+        return null
     }
 
     /** Zero-network check against manual pin, in-memory, or disk cache for instant word-by-word display. */
@@ -184,6 +212,10 @@ class CrossSourceLyricsEnricher @Inject constructor(
             synchronized(memoryHits) { memoryHits[key] }?.let { cached ->
                 return@withLock withContext(Dispatchers.Default) { applyCached(document, cached) }
             }
+            val lockedMissAt = sessionMisses[key]
+            if (lockedMissAt != null && System.currentTimeMillis() - lockedMissAt < MISS_COOLDOWN_MS) {
+                return@withLock null
+            }
             val fromDisk = withContext(Dispatchers.IO) { readDiskCache(key) }
             if (fromDisk != null) {
                 rememberHit(key, fromDisk)
@@ -192,20 +224,31 @@ class CrossSourceLyricsEnricher @Inject constructor(
             }
 
             val found = withContext(Dispatchers.IO) {
-                // 1. Public Kugou KRC lookup (widest Chinese/Pop coverage, zero cookies).
-                val kugou = if (song.source != MusicSource.KUGOU) {
-                    withTimeoutOrNull(KUGOU_LOOKUP_TIMEOUT_MS) {
-                        fetchBestKugouKrc(cleanTitle, cleanArtist, song.durationMs, document)
+                // Race Kugou KRC and QQ QRC concurrently when eligible, preserving Kugou-first preference
+                // and cancelling QQ immediately on a Kugou hit to halve fallback/miss latency.
+                coroutineScope {
+                    val kugouJob = if (song.source != MusicSource.KUGOU) {
+                        async {
+                            withTimeoutOrNull(KUGOU_LOOKUP_TIMEOUT_MS) {
+                                fetchBestKugouKrc(cleanTitle, cleanArtist, song.durationMs, document)
+                            }
+                        }
+                    } else null
+                    val qqJob = if (song.source != MusicSource.QQ) {
+                        async {
+                            withTimeoutOrNull(QQ_LOOKUP_TIMEOUT_MS) {
+                                fetchBestQqQrc(cleanTitle, cleanArtist, song.durationMs, document)
+                            }
+                        }
+                    } else null
+                    val kugou = kugouJob?.await()
+                    if (kugou != null) {
+                        qqJob?.cancel()
+                        kugou
+                    } else {
+                        qqJob?.await()
                     }
-                } else null
-                if (kugou != null) return@withContext kugou
-
-                // 2. Public anonymous QQ QRC lookup (strong Western/Japanese/Cantonese/classic coverage).
-                if (song.source != MusicSource.QQ) {
-                    withTimeoutOrNull(QQ_LOOKUP_TIMEOUT_MS) {
-                        fetchBestQqQrc(cleanTitle, cleanArtist, song.durationMs, document)
-                    }
-                } else null
+                }
             }
 
             if (found != null) {
@@ -215,7 +258,7 @@ class CrossSourceLyricsEnricher @Inject constructor(
                 withContext(Dispatchers.IO) { writeDiskCache(key, cached) }
                 enrichedDoc
             } else {
-                sessionMisses[key] = System.currentTimeMillis()
+                recordSessionMiss(key)
                 null
             }
         }
@@ -535,42 +578,49 @@ class CrossSourceLyricsEnricher @Inject constructor(
                     val items = searchKugouCandidates(kugouKeyword, if (rawQuery == null) song.durationMs else 0L)
                         .sortedWith(kugouCandidateComparator(if (rawQuery == null) song.durationMs else 0L))
                         .take(5)
-                    items.mapNotNull { cand ->
-                        val id = (cand["id"] as? JsonPrimitive)?.contentOrNull
-                            ?: (cand["download_id"] as? JsonPrimitive)?.contentOrNull
-                            ?: return@mapNotNull null
-                        val content = downloadKugouKrc(cand) ?: return@mapNotNull null
-                        val payload = decodeKugouKrcPayload(content, json) ?: return@mapNotNull null
-                        val rawKrc = payload.wordTimedLyrics ?: return@mapNotNull null
-                        val parsed = CrossSourceWordTimingAligner.attachAuxiliaryLrc(
-                            WordTimedLyricsParser.parse(rawKrc, LyricWordTimingFormat.KRC),
-                            payload.translationLrc,
-                            payload.romanizationLrc,
-                        )
-                        if (parsed.isEmpty()) return@mapNotNull null
-                        val alignCheck = document?.let { CrossSourceWordTimingAligner.align(it, parsed, SOURCE_TAG_KRC) }
-                        val rawDur = (cand["duration"] as? JsonPrimitive)?.longOrNull
-                            ?: (cand["duration"] as? JsonPrimitive)?.contentOrNull?.toLongOrNull()
-                            ?: 0L
-                        val durMs = if (rawDur in 1..9_999) rawDur * 1_000L else rawDur
-                        LyricMatchCandidate(
-                            id = "krc:$id",
-                            title = (cand["song"] as? JsonPrimitive)?.contentOrNull?.takeIf(String::isNotBlank) ?: cleanTitle,
-                            artist = (cand["singer"] as? JsonPrimitive)?.contentOrNull.orEmpty(),
-                            durationMs = durMs,
-                            sourceLabel = "酷狗 KRC",
-                            platformSource = MusicSource.KUGOU,
-                            hasWords = parsed.any { it.words.isNotEmpty() },
-                            hasTranslation = !payload.translationLrc.isNullOrBlank(),
-                            hasRomanization = !payload.romanizationLrc.isNullOrBlank(),
-                            matchedLines = alignCheck?.matchedLines ?: parsed.size,
-                            eligibleLines = alignCheck?.eligibleLines ?: parsed.size,
-                            format = LyricWordTimingFormat.KRC,
-                            sourceTag = SOURCE_TAG_KRC,
-                            rawWordLyrics = rawKrc,
-                            translationLrc = payload.translationLrc,
-                            romanizationLrc = payload.romanizationLrc,
-                        )
+                    val sem = Semaphore(3)
+                    coroutineScope {
+                        items.map { cand ->
+                            async {
+                                sem.withPermit {
+                                    val id = (cand["id"] as? JsonPrimitive)?.contentOrNull
+                                        ?: (cand["download_id"] as? JsonPrimitive)?.contentOrNull
+                                        ?: return@withPermit null
+                                    val content = downloadKugouKrc(cand) ?: return@withPermit null
+                                    val payload = decodeKugouKrcPayload(content, json) ?: return@withPermit null
+                                    val rawKrc = payload.wordTimedLyrics ?: return@withPermit null
+                                    val parsed = CrossSourceWordTimingAligner.attachAuxiliaryLrc(
+                                        WordTimedLyricsParser.parse(rawKrc, LyricWordTimingFormat.KRC),
+                                        payload.translationLrc,
+                                        payload.romanizationLrc,
+                                    )
+                                    if (parsed.isEmpty()) return@withPermit null
+                                    val alignCheck = document?.let { CrossSourceWordTimingAligner.align(it, parsed, SOURCE_TAG_KRC) }
+                                    val rawDur = (cand["duration"] as? JsonPrimitive)?.longOrNull
+                                        ?: (cand["duration"] as? JsonPrimitive)?.contentOrNull?.toLongOrNull()
+                                        ?: 0L
+                                    val durMs = if (rawDur in 1..9_999) rawDur * 1_000L else rawDur
+                                    LyricMatchCandidate(
+                                        id = "krc:$id",
+                                        title = (cand["song"] as? JsonPrimitive)?.contentOrNull?.takeIf(String::isNotBlank) ?: cleanTitle,
+                                        artist = (cand["singer"] as? JsonPrimitive)?.contentOrNull.orEmpty(),
+                                        durationMs = durMs,
+                                        sourceLabel = "酷狗 KRC",
+                                        platformSource = MusicSource.KUGOU,
+                                        hasWords = parsed.any { it.words.isNotEmpty() },
+                                        hasTranslation = !payload.translationLrc.isNullOrBlank(),
+                                        hasRomanization = !payload.romanizationLrc.isNullOrBlank(),
+                                        matchedLines = alignCheck?.matchedLines ?: parsed.size,
+                                        eligibleLines = alignCheck?.eligibleLines ?: parsed.size,
+                                        format = LyricWordTimingFormat.KRC,
+                                        sourceTag = SOURCE_TAG_KRC,
+                                        rawWordLyrics = rawKrc,
+                                        translationLrc = payload.translationLrc,
+                                        romanizationLrc = payload.romanizationLrc,
+                                    )
+                                }
+                            }
+                        }.awaitAll().filterNotNull()
                     }
                 }.orEmpty()
             }
@@ -607,77 +657,84 @@ class CrossSourceLyricsEnricher @Inject constructor(
                         ?.get("list") as? JsonArray
                         ?: return@withTimeoutOrNull emptyList()
 
-                    list.mapNotNull { it as? JsonObject }.take(4).mapNotNull { item ->
-                        val mid = (item["mid"] as? JsonPrimitive)?.contentOrNull?.takeIf(String::isNotBlank)
-                            ?: return@mapNotNull null
-                        val songId = (item["id"] as? JsonPrimitive)?.longOrNull
-                        val lyricBody = buildJsonObject {
-                            put("comm", buildJsonObject {
-                                put("ct", 24)
-                                put("cv", 4747474)
-                                put("platform", "yqq.json")
-                            })
-                            put("lyric", buildJsonObject {
-                                put("module", "music.musichallSong.PlayLyricInfo")
-                                put("method", "GetPlayLyricInfo")
-                                put("param", buildJsonObject {
-                                    put("songMid", mid)
-                                    songId?.let { put("songId", it) }
-                                    put("type", 1)
-                                    put("crypt", 1)
-                                    put("qrc", 1)
-                                    put("trans", 1)
-                                    put("roma", 1)
-                                })
-                            })
-                        }
-                        val lyricReq = Request.Builder()
-                            .url(QQ_MUSICU_URL)
-                            .header("User-Agent", WEB_USER_AGENT)
-                            .header("Referer", "https://y.qq.com/")
-                            .post(lyricBody.toString().toRequestBody(JSON_MEDIA_TYPE))
-                            .build()
-                        val lyricRoot = executeJson(lyricReq) ?: return@mapNotNull null
-                        val data = (lyricRoot["lyric"] as? JsonObject)?.get("data") as? JsonObject
-                            ?: return@mapNotNull null
-                        val payload = qqLyricPayload(
-                            (data["lyric"] as? JsonPrimitive)?.contentOrNull,
-                            (data["trans"] as? JsonPrimitive)?.contentOrNull,
-                            (data["qrc"] as? JsonPrimitive)?.contentOrNull,
-                            (data["roma"] as? JsonPrimitive)?.contentOrNull,
-                        ) ?: return@mapNotNull null
-                        val rawQrc = payload.wordTimedLyrics ?: return@mapNotNull null
-                        val parsed = CrossSourceWordTimingAligner.attachAuxiliaryLrc(
-                            WordTimedLyricsParser.parse(rawQrc, LyricWordTimingFormat.QRC),
-                            payload.translationLrc,
-                            payload.romanizationLrc,
-                        )
-                        if (parsed.isEmpty()) return@mapNotNull null
-                        val alignCheck = document?.let { CrossSourceWordTimingAligner.align(it, parsed, SOURCE_TAG_QRC) }
-                        val singerNames = (item["singer"] as? JsonArray)
-                            ?.mapNotNull { (it as? JsonObject)?.get("name")?.let { n -> (n as? JsonPrimitive)?.contentOrNull } }
-                            ?.joinToString(" / ").orEmpty()
-                        val intervalSec = (item["interval"] as? JsonPrimitive)?.longOrNull ?: 0L
-                        LyricMatchCandidate(
-                            id = "qrc:$mid",
-                            title = (item["title"] as? JsonPrimitive)?.contentOrNull?.takeIf(String::isNotBlank)
-                                ?: (item["name"] as? JsonPrimitive)?.contentOrNull?.takeIf(String::isNotBlank)
-                                ?: cleanTitle,
-                            artist = singerNames,
-                            durationMs = intervalSec * 1_000L,
-                            sourceLabel = "QQ QRC",
-                            platformSource = MusicSource.QQ,
-                            hasWords = parsed.any { it.words.isNotEmpty() },
-                            hasTranslation = !payload.translationLrc.isNullOrBlank(),
-                            hasRomanization = !payload.romanizationLrc.isNullOrBlank(),
-                            matchedLines = alignCheck?.matchedLines ?: parsed.size,
-                            eligibleLines = alignCheck?.eligibleLines ?: parsed.size,
-                            format = LyricWordTimingFormat.QRC,
-                            sourceTag = SOURCE_TAG_QRC,
-                            rawWordLyrics = rawQrc,
-                            translationLrc = payload.translationLrc,
-                            romanizationLrc = payload.romanizationLrc,
-                        )
+                    val sem = Semaphore(3)
+                    coroutineScope {
+                        list.mapNotNull { it as? JsonObject }.take(4).map { item ->
+                            async {
+                                sem.withPermit {
+                                    val mid = (item["mid"] as? JsonPrimitive)?.contentOrNull?.takeIf(String::isNotBlank)
+                                        ?: return@withPermit null
+                                    val songId = (item["id"] as? JsonPrimitive)?.longOrNull
+                                    val lyricBody = buildJsonObject {
+                                        put("comm", buildJsonObject {
+                                            put("ct", 24)
+                                            put("cv", 4747474)
+                                            put("platform", "yqq.json")
+                                        })
+                                        put("lyric", buildJsonObject {
+                                            put("module", "music.musichallSong.PlayLyricInfo")
+                                            put("method", "GetPlayLyricInfo")
+                                            put("param", buildJsonObject {
+                                                put("songMid", mid)
+                                                songId?.let { put("songId", it) }
+                                                put("type", 1)
+                                                put("crypt", 1)
+                                                put("qrc", 1)
+                                                put("trans", 1)
+                                                put("roma", 1)
+                                            })
+                                        })
+                                    }
+                                    val lyricReq = Request.Builder()
+                                        .url(QQ_MUSICU_URL)
+                                        .header("User-Agent", WEB_USER_AGENT)
+                                        .header("Referer", "https://y.qq.com/")
+                                        .post(lyricBody.toString().toRequestBody(JSON_MEDIA_TYPE))
+                                        .build()
+                                    val lyricRoot = executeJson(lyricReq) ?: return@withPermit null
+                                    val data = (lyricRoot["lyric"] as? JsonObject)?.get("data") as? JsonObject
+                                        ?: return@withPermit null
+                                    val payload = qqLyricPayload(
+                                        (data["lyric"] as? JsonPrimitive)?.contentOrNull,
+                                        (data["trans"] as? JsonPrimitive)?.contentOrNull,
+                                        (data["qrc"] as? JsonPrimitive)?.contentOrNull,
+                                        (data["roma"] as? JsonPrimitive)?.contentOrNull,
+                                    ) ?: return@withPermit null
+                                    val rawQrc = payload.wordTimedLyrics ?: return@withPermit null
+                                    val parsed = CrossSourceWordTimingAligner.attachAuxiliaryLrc(
+                                        WordTimedLyricsParser.parse(rawQrc, LyricWordTimingFormat.QRC),
+                                        payload.translationLrc,
+                                        payload.romanizationLrc,
+                                    )
+                                    if (parsed.isEmpty()) return@withPermit null
+                                    val alignCheck = document?.let { CrossSourceWordTimingAligner.align(it, parsed, SOURCE_TAG_QRC) }
+                                    val singerNames = (item["singer"] as? JsonArray)
+                                        ?.mapNotNull { (it as? JsonObject)?.get("name")?.let { n -> (n as? JsonPrimitive)?.contentOrNull } }
+                                        ?.joinToString(" / ").orEmpty()
+                                    val intervalSec = (item["interval"] as? JsonPrimitive)?.longOrNull ?: 0L
+                                    LyricMatchCandidate(
+                                        id = "qrc:$mid",
+                                        title = (item["title"] as? JsonPrimitive)?.contentOrNull?.takeIf(String::isNotBlank)
+                                            ?: (item["name"] as? JsonPrimitive)?.contentOrNull?.takeIf(String::isNotBlank)
+                                            ?: cleanTitle,
+                                        artist = singerNames,
+                                        durationMs = intervalSec * 1_000L,
+                                        sourceLabel = "QQ QRC",
+                                        platformSource = MusicSource.QQ,
+                                        hasWords = parsed.any { it.words.isNotEmpty() },
+                                        hasTranslation = !payload.translationLrc.isNullOrBlank(),
+                                        hasRomanization = !payload.romanizationLrc.isNullOrBlank(),
+                                        matchedLines = alignCheck?.matchedLines ?: parsed.size,
+                                        eligibleLines = alignCheck?.eligibleLines ?: parsed.size,
+                                        format = LyricWordTimingFormat.QRC,
+                                        sourceTag = SOURCE_TAG_QRC,
+                                        rawWordLyrics = rawQrc,
+                                        translationLrc = payload.translationLrc,
+                                        romanizationLrc = payload.romanizationLrc,
+                                    )
+                                }
+                            }
+                        }.awaitAll().filterNotNull()
                     }
                 }.orEmpty()
             }
@@ -693,40 +750,43 @@ class CrossSourceLyricsEnricher @Inject constructor(
     }
 
     /** Persists a per-song manual lyric selection (Auto, Original-Only, or a chosen KRC/QRC candidate). */
+    private val manualDiskLock = Any()
+    private val manualWriteMutexes = Array(16) { Mutex() }
+
     internal suspend fun applyManualSelection(song: Song, candidateId: String, candidate: LyricMatchCandidate? = null) {
         val songHash = songOverrideKey(song)
-        withContext(Dispatchers.IO) {
-            val file = File(manualDir, "$songHash.txt")
-            when (candidateId) {
-                LyricMatchCandidate.ID_AUTO -> {
-                    manualMemory.remove(songHash)
-                    manualLoaded[songHash] = true
-                    runCatching { file.delete() }
-                }
-                LyricMatchCandidate.ID_ORIGINAL -> {
-                    manualMemory[songHash] = ManualOverride.OriginalOnly
-                    manualLoaded[songHash] = true
-                    runCatching {
-                        if (!manualDir.exists()) manualDir.mkdirs()
-                        file.writeText("ORIGINAL_ONLY", Charsets.UTF_8)
+        val writeMutex = manualWriteMutexes[(songHash.hashCode() and Int.MAX_VALUE) % manualWriteMutexes.size]
+        writeMutex.withLock {
+            withContext(Dispatchers.IO) {
+                val file = File(manualDir, "$songHash.txt")
+                when (candidateId) {
+                    LyricMatchCandidate.ID_AUTO -> {
+                        synchronized(manualDiskLock) {
+                            runCatching { file.delete() }
+                            synchronized(manualLock) { recordManualOverrideLocked(songHash, null) }
+                        }
                     }
-                }
-                else -> {
-                    val format = candidate?.format ?: return@withContext
-                    val sourceTag = candidate.sourceTag ?: return@withContext
-                    val raw = candidate.rawWordLyrics ?: return@withContext
-                    val cached = CachedEnrichment(
-                        format = format,
-                        sourceTag = sourceTag,
-                        rawWordLyrics = raw,
-                        translationLrc = candidate.translationLrc,
-                        romanizationLrc = candidate.romanizationLrc,
-                    )
-                    val pinned = ManualOverride.Pinned(candidate.sourceLabel, cached)
-                    manualMemory[songHash] = pinned
-                    manualLoaded[songHash] = true
-                    runCatching {
-                        if (!manualDir.exists()) manualDir.mkdirs()
+                    LyricMatchCandidate.ID_ORIGINAL -> {
+                        synchronized(manualDiskLock) {
+                            runCatching {
+                                if (!manualDir.exists()) manualDir.mkdirs()
+                                file.writeText("ORIGINAL_ONLY", Charsets.UTF_8)
+                            }
+                            synchronized(manualLock) { recordManualOverrideLocked(songHash, ManualOverride.OriginalOnly) }
+                        }
+                    }
+                    else -> {
+                        val format = candidate?.format ?: return@withContext
+                        val sourceTag = candidate.sourceTag ?: return@withContext
+                        val raw = candidate.rawWordLyrics ?: return@withContext
+                        val cached = CachedEnrichment(
+                            format = format,
+                            sourceTag = sourceTag,
+                            rawWordLyrics = raw,
+                            translationLrc = candidate.translationLrc,
+                            romanizationLrc = candidate.romanizationLrc,
+                        )
+                        val pinned = ManualOverride.Pinned(candidate.sourceLabel, cached)
                         val content = buildString {
                             append(format.name).append('|').append(sourceTag).append('|').append(candidate.sourceLabel).append('\n')
                             append(raw)
@@ -735,11 +795,17 @@ class CrossSourceLyricsEnricher @Inject constructor(
                                 append(CACHE_SECTION_SEPARATOR).append(candidate.romanizationLrc.orEmpty())
                             }
                         }
-                        val temp = File(manualDir, "$songHash.tmp")
-                        temp.writeText(content, Charsets.UTF_8)
-                        if (!temp.renameTo(file)) {
-                            temp.copyTo(file, overwrite = true)
-                            temp.delete()
+                        synchronized(manualDiskLock) {
+                            runCatching {
+                                if (!manualDir.exists()) manualDir.mkdirs()
+                                val temp = File(manualDir, "$songHash.tmp")
+                                temp.writeText(content, Charsets.UTF_8)
+                                if (!temp.renameTo(file)) {
+                                    temp.copyTo(file, overwrite = true)
+                                    temp.delete()
+                                }
+                            }
+                            synchronized(manualLock) { recordManualOverrideLocked(songHash, pinned) }
                         }
                     }
                 }
@@ -750,26 +816,69 @@ class CrossSourceLyricsEnricher @Inject constructor(
 
     private fun readManualOverride(song: Song): ManualOverride? {
         val key = songOverrideKey(song)
-        if (manualLoaded[key] == true) return manualMemory[key]
-        val parsed = runCatching {
-            val file = File(manualDir, "$key.txt")
-            if (!file.isFile || file.length() !in 4L..MAX_CACHE_FILE_BYTES) return@runCatching null
-            val text = file.readText(Charsets.UTF_8)
-            if (text.trim() == "ORIGINAL_ONLY") return@runCatching ManualOverride.OriginalOnly
-            val nl = text.indexOf('\n')
-            if (nl <= 0) return@runCatching null
-            val header = text.substring(0, nl).split('|')
-            if (header.size < 3) return@runCatching null
-            val format = LyricWordTimingFormat.entries.firstOrNull { it.name == header[0] } ?: return@runCatching null
-            val sections = text.substring(nl + 1).split(CACHE_SECTION_SEPARATOR)
-            val raw = sections.getOrNull(0)?.takeIf(String::isNotBlank) ?: return@runCatching null
-            val trans = sections.getOrNull(1)?.takeIf(String::isNotBlank)
-            val roma = sections.getOrNull(2)?.takeIf(String::isNotBlank)
-            ManualOverride.Pinned(header[2], CachedEnrichment(format, header[1], raw, trans, roma))
-        }.getOrNull()
-        if (parsed != null) manualMemory[key] = parsed else manualMemory.remove(key)
-        manualLoaded[key] = true
-        return parsed
+        synchronized(manualLock) {
+            if (key in manualLoaded) return manualMemory[key]
+        }
+        synchronized(manualDiskLock) {
+            val parsed = runCatching {
+                val file = File(manualDir, "$key.txt")
+                if (!file.isFile || file.length() !in 4L..MAX_CACHE_FILE_BYTES) return@runCatching null
+                val text = file.readText(Charsets.UTF_8)
+                if (text.trim() == "ORIGINAL_ONLY") return@runCatching ManualOverride.OriginalOnly
+                val nl = text.indexOf('\n')
+                if (nl <= 0) return@runCatching null
+                val header = text.substring(0, nl).split('|')
+                if (header.size < 3) return@runCatching null
+                val format = LyricWordTimingFormat.entries.firstOrNull { it.name == header[0] } ?: return@runCatching null
+                val sections = text.substring(nl + 1).split(CACHE_SECTION_SEPARATOR)
+                val raw = sections.getOrNull(0)?.takeIf(String::isNotBlank) ?: return@runCatching null
+                val trans = sections.getOrNull(1)?.takeIf(String::isNotBlank)
+                val roma = sections.getOrNull(2)?.takeIf(String::isNotBlank)
+                ManualOverride.Pinned(header[2], CachedEnrichment(format, header[1], raw, trans, roma))
+            }.getOrNull()
+            synchronized(manualLock) {
+                if (key in manualLoaded) return manualMemory[key]
+                recordManualOverrideLocked(key, parsed)
+                return parsed
+            }
+        }
+    }
+
+    private fun recordManualOverrideLocked(key: String, override: ManualOverride?) {
+        if (override != null) {
+            manualMemory[key] = override
+            while (manualMemory.size > MAX_MANUAL_MEMORY_ENTRIES) {
+                val oldest = manualMemory.entries.iterator().next().key
+                manualMemory.remove(oldest)
+                manualLoaded.remove(oldest)
+            }
+        } else {
+            manualMemory.remove(key)
+        }
+        manualLoaded.remove(key)
+        manualLoaded.add(key)
+        while (manualLoaded.size > MAX_MANUAL_LOADED_ENTRIES) {
+            val oldest = manualLoaded.iterator().next()
+            manualLoaded.remove(oldest)
+            manualMemory.remove(oldest)
+        }
+    }
+
+    private fun recordSessionMiss(key: String) {
+        val now = System.currentTimeMillis()
+        sessionMisses[key] = now
+        if (sessionMisses.size > MAX_SESSION_MISSES) {
+            val cutoff = now - MISS_COOLDOWN_MS
+            sessionMisses.entries.removeIf { it.value < cutoff }
+            if (sessionMisses.size > MAX_SESSION_MISSES) {
+                val overflow = (sessionMisses.size - MAX_SESSION_MISSES / 2).coerceAtLeast(0)
+                if (overflow > 0) {
+                    sessionMisses.entries.sortedBy { it.value }
+                        .take(overflow)
+                        .forEach { sessionMisses.remove(it.key) }
+                }
+            }
+        }
     }
 
     private fun songOverrideKey(song: Song): String {
@@ -867,16 +976,22 @@ class CrossSourceLyricsEnricher @Inject constructor(
     }
 
     private fun cleanQuerySegment(raw: String): String = raw
-        .replace(Regex("""[\r\n\t]+"""), " ")
-        .replace(Regex("""\s+"""), " ")
+        .replace(LINE_BREAKS_REGEX, " ")
+        .replace(WHITESPACE_REGEX, " ")
         .trim()
 
     private fun stripBracketedSuffix(title: String): String = title
-        .replace(Regex("""\s*[\(（\[【][^\)）\]】]*[\)）\]】]\s*$"""), "")
+        .replace(BRACKETED_SUFFIX_REGEX, "")
         .trim()
 
     private companion object {
         const val TAG = "SongCrossLyrics"
+        val LINE_BREAKS_REGEX = Regex("""[\r\n\t]+""")
+        val WHITESPACE_REGEX = Regex("""\s+""")
+        val BRACKETED_SUFFIX_REGEX = Regex("""\s*[\(（\[【][^\)）\]】]*[\)）\]】]\s*$""")
+        const val MAX_MANUAL_MEMORY_ENTRIES = 64
+        const val MAX_MANUAL_LOADED_ENTRIES = 256
+        const val MAX_SESSION_MISSES = 256
         const val CACHE_DIR_NAME = "cross-source-word-lyrics-v1"
         const val MANUAL_DIR_NAME = "manual"
         const val CACHE_SECTION_SEPARATOR = "\n\u001E---SONG-AUX-V2---\u001E\n"

@@ -190,6 +190,7 @@ internal fun BoxScope.HomeModuleTray(
             closing = true
         }
     }
+    val latestRequestDismiss by rememberUpdatedState(requestDismiss)
     val sheetClosed by remember(reveal) { derivedStateOf { reveal.value == 0f } }
     LaunchedEffect(closing, sheetClosed, returningCard != null) {
         if (closing && sheetClosed && returningCard == null) dismiss()
@@ -230,7 +231,7 @@ internal fun BoxScope.HomeModuleTray(
             val lifted = dragging != null || (retreatOnClose ?: 0f) > 0f
             alpha = reveal.value.coerceIn(0f, 1f) * if (lifted) .09f else .30f
         }
-            .background(Color.Black).pointerInput(Unit) { detectTapGestures { requestDismiss() } })
+            .background(Color.Black).pointerInput(Unit) { detectTapGestures { latestRequestDismiss() } })
 
         CompositionLocalProvider(
             LocalPagerTapRecovery provides null,
@@ -290,7 +291,7 @@ internal fun BoxScope.HomeModuleTray(
                                 verticalArrangement = Arrangement.spacedBy(12.dp),
                                 userScrollEnabled = !closing,
                             ) {
-                                items(displayedChoices, key = HomeModule::id) { module ->
+                                items(displayedChoices, key = HomeModule::id, contentType = { "home_tray_card" }) { module ->
                                     StoredHomeCard(
                                         module = module,
                                         enabled = !closing,

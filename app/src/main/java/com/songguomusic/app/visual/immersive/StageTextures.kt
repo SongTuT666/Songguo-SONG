@@ -34,6 +34,10 @@ internal class StageTextures {
         }
     }
 
+    fun hasCard(key: StageCardTextureKey): Boolean = cards.containsKey(key)
+
+    fun peekCard(key: StageCardTextureKey): StageTexture? = cards[key]
+
     fun card(card: StageCard, width: Int = 1024, darkInk: Boolean = false, textColorArgb: Int? = null): StageTexture {
         val artwork = card.artwork?.takeUnless { it.isRecycled }
         val key = StageCardTextureKey(card.key, card.title, card.subtitle, artwork, artwork?.generationId ?: 0, width,

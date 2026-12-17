@@ -37,6 +37,26 @@ class QishuiQueueAdmissionTest {
     private val other = local.copy(id = 91L, source = MusicSource.KUGOU, remoteId = "91",
         remoteStreamUrl = "https://example.invalid/neighbor")
 
+    @Test fun membershipUpgradeWithTheSameLoginCanReplaceAnOldTrial() {
+        val previous = PlatformSession(MusicSource.QISHUI, loggedIn = true, writeReady = true,
+            userId = "fixture", credentialGeneration = "one", vipType = 0, vipKnown = true)
+        val vip = previous.copy(vipType = 1)
+        assertTrue(gainedQishuiPlaybackAccess(previous, vip))
+        assertTrue(gainedQishuiPlaybackAccess(previous.copy(vipKnown = false), vip))
+        assertFalse(gainedQishuiPlaybackAccess(vip, vip.copy(nickname = "refreshed")))
+        assertFalse(gainedQishuiPlaybackAccess(vip, previous))
+        assertFalse(gainedQishuiPlaybackAccess(null, vip))
+        assertFalse(gainedQishuiPlaybackAccess(previous, vip.copy(credentialGeneration = "two")))
+        assertFalse(gainedQishuiPlaybackAccess(previous, vip.copy(loggedIn = false)))
+    }
+
+    @Test fun retryOnlySignedInQishuiTrialsWhenReusingAQueueOrBufferedUrl() {
+        assertTrue(catalog.needsQishuiTrialRefresh(loggedIn = true))
+        assertFalse(catalog.needsQishuiTrialRefresh(loggedIn = false))
+        assertFalse(catalog.copy(isTrial = false).needsQishuiTrialRefresh(loggedIn = true))
+        assertFalse(other.copy(isTrial = true).needsQishuiTrialRefresh(loggedIn = true))
+    }
+
     @Test fun legacySelectionKeepsItsOwnMetadataPositionAndNeighborsWithoutRestoringAnyTransport() = runBlocking<Unit> {
         val queue = listOf(local, catalog.copy(title = "First occurrence"), other, catalog)
         val savedIndex = 3

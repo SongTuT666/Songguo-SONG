@@ -177,10 +177,7 @@
   function applyProjection(cameraObject, scale, offsetY) {
     var matrix = cameraObject.projectionMatrix.elements;
     for (var i = 0; i < 16; i++) baseProjection[i] = matrix[i];
-    savedInverse = !!(cameraObject.projectionMatrixInverse && cameraObject.projectionMatrixInverse.elements);
-    if (savedInverse) {
-      for (var j = 0; j < 16; j++) baseInverse[j] = cameraObject.projectionMatrixInverse.elements[j];
-    }
+    savedInverse = false;
     // Scale the X and Y clip rows equally. Add the Y translation multiplied by
     // clip W, so all depths and both the album and lyrics receive the same NDC
     // motion. The Z/W rows, camera.fov, aspect, world matrices and object scales stay intact.
@@ -194,9 +191,6 @@
       matrix[offset + 1] = baseProjection[offset + 1] * scale + baseProjection[offset + 3] * offsetY;
     }
     for (var k = 0; k < 16; k++) appliedProjection[k] = matrix[k];
-    if (savedInverse) {
-      cameraObject.projectionMatrixInverse.copy(cameraObject.projectionMatrix).invert();
-    }
     appliedCamera = cameraObject;
     applied = true;
   }

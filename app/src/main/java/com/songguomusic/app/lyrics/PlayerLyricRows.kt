@@ -135,7 +135,8 @@ internal fun formatMergedClausesForDisplay(line: LyricLine): LyricLine {
                 }
                 append(sepChar)
             }
-            for (p in prevEnd..cs) offsets[p] = length
+            val mapFrom = if (i == 0) 0 else prevEnd + 1
+            for (p in mapFrom..cs) offsets[p] = length
             for (p in cs until ce) {
                 offsets[p] = length
                 append(text[p])

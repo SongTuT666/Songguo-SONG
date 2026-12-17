@@ -132,7 +132,13 @@ class RemoteMusicRepository @Inject constructor(
             if ((primary["code"] as? kotlinx.serialization.json.JsonPrimitive)?.content?.toIntOrNull() == 200) {
                 primary
             } else {
-                runCatching { api.search(query, limit = limit, offset = offset) }.getOrDefault(primary)
+                try {
+                    api.search(query, limit = limit, offset = offset)
+                } catch (cancelled: CancellationException) {
+                    throw cancelled
+                } catch (_: Exception) {
+                    primary
+                }
             }
         } catch (cancelled: CancellationException) {
             throw cancelled
@@ -189,6 +195,7 @@ class RemoteMusicRepository @Inject constructor(
         val primaryCookie: String?,
         val primarySvip: Boolean?,
         val platformCredentialGeneration: String?,
+        val platformVipType: Int?,
         val privateEnabled: Boolean,
         val privateCredential: PrivatePlaybackCredential?,
     ) {
@@ -330,7 +337,7 @@ class RemoteMusicRepository @Inject constructor(
                 platformEdition = platformEdition,
                 platformDailyCheckIn = platformDailyCheckIn))
         return PlaybackResolutionSnapshot(identity, primaryAccount, primaryCookie, primarySvip, generation,
-            privateEnabled, privateCredential)
+            platformVipType, privateEnabled, privateCredential)
     }
 
     private suspend fun resolvePlaybackUncoordinated(
@@ -372,7 +379,13 @@ class RemoteMusicRepository @Inject constructor(
                 accountRepository.playbackAccountSvip(credential.cookie, credential.userId.toLongOrNull() ?: return PlaybackResolution(null)) else null
             resolveNeteasePlayback(song, quality, strict, credential.cookie, svip)
         } else if (song.source == MusicSource.KUGOU) {
-            val result = experimentalProviders.resolve(song, quality, credential.cookie, strictQuality = strict)
+            val result = experimentalProviders.resolve(
+                song = song,
+                requestedQuality = quality,
+                playbackCookie = credential.cookie,
+                strictQuality = strict,
+                allowTokenRefresh = false,
+            )
             if (strict) result.requireExactQuality(song.source, quality) else result
         } else PlaybackResolution(null)
     }
@@ -393,6 +406,8 @@ class RemoteMusicRepository @Inject constructor(
                 playbackCookie = if (pinCookie) snapshot?.primaryCookie else null,
                 strictQuality = strictQuality,
                 pinPlaybackCookie = pinCookie,
+                playbackVipType = if (pinCookie) snapshot?.platformVipType else null,
+                allowTokenRefresh = true,
             )
             return if (strictQuality) {
                 resolution.requireExactQuality(song.source, requestedQuality)
@@ -546,6 +561,13 @@ class RemoteMusicRepository @Inject constructor(
                 lastMessage = "网易云${playbackQualityLongLabel(MusicSource.NETEASE, candidate)}请求失败"
                 continue
             }
+            if (cookie != null && response.code == 301) {
+                return PlaybackResolution(
+                    song = null,
+                    message = "网易云音乐登录已过期，请重新登录",
+                    failureKind = PlaybackFailureKind.SESSION,
+                ).withLatestObservations()
+            }
             val data = response.originalPlaybackFor(serviceId)
             if (data == null) {
                 lastMessage = "网易云没有返回播放信息"
@@ -696,23 +718,41 @@ class RemoteMusicRepository @Inject constructor(
     ): String? {
         val durationSec = (durationMs / 1000).toInt()
 
-        // 1) LRCLIB 精确匹配（含专辑与时长）
-        readAttemptOrNull {
-            lrclibApi.get(title, artist, album, durationSec).syncedLyrics
-        }?.takeIf { it.isNotBlank() }?.let { return it }
+        // 并发发起 1) 精确含专辑、2) 精确无专辑、3) 歌名+歌手搜索，按优先级取回并立即取消剩余请求。
+        val primary = coroutineScope {
+            val exactWithAlbum = async {
+                readAttemptOrNull { lrclibApi.get(title, artist, album, durationSec).syncedLyrics }
+                    ?.takeIf { it.isNotBlank() }
+            }
+            val exactNoAlbum = if (album.isNotBlank()) {
+                async {
+                    readAttemptOrNull { lrclibApi.get(title, artist, "", durationSec).syncedLyrics }
+                        ?.takeIf { it.isNotBlank() }
+                }
+            } else null
+            val searchWithArtist = async {
+                readAttemptOrNull {
+                    pickBestLrclibLyrics(lrclibApi.search(title, artist), title, artist, album, durationSec)
+                }
+            }
+            exactWithAlbum.await()?.let { hit ->
+                exactNoAlbum?.cancel()
+                searchWithArtist.cancel()
+                return@coroutineScope hit
+            }
+            exactNoAlbum?.await()?.let { hit ->
+                searchWithArtist.cancel()
+                return@coroutineScope hit
+            }
+            searchWithArtist.await()
+        }
+        if (primary != null) return primary
 
-        // 2) LRCLIB 精确匹配（忽略专辑）
-        readAttemptOrNull {
-            lrclibApi.get(title, artist, "", durationSec).syncedLyrics
-        }?.takeIf { it.isNotBlank() }?.let { return it }
-
-        // 3) LRCLIB 搜索：歌名+歌手，按时长就近挑最佳
-        readAttemptOrNull { pickBestLrclibLyrics(lrclibApi.search(title, artist), title, artist, album, durationSec) }
-            ?.let { return it }
-
-        // 4) LRCLIB 仅歌名搜索
-        readAttemptOrNull { pickBestLrclibLyrics(lrclibApi.search(title, ""), title, artist, album, durationSec) }
-            ?.let { return it }
+        // 4) LRCLIB 仅歌名搜索（歌手本身为空时跳过重复请求）
+        if (artist.isNotBlank()) {
+            readAttemptOrNull { pickBestLrclibLyrics(lrclibApi.search(title, ""), title, artist, album, durationSec) }
+                ?.let { return it }
+        }
         return null
     }
 

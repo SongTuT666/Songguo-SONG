@@ -104,15 +104,18 @@ internal class QqCommentsViewModel @Inject constructor(private val repository: Q
         if (before.songKey != song.platformRowKey() || before.loading) return
         if (before.feed != null && before.feed.next == null) return
         mutableState.value = before.copy(loading = true, error = null)
+        val expectedKey = song.platformRowKey()
         job = viewModelScope.launch {
             try {
                 val feed = repository.load(song, before.feed)
                 ensureActive()
+                if (mutableState.value.songKey != expectedKey) return@launch
                 mutableState.value = before.copy(feed = feed, error = null)
             } catch (cancelled: CancellationException) {
                 throw cancelled
             } catch (failure: Exception) {
                 ensureActive()
+                if (mutableState.value.songKey != expectedKey) return@launch
                 mutableState.value = before.copy(error = (failure as? CatalogLoadException)?.message
                     ?: "QQ 音乐评论加载失败，请稍后重试")
             }

@@ -332,7 +332,7 @@ internal fun HomeListeningWall(
     val currentCoverChange = coverChange
     val coverReads = remember(viewModel, changeSource, currentFilter) { HomeListeningCoverReads() }
     var coverWindow by remember(currentFilter) {
-        mutableStateOf<Pair<YearMonth, List<MusicArchiveCalendarCover>>?>(null)
+        mutableStateOf<Triple<YearMonth, LocalDate, List<MusicArchiveCalendarCover>>?>(null)
     }
     var coverError by remember(currentFilter) { mutableStateOf<String?>(null) }
     var coverLoading by remember(currentFilter) { mutableStateOf(true) }
@@ -350,7 +350,7 @@ internal fun HomeListeningWall(
                 coverLoading = true
                 val covers = if (coverReader != null) coverReader.completedMonthCovers(month, today, currentCoverChange)
                 else viewModel.monthCovers(month, today, currentCoverChange.filter)
-                coverWindow = month to covers
+                coverWindow = Triple(month, today, covers)
             }
         } catch (cancelled: CancellationException) { throw cancelled }
         catch (_: Exception) { coverError = "封面暂时无法读取" }
@@ -363,10 +363,14 @@ internal fun HomeListeningWall(
         try {
             var page = viewModel.dayCovers(date, currentCoverChange, requestedOffset)
             val previous = dayCovers?.takeIf { requestedOffset > 0 && it.date == date && it.revision == revision }
+            val retainedExtent = if (requestedOffset == 0) {
+                dayCovers?.takeIf { it.date == date && it.filter == currentCoverChange.filter }?.tracks?.size ?: 0
+            } else 0
             val tracks = previous?.tracks.orEmpty().toMutableList()
             tracks += page.tracks.filter { !it.entry.metadata.coverUri.isNullOrBlank() }
-            // Keep looking when the first page has no available real cover.
-            while (tracks.isEmpty() && page.nextOffset != null) {
+            // Keep looking when the first page has no available real cover, or retain previously
+            // paginated gallery extent across live 30s listening-checkpoint revision bumps.
+            while ((tracks.isEmpty() || (retainedExtent > 0 && tracks.size < retainedExtent)) && page.nextOffset != null) {
                 page = viewModel.dayCovers(date, currentCoverChange, checkNotNull(page.nextOffset))
                 tracks += page.tracks.filter { !it.entry.metadata.coverUri.isNullOrBlank() }
             }
@@ -410,7 +414,7 @@ internal fun HomeListeningWall(
         }
         TintedGlassContent {
             HomeArchiveCoverCalendar(
-                month = YearMonth.from(today), today = today, date = date, covers = coverWindow?.second.orEmpty(),
+                month = YearMonth.from(today), today = today, date = date, covers = coverWindow?.third.orEmpty(),
                 songsOnDate = songsOnDate, heartsOnDate = heartsOnDate, revealDate = revealDate,
                 expanded = weekMode, onExpanded = { weekMode = it }, active = active,
                 onDate = onDateSelected,
@@ -431,6 +435,7 @@ internal fun HomeListeningWall(
                 onOpenTrack = onOpenTrack ?: { reference, _ -> onDateSelected(LocalDate.parse(reference.activityDate)) },
                 onBounds = onTrackBounds, loading = coverLoading, error = coverError, onRetry = { retry++ },
                 onBrowseMonth = { readMonth = it.toString() }, snapshotMonth = coverWindow?.first,
+                snapshotToday = coverWindow?.second,
                 includeShortListening = currentFilter?.includeShortListening ?: false,
                 excludedSources = currentFilter?.excludedSources.orEmpty(), onOpenDay = openArchive,
                 openDateLabel = openDateLabel, onLocateToday = onLocateToday,

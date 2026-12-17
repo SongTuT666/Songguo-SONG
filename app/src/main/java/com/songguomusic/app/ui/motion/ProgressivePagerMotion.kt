@@ -303,6 +303,7 @@ internal class HomeWallPagerHandoff(
 internal fun Modifier.captureHomeWallPagerDrag(handoff: HomeWallPagerHandoff): Modifier = pointerInput(handoff) {
     val velocityTracker = VelocityTracker()
     awaitEachGesture {
+        velocityTracker.resetTracking()
         val down = awaitFirstDown(requireUnconsumed = false, pass = PointerEventPass.Initial)
         handoff.observePointerDown()
         // Handoff may happen just before release. Keep the earlier movement and let Compose

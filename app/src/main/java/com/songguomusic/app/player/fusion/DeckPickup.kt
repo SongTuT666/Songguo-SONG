@@ -170,7 +170,9 @@ internal class DeckPickup(
             var turn = .0
             val harmony = if (long) PairHarmony(a.pcm,b.pcm) else null
             val anchor = end+cue-x.anchorSec
-            val from = ceil((anchor-maxWindow)/pa).toInt()
+            val searchMax = min(maxWindow, span - 0.002)
+            if (searchMax < minWindow) return null
+            val from = ceil((anchor-searchMax)/pa).toInt()
             val to = floor((anchor-minWindow)/pa).toInt()
             for (place in from..to) {
                 val w=anchor-place*pa

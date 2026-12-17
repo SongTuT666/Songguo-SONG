@@ -8,17 +8,11 @@ internal enum class DemoGlassOpticalProfile(
     val missingSourceFilmAlpha: Float,
 ) {
     DEFAULT(0f, 0f),
-    // Keep the real backdrop visible on all APIs without an artificial fallback film.
-    // API 31–32 retain their GPU blur; API 26–30 retain the live, unfiltered backdrop.
-    MINIPLAYER_LENS(0f, 0f),
-    // Native reference chain; older Android keeps the existing thin MiniPlayer fallback.
-    MINIPLAYER_PROGRESSIVE(0f, 0f),
     MINIPLAYER_OPTICAL(0f, 0f),
     MINIPLAYER_UNIFIED(0f, 0f),
     // Settings keeps its own cache identity while transmitting the same sampled colour.
     SETTINGS_TRANSMITTING(0f, 0f);
 
-    val usesProgressiveSampling: Boolean get() = this == MINIPLAYER_PROGRESSIVE
     val usesUnifiedSurface: Boolean get() =
         this == MINIPLAYER_UNIFIED || this == SETTINGS_TRANSMITTING
 

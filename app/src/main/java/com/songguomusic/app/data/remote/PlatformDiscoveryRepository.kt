@@ -16,21 +16,27 @@ import com.songguomusic.app.data.remote.catalog.qqArray
 import com.songguomusic.app.data.remote.catalog.qqHttpsUrl
 import com.songguomusic.app.data.remote.catalog.qqObj
 import com.songguomusic.app.data.remote.catalog.qqText
+import com.songguomusic.app.util.md5Hex as utilMd5Hex
 import dagger.hilt.android.qualifiers.ApplicationContext
-import java.security.MessageDigest
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicInteger
 import javax.inject.Inject
 import javax.inject.Singleton
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.flow.updateAndGet
 import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.encodeToString
@@ -48,7 +54,12 @@ import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
 
-private val Context.platformDiscoveryStore by preferencesDataStore(name = "platform_discovery_cache")
+private val Context.platformDiscoveryStore by preferencesDataStore(
+    name = "platform_discovery_cache",
+    corruptionHandler = androidx.datastore.core.handlers.ReplaceFileCorruptionHandler {
+        androidx.datastore.preferences.core.emptyPreferences()
+    },
+)
 
 internal const val KUGOU_BRUSH_PLAYLIST_PREFIX = "KUGOU:BRUSH:"
 internal const val KUGOU_GUESS_LIKE_PLAYLIST_KEY = "KUGOU:GUESS_LIKE"
@@ -114,7 +125,7 @@ data class QqBrushSelection(
     val radioId: Int = 101,
 ) {
     val playlistKey: String
-        get() = "$QQ_BRUSH_PLAYLIST_PREFIX$radioId"
+        get() = "$QQ_BRUSH_PLAYLIST_PREFIX$optionId:$radioId"
 }
 
 enum class BodianDiscoveryMode(
@@ -197,11 +208,13 @@ internal val DEFAULT_QQ_BRUSH_OPTIONS: List<QqBrushOption> = listOf(
 private data class CachedDiscoveryPlaylists(
     val loadedAt: Long = 0L,
     val playlists: List<NeteaseRecommendedPlaylist> = emptyList(),
+    val accountId: String = "",
 )
 
 @Serializable
 private data class CachedDiscoveryCovers(
     val covers: Map<String, String> = emptyMap(),
+    val accountIds: Map<String, String> = emptyMap(),
 )
 
 private val KUGOU_REC_PLAYLISTS_KEY = stringPreferencesKey("kugou_rec_playlists_v1")
@@ -235,12 +248,15 @@ class PlatformDiscoveryRepository @Inject internal constructor(
     private val kugouRecLock = Mutex()
     private val qqRecLock = Mutex()
     private val kugouSceneLock = Mutex()
+    private val previewCoverLock = Mutex()
     private val qqPageCursor = AtomicInteger(0)
     private val kugouPageCursor = AtomicInteger(0)
     private val bodianPageCursors = ConcurrentHashMap<BodianDiscoveryMode, AtomicInteger>()
 
     @Volatile private var kugouRecLoadedAt = 0L
+    @Volatile private var kugouRecAccountId = ""
     @Volatile private var qqRecLoadedAt = 0L
+    @Volatile private var qqRecAccountId = ""
     @Volatile private var kugouScenesLoaded = false
 
     private val _kugouRecommendedPlaylists = MutableStateFlow<List<NeteaseRecommendedPlaylist>>(emptyList())
@@ -264,21 +280,59 @@ class PlatformDiscoveryRepository @Inject internal constructor(
     private val _previewCovers = MutableStateFlow<Map<String, String>>(emptyMap())
     val previewCovers: StateFlow<Map<String, String>> = _previewCovers.asStateFlow()
 
+    private suspend fun activeAccountId(source: MusicSource): String =
+        readAttemptOrNull { platformAccounts.session(source).first()?.takeIf { it.loggedIn }?.userId }.orEmpty()
+
+    private fun slotSource(slotKey: String): MusicSource? = when {
+        slotKey.startsWith("kugou_") -> MusicSource.KUGOU
+        slotKey.startsWith("qq_") -> MusicSource.QQ
+        slotKey.startsWith("bodian_") -> MusicSource.BODIAN
+        else -> null
+    }
+
+    suspend fun clearForAccountChange(source: MusicSource) {
+        when (source) {
+            MusicSource.KUGOU -> {
+                _kugouRecommendedPlaylists.value = emptyList()
+                kugouRecLoadedAt = 0L
+                kugouRecAccountId = ""
+            }
+            MusicSource.QQ -> {
+                _qqRecommendedPlaylists.value = emptyList()
+                qqRecLoadedAt = 0L
+                qqRecAccountId = ""
+            }
+            else -> Unit
+        }
+        val prefix = when (source) {
+            MusicSource.KUGOU -> "kugou_"
+            MusicSource.QQ -> "qq_"
+            MusicSource.BODIAN -> "bodian_"
+            else -> return
+        }
+        _previewCovers.update { map -> map.filterKeys { !it.startsWith(prefix) } }
+    }
+
     suspend fun restoreDiskCaches() = withContext(Dispatchers.IO) {
-        val prefs = runCatching { context.platformDiscoveryStore.data.first() }.getOrNull() ?: return@withContext
+        val prefs = readAttemptOrNull { context.platformDiscoveryStore.data.first() } ?: return@withContext
+        val kugouOwner = activeAccountId(MusicSource.KUGOU)
+        val qqOwner = activeAccountId(MusicSource.QQ)
+        val bodianOwner = activeAccountId(MusicSource.BODIAN)
         prefs[KUGOU_REC_PLAYLISTS_KEY]?.let { raw ->
             runCatching { json.decodeFromString<CachedDiscoveryPlaylists>(raw) }.getOrNull()?.let { cached ->
-                if (cached.playlists.isNotEmpty() && _kugouRecommendedPlaylists.value.isEmpty()) {
+                if (cached.accountId == kugouOwner && cached.playlists.isNotEmpty() && _kugouRecommendedPlaylists.value.isEmpty()) {
                     _kugouRecommendedPlaylists.value = cached.playlists
                     kugouRecLoadedAt = cached.loadedAt
+                    kugouRecAccountId = cached.accountId
                 }
             }
         }
         prefs[QQ_REC_PLAYLISTS_KEY]?.let { raw ->
             runCatching { json.decodeFromString<CachedDiscoveryPlaylists>(raw) }.getOrNull()?.let { cached ->
-                if (cached.playlists.isNotEmpty() && _qqRecommendedPlaylists.value.isEmpty()) {
+                if (cached.accountId == qqOwner && cached.playlists.isNotEmpty() && _qqRecommendedPlaylists.value.isEmpty()) {
                     _qqRecommendedPlaylists.value = cached.playlists
                     qqRecLoadedAt = cached.loadedAt
+                    qqRecAccountId = cached.accountId
                 }
             }
         }
@@ -294,8 +348,17 @@ class PlatformDiscoveryRepository @Inject internal constructor(
         }
         prefs[DISCOVERY_COVERS_KEY]?.let { raw ->
             runCatching { json.decodeFromString<CachedDiscoveryCovers>(raw) }.getOrNull()?.let { saved ->
-                if (saved.covers.isNotEmpty()) {
-                    _previewCovers.update { existing -> saved.covers + existing }
+                val filtered = saved.covers.filter { (slot, _) ->
+                    val expected = when (slotSource(slot)) {
+                        MusicSource.KUGOU -> kugouOwner
+                        MusicSource.QQ -> qqOwner
+                        MusicSource.BODIAN -> bodianOwner
+                        else -> ""
+                    }
+                    saved.accountIds[slot].orEmpty() == expected
+                }
+                if (filtered.isNotEmpty()) {
+                    _previewCovers.update { existing -> filtered + existing }
                 }
             }
         }
@@ -304,10 +367,13 @@ class PlatformDiscoveryRepository @Inject internal constructor(
     suspend fun selectKugouBrush(selection: KugouBrushSelection) {
         _kugouBrushSelection.value = selection
         withContext(Dispatchers.IO) {
-            runCatching {
+            try {
                 context.platformDiscoveryStore.edit { prefs ->
                     prefs[KUGOU_BRUSH_SELECTION_KEY] = json.encodeToString(selection)
                 }
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (_: Exception) {
             }
         }
     }
@@ -316,22 +382,39 @@ class PlatformDiscoveryRepository @Inject internal constructor(
         val next = QqBrushSelection(optionId = option.id, label = option.label, radioId = option.radioId)
         _qqBrushSelection.value = next
         withContext(Dispatchers.IO) {
-            runCatching {
+            try {
                 context.platformDiscoveryStore.edit { prefs ->
                     prefs[QQ_BRUSH_SELECTION_KEY] = json.encodeToString(next)
                 }
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (_: Exception) {
             }
         }
     }
 
-    private suspend fun savePreviewCover(slotKey: String, url: String?) {
+    private suspend fun savePreviewCover(slotKey: String, url: String?, expectedOwner: String? = null) {
         val clean = url?.trim()?.takeIf { it.startsWith("http://") || it.startsWith("https://") } ?: return
-        if (_previewCovers.value[slotKey] == clean) return
-        _previewCovers.update { it + (slotKey to clean) }
-        val snapshot = _previewCovers.value
-        runCatching {
-            context.platformDiscoveryStore.edit { prefs ->
-                prefs[DISCOVERY_COVERS_KEY] = json.encodeToString(CachedDiscoveryCovers(snapshot))
+        previewCoverLock.withLock {
+            val owner = slotSource(slotKey)?.let { activeAccountId(it) }.orEmpty()
+            if (expectedOwner != null && owner != expectedOwner) return
+            if (_previewCovers.value[slotKey] == clean) return
+            val snapshot = _previewCovers.updateAndGet { it + (slotKey to clean) }
+            val ownerBySource = mutableMapOf<MusicSource, String>()
+            slotSource(slotKey)?.let { ownerBySource[it] = owner }
+            val accountMap = buildMap {
+                snapshot.keys.forEach { key ->
+                    val src = slotSource(key)
+                    if (src != null) {
+                        val resolvedOwner = ownerBySource[src] ?: activeAccountId(src).also { ownerBySource[src] = it }
+                        put(key, resolvedOwner)
+                    }
+                }
+            }
+            readAttemptOrNull {
+                context.platformDiscoveryStore.edit { prefs ->
+                    prefs[DISCOVERY_COVERS_KEY] = json.encodeToString(CachedDiscoveryCovers(snapshot, accountMap))
+                }
             }
         }
     }
@@ -342,6 +425,12 @@ class PlatformDiscoveryRepository @Inject internal constructor(
 
     suspend fun loadKugouRecommendedPlaylists(forceRefresh: Boolean = false): List<NeteaseRecommendedPlaylist> =
         withContext(Dispatchers.IO) {
+            val owner = activeAccountId(MusicSource.KUGOU)
+            if (kugouRecAccountId != owner) {
+                _kugouRecommendedPlaylists.value = emptyList()
+                kugouRecLoadedAt = 0L
+                kugouRecAccountId = owner
+            }
             val now = System.currentTimeMillis()
             if (!forceRefresh && _kugouRecommendedPlaylists.value.isNotEmpty() &&
                 now - kugouRecLoadedAt < DISCOVERY_PLAYLIST_TTL_MS
@@ -349,15 +438,23 @@ class PlatformDiscoveryRepository @Inject internal constructor(
                 return@withContext _kugouRecommendedPlaylists.value
             }
             kugouRecLock.withLock {
+                val activeOwner = activeAccountId(MusicSource.KUGOU)
+                if (activeOwner != owner) return@withLock emptyList()
+                if (!forceRefresh && _kugouRecommendedPlaylists.value.isNotEmpty() &&
+                    System.currentTimeMillis() - kugouRecLoadedAt < DISCOVERY_PLAYLIST_TTL_MS
+                ) {
+                    return@withLock _kugouRecommendedPlaylists.value
+                }
                 val page = if (forceRefresh) (kugouPageCursor.incrementAndGet() % 6) + 1 else 1
+                val nowSec = System.currentTimeMillis() / 1000L
                 val auth = readKugouAuth()
-                var playlists = runCatching {
+                var playlists = readAttemptOrNull {
                     val body = buildJsonObject {
                         put("appid", auth.appId.toIntOrNull() ?: 3116)
                         put("clientver", auth.clientVer.toIntOrNull() ?: 11621)
                         put("mid", auth.mid)
-                        put("clienttime", System.currentTimeMillis() / 1000L)
-                        put("key", md5Hex("${auth.appId}${auth.salt}${auth.clientVer}${System.currentTimeMillis() / 1000L}"))
+                        put("clienttime", nowSec)
+                        put("key", md5Hex("${auth.appId}${auth.salt}${auth.clientVer}$nowSec"))
                         put("module_id", 1)
                         put("page", page)
                         put("pagesize", 12)
@@ -384,11 +481,11 @@ class PlatformDiscoveryRepository @Inject internal constructor(
                         auth = auth,
                     )
                     parseKugouRecommendedPlaylists(root)
-                }.getOrDefault(emptyList())
+                }.orEmpty()
 
                 if (playlists.isEmpty()) {
                     val fallbackQuery = listOf("华语精选", "热门流行", "宝藏歌单", "深夜歌单", "欧美精选", "经典怀旧")[(page - 1) % 6]
-                    val pageResult = runCatching { kugouCatalog.searchPlaylists(fallbackQuery, offset = 0, limit = 12) }.getOrNull()
+                    val pageResult = readAttemptOrNull { kugouCatalog.searchPlaylists(fallbackQuery, offset = 0, limit = 12) }
                     playlists = pageResult?.items.orEmpty().mapNotNull { item ->
                         val id = item.id.toLongOrNull() ?: return@mapNotNull null
                         NeteaseRecommendedPlaylist(
@@ -402,14 +499,15 @@ class PlatformDiscoveryRepository @Inject internal constructor(
                         )
                     }
                 }
-                if (playlists.isNotEmpty()) {
+                if (playlists.isNotEmpty() && activeAccountId(MusicSource.KUGOU) == owner) {
                     val deduped = playlists.distinctBy { it.id }.take(12)
                     _kugouRecommendedPlaylists.value = deduped
                     kugouRecLoadedAt = System.currentTimeMillis()
-                    runCatching {
+                    kugouRecAccountId = owner
+                    readAttemptOrNull {
                         context.platformDiscoveryStore.edit { prefs ->
                             prefs[KUGOU_REC_PLAYLISTS_KEY] = json.encodeToString(
-                                CachedDiscoveryPlaylists(kugouRecLoadedAt, deduped),
+                                CachedDiscoveryPlaylists(kugouRecLoadedAt, deduped, owner),
                             )
                         }
                     }
@@ -424,13 +522,13 @@ class PlatformDiscoveryRepository @Inject internal constructor(
         kugouSceneLock.withLock {
             if (kugouScenesLoaded) return@withLock
             val auth = readKugouAuth(forceConcept = true)
-            val remote = runCatching {
+            val remote = readAttemptOrNull {
                 val root = kugouSignedGet(
                     endpoint = "https://gateway.kugou.com/concepts/v1/scene_radio/config",
                     auth = auth,
                 )
                 parseKugouSceneConfig(root)
-            }.getOrDefault(emptyList())
+            }.orEmpty()
             if (remote.isNotEmpty()) {
                 val remoteByName = remote.associateBy { it.name.trim().lowercase() }
                 val merged = DEFAULT_KUGOU_BRUSH_SCENES.map { base ->
@@ -451,17 +549,18 @@ class PlatformDiscoveryRepository @Inject internal constructor(
 
     suspend fun loadKugouGuessLikeSongs(excludeKeys: Set<String> = emptySet()): List<Song> =
         withContext(Dispatchers.IO) {
+            val owner = activeAccountId(MusicSource.KUGOU)
             val auth = readKugouAuth(forceConcept = true)
-            val primary = runCatching {
+            val primary = readAttemptOrNull {
                 fetchKugouPersonalRecommend(auth, mode = "normal")
-            }.getOrDefault(emptyList())
+            }.orEmpty()
             val songs = primary.ifEmpty {
-                runCatching { fetchKugouAiRecommend(auth) }.getOrDefault(emptyList())
+                readAttemptOrNull { fetchKugouAiRecommend(auth) }.orEmpty()
             }.ifEmpty {
-                runCatching { platformAccounts.loadDailySongs(MusicSource.KUGOU) }.getOrDefault(emptyList()).shuffled()
+                readAttemptOrNull { platformAccounts.loadDailySongs(MusicSource.KUGOU) }.orEmpty().shuffled()
             }
             val filtered = filterDistinctSongs(songs, excludeKeys)
-            filtered.firstOrNull()?.remoteArtworkUrl?.let { savePreviewCover("kugou_guess", it) }
+            filtered.firstOrNull()?.remoteArtworkUrl?.let { savePreviewCover("kugou_guess", it, owner) }
             filtered
         }
 
@@ -469,6 +568,7 @@ class PlatformDiscoveryRepository @Inject internal constructor(
         selection: KugouBrushSelection = _kugouBrushSelection.value,
         excludeKeys: Set<String> = emptySet(),
     ): List<Song> = withContext(Dispatchers.IO) {
+        val owner = activeAccountId(MusicSource.KUGOU)
         val auth = readKugouAuth(forceConcept = true)
         var songs: List<Song> = emptyList()
         if (!selection.sceneId.isNullOrBlank()) {
@@ -477,7 +577,7 @@ class PlatformDiscoveryRepository @Inject internal constructor(
                 ?: KugouBrushScene(selection.sceneId, selection.sceneName.orEmpty(), selection.sceneTagId)
             val tagId = scene.tagId ?: selection.sceneTagId
             if (tagId != null && tagId > 0L) {
-                songs = runCatching {
+                songs = readAttemptOrNull {
                     val body = buildJsonObject {
                         put("recall_type", "song")
                         put("pagesize", 12)
@@ -491,41 +591,43 @@ class PlatformDiscoveryRepository @Inject internal constructor(
                         extraParams = mapOf("tagid" to tagId.toString()),
                     )
                     parseKugouDiscoverySongs(root)
-                }.getOrDefault(emptyList())
+                }.orEmpty()
             }
             if (songs.isEmpty()) {
                 // Scene fallback via Kugou playlist catalog matching the scene theme
                 val keyword = scene.searchKeyword.ifBlank { scene.name }
-                songs = runCatching {
+                songs = readAttemptOrNull {
                     val page = kugouCatalog.searchPlaylists(keyword, offset = 0, limit = 6)
                     val picked = page.items.shuffled().firstOrNull()
                     if (picked != null) kugouCatalog.publicPlaylist(picked.id).second.shuffled().take(18) else emptyList()
-                }.getOrDefault(emptyList())
+                }.orEmpty()
             }
         }
         if (songs.isEmpty()) {
-            songs = runCatching {
+            songs = readAttemptOrNull {
                 fetchKugouPersonalRecommend(auth, mode = selection.mode.apiMode)
-            }.getOrDefault(emptyList())
+            }.orEmpty()
         }
         if (songs.isEmpty()) {
-            songs = runCatching { fetchKugouAiRecommend(auth) }.getOrDefault(emptyList())
+            songs = readAttemptOrNull { fetchKugouAiRecommend(auth) }.orEmpty()
         }
         if (songs.isEmpty()) {
-            songs = runCatching { platformAccounts.loadDailySongs(MusicSource.KUGOU) }.getOrDefault(emptyList()).shuffled()
+            songs = readAttemptOrNull { platformAccounts.loadDailySongs(MusicSource.KUGOU) }.orEmpty().shuffled()
         }
         val filtered = filterDistinctSongs(songs, excludeKeys)
-        filtered.firstOrNull()?.remoteArtworkUrl?.let { savePreviewCover("kugou_brush", it) }
+        filtered.firstOrNull()?.remoteArtworkUrl?.let { savePreviewCover("kugou_brush", it, owner) }
         filtered
     }
 
     suspend fun warmKugouModeCovers() = withContext(Dispatchers.IO) {
         val current = _previewCovers.value
-        if (current["kugou_brush"].isNullOrBlank()) {
-            runCatching { loadKugouBrushSongs() }
-        }
-        if (current["kugou_guess"].isNullOrBlank()) {
-            runCatching { loadKugouGuessLikeSongs() }
+        coroutineScope {
+            if (current["kugou_brush"].isNullOrBlank()) {
+                async { readAttemptOrNull { loadKugouBrushSongs() } }
+            }
+            if (current["kugou_guess"].isNullOrBlank()) {
+                async { readAttemptOrNull { loadKugouGuessLikeSongs() } }
+            }
         }
     }
 
@@ -574,6 +676,12 @@ class PlatformDiscoveryRepository @Inject internal constructor(
 
     suspend fun loadQqRecommendedPlaylists(forceRefresh: Boolean = false): List<NeteaseRecommendedPlaylist> =
         withContext(Dispatchers.IO) {
+            val owner = activeAccountId(MusicSource.QQ)
+            if (qqRecAccountId != owner) {
+                _qqRecommendedPlaylists.value = emptyList()
+                qqRecLoadedAt = 0L
+                qqRecAccountId = owner
+            }
             val now = System.currentTimeMillis()
             if (!forceRefresh && _qqRecommendedPlaylists.value.isNotEmpty() &&
                 now - qqRecLoadedAt < DISCOVERY_PLAYLIST_TTL_MS
@@ -581,6 +689,12 @@ class PlatformDiscoveryRepository @Inject internal constructor(
                 return@withContext _qqRecommendedPlaylists.value
             }
             qqRecLock.withLock {
+                if (activeAccountId(MusicSource.QQ) != owner) return@withLock emptyList()
+                if (!forceRefresh && _qqRecommendedPlaylists.value.isNotEmpty() &&
+                    System.currentTimeMillis() - qqRecLoadedAt < DISCOVERY_PLAYLIST_TTL_MS
+                ) {
+                    return@withLock _qqRecommendedPlaylists.value
+                }
                 val page = if (forceRefresh) (qqPageCursor.incrementAndGet() % 6) + 1 else 1
                 val cookie = platformAccounts.cookieOrNull(MusicSource.QQ)
                 val payload = buildJsonObject {
@@ -607,16 +721,17 @@ class PlatformDiscoveryRepository @Inject internal constructor(
                         })
                     })
                 }
-                val root = runCatching { postQqMusicu(payload, cookie) }.getOrNull()
+                val root = readAttemptOrNull { postQqMusicu(payload, cookie) }
                 val parsed = root?.let(::parseQqRecommendedPlaylists).orEmpty()
-                if (parsed.isNotEmpty()) {
+                if (parsed.isNotEmpty() && activeAccountId(MusicSource.QQ) == owner) {
                     val deduped = parsed.distinctBy { it.id }.take(12)
                     _qqRecommendedPlaylists.value = deduped
                     qqRecLoadedAt = System.currentTimeMillis()
-                    runCatching {
+                    qqRecAccountId = owner
+                    readAttemptOrNull {
                         context.platformDiscoveryStore.edit { prefs ->
                             prefs[QQ_REC_PLAYLISTS_KEY] = json.encodeToString(
-                                CachedDiscoveryPlaylists(qqRecLoadedAt, deduped),
+                                CachedDiscoveryPlaylists(qqRecLoadedAt, deduped, owner),
                             )
                         }
                     }
@@ -629,30 +744,89 @@ class PlatformDiscoveryRepository @Inject internal constructor(
     suspend fun loadQqRecommendedPlaylistSongs(playlistId: Long): List<Song> = withContext(Dispatchers.IO) {
         if (playlistId <= 0L) return@withContext emptyList()
         val cookie = platformAccounts.cookieOrNull(MusicSource.QQ)
-        val musicuSongs = runCatching {
-            val payload = buildJsonObject {
-                put("comm", buildQqComm(cookie))
-                put("req_0", buildJsonObject {
-                    put("module", "music.srfDissInfo.DissInfo")
-                    put("method", "CgiGetDiss")
-                    put("param", buildJsonObject {
-                        put("disstid", playlistId)
-                        put("dirid", 0)
-                        put("song_begin", 0)
-                        put("song_num", 100)
-                        put("onlysonglist", false)
-                        put("orderlist", true)
-                        put("userinfo", true)
-                        put("tag", true)
+        val musicuSongs = readAttemptOrNull {
+            val pageSize = 100
+            val collected = mutableListOf<Song>()
+            val seenKeys = HashSet<String>()
+            suspend fun fetchPage(begin: Int): Pair<Int?, Pair<Int, List<Song>>> {
+                val payload = buildJsonObject {
+                    put("comm", buildQqComm(cookie))
+                    put("req_0", buildJsonObject {
+                        put("module", "music.srfDissInfo.DissInfo")
+                        put("method", "CgiGetDiss")
+                        put("param", buildJsonObject {
+                            put("disstid", playlistId)
+                            put("dirid", 0)
+                            put("song_begin", begin)
+                            put("song_num", pageSize)
+                            put("onlysonglist", begin > 0)
+                            put("orderlist", true)
+                            put("userinfo", begin == 0)
+                            put("tag", begin == 0)
+                        })
                     })
-                })
+                }
+                val root = postQqMusicu(payload, cookie)
+                val data = root.qqObj("req_0")?.qqObj("data")
+                val reportedTotal = data?.qqText("total_song_num")?.toIntOrNull()
+                    ?: data?.qqObj("dirinfo")?.qqText("songnum")?.toIntOrNull()
+                val rawCount = data?.qqArray("songlist")?.size ?: 0
+                return reportedTotal to (rawCount to parseQqRecommendedPlaylistTracks(root))
             }
-            val root = postQqMusicu(payload, cookie)
-            parseQqRecommendedPlaylistTracks(root)
-        }.getOrDefault(emptyList())
+            val (firstTotal, firstPair) = fetchPage(0)
+            val (firstRawCount, firstPageSongs) = firstPair
+            for (song in firstPageSongs) {
+                if (seenKeys.add(song.stableKey)) collected += song
+            }
+            if (firstRawCount > 0 && firstPageSongs.isNotEmpty()) {
+                val effectiveStep = firstRawCount.coerceAtLeast(1)
+                if (firstTotal != null && firstTotal > effectiveStep) {
+                    val offsets = buildList {
+                        var off = effectiveStep
+                        var pageCount = 1
+                        while (off < firstTotal && pageCount < 20) {
+                            add(off)
+                            off += effectiveStep
+                            pageCount++
+                        }
+                    }
+                    val sem = Semaphore(3)
+                    val remainingPages = coroutineScope {
+                        offsets.map { off ->
+                            async { sem.withPermit { readAttemptOrNull { fetchPage(off).second.second }.orEmpty() } }
+                        }.awaitAll()
+                    }
+                    for (songs in remainingPages) {
+                        for (song in songs) {
+                            if (seenKeys.add(song.stableKey)) collected += song
+                        }
+                    }
+                } else if (firstTotal == null && firstRawCount >= pageSize) {
+                    var begin = firstRawCount
+                    var pages = 1
+                    while (pages < 20) {
+                        pages++
+                        val (reportedTotal, pair) = fetchPage(begin)
+                        val (rawCount, pageSongs) = pair
+                        var added = 0
+                        for (song in pageSongs) {
+                            if (seenKeys.add(song.stableKey)) {
+                                collected += song
+                                added++
+                            }
+                        }
+                        if (rawCount == 0 || added == 0) break
+                        begin += rawCount
+                        if (reportedTotal != null && begin >= reportedTotal) break
+                        if (rawCount < pageSize && reportedTotal == null) break
+                    }
+                }
+            }
+            collected.toList()
+        }.orEmpty()
         if (musicuSongs.isNotEmpty()) return@withContext musicuSongs
 
-        val cgiSongs = runCatching {
+        val cgiSongs = readAttemptOrNull {
             val url = Uri.parse("https://i.y.qq.com/qzone-music/fcg-bin/fcg_ucc_getcdinfo_byids_cp.fcg").buildUpon()
                 .appendQueryParameter("type", "1")
                 .appendQueryParameter("json", "1")
@@ -677,22 +851,22 @@ class PlatformDiscoveryRepository @Inject internal constructor(
                 .header("Origin", "https://y.qq.com")
                 .header("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36")
                 .apply {
-                    if (!cookie.isNullOrBlank()) header("Cookie", cookie)
+                    cookie?.let(::qqRequestCookie)?.takeIf(String::isNotBlank)?.let { header("Cookie", it) }
                 }
                 .build()
-            client.newCall(req).execute().use { resp ->
+            client.newCall(req).readCancellable { resp ->
                 val raw = resp.body?.string().orEmpty().trim()
-                if (!resp.isSuccessful || raw.isBlank()) return@use emptyList()
+                if (!resp.isSuccessful || raw.isBlank()) return@readCancellable emptyList()
                 val cleaned = if (raw.startsWith("{")) raw else {
                     val start = raw.indexOf('{')
                     val end = raw.lastIndexOf('}')
                     if (start >= 0 && end > start) raw.substring(start, end + 1) else ""
                 }
-                if (cleaned.isBlank()) return@use emptyList()
-                val root = json.parseToJsonElement(cleaned) as? JsonObject ?: return@use emptyList()
+                if (cleaned.isBlank()) return@readCancellable emptyList()
+                val root = json.parseToJsonElement(cleaned) as? JsonObject ?: return@readCancellable emptyList()
                 parseQqRecommendedPlaylistTracks(root)
             }
-        }.getOrDefault(emptyList())
+        }.orEmpty()
         cgiSongs
     }
 
@@ -700,9 +874,10 @@ class PlatformDiscoveryRepository @Inject internal constructor(
         firstPlay: Boolean = true,
         excludeKeys: Set<String> = emptySet(),
     ): List<Song> = withContext(Dispatchers.IO) {
+        val owner = activeAccountId(MusicSource.QQ)
         val songs = fetchQqRadioSongs(radioId = 99, firstPlay = firstPlay)
         val filtered = filterDistinctSongs(songs, excludeKeys)
-        filtered.firstOrNull()?.remoteArtworkUrl?.let { savePreviewCover("qq_guess", it) }
+        filtered.firstOrNull()?.remoteArtworkUrl?.let { savePreviewCover("qq_guess", it, owner) }
         filtered
     }
 
@@ -711,22 +886,25 @@ class PlatformDiscoveryRepository @Inject internal constructor(
         firstPlay: Boolean = true,
         excludeKeys: Set<String> = emptySet(),
     ): List<Song> = withContext(Dispatchers.IO) {
+        val owner = activeAccountId(MusicSource.QQ)
         var songs = fetchQqRadioSongs(radioId = selection.radioId, firstPlay = firstPlay)
         if (songs.isEmpty() && selection.radioId != 101) {
             songs = fetchQqRadioSongs(radioId = 101, firstPlay = firstPlay)
         }
         val filtered = filterDistinctSongs(songs, excludeKeys)
-        filtered.firstOrNull()?.remoteArtworkUrl?.let { savePreviewCover("qq_brush", it) }
+        filtered.firstOrNull()?.remoteArtworkUrl?.let { savePreviewCover("qq_brush", it, owner) }
         filtered
     }
 
     suspend fun warmQqModeCovers() = withContext(Dispatchers.IO) {
         val current = _previewCovers.value
-        if (current["qq_guess"].isNullOrBlank()) {
-            runCatching { loadQqGuessLikeSongs(firstPlay = true) }
-        }
-        if (current["qq_brush"].isNullOrBlank()) {
-            runCatching { loadQqBrushSongs(firstPlay = true) }
+        coroutineScope {
+            if (current["qq_guess"].isNullOrBlank()) {
+                async { readAttemptOrNull { loadQqGuessLikeSongs(firstPlay = true) } }
+            }
+            if (current["qq_brush"].isNullOrBlank()) {
+                async { readAttemptOrNull { loadQqBrushSongs(firstPlay = true) } }
+            }
         }
     }
 
@@ -757,52 +935,55 @@ class PlatformDiscoveryRepository @Inject internal constructor(
         nextPage: Boolean = false,
         excludeKeys: Set<String> = emptySet(),
     ): List<Song> = withContext(Dispatchers.IO) {
+        val owner = activeAccountId(MusicSource.BODIAN)
         val cookie = platformAccounts.cookieOrNull(MusicSource.BODIAN)
         val auth = cookie?.let(::parseBodianAuth)
         val cursor = bodianPageCursors.computeIfAbsent(mode) { AtomicInteger(0) }
         val page = if (nextPage) (cursor.incrementAndGet() % 10) + 1 else {
-            cursor.set(1)
+            cursor.set(0)
             1
         }
-        var songs = runCatching {
+        var songs = readAttemptOrNull {
             val data = bodianApi.get(
                 path = "service/music/recommendList",
                 params = mapOf("pn" to page.toString(), "rn" to "12", "type" to mode.typeParam),
                 auth = auth,
             )
             parseBodianDiscoverySongs(data)
-        }.getOrDefault(emptyList())
+        }.orEmpty()
 
         if (songs.isEmpty()) {
-            songs = runCatching {
+            songs = readAttemptOrNull {
                 val data = bodianApi.get(
                     path = "service/home/module",
                     params = mapOf("moduleId" to mode.fallbackModuleId.toString()),
                     auth = auth,
                 )
                 parseBodianDiscoverySongs(data)
-            }.getOrDefault(emptyList())
+            }.orEmpty()
         }
         if (songs.isEmpty()) {
-            songs = runCatching {
+            songs = readAttemptOrNull {
                 val data = bodianApi.get(
                     path = "service/home/aiPlaylistDetail",
                     params = mapOf("index" to mode.fallbackAiIndex.toString()),
                     auth = auth,
                 )
                 parseBodianDiscoverySongs(data)
-            }.getOrDefault(emptyList())
+            }.orEmpty()
         }
         val filtered = filterDistinctSongs(songs, excludeKeys)
-        filtered.firstOrNull()?.remoteArtworkUrl?.let { savePreviewCover("bodian_${mode.id}", it) }
+        filtered.firstOrNull()?.remoteArtworkUrl?.let { savePreviewCover("bodian_${mode.id}", it, owner) }
         filtered
     }
 
     suspend fun warmBodianModeCovers() = withContext(Dispatchers.IO) {
         val current = _previewCovers.value
-        for (mode in BodianDiscoveryMode.entries) {
-            if (current["bodian_${mode.id}"].isNullOrBlank()) {
-                runCatching { loadBodianModeSongs(mode, nextPage = false) }
+        coroutineScope {
+            for (mode in BodianDiscoveryMode.entries) {
+                if (current["bodian_${mode.id}"].isNullOrBlank()) {
+                    async { readAttemptOrNull { loadBodianModeSongs(mode, nextPage = false) } }
+                }
             }
         }
     }
@@ -826,15 +1007,38 @@ class PlatformDiscoveryRepository @Inject internal constructor(
     ): List<Song> = when {
         playlistKey == KUGOU_GUESS_LIKE_PLAYLIST_KEY -> loadKugouGuessLikeSongs(excludeKeys)
         playlistKey.startsWith(KUGOU_BRUSH_PLAYLIST_PREFIX) -> {
-            val sel = _kugouBrushSelection.value
+            val suffix = playlistKey.removePrefix(KUGOU_BRUSH_PLAYLIST_PREFIX)
+            val sel = when {
+                suffix.startsWith("scene:") -> {
+                    val sceneId = suffix.removePrefix("scene:")
+                    val current = _kugouBrushSelection.value
+                    if (current.sceneId == sceneId) current
+                    else {
+                        val scene = _kugouBrushScenes.value.firstOrNull { it.id == sceneId }
+                        KugouBrushSelection(
+                            modeId = current.modeId,
+                            sceneId = sceneId,
+                            sceneName = scene?.name,
+                            sceneTagId = scene?.tagId,
+                        )
+                    }
+                }
+                suffix.startsWith("mode:") -> {
+                    val modeId = suffix.removePrefix("mode:")
+                    KugouBrushSelection(modeId = modeId)
+                }
+                else -> _kugouBrushSelection.value
+            }
             loadKugouBrushSongs(sel, excludeKeys)
         }
         playlistKey == QQ_GUESS_LIKE_PLAYLIST_KEY -> loadQqGuessLikeSongs(firstPlay = false, excludeKeys = excludeKeys)
         playlistKey.startsWith(QQ_BRUSH_PLAYLIST_PREFIX) -> {
-            val radioId = playlistKey.removePrefix(QQ_BRUSH_PLAYLIST_PREFIX).toIntOrNull()
+            val suffix = playlistKey.removePrefix(QQ_BRUSH_PLAYLIST_PREFIX)
+            val radioId = suffix.substringAfterLast(':').toIntOrNull()
                 ?: _qqBrushSelection.value.radioId
+            val optionId = if (':' in suffix) suffix.substringBeforeLast(':') else _qqBrushSelection.value.optionId
             loadQqBrushSongs(
-                selection = QqBrushSelection(radioId = radioId),
+                selection = QqBrushSelection(optionId = optionId, radioId = radioId),
                 firstPlay = false,
                 excludeKeys = excludeKeys,
             )
@@ -868,7 +1072,8 @@ class PlatformDiscoveryRepository @Inject internal constructor(
         val token = map["token"] ?: map["Token"].orEmpty()
         val dfid = map["dfid"] ?: map["kg_dfid"] ?: "-"
         val mid = map["kg_mid"] ?: map["KUGOU_API_MID"] ?: map["mid"] ?: md5Hex("songguo-kg-discovery")
-        val isConcept = forceConcept || map["kg_edition"]?.equals("standard", ignoreCase = true) != true
+        val edition = if (forceConcept) KugouClientEdition.CONCEPT else KugouClientEdition.fromCookie(rawCookie)
+        val isConcept = edition != KugouClientEdition.STANDARD
         return KugouSignAuth(
             appId = if (isConcept) KUGOU_CONCEPT_APP_ID else KUGOU_STANDARD_APP_ID,
             clientVer = if (isConcept) KUGOU_CONCEPT_CLIENT_VER else KUGOU_STANDARD_CLIENT_VER,
@@ -881,7 +1086,7 @@ class PlatformDiscoveryRepository @Inject internal constructor(
         )
     }
 
-    private fun kugouSignedPost(
+    private suspend fun kugouSignedPost(
         endpoint: String,
         router: String?,
         body: JsonObject,
@@ -920,19 +1125,19 @@ class PlatformDiscoveryRepository @Inject internal constructor(
             .header("kg-rf", "B9EDA08A64250DEFFBCADDEE00F8F25F")
             .apply {
                 if (!router.isNullOrBlank()) header("x-router", router)
-                if (auth.cookieHeader.isNotBlank()) header("Cookie", auth.cookieHeader)
+                kugouRequestCookie(auth.cookieHeader).takeIf(String::isNotBlank)?.let { header("Cookie", it) }
             }
             .build()
-        client.newCall(req).execute().use { resp ->
+        return client.newCall(req).readCancellable { resp ->
             val raw = resp.body?.string().orEmpty()
             if (!resp.isSuccessful || raw.isBlank()) {
                 error("酷狗接口返回 ${resp.code}")
             }
-            return json.parseToJsonElement(raw) as? JsonObject ?: JsonObject(emptyMap())
+            json.parseToJsonElement(raw) as? JsonObject ?: JsonObject(emptyMap())
         }
     }
 
-    private fun kugouSignedGet(
+    private suspend fun kugouSignedGet(
         endpoint: String,
         auth: KugouSignAuth,
         extraParams: Map<String, String> = emptyMap(),
@@ -961,25 +1166,22 @@ class PlatformDiscoveryRepository @Inject internal constructor(
             .header("mid", auth.mid)
             .header("clienttime", now)
             .apply {
-                if (auth.cookieHeader.isNotBlank()) header("Cookie", auth.cookieHeader)
+                kugouRequestCookie(auth.cookieHeader).takeIf(String::isNotBlank)?.let { header("Cookie", it) }
             }
             .build()
-        client.newCall(req).execute().use { resp ->
+        return client.newCall(req).readCancellable { resp ->
             val raw = resp.body?.string().orEmpty()
             if (!resp.isSuccessful || raw.isBlank()) {
                 error("酷狗场景接口返回 ${resp.code}")
             }
-            return json.parseToJsonElement(raw) as? JsonObject ?: JsonObject(emptyMap())
+            json.parseToJsonElement(raw) as? JsonObject ?: JsonObject(emptyMap())
         }
     }
 
     private fun buildQqComm(cookie: String?): JsonObject {
         val map = parseCookiePairs(cookie.orEmpty())
-        val uin = listOf("wxuin", "uin", "qqmusic_uin", "musicid", "userid")
-            .firstNotNullOfOrNull { map[it]?.takeIf(String::isNotBlank) }
-            ?.removePrefix("o")
-            ?.trimStart('0')
-            ?.ifBlank { "0" }
+        val uin = listOf("musicid", "str_musicid", "uin", "qqmusic_uin", "wxuin", "userid", "p_uin", "luin")
+            .firstNotNullOfOrNull { normalizeQqNumericUin(map[it]) }
             ?: "0"
         val authst = listOf("qm_keyst", "qqmusic_key", "music_key", "musickey", "strMusicKey")
             .firstNotNullOfOrNull { map[it]?.takeIf(String::isNotBlank) }
@@ -997,7 +1199,7 @@ class PlatformDiscoveryRepository @Inject internal constructor(
         }
     }
 
-    private fun postQqMusicu(payload: JsonObject, cookie: String?): JsonObject {
+    private suspend fun postQqMusicu(payload: JsonObject, cookie: String?): JsonObject {
         val req = Request.Builder()
             .url(QQ_MUSICU_URL)
             .post(payload.toString().toRequestBody(jsonMediaType))
@@ -1005,15 +1207,15 @@ class PlatformDiscoveryRepository @Inject internal constructor(
             .header("Origin", "https://y.qq.com")
             .header("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36")
             .apply {
-                if (!cookie.isNullOrBlank()) header("Cookie", cookie)
+                cookie?.let(::qqRequestCookie)?.takeIf(String::isNotBlank)?.let { header("Cookie", it) }
             }
             .build()
-        client.newCall(req).execute().use { resp ->
+        return client.newCall(req).readCancellable { resp ->
             val raw = resp.body?.string().orEmpty()
             if (!resp.isSuccessful || raw.isBlank()) {
                 error("QQ 音乐接口返回 ${resp.code}")
             }
-            return json.parseToJsonElement(raw) as? JsonObject ?: JsonObject(emptyMap())
+            json.parseToJsonElement(raw) as? JsonObject ?: JsonObject(emptyMap())
         }
     }
 }
@@ -1036,8 +1238,7 @@ private fun parseCookiePairs(cookie: String): Map<String, String> {
     return out
 }
 
-private fun md5Hex(input: String): String =
-    MessageDigest.getInstance("MD5").digest(input.toByteArray()).joinToString("") { "%02x".format(it) }
+private fun md5Hex(input: String): String = utilMd5Hex(input)
 
 private fun filterDistinctSongs(songs: List<Song>, excludeKeys: Set<String>): List<Song> {
     val seen = HashSet<String>(excludeKeys)
@@ -1045,7 +1246,7 @@ private fun filterDistinctSongs(songs: List<Song>, excludeKeys: Set<String>): Li
     for (song in songs) {
         if (seen.add(song.stableKey)) result += song
     }
-    return if (result.isNotEmpty()) result else songs.distinctBy(Song::stableKey)
+    return if (result.isNotEmpty() || excludeKeys.isNotEmpty()) result else songs.distinctBy(Song::stableKey)
 }
 
 internal fun parseKugouRecommendedPlaylists(root: JsonObject): List<NeteaseRecommendedPlaylist> {
@@ -1104,9 +1305,11 @@ internal fun parseKugouDiscoverySongs(root: JsonObject): List<Song> {
         val item = el as? JsonObject ?: return@mapNotNull null
         val audioInfo = item["audio_info"] as? JsonObject
         val base = item["base"] as? JsonObject
-        val hash = item.kgStr("hash", "hash_320", "hash_128", "hash_flac", "sqhash", "320hash")
-            ?: audioInfo?.kgStr("hash", "hash_320", "hash_128", "hash_flac")
-            ?: return@mapNotNull null
+        val hash128 = item.kgStr("hash_128", "hash") ?: audioInfo?.kgStr("hash_128", "hash")
+        val hash320 = item.kgStr("hash_320", "320hash") ?: audioInfo?.kgStr("hash_320")
+        val hashFlac = item.kgStr("hash_flac", "sqhash") ?: audioInfo?.kgStr("hash_flac")
+        val hashHigh = item.kgStr("hash_high") ?: audioInfo?.kgStr("hash_high")
+        val hash = hash128 ?: hash320 ?: hashFlac ?: hashHigh ?: return@mapNotNull null
         val rawName = item.kgStr("songname", "song_name", "audio_name", "name", "filename")
             ?: base?.kgStr("audio_name", "songname")
             ?: ""
@@ -1145,11 +1348,12 @@ internal fun parseKugouDiscoverySongs(root: JsonObject): List<Song> {
         val platformData = linkedMapOf(
             "hash" to hash,
         ).apply {
+            hash128?.let { put("file_hash", it) }
             albumId?.takeIf(String::isNotBlank)?.let { put("album_id", it) }
             albumAudioId?.takeIf(String::isNotBlank)?.let { put("album_audio_id", it) }
-            (item.kgStr("hash_320", "320hash") ?: audioInfo?.kgStr("hash_320"))?.let { put("hash_320", it) }
-            (item.kgStr("hash_flac", "sqhash") ?: audioInfo?.kgStr("hash_flac"))?.let { put("hash_flac", it) }
-            (item.kgStr("hash_high") ?: audioInfo?.kgStr("hash_high"))?.let { put("hash_high", it) }
+            hash320?.let { put("hash_320", it); put("hq_hash", it) }
+            hashFlac?.let { put("hash_flac", it); put("sq_hash", it) }
+            hashHigh?.let { put("hash_high", it); put("res_hash", it) }
         }
         val refs = runCatching { parseKugouCatalogReferences(item) }.getOrNull()
         Song(

@@ -1,0 +1,18 @@
+# Startup Profile (HRF) for R8 DEX startup layout optimization.
+# Groups Frame-0 startup classes into the primary DEX for faster cold-start page-in.
+Lcom/songguomusic/app/SongguoMusicApp;
+Lcom/songguomusic/app/MainActivity;
+Lcom/songguomusic/app/ui/AppRootKt;
+Lcom/songguomusic/app/ui/components/chrome/**;
+Lcom/songguomusic/app/ui/glass/**;
+Lcom/songguomusic/app/ui/motion/**;
+Lcom/songguomusic/app/ui/theme/**;
+Lcom/songguomusic/app/ui/screens/home/**;
+Lcom/kyant/backdrop/**;
+Lcom/kyant/shapes/**;
+Lcoil3/**;
+Landroidx/compose/runtime/**;
+Landroidx/compose/ui/node/**;
+Landroidx/compose/ui/graphics/**;
+Landroidx/compose/ui/layout/**;
+Landroidx/compose/ui/platform/**;

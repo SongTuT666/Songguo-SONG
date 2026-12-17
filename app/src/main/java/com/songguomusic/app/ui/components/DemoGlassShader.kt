@@ -575,14 +575,18 @@ half4 main(float2 fragCoord) {
 
     // Bake the fixed gains into existing coefficients: no extra per-fragment uniform or multiply.
     // Role gains and the existing narrow optical geometry stay independent of body transmission.
-    private val ControlSource = specialized(
-        "float highlight = sat((specular * mix(0.96, 0.7872, dark) + diffuse * mix(0.82, 0.328, dark)) * highlightIntensity);",
-        "float outlineAlpha = shade * mix(0.432, 0.54, dark) * opacity * darkOutline * sat(float(sampled.a));",
-    )
-    private val ContentSource = specialized(
-        "float highlight = sat((specular * mix(0.62, 0.5084, dark) + diffuse * mix(0.42, 0.168, dark)) * highlightIntensity);",
-        "float outlineAlpha = shade * mix(0.2976, 0.372, dark) * opacity * darkOutline * sat(float(sampled.a));",
-    )
+    private val ControlSource: String by lazy {
+        specialized(
+            "float highlight = sat((specular * mix(0.96, 0.7872, dark) + diffuse * mix(0.82, 0.328, dark)) * highlightIntensity);",
+            "float outlineAlpha = shade * mix(0.432, 0.54, dark) * opacity * darkOutline * sat(float(sampled.a));",
+        )
+    }
+    private val ContentSource: String by lazy {
+        specialized(
+            "float highlight = sat((specular * mix(0.62, 0.5084, dark) + diffuse * mix(0.42, 0.168, dark)) * highlightIntensity);",
+            "float outlineAlpha = shade * mix(0.2976, 0.372, dark) * opacity * darkOutline * sat(float(sampled.a));",
+        )
+    }
 
     /** The action buttons share code and the layout of six scalar coefficients. */
     internal val batchActionRoleSource: String by lazy {
@@ -595,13 +599,10 @@ half4 main(float2 fragCoord) {
 
     private const val LegacyEdge = "float edge = 1.0 - sat(sqrt((2.0 - depth) * depth));"
     private const val LegacyTransfer = "color = transfer(color);"
-    private val MiniPlayerLegacySource = miniPlayerSource(Source)
-    private val MiniPlayerControlSource = miniPlayerSource(ControlSource)
-    private val MiniPlayerContentSource = miniPlayerSource(ContentSource)
-    private val OpticalRimSource = opticalRimSource()
-    private val OpticalBodySource = opticalBodySource()
-    private val UnifiedSource = unifiedMiniPlayerSource()
-    private val SettingsTransmittingSource = settingsTransmittingSource(UnifiedSource)
+    private val OpticalRimSource: String by lazy { opticalRimSource() }
+    private val OpticalBodySource: String by lazy { opticalBodySource() }
+    private val UnifiedSource: String by lazy { unifiedMiniPlayerSource() }
+    private val SettingsTransmittingSource: String by lazy { settingsTransmittingSource(UnifiedSource) }
 
     fun sourceFor(role: GlassRenderRole, readabilityInk: GlassReadabilityInk = GlassReadabilityInk.NONE,
         opticalProfile: DemoGlassOpticalProfile = DemoGlassOpticalProfile.DEFAULT,
@@ -611,25 +612,11 @@ half4 main(float2 fragCoord) {
         if (opticalProfile == DemoGlassOpticalProfile.MINIPLAYER_OPTICAL) {
             return if (opticalPass == MiniPlayerOpticalPass.SOFT_BODY) OpticalBodySource else OpticalRimSource
         }
-        // The native reference retains its sampling/lighting identity, with real source RGB.
-        if (opticalProfile == DemoGlassOpticalProfile.MINIPLAYER_PROGRESSIVE) return Source
-        val source = when (opticalProfile) {
-            DemoGlassOpticalProfile.DEFAULT -> when (role) {
-                GlassRenderRole.LEGACY, GlassRenderRole.LIFTED -> Source
-                GlassRenderRole.CONTROL -> ControlSource
-                GlassRenderRole.CONTENT -> ContentSource
-            }
-            DemoGlassOpticalProfile.MINIPLAYER_LENS -> when (role) {
-                GlassRenderRole.LEGACY, GlassRenderRole.LIFTED -> MiniPlayerLegacySource
-                GlassRenderRole.CONTROL -> MiniPlayerControlSource
-                GlassRenderRole.CONTENT -> MiniPlayerContentSource
-            }
-            DemoGlassOpticalProfile.MINIPLAYER_PROGRESSIVE -> Source
-            DemoGlassOpticalProfile.MINIPLAYER_OPTICAL -> OpticalRimSource
-            DemoGlassOpticalProfile.MINIPLAYER_UNIFIED -> UnifiedSource
-            DemoGlassOpticalProfile.SETTINGS_TRANSMITTING -> SettingsTransmittingSource
+        return when (role) {
+            GlassRenderRole.LEGACY, GlassRenderRole.LIFTED -> Source
+            GlassRenderRole.CONTROL -> ControlSource
+            GlassRenderRole.CONTENT -> ContentSource
         }
-        return source
     }
 
     private fun unifiedMiniPlayerSource(): String {
@@ -739,8 +726,7 @@ internal class DemoGlassRolePrograms<T : Any>(private val compile: (String) -> T
         opticalProfile: DemoGlassOpticalProfile = DemoGlassOpticalProfile.DEFAULT,
         opticalPass: MiniPlayerOpticalPass = MiniPlayerOpticalPass.COMPOSITE): T? {
         val optical = opticalProfile == DemoGlassOpticalProfile.MINIPLAYER_OPTICAL
-        val reference = opticalProfile == DemoGlassOpticalProfile.MINIPLAYER_PROGRESSIVE || optical ||
-            opticalProfile.usesUnifiedSurface
+        val reference = optical || opticalProfile.usesUnifiedSurface
         val canonical = if (reference || role == GlassRenderRole.LIFTED) GlassRenderRole.LEGACY else role
         val ink = if (reference) GlassReadabilityInk.NONE else readabilityInk
         val pass = if (optical) {

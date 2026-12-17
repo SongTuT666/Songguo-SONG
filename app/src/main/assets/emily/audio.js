@@ -551,8 +551,11 @@ var lyricSunEnergy = 0, lyricSunTarget = 0, lyricSunHold = 0, lyricSunAvg = 0, l
 
   function writeUniforms() {
     if (typeof uniforms === 'undefined' || !uniforms) return;
-    var values = { uBass: bass, uMid: mid, uTreble: treble, uBeat: beatPulse, uEnergy: audioEnergy };
-    Object.keys(values).forEach(function (key) { if (uniforms[key]) uniforms[key].value = values[key]; });
+    if (uniforms.uBass) uniforms.uBass.value = bass;
+    if (uniforms.uMid) uniforms.uMid.value = mid;
+    if (uniforms.uTreble) uniforms.uTreble.value = treble;
+    if (uniforms.uBeat) uniforms.uBeat.value = beatPulse;
+    if (uniforms.uEnergy) uniforms.uEnergy.value = audioEnergy;
   }
 
   function step(dt, snapshot) {
@@ -565,8 +568,7 @@ var lyricSunEnergy = 0, lyricSunTarget = 0, lyricSunHold = 0, lyricSunAvg = 0, l
     // Retain the Android adapter's 60 Hz target/tolerance, with upstream pendingDt-reset semantics.
     analysisElapsed = 0;
     var f = audioFx();
-    var sonicAudioFrame = f.sonicAudioMonitorEnabled !== false && typeof getSonicAudioMonitorSnapshot === 'function'
-      ? getSonicAudioMonitorSnapshot().frame : null;
+    var sonicAudioFrame = null;
     if (analyser && playing && audio && !audio.paused) {
       analyser.getByteFrequencyData(frequencyData);
       analyser.getByteTimeDomainData(timeDomainData);
@@ -638,6 +640,8 @@ var lyricSunEnergy = 0, lyricSunTarget = 0, lyricSunHold = 0, lyricSunAvg = 0, l
         var sonicMonitorFrame = stepSonicAudioMonitor(frequencyData, audioStepDt, {
           fx: f, playing: true, beat: beatPulse, sampleRate: sr, fftSize: FFT_SIZE, currentTime: audio.currentTime });
         if (f.sonicAudioMonitorEnabled !== false) sonicAudioFrame = sonicMonitorFrame;
+      } else if (f.sonicAudioMonitorEnabled !== false && typeof getSonicAudioMonitorSnapshot === 'function') {
+        sonicAudioFrame = getSonicAudioMonitorSnapshot().frame;
       }
       function env(previous, next, attack, release) { return previous + (next - previous) * (next > previous ? attack : release); }
       smoothBass = env(smoothBass, Math.min(0.82, rb * 0.78 + re * 0.025), 0.28, 0.075);
@@ -761,6 +765,12 @@ var lyricSunEnergy = 0, lyricSunTarget = 0, lyricSunHold = 0, lyricSunAvg = 0, l
       catch (ignored) { audioCtx = new Ctor(); }
       audioCtx.addEventListener('statechange', function () {
         if (!externalHost || !audioCtx) return;
+        if (!externalTransport.playing && audioCtx.state === 'running') {
+          var suspend = audioCtx.suspend();
+          if (suspend && suspend.catch) suspend.catch(function () {});
+          needsGesture = false;
+          return;
+        }
         needsGesture = externalTransport.playing && audioCtx.state !== 'running';
         if (audioCtx.state === 'running') { gestureUnlocked = true; scheduleExternalPcm(); }
       });
@@ -801,7 +811,7 @@ var lyricSunEnergy = 0, lyricSunTarget = 0, lyricSunHold = 0, lyricSunAvg = 0, l
       get readyState() { return externalTransport.mediaKey ? 2 : 0; },
       get src() { return externalTransport.mediaKey ? 'native-pcm:' + externalTransport.mediaKey : ''; },
       get currentSrc() { return this.src; }, volume: 0, muted: true, error: null };
-    ensureExternalGraph();
+    if (initial && initial.playing) ensureExternalGraph();
     if (window.EmilyRhythm) EmilyRhythm.configure({
       lookahead: beatCam.lookahead,
       camera: function (beat, source) { scheduleBeatCamera(window.SongStage ? SongStage.camera(beat) : beat, source === 'native' ? 'live' : source); },
@@ -907,7 +917,7 @@ var lyricSunEnergy = 0, lyricSunTarget = 0, lyricSunHold = 0, lyricSunAvg = 0, l
     }
     rhythmTransport(false);
     if (playing) { resumeExternalGraph(); scheduleExternalPcm(); }
-    else if (audioCtx && audioCtx.state === 'running') {
+    else if (audioCtx && audioCtx.state !== 'closed' && audioCtx.state !== 'suspended') {
       var suspend = audioCtx.suspend();
       if (suspend && suspend.catch) suspend.catch(function () {});
     }
@@ -978,13 +988,33 @@ var lyricSunEnergy = 0, lyricSunTarget = 0, lyricSunHold = 0, lyricSunAvg = 0, l
     if (count <= 0) { externalPartial = { bytes: input.slice(), bytePosition: firstByte }; return; }
     var used = skip + count * frameBytes;
     externalPartial = used < input.length ? { bytes: input.slice(used), bytePosition: firstByte + used } : null;
-    var buffer = audioCtx.createBuffer(channels, count, rate), view = new DataView(input.buffer, input.byteOffset, input.byteLength);
-    for (var c = 0; c < channels; c++) {
-      var data = buffer.getChannelData(c);
-      for (var f = 0; f < count; f++) {
-        var at = skip + (f * channels + c) * bps;
-        var value = bps === 4 ? view.getFloat32(at, true) : view.getInt16(at, true) / 32768;
-        data[f] = isFinite(value) ? Math.max(-1, Math.min(1, value)) : 0;
+    var buffer = audioCtx.createBuffer(channels, count, rate);
+    if (bps === 2 && ((input.byteOffset + skip) & 1) === 0) {
+      var pcm16 = new Int16Array(input.buffer, input.byteOffset + skip, count * channels);
+      var inv16 = 1 / 32768;
+      if (channels === 2) {
+        var chL = buffer.getChannelData(0), chR = buffer.getChannelData(1);
+        for (var f2 = 0, si = 0; f2 < count; f2++, si += 2) {
+          chL[f2] = pcm16[si] * inv16;
+          chR[f2] = pcm16[si + 1] * inv16;
+        }
+      } else {
+        for (var c16 = 0; c16 < channels; c16++) {
+          var d16 = buffer.getChannelData(c16);
+          for (var f16 = 0, si16 = c16; f16 < count; f16++, si16 += channels) {
+            d16[f16] = pcm16[si16] * inv16;
+          }
+        }
+      }
+    } else {
+      var view = new DataView(input.buffer, input.byteOffset, input.byteLength);
+      for (var c = 0; c < channels; c++) {
+        var data = buffer.getChannelData(c);
+        for (var f = 0; f < count; f++) {
+          var at = skip + (f * channels + c) * bps;
+          var value = bps === 4 ? view.getFloat32(at, true) : view.getInt16(at, true) / 32768;
+          data[f] = isFinite(value) ? Math.max(-1, Math.min(1, value)) : 0;
+        }
       }
     }
     // packet timestamp belongs to floor(packet byte position / frame size).
@@ -1074,7 +1104,7 @@ var lyricSunEnergy = 0, lyricSunTarget = 0, lyricSunHold = 0, lyricSunAvg = 0, l
         rhythmTransport(true);
       } else clearExternalPcm(true);
     }
-    ensureExternalGraph();
+    if (playing) ensureExternalGraph();
     var offset = Number(batch.outputStreamOffsetUs);
     if (batch.outputStreamOffsetUs == null || !isFinite(offset) || !audioCtx) return pcmResult(snapshot);
     if (externalMix && batch.positionUs != null && isFinite(batch.positionUs)) {
@@ -1511,17 +1541,19 @@ function sonicAudioStepBeatDetector(data, dt, settings, meta, bands, windowLevel
   var s = sonicAudioMonitorState.beat;
   var params = sonicAudioBeatParams(settings.sensitivity);
   windowLevels = windowLevels || sonicAudioComputeBeatWindowLevels(data, meta);
-  var nextScores = s.windowScores.map(function (score, index) {
-    var fluxValue = Math.max(0, windowLevels[index] - (s.previousWindowLevels[index] || 0));
-    var win = SONIC_AUDIO_BEAT_WINDOWS[index];
-    var dominanceBoost = sonicAudioClamp((bands && bands.lowDominance) || 0, 0.65, 2.25) / 2.25;
-    return score * 0.945 + fluxValue * (win.bias || 1) * (0.70 + dominanceBoost * 0.70);
-  });
+  var dominanceBoost = sonicAudioClamp((bands && bands.lowDominance) || 0, 0.65, 2.25) / 2.25;
+  var domFactor = 0.70 + dominanceBoost * 0.70;
+  var scores = s.windowScores;
+  for (var wi = 0; wi < scores.length; wi++) {
+    var fluxValue = Math.max(0, windowLevels[wi] - (s.previousWindowLevels[wi] || 0));
+    var win = SONIC_AUDIO_BEAT_WINDOWS[wi];
+    scores[wi] = scores[wi] * 0.945 + fluxValue * (win.bias || 1) * domFactor;
+  }
   var activeWindowIndex = settings.autoTrack && sonicAudioMonitorState.autoTrack.windowIndex != null
     ? sonicAudioMonitorState.autoTrack.windowIndex
     : (s.activeWindowIndex || 0);
-  for (var i = 0; i < nextScores.length; i++) {
-    if (nextScores[i] > nextScores[activeWindowIndex] * 1.10) activeWindowIndex = i;
+  for (var i = 0; i < scores.length; i++) {
+    if (scores[i] > scores[activeWindowIndex] * 1.10) activeWindowIndex = i;
   }
   var rawFlux = Math.max(0, windowLevels[activeWindowIndex] - (s.previousWindowLevels[activeWindowIndex] || 0));
   var smoothedFlux = s.smoothedFlux + (rawFlux - s.smoothedFlux) * 0.46;
@@ -1536,15 +1568,12 @@ function sonicAudioStepBeatDetector(data, dt, settings, meta, bands, windowLevel
   var peakConfirm = s.previousSmoothedFlux > threshold && s.previousSmoothedFlux >= smoothedFlux && s.previousSmoothedFlux >= params.minTriggerFlux * 0.86;
   var onset = cooldownRemaining <= 0 && drumGate && (instantRise || peakConfirm);
   var displayedFlux = instantRise ? rawFlux : (onset ? Math.max(s.previousSmoothedFlux, smoothedFlux) : smoothedFlux);
-  var nextHistory = s.fluxHistory.slice();
-  nextHistory[s.fluxHistoryIndex] = smoothedFlux;
-  var nextHistoryIndex = (s.fluxHistoryIndex + 1) % nextHistory.length;
+  s.fluxHistory[s.fluxHistoryIndex] = smoothedFlux;
+  var nextHistoryIndex = (s.fluxHistoryIndex + 1) % s.fluxHistory.length;
   var kickLevel = Math.max(windowLevels[activeWindowIndex], (bands && bands.lowDrive) || 0);
   var kick = sonicAudioStepKickEnvelope(kickLevel, onset, dt || 1 / 60);
   s.activeWindowIndex = activeWindowIndex;
-  s.windowScores = nextScores;
   s.previousWindowLevels = windowLevels;
-  s.fluxHistory = nextHistory;
   s.fluxHistoryIndex = nextHistoryIndex;
   s.smoothedFlux = smoothedFlux;
   s.previousSmoothedFlux = smoothedFlux;

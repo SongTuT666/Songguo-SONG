@@ -86,21 +86,28 @@ private class GlassPressNode(private val source: InteractionSource, private val 
     private var amount = Animatable(0f)
     private var focus = Animatable(0f)
     private val contactTracker = GlassPressContactTracker()
+    private val contactSamplesScratch = ArrayList<GlassPressContactSample>(4)
     private var contact by mutableStateOf<Offset?>(null)
     private var previousPointerTime = 0L
     private var pointerSpeed by mutableFloatStateOf(0f)
     override fun onPointerEvent(pointerEvent: PointerEvent, pass: PointerEventPass, bounds: IntSize) {
         if (kind == GlassPressKind.Action || pass != PointerEventPass.Initial) return
         // Observation only: clickable still owns press eligibility, cancellation and click.
-        val observed = contactTracker.observe(pointerEvent.changes.map { change ->
-            GlassPressContactSample(
-                id = change.id.value,
-                position = GlassPressContactPoint(change.position.x, change.position.y),
-                pressed = change.pressed,
-                changedToDown = change.changedToDownIgnoreConsumed(),
-                changedToUp = change.changedToUpIgnoreConsumed(),
+        contactSamplesScratch.clear()
+        val changes = pointerEvent.changes
+        for (i in changes.indices) {
+            val change = changes[i]
+            contactSamplesScratch.add(
+                GlassPressContactSample(
+                    id = change.id.value,
+                    position = GlassPressContactPoint(change.position.x, change.position.y),
+                    pressed = change.pressed,
+                    changedToDown = change.changedToDownIgnoreConsumed(),
+                    changedToUp = change.changedToUpIgnoreConsumed(),
+                ),
             )
-        })
+        }
+        val observed = contactTracker.observe(contactSamplesScratch)
         val next = observed?.toOffset()
         val sample = pointerEvent.changes.firstOrNull { it.pressed }
         if (sample?.changedToDownIgnoreConsumed() == true) {

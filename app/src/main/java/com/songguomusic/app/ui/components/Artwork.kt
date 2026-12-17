@@ -91,6 +91,7 @@ import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.semantics
 import com.songguomusic.app.ui.motion.LocalPlayerCoverPresentation
+import com.songguomusic.app.ui.motion.LocalPlayerCoverTargetReporter
 import com.songguomusic.app.ui.motion.rememberSystemScreenCorners
 import com.songguomusic.app.ui.motion.playerSharedArtworkRevealCorners
 import com.songguomusic.app.ui.motion.playerCoverCropWindow
@@ -574,7 +575,7 @@ private fun cachedPlayerArtworkBitmap(loader: ImageLoader, uri: Uri): Bitmap? {
     val memory = loader.memoryCache ?: return null
     val urls = buildSet {
         add(uri.toString())
-        for (side in listOf(160, 300, 480, 600)) add(artworkRequestPlan(uri.toString(), side).download)
+        for (side in listOf(160, 240, 300, 480, 600)) add(artworkRequestPlan(uri.toString(), side).download)
     }
     val bitmap = memory.keys.asSequence().filter { it.key in urls }
         .mapNotNull { (memory[it]?.image as? BitmapImage)?.bitmap }
@@ -855,10 +856,13 @@ fun ImmersiveArtworkBackground(
             val p = coverPresentation?.progress?.invoke() ?: 0f
             when { p <= .001f -> 0f; p >= .999f -> 1f; else -> .5f }
         } }.value
+        val coverTargetReporter = LocalPlayerCoverTargetReporter.current
         SideEffect {
-            if (transitionGeometryReady) coverPresentation?.transition?.reportTarget(uri?.toString(),
-                !backgroundOnly && safeBackgroundProgress <= .001f && stableArtworkTarget, target,
-                reportedEndpoint)
+            if (transitionGeometryReady) {
+                val artworkVisible = !backgroundOnly && safeBackgroundProgress <= .001f && stableArtworkTarget
+                coverPresentation?.transition?.reportTarget(uri?.toString(), artworkVisible, target, reportedEndpoint)
+                coverTargetReporter?.invoke(uri?.toString(), artworkVisible, target)
+            }
         }
         val hideSharp = coverPresentation?.wholePageScaled != true && coverPresentation?.artworkOnlyScaled != true &&
             coverPresentation?.hidesSharp(uri?.toString()) == true
@@ -1923,13 +1927,23 @@ private fun createEdgeBlendBitmaps(
         }
     }
 
-    val near = boxBlurArgb(raw, innerWidth, combinedHeight, radius = 2)
-    var middle = raw
-    repeat(2) { middle = boxBlurArgb(middle, innerWidth, combinedHeight, radius = 5) }
-    var far = raw
-    repeat(3) { far = boxBlurArgb(far, innerWidth, combinedHeight, radius = 10) }
+    // Reuse two scratch IntArrays across all 6 separable box-blur passes (cuts ~16 MB -> ~3.5 MB churn/track).
+    val pixelCount = raw.size
+    val horizontal = IntArray(pixelCount)
+    val scratch = IntArray(pixelCount)
+    val near = IntArray(pixelCount)
+    val middle = IntArray(pixelCount)
+    val far = IntArray(pixelCount)
 
-    val outputPixels = IntArray(raw.size)
+    boxBlurArgbInto(raw, innerWidth, combinedHeight, radius = 2, horizontal, near)
+    boxBlurArgbInto(raw, innerWidth, combinedHeight, radius = 5, horizontal, scratch)
+    boxBlurArgbInto(scratch, innerWidth, combinedHeight, radius = 5, horizontal, middle)
+    boxBlurArgbInto(raw, innerWidth, combinedHeight, radius = 10, horizontal, far)
+    boxBlurArgbInto(far, innerWidth, combinedHeight, radius = 10, horizontal, scratch)
+    boxBlurArgbInto(scratch, innerWidth, combinedHeight, radius = 10, horizontal, far)
+
+    // Reuse `scratch` as outputPixels (no longer needed once blur passes complete).
+    val outputPixels = scratch
     val distanceDenominator = (innerHeight * .55f).coerceAtLeast(1f)
     val transitionDenominator = (transitionHeight - 1).coerceAtLeast(1).toFloat()
     for (y in 0 until combinedHeight) {
@@ -1976,28 +1990,20 @@ private fun createEdgeBlendBitmaps(
 
     val transitionStart = if (topEdge) extensionHeight else 0
     val extensionStart = if (topEdge) 0 else transitionHeight
-    val transitionPixels = outputPixels.copyOfRange(
-        transitionStart * innerWidth,
-        (transitionStart + transitionHeight) * innerWidth,
-    )
-    val extensionPixels = outputPixels.copyOfRange(
-        extensionStart * innerWidth,
-        (extensionStart + extensionHeight) * innerWidth,
-    )
     return EdgeBlendBitmapPair(
         extension = Bitmap.createBitmap(
             innerWidth,
             extensionHeight,
             Bitmap.Config.ARGB_8888,
         ).also {
-            it.setPixels(extensionPixels, 0, innerWidth, 0, 0, innerWidth, extensionHeight)
+            it.setPixels(outputPixels, extensionStart * innerWidth, innerWidth, 0, 0, innerWidth, extensionHeight)
         },
         transition = Bitmap.createBitmap(
             innerWidth,
             transitionHeight,
             Bitmap.Config.ARGB_8888,
         ).also {
-            it.setPixels(transitionPixels, 0, innerWidth, 0, 0, innerWidth, transitionHeight)
+            it.setPixels(outputPixels, transitionStart * innerWidth, innerWidth, 0, 0, innerWidth, transitionHeight)
         },
     )
 }
@@ -2101,11 +2107,9 @@ private fun smoothStep(value: Float): Float {
 internal fun rememberArtworkDiffusion(uri: Uri?): Bitmap? {
     val context = LocalContext.current
     val cached = remember(uri) { peekCachedArtworkDiffusion(uri) }
-    var diffuse by remember { mutableStateOf<Bitmap?>(cached) }
-    if (cached != null && diffuse !== cached) {
-        diffuse = cached
-    }
+    var diffuse by remember(uri) { mutableStateOf<Bitmap?>(cached) }
     if (cached != null) return cached
+    if (uri == null) return null
     val request = remember(context, uri) {
         artworkDiffusionImageRequest(context, uri)
     }
@@ -2119,10 +2123,17 @@ internal fun rememberArtworkDiffusion(uri: Uri?): Bitmap? {
         }
         if (state is AsyncImagePainter.State.Success) {
             diffuse = withContext(Dispatchers.Default) {
-                val bitmap = state.result.image.asDrawable(context.resources).toBitmap()
-                createBlurredArtworkBitmap(bitmap, 48, 3, 3).also { out ->
-                    out.prepareToDraw()
-                    uri?.toString()?.let { artworkDiffusionCache.put(artworkDisplayIdentity(it), out) }
+                val drawable = state.result.image.asDrawable(context.resources)
+                val sharedBitmap = (drawable as? android.graphics.drawable.BitmapDrawable)?.bitmap
+                    ?.takeIf { !it.isRecycled && it.config != Bitmap.Config.HARDWARE }
+                val ownedBitmap = if (sharedBitmap == null) drawable.toBitmap() else null
+                try {
+                    createBlurredArtworkBitmap(sharedBitmap ?: ownedBitmap!!, 48, 3, 3).also { out ->
+                        out.prepareToDraw()
+                        uri.toString().let { artworkDiffusionCache.put(artworkDisplayIdentity(it), out) }
+                    }
+                } finally {
+                    ownedBitmap?.recycle()
                 }
             }
         }
@@ -2218,6 +2229,22 @@ internal fun boxBlurArgb(source: IntArray, width: Int, height: Int, radius: Int)
     if (radius <= 0 || width <= 1 || height <= 1) return source
     val horizontal = IntArray(source.size)
     val output = IntArray(source.size)
+    boxBlurArgbInto(source, width, height, radius, horizontal, output)
+    return output
+}
+
+private fun boxBlurArgbInto(
+    source: IntArray,
+    width: Int,
+    height: Int,
+    radius: Int,
+    horizontal: IntArray,
+    output: IntArray,
+) {
+    if (radius <= 0 || width <= 1 || height <= 1) {
+        if (source !== output) source.copyInto(output)
+        return
+    }
     val diameter = radius * 2 + 1
 
     for (y in 0 until height) {
@@ -2298,7 +2325,6 @@ internal fun boxBlurArgb(source: IntArray, width: Int, height: Int, radius: Int)
                 (entering and 0xFF) * enteringAlpha - (leaving and 0xFF) * leavingAlpha
         }
     }
-    return output
 }
 
 @Composable

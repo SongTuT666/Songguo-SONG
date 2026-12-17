@@ -2,9 +2,11 @@ package com.songguomusic.app.player.fusion
 
 import android.app.Service
 import android.content.ComponentCallbacks2
+import android.content.Context
 import android.content.Intent
 import android.os.*
 import android.os.Process
+import android.system.Os
 import android.util.Log
 import com.songguomusic.app.ai.StemEngine
 import com.songguomusic.app.ai.StemModel
@@ -12,6 +14,8 @@ import com.songguomusic.app.ai.StemSignal
 import java.io.DataInputStream
 import java.io.DataOutputStream
 import java.io.File
+import java.nio.ByteBuffer
+import java.nio.FloatBuffer
 import java.util.concurrent.LinkedBlockingQueue
 import java.util.concurrent.ThreadPoolExecutor
 import java.util.concurrent.TimeUnit
@@ -85,8 +89,10 @@ private fun Messenger.replyStatus(token: Int, status: StemStatus) {
 internal class StemService : Service() {
     // Android may destroy and recreate the bound Service while a native run
     // from the old instance is still unwinding. Never load two models in parallel.
-    private companion object {
-        private const val WARM_IDLE_MS = 90_000L
+    internal companion object {
+        internal const val WARM_IDLE_MS = 360_000L
+        private const val VERIFY_PREFS = "song_stem_service_verify"
+        private const val VERIFY_STAMP_KEY = "verified_stamp"
 
         data class WarmStamp(val path: String, val length: Long, val lastModified: Long, val threads: Int)
 
@@ -100,7 +106,7 @@ internal class StemService : Service() {
         }
         val mainHandler by lazy { Handler(Looper.getMainLooper()) }
 
-        @Volatile private var verifiedModelStamp: Triple<String, Long, Long>? = null
+        @Volatile private var verifiedModelStamp: String? = null
         @Volatile private var warmEpoch = 0L
 
         // Accessed exclusively on SongStemWorker.
@@ -131,12 +137,40 @@ internal class StemService : Service() {
             runCatching { engine?.close() }
         }
 
-        fun isModelVerified(file: File): Boolean {
+        private fun modelStamp(file: File): String {
+            val canonical = runCatching { file.canonicalPath }.getOrDefault(file.absolutePath)
+            val inode = runCatching { Os.stat(canonical).st_ino }.getOrDefault(0L)
+            val expectedSha = if (file.name == "stems-${StemModel.SCNET_REVISION}.ort") {
+                StemModel.SCNET_SHA
+            } else {
+                StemModel.CORE_SHA
+            }
+            return "$canonical|${file.length()}|${file.lastModified()}|$inode|$expectedSha"
+        }
+
+        fun clearPersistedModelVerification(context: Context) {
+            verifiedModelStamp = null
+            runCatching {
+                context.getSharedPreferences(VERIFY_PREFS, MODE_PRIVATE)
+                    .edit().remove(VERIFY_STAMP_KEY).apply()
+            }
+        }
+
+        fun isModelVerified(context: Context, file: File): Boolean {
             if (!file.isFile || file.length() != StemModel.expectedBytes(file)) return false
-            val stamp = Triple(runCatching { file.canonicalPath }.getOrDefault(file.absolutePath), file.length(), file.lastModified())
+            val stamp = modelStamp(file)
             if (verifiedModelStamp == stamp) return true
-            if (!StemModel.validAny(file)) return false
+            val prefs = runCatching { context.getSharedPreferences(VERIFY_PREFS, MODE_PRIVATE) }.getOrNull()
+            if (prefs?.getString(VERIFY_STAMP_KEY, null) == stamp) {
+                verifiedModelStamp = stamp
+                return true
+            }
+            if (!StemModel.validAny(file)) {
+                clearPersistedModelVerification(context)
+                return false
+            }
             verifiedModelStamp = stamp
+            runCatching { prefs?.edit()?.putString(VERIFY_STAMP_KEY, stamp)?.apply() }
             return true
         }
     }
@@ -151,17 +185,28 @@ internal class StemService : Service() {
             if (message.arg2 == activeToken) generation++
             return@Handler true
         }
+        if (message.what == 4) {
+            // Playback-aware keep-warm ping: extend idle timeout without spinning up a new engine.
+            if (warmEngine != null) scheduleIdleRelease()
+            return@Handler true
+        }
         val client = message.replyTo
         val count = message.arg1
         val token = message.arg2
         val bundle = message.data
         @Suppress("DEPRECATION") val input = bundle.getParcelable<ParcelFileDescriptor>("in")
         @Suppress("DEPRECATION") val output = bundle.getParcelable<ParcelFileDescriptor>("out")
+        @Suppress("DEPRECATION") val shm: Parcelable? = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O_MR1) {
+            bundle.getParcelable("shm")
+        } else null
         if (input == null || output == null || count !in 1..2 * StemWindows.MAX_PER_SIDE || client == null ||
             message.what != 1) {
             client?.replyStatus(token, StemStatus.INVALID)
             input?.close()
             output?.close()
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O_MR1 && shm != null) {
+                runCatching { Api27StemShm.close(shm) }
+            }
             return@Handler true
         }
         // Complete or discard one ordered batch before starting the next. Always close
@@ -180,6 +225,7 @@ internal class StemService : Service() {
             var totalSynMs = 0L
             var modelTag = "none"
             var keepWarm = false
+            val useShm = Build.VERSION.SDK_INT >= Build.VERSION_CODES.O_MR1 && shm != null
             fun checkResources(loaded: Boolean) {
                 check(ticket == generation)
                 val minAvail = if (loaded) StemClient.ACTIVE_MIN_AVAIL_BYTES else StemClient.INITIAL_MIN_AVAIL_BYTES
@@ -191,16 +237,23 @@ internal class StemService : Service() {
             val begin = SystemClock.elapsedRealtime()
             var reader: DataInputStream? = null
             var writer: DataOutputStream? = null
+            var shmBuf: ByteBuffer? = null
+            var shmFloats: FloatBuffer? = null
             try {
                 reader = DataInputStream(ParcelFileDescriptor.AutoCloseInputStream(input))
                 writer = DataOutputStream(ParcelFileDescriptor.AutoCloseOutputStream(output))
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O_MR1 && shm != null) {
+                    val mapped = Api27StemShm.map(shm, StemSharedBuffer.TOTAL_BYTES)
+                    shmBuf = mapped
+                    shmFloats = mapped.asFloatBuffer()
+                }
                 checkResources(loaded = warmEngine != null)
                 stage = StemStatus.MODEL_MISSING
                 val file = StemModel.activeFile(noBackupFilesDir)
                 modelTag = if (file.name.contains("-sc")) "sc1" else "h2"
                 check(file.isFile)
                 stage = StemStatus.MODEL_CHECK
-                check(isModelVerified(file))
+                check(isModelVerified(this, file))
                 stage = StemStatus.MODEL_LOAD
                 threads = stemWorkerThreadCount()
                 val canonical = runCatching { file.canonicalPath }.getOrDefault(file.absolutePath)
@@ -210,19 +263,30 @@ internal class StemService : Service() {
                     checkNotNull(warmEngine)
                 } else {
                     releaseWarmEngine()
-                    StemEngine(file.absolutePath, threads).also {
-                        warmEngine = it
-                        warmStamp = stamp
-                        loadMs = StemEngine.loadMs
+                    try {
+                        StemEngine(file.absolutePath, threads).also {
+                            warmEngine = it
+                            warmStamp = stamp
+                            loadMs = StemEngine.loadMs
+                        }
+                    } catch (e: Exception) {
+                        clearPersistedModelVerification(this)
+                        throw e
                     }
                 }
                 val samples = FloatArray(StemBlocks.COUNT)
                 val stems = Array(4) { FloatArray(StemBlocks.COUNT) }
-                val ioScratch = ByteArray(StemBlocks.BLOCK)
+                val ioScratch = if (shmFloats == null) ByteArray(StemBlocks.BLOCK) else ByteArray(0)
                 repeat(count) {
                     checkResources(loaded = true)
                     stage = StemStatus.INPUT
-                    StemBlocks.read(reader, samples, ioScratch)
+                    if (shmFloats != null) {
+                        val slot = reader.read()
+                        check(slot in 0 until StemSharedBuffer.INPUT_SLOTS)
+                        StemSharedBuffer.readInput(shmFloats, slot, samples)
+                    } else {
+                        StemBlocks.read(reader, samples, ioScratch)
+                    }
                     check(ticket == generation)
                     stage = StemStatus.RUN
                     val preScale = stemPreScaleFactor(samples)
@@ -245,7 +309,12 @@ internal class StemService : Service() {
                     val metrics = StemSignal.levels(samples, stems)
                     check(metrics.residualDb.isFinite() && metrics.residualDb < -9.0)
                     stage = StemStatus.OUTPUT
-                    stems.forEach { StemBlocks.write(it, writer, ioScratch) }
+                    if (shmFloats != null) {
+                        StemSharedBuffer.writeOutputs(shmFloats, stems)
+                        writer.write(1)
+                    } else {
+                        stems.forEach { StemBlocks.write(it, writer, ioScratch) }
+                    }
                     writer.flush()
                     completed++
                 }
@@ -274,6 +343,10 @@ internal class StemService : Service() {
                 runCatching { writer?.close() }
                 runCatching { input.close() }
                 runCatching { output.close() }
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O_MR1) {
+                    runCatching { shmBuf?.let { Api27StemShm.unmap(it) } }
+                    runCatching { shm?.let { Api27StemShm.close(it) } }
+                }
                 if (keepWarm && warmEngine != null) {
                     // Return the ~255 MiB transient activation pool immediately via madvise(MADV_DONTNEED).
                     runCatching { warmEngine?.trimMemory() }
@@ -283,7 +356,7 @@ internal class StemService : Service() {
                 }
                 Log.i(
                     "SongStems",
-                    "model=$modelTag segments=$count completed=$completed stage=$stage success=${stage == StemStatus.OK} " +
+                    "model=$modelTag ipc=${if (useShm) "shm" else "pipe"} segments=$count completed=$completed stage=$stage success=${stage == StemStatus.OK} " +
                         "warm=$reused threads=$threads loadMs=$loadMs anaMs=$totalAnaMs ortMs=$totalOrtMs " +
                         "synMs=$totalSynMs ms=${SystemClock.elapsedRealtime() - begin}",
                 )

@@ -5,6 +5,8 @@ import com.songguomusic.app.data.model.MusicSource
 import com.songguomusic.app.data.model.Song
 import com.songguomusic.app.data.model.LyricWordTimingFormat
 import com.songguomusic.app.lyrics.WordTimedLyricsParser
+import com.songguomusic.app.util.md5Hex
+import com.songguomusic.app.util.toHexUpper
 import java.net.URLEncoder
 import java.security.MessageDigest
 import java.util.UUID
@@ -176,7 +178,7 @@ internal fun convertWordTimedLyricsToLrc(value: String): String {
         val lineStart = timed.groupValues[1].toLongOrNull() ?: return@mapNotNull null
         val text = timed.groupValues[3]
             .replace(WORD_TIMING, "")
-            .replace(Regex("\\s+"), " ")
+            .replace(WHITESPACE_RUN, " ")
             .trim()
             .takeIf(String::isNotBlank)
             ?: return@mapNotNull null
@@ -190,8 +192,10 @@ private fun lrcTime(timeMs: Long): String {
     val minutes = safe / 60_000L
     val seconds = (safe % 60_000L) / 1_000L
     val centiseconds = (safe % 1_000L) / 10L
-    return "[%02d:%02d.%02d]".format(minutes, seconds, centiseconds)
+    return String.format(java.util.Locale.ROOT, "[%02d:%02d.%02d]", minutes, seconds, centiseconds)
 }
+
+private val WHITESPACE_RUN = Regex("\\s+")
 
 private fun NeteaseLyricResponse.toLyricFields() = NeteaseLyricFields(
     lrc = lrc?.lyric,
@@ -281,14 +285,11 @@ class NeteaseLyricsEapiClient @Inject constructor(
         }
         val text = json.encodeToString(JsonObject.serializer(), data)
         val message = "nobody${path}use${text}md5forencrypt"
-        val digest = MessageDigest.getInstance("MD5")
-            .digest(message.toByteArray(Charsets.UTF_8))
-            .joinToString("") { "%02x".format(it.toInt() and 0xff) }
+        val digest = md5Hex(message)
         val plain = "$path-36cd479b6b5-$text-36cd479b6b5-$digest"
         val cipher = Cipher.getInstance("AES/ECB/PKCS5Padding")
         cipher.init(Cipher.ENCRYPT_MODE, SecretKeySpec(EAPI_KEY.toByteArray(), "AES"))
-        val params = cipher.doFinal(plain.toByteArray(Charsets.UTF_8))
-            .joinToString("") { "%02X".format(it.toInt() and 0xff) }
+        val params = cipher.doFinal(plain.toByteArray(Charsets.UTF_8)).toHexUpper()
         val cookie = header.entries.joinToString("; ") {
             "${URLEncoder.encode(it.key, "UTF-8")}=${URLEncoder.encode(it.value, "UTF-8")}"
         }

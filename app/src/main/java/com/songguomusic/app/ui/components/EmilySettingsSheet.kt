@@ -191,7 +191,7 @@ internal fun EmilySettingsSheet(
     var holding by remember(section) { mutableStateOf(false) }
     fun acceptsInput() = !panelMotion.closing && panelMotion.referenceChildInput?.returningToBrowse != true
     val compareAi = section == EmilyTuningSection.STAGE && before == draft &&
-        playing && !reduced && draft.stageEnabled && stagePhase in setOf("ready", "memory", "disk", "mix")
+        playing && !reduced && draft.stageEnabled && stagePhase in setOf("ready", "preview", "prewarm", "memory", "disk", "mix")
     val canCompare = before != draft || compareAi
     val comparing = holding && acceptsInput() && canCompare
     var audition by remember(section, playing, reduced) { mutableStateOf("") }
@@ -754,7 +754,9 @@ private fun EmilyGlassSlider(
                 .offset {
                     val p = motion.pressure.coerceIn(0f, 1f)
                     val width = with(density) { (8f + 32f * p).dp.toPx() }
-                    IntOffset((centerX() - width / 2f).roundToInt(), 0)
+                    val logicalX = inset + currentValue().coerceIn(0f, 1f) * length +
+                        (if (isLtr) motion.edgeOffset else -motion.edgeOffset)
+                    IntOffset((logicalX - width / 2f).roundToInt(), 0)
                 }
                 .layout { measurable, _ ->
                     val p = motion.pressure.coerceIn(0f, 1f)

@@ -13,11 +13,18 @@ import javax.inject.Singleton
 import kotlinx.serialization.decodeFromString
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.flowOn
 import kotlinx.coroutines.flow.map
 
-internal val Context.mineLayoutStore: DataStore<Preferences> by preferencesDataStore(name = "mine_layout")
+internal val Context.mineLayoutStore: DataStore<Preferences> by preferencesDataStore(
+    name = "mine_layout",
+    corruptionHandler = androidx.datastore.core.handlers.ReplaceFileCorruptionHandler {
+        androidx.datastore.preferences.core.emptyPreferences()
+    },
+)
 
 enum class MineModule { LOCAL, NETEASE, QQ, KUGOU, SPOTIFY, QISHUI, BODIAN }
 
@@ -49,9 +56,11 @@ class MineLayoutRepository @Inject constructor(
         normalizeMusicAccountOrder(saved)
     }.distinctUntilChanged()
 
-    val playlistOrder: Flow<List<String>> = context.mineLayoutStore.data.map { prefs ->
-        decodePlaylistOrder(prefs[playlistOrderKey])
-    }.distinctUntilChanged()
+    val playlistOrder: Flow<List<String>> = context.mineLayoutStore.data
+        .map { prefs -> prefs[playlistOrderKey] }
+        .distinctUntilChanged()
+        .map(::decodePlaylistOrder)
+        .flowOn(Dispatchers.Default)
 
     val sourceSwitcherSelection: Flow<String?> = context.mineLayoutStore.data.map { prefs ->
         normalizeSourceSwitcherSelection(prefs[sourceSwitcherSelectionKey])

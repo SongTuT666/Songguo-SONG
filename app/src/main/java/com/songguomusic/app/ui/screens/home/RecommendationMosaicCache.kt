@@ -13,6 +13,7 @@ import androidx.core.graphics.drawable.toBitmap
 import coil3.imageLoader
 import coil3.request.ImageRequest
 import coil3.request.SuccessResult
+import coil3.request.allowHardware
 import com.songguomusic.app.data.model.Song
 import com.songguomusic.app.data.remote.DailyRecommendationRefresh
 import com.songguomusic.app.data.remote.NeteaseRecommendationRefresh
@@ -88,8 +89,12 @@ internal object RecommendationMosaicCache {
     private const val DIRECTORY = "recommendation-mosaics-v1"
     private val writes = Mutex()
     private val fileName = Regex("[a-f0-9]{64}\\.png")
-    private val memoryBitmaps = object : LruCache<String, Bitmap>(8) {
-        override fun sizeOf(key: String, value: Bitmap): Int = 1
+    private val memoryBitmaps = object : LruCache<String, Bitmap>(16 * 1024) {
+        override fun sizeOf(key: String, value: Bitmap): Int = (value.allocationByteCount / 1024).coerceAtLeast(1)
+    }
+
+    fun trimMemory() {
+        memoryBitmaps.evictAll()
     }
 
     private fun file(context: Context, key: String): File {
@@ -152,8 +157,11 @@ internal object RecommendationMosaicCache {
                         // The visible slots use their own measured rectangles. Keep the square
                         // request used for the durable mosaic, once per distinct artwork URI.
                         val result = context.imageLoader.execute(ImageRequest.Builder(context)
-                            .data(ArtworkRequest(uri)).size(side).crossfade(false).build())
-                        uri to (result as? SuccessResult)?.image?.asDrawable(context.resources)?.toBitmap()
+                            .data(ArtworkRequest(uri)).size(side).allowHardware(false).crossfade(false).build())
+                        val drawable = (result as? SuccessResult)?.image?.asDrawable(context.resources)
+                        val tile = (drawable as? android.graphics.drawable.BitmapDrawable)?.bitmap?.takeIf { !it.isRecycled }
+                            ?: drawable?.toBitmap()
+                        uri to tile
                     }
                 } }.awaitAll().toMap()
             }
@@ -204,7 +212,13 @@ internal object RecommendationMosaicCache {
                     }
                 }
                 check(target.parentFile?.mkdirs() == true || target.parentFile?.isDirectory == true)
-                temporary.outputStream().use { check(checkNotNull(composed).compress(Bitmap.CompressFormat.PNG, 100, it)) }
+                val format = if (android.os.Build.VERSION.SDK_INT >= 30) {
+                    Bitmap.CompressFormat.WEBP_LOSSY
+                } else {
+                    @Suppress("DEPRECATION")
+                    Bitmap.CompressFormat.WEBP
+                }
+                temporary.outputStream().buffered(65_536).use { check(checkNotNull(composed).compress(format, 92, it)) }
                 currentCoroutineContext().ensureActive()
                 check(temporary.renameTo(target))
                 composed?.let {

@@ -30,19 +30,24 @@ internal class StemResources private constructor(context: Context) {
         val modelLabel: String = "",
     )
     private val app = context.applicationContext
-    private val dir = app.noBackupFilesDir
+    private val dir by lazy { app.noBackupFilesDir }
     // Device-local state bound to the local ONNX model file in noBackupFilesDir and CPU ABI;
     // intentionally excluded from portable .songbackup archives.
-    private val prefs = app.getSharedPreferences("song_stems",Context.MODE_PRIVATE)
-    private val executor = Executors.newSingleThreadExecutor { runnable -> Thread(runnable,"SongModel") }
+    private val prefs by lazy { app.getSharedPreferences("song_stems", Context.MODE_PRIVATE) }
+    private val executor = Executors.newSingleThreadExecutor { runnable ->
+        Thread({
+            Process.setThreadPriority(Process.THREAD_PRIORITY_BACKGROUND)
+            runnable.run()
+        }, "SongModel").apply { isDaemon = true }
+    }
     private val main = Handler(Looper.getMainLooper())
     private val listeners = CopyOnWriteArraySet<(State) -> Unit>()
-    private val scnetFile = StemModel.scnetFile(dir)
-    private val scnetPartial = StemModel.scnetPartial(dir)
-    private val partial = StemModel.partial(dir)
-    private val legacy = File(dir,StemModel.OLD_NAME)
-    private val file = StemModel.file(dir)
-    private val previousModel = StemModel.previous(dir)
+    private val scnetFile by lazy { StemModel.scnetFile(dir) }
+    private val scnetPartial by lazy { StemModel.scnetPartial(dir) }
+    private val partial by lazy { StemModel.partial(dir) }
+    private val legacy by lazy { File(dir, StemModel.OLD_NAME) }
+    private val file by lazy { StemModel.file(dir) }
+    private val previousModel by lazy { StemModel.previous(dir) }
     private val supported = Build.SUPPORTED_ABIS.firstOrNull() == "arm64-v8a" && Process.is64Bit()
     @Volatile var state = State(supported)
         private set
@@ -62,29 +67,66 @@ internal class StemResources private constructor(context: Context) {
         else -> ""
     }
 
+    private fun matchesVerifiedStamp(candidate: File): Boolean {
+        val name = prefs.getString("verified_name", null) ?: return false
+        val bytes = prefs.getLong("verified_bytes", -1L)
+        val mtime = prefs.getLong("verified_mtime", -1L)
+        return name == candidate.name && bytes == candidate.length() && mtime == candidate.lastModified()
+    }
+
+    private fun recordVerifiedStamp(candidate: File?) {
+        val edit = prefs.edit()
+        if (candidate != null && candidate.isFile) {
+            edit.putString("verified_name", candidate.name)
+                .putLong("verified_bytes", candidate.length())
+                .putLong("verified_mtime", candidate.lastModified())
+        } else {
+            edit.remove("verified_name").remove("verified_bytes").remove("verified_mtime")
+        }
+        edit.apply()
+    }
+
     init {
         if (supported) {
             // A previous process may have been evicted while copying an import or
-            // expanding weights. A .part download stays resumable across restarts.
+            // expanding weights. Keep cold-start disk probing completely off the Main thread.
             executor.execute {
                 File(dir,"stems-import.tmp").delete()
                 StemModel.staging(dir).delete()
                 File(dir,"stems-${StemModel.REVISION}.new").delete()
                 File(dir,"stems-${StemModel.SCNET_REVISION}.new").delete()
-            }
-            if (scnetFile.exists() || file.exists() || previousModel.isFile || legacy.isFile) {
-                begin("正在校验本地模型", prefs.getBoolean("enabled",false), cancellable = false) {
-                    if (scnetFile.exists() && StemModel.scnetValid(scnetFile)) {
-                        if (file.isFile) file.delete()
-                    } else if (!StemModel.valid(file)) {
-                        if (scnetFile.exists()) scnetFile.delete()
-                        if (dir.usableSpace < StemModel.CORE_BYTES + 4_194_304) throw Storage()
-                        if (previousModel.isFile) convert(previousModel)
-                        else if (legacy.isFile) convert(legacy)
-                        else throw StemModel.Invalid()
+                val fastReady = activeReadyFile()?.takeIf(::matchesVerifiedStamp)
+                if (fastReady != null && !previousModel.isFile && !legacy.isFile) {
+                    if (fastReady == scnetFile && file.isFile) file.delete()
+                    val enabled = prefs.getBoolean("enabled", false)
+                    publish(State(supported, ready = true, enabled = enabled, partial = 0L, modelLabel = activeModelLabel()))
+                    return@execute
+                }
+                val hasModel = scnetFile.exists() || file.exists() || previousModel.isFile || legacy.isFile
+                if (hasModel) {
+                    begin("正在校验本地模型", prefs.getBoolean("enabled",false), cancellable = false) {
+                        val scnetOk = scnetFile.exists() && StemModel.scnetValid(scnetFile)
+                        if (scnetOk) {
+                            if (file.isFile) file.delete()
+                        } else {
+                            if (scnetFile.exists()) scnetFile.delete()
+                            if (!StemModel.valid(file)) {
+                                if (dir.usableSpace < StemModel.CORE_BYTES + 4_194_304) throw Storage()
+                                if (previousModel.isFile) convert(previousModel)
+                                else if (legacy.isFile) convert(legacy)
+                                else throw StemModel.Invalid()
+                            }
+                        }
+                    }
+                } else {
+                    val partialBytes = scnetPartial.length()
+                    synchronized(this) {
+                        if (!state.busy && !state.ready && state.partial != partialBytes) {
+                            publish(state.copy(partial = partialBytes))
+                        }
                     }
                 }
-            } else state=state.copy(partial=scnetPartial.length())
+            }
         }
     }
 
@@ -142,7 +184,6 @@ internal class StemResources private constructor(context: Context) {
                 ok=true
                 if (legacy.isFile) legacy.delete()
                 if (previousModel.isFile) previousModel.delete()
-                if (scnetFile.isFile && scnetFile.length() == StemModel.SCNET_BYTES && file.isFile) file.delete()
                 partial.delete()
                 scnetPartial.delete()
             } catch (e: Exception) {
@@ -160,8 +201,10 @@ internal class StemResources private constructor(context: Context) {
             } finally {
                 worker=null
                 Thread.interrupted()
-                val ready=(ok || previous.ready) && activeReadyFile() != null
+                val activeFile = activeReadyFile()
+                val ready=(ok || previous.ready) && activeFile != null
                 val enabled=ready && if (ok) enableAfter else previous.enabled
+                if (ok) recordVerifiedStamp(activeFile)
                 if (ok || previous.ready) prefs.edit().putBoolean("enabled",enabled).apply()
                 publish(State(supported,ready,enabled,label=message,partial=scnetPartial.length(),error=error,
                     modelLabel=if (ready) activeModelLabel() else ""))
@@ -173,6 +216,7 @@ internal class StemResources private constructor(context: Context) {
         note("正在校验并准备模型")
         if (StemModel.isScnetSource(input.length())) {
             StemModel.installScnet(dir,input,{app.assets.open("stems/scnet.recipe")}) { note("正在生成本地模型",it) }
+            if (file.isFile) file.delete()
         } else {
             StemModel.install(dir,input,{app.assets.open("stems/stem.recipe")}) { note("正在生成本地模型",it) }
         }
@@ -180,11 +224,18 @@ internal class StemResources private constructor(context: Context) {
 
     @Synchronized fun delete() {
         if (state.busy) return
-        enable(false)
-        val failed=listOf(scnetFile,scnetPartial,file,partial,legacy,previousModel,StemModel.staging(dir),
-            File(dir,"stems-import.tmp"),File(dir,"stems-${StemModel.REVISION}.new"),File(dir,"stems-${StemModel.SCNET_REVISION}.new"))
-            .count { it.exists() && !it.delete() } != 0
-        publish(State(supported,partial=scnetPartial.length(),label=if (failed) "资源删除失败，请重试" else "已删除",error=failed))
+        prefs.edit().putBoolean("enabled", false).apply()
+        recordVerifiedStamp(null)
+        publish(state.copy(busy = true, enabled = false, label = "正在删除本地资源", percent = -1, error = false, cancellable = false))
+        executor.execute {
+            val failed = listOf(scnetFile,scnetPartial,file,partial,legacy,previousModel,StemModel.staging(dir),
+                File(dir,"stems-import.tmp"),File(dir,"stems-${StemModel.REVISION}.new"),File(dir,"stems-${StemModel.SCNET_REVISION}.new"))
+                .count { it.exists() && !it.delete() } != 0
+            val readyNow = activeReadyFile() != null
+            publish(State(supported, ready = readyNow, enabled = false, partial = scnetPartial.length(),
+                label = if (failed) "资源删除失败，请重试" else "已删除", error = failed,
+                modelLabel = if (readyNow) activeModelLabel() else ""))
+        }
     }
 
     fun importModel(uri: Uri) {

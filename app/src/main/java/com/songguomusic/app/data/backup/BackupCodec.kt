@@ -83,7 +83,11 @@ internal object BackupCodec {
             val cipher = Cipher.getInstance("AES/GCM/NoPadding")
             cipher.init(Cipher.ENCRYPT_MODE, key(password, salt), GCMParameterSpec(128, iv))
             cipher.updateAAD(header)
-            header + cipher.doFinal(clear)
+            val outSize = cipher.getOutputSize(clear.size)
+            val result = ByteArray(header.size + outSize)
+            header.copyInto(result, destinationOffset = 0)
+            val written = cipher.doFinal(clear, 0, clear.size, result, header.size)
+            if (written == outSize) result else result.copyOf(header.size + written)
         } finally { clear.fill(0) }
     }
     @OptIn(kotlinx.serialization.ExperimentalSerializationApi::class)

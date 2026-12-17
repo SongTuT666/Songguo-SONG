@@ -5,6 +5,7 @@ import com.songguomusic.app.data.db.AppDatabase
 import java.time.LocalDate
 import java.util.concurrent.atomic.AtomicLong
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.channels.awaitClose
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.callbackFlow
@@ -26,8 +27,18 @@ internal class RoomListeningHistorySource(
     override suspend fun initialize() = initializeRecords()
     override suspend fun upperOrder() = dao.lastOrder()
     override suspend fun event(eventId: String) = dao.event(eventId)?.toStoredEvent()
-    override suspend fun page(query: ListeningHistoryQuery, upperOrder: Long, beforeOrder: Long, limit: Int) =
-        dao.historyPage(query.from?.toString(), query.to?.toString(), query.source, upperOrder, beforeOrder, limit).map { it.toStoredEvent() }
+    override suspend fun page(query: ListeningHistoryQuery, upperOrder: Long, beforeOrder: Long, limit: Int): List<ListeningStoredEvent> {
+        val from = query.from
+        val to = query.to
+        val useDateIndex = from != null && to != null && !to.isBefore(from) &&
+            java.time.temporal.ChronoUnit.DAYS.between(from, to) <= 92L
+        val rows = if (useDateIndex) {
+            dao.historyPageInDateRange(from.toString(), to.toString(), query.source, upperOrder, beforeOrder, limit)
+        } else {
+            dao.historyPage(from?.toString(), to?.toString(), query.source, upperOrder, beforeOrder, limit)
+        }
+        return rows.map { it.toStoredEvent() }
+    }
 
     override fun observeDaySummary(date: LocalDate): Flow<ListeningHistoryDaySummary> = flow {
         initializeRecords()
@@ -49,7 +60,9 @@ internal class RoomListeningHistorySource(
             awaitClose()
         } finally {
             // Also runs if cancellation happens between IO registration and awaitClose.
-            database.invalidationTracker.removeObserver(observer)
+            withContext(NonCancellable + Dispatchers.IO) {
+                database.invalidationTracker.removeObserver(observer)
+            }
         }
     }.conflate()
 }

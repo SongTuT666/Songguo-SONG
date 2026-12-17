@@ -13,6 +13,44 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.launch
 
+internal const val MINI_PLAYER_RETURN_RETARGET_MIN_PROGRESS = .90f
+
+/** Hide MiniPlayer's sharp thumbnail only while MiniPlayer itself owns the flying cover. */
+internal fun shouldHideMiniPlayerSharpArtwork(
+    presentation: PlayerCoverPresentation?,
+    artworkUri: String?,
+): Boolean = presentation != null &&
+    presentation.transition.source.originToken == null &&
+    presentation.hidesSharp(artworkUri)
+
+/**
+ * Resolve MiniPlayer's cover geometry as the return destination when closing Full player.
+ * Falls back to MiniPlayer's live bounds when MiniPlayer was concealed behind Full during a track change
+ * so the returning cover always lands smoothly into MiniPlayer instead of snapping back to a song row.
+ */
+internal fun resolveMiniPlayerReturnCoverSource(
+    owner: String,
+    uri: String?,
+    ownerMiniSource: PlayerCoverSource?,
+    liveMiniSource: PlayerCoverSource?,
+    pixelsPrepared: Boolean,
+): PlayerCoverSource? {
+    usablePlayerCoverSource(ownerMiniSource, owner, uri)?.let { return it }
+    if (uri == null || !pixelsPrepared) return null
+    val geometry = ownerMiniSource ?: liveMiniSource ?: return null
+    return usablePlayerCoverSource(
+        source = geometry.copy(
+            owner = owner,
+            uri = uri,
+            prepared = true,
+            originToken = null,
+            artworkCornerDp = geometry.artworkCornerDp ?: 9f,
+        ),
+        owner = owner,
+        uri = uri,
+    )
+}
+
 internal enum class PlayerSurfaceGestureOrigin { MINI, FULL }
 
 private const val PLAYER_RELEASE_PROJECTION_SECONDS = .16f
@@ -72,11 +110,19 @@ internal class PlayerSurfaceSession(source: Rect?, cover: PlayerCoverTransition?
         private set
     var cover by mutableStateOf(cover)
         private set
+    /** Live Full artwork geometry reported even when the session opened without an initial shared cover. */
+    var latestCoverTarget by mutableStateOf<Pair<String, PlayerCoverTarget>?>(null)
+        private set
 
-    /** Rebind only at the unchanged Full endpoint, never restart an interrupted gesture. */
+    fun reportLatestCoverTarget(uri: String?, artworkVisible: Boolean, measured: PlayerCoverTarget?) {
+        val next = if (artworkVisible && uri != null && measured != null) uri to measured else null
+        if (latestCoverTarget != next) latestCoverTarget = next
+    }
+
+    /** Rebind at the Full endpoint (or its final opening tail), never restart an interrupted gesture. */
     fun retarget(source: Rect?, cover: PlayerCoverTransition?): Boolean {
-        if (!present || disposed || progress != 1f || stableProgress != 1f ||
-            targetProgress != 1f || gestureOrigin != null) return false
+        if (!present || disposed || targetProgress != 1f || gestureOrigin != null) return false
+        if (stableProgress != 1f && progress < .90f) return false
         this.source = source
         this.cover = cover
         return true

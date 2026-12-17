@@ -164,6 +164,10 @@ internal class PluginManagementViewModel @Inject constructor(
     }
 
     fun remove(id: String) = operate("正在移除插件") {
+        if (_state.value.pluginId == id) {
+            navigationJob?.cancel()
+            navigationRevision++
+        }
         repository.close(id)
         repository.store.remove(id)
         if (_state.value.pluginId == id) _state.update { PluginManagementState(operation = it.operation) }

@@ -1,5 +1,6 @@
 package com.songguomusic.app.ui.screens.settings
 
+import android.content.ActivityNotFoundException
 import android.content.Intent
 import android.net.Uri
 import android.provider.Settings
@@ -668,8 +669,12 @@ internal fun SettingsScreen(
                         Modifier.fillMaxWidth().settingsDetailSurface(glassShape)
                             .testTag("settings_background_playback")
                             .clickable(role = Role.Button) {
-                                context.startActivity(Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
-                                    Uri.parse("package:${context.packageName}")))
+                                try {
+                                    context.startActivity(Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
+                                        Uri.parse("package:${context.packageName}")))
+                                } catch (_: ActivityNotFoundException) {
+                                    com.songguomusic.app.ui.components.AppNoticeCenter.post("无法打开系统应用设置", failure = true)
+                                }
                             }
                             .padding(horizontal = 18.dp, vertical = 13.dp),
                     ) {
@@ -1084,6 +1089,7 @@ private fun ListeningCalendarSourceSection(
 internal fun StageSettingSwitch(
     value: EmilyVisualSettings?, palette: ListeningCardPalette, enabled: Boolean,
     onChange: (EmilyVisualSettings) -> Unit,
+    visuallyEnabled: Boolean = value != null,
 ) {
     PlaybackSettingSwitch(
         title = "AI 舞台", checked = value?.stageEnabled == true, tag = "settings_ai_stage",
@@ -1093,7 +1099,9 @@ internal fun StageSettingSwitch(
             "arrange" -> "沉浸画面跟随声部和段落"
             else -> "可在沉浸页选择跟随方式"
         },
-        enabled = enabled && value != null, palette = palette,
+        enabled = enabled && value != null,
+        visuallyEnabled = visuallyEnabled && value != null,
+        palette = palette,
         onChange = { enabledNow -> value?.let { onChange(it.withStageEnabled(enabledNow)) } },
     )
 }
@@ -1107,6 +1115,7 @@ internal fun PlaybackSettingSwitch(
     palette: ListeningCardPalette,
     onChange: (Boolean) -> Unit,
     enabled: Boolean = true,
+    visuallyEnabled: Boolean = enabled,
 ) {
     val shape = RoundedCornerShape(22.dp)
     val interaction = remember { MutableInteractionSource() }
@@ -1134,6 +1143,7 @@ internal fun PlaybackSettingSwitch(
         Switch(
             checked = checked,
             enabled = enabled,
+            visuallyEnabled = visuallyEnabled,
             onCheckedChange = null,
             interactionSource = interaction,
             settingsStyle = true,

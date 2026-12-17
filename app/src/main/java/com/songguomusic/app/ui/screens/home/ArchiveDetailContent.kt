@@ -80,6 +80,6 @@ internal fun ArchiveDetailContent(
         contentPadding = PaddingValues(bottom = 24.dp),
         userScrollEnabled = isPageActive && !session.panel.closing,
     ) {
-        items(sections.entries, key = { it.key }) { section -> section.content() }
+        items(sections.entries, key = { it.key }, contentType = { it.key }) { section -> section.content() }
     }
 }

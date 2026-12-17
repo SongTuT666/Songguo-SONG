@@ -145,6 +145,7 @@ class SystemLiveLyricsBridge @Inject constructor(
         onStateChanged: (SystemLiveMetadataState) -> Unit,
     ) {
         attachedScope = scope
+        lastStateCallback = onStateChanged
         bindPlayer(playerController.activePlayerOrNull())
         scope.launch {
             val trackOffsetFlow = playerController.currentSong
@@ -202,24 +203,39 @@ class SystemLiveLyricsBridge @Inject constructor(
                     val songKey = song.stableKey
                     val songChanged = activeSongKey != songKey
                     activeSongKey = songKey
+                    // Peek RAM cache first on track switch so instant cache hits avoid an extra
+                    // empty clearing Binder IPC + notification rebuild before publishing real lyrics.
+                    val prefetchedDoc = if (songChanged) {
+                        runCatching {
+                            lyricsRepository.peekCachedLyrics(
+                                song = song,
+                                includeWordTimings = true,
+                                preferNativeWordLines = true,
+                            )
+                        }.getOrNull()
+                    } else null
                     if (songChanged) {
+                        lineTickerJob?.cancel()
+                        lineTickerJob = null
                         activeDocument = null
                         FlymeLyricBridge.clear()
-                        // Clear previous track's lyricInfo immediately while new lyrics load
-                        publishState(
-                            SystemLiveMetadataState(
-                                songKey = songKey,
-                                hasAnyTranslation = false,
-                                translationEnabled = config.showTranslation,
-                                vivoDevice = isVivo,
-                                vivoLoopMode = playModeToVivoLoopMode(config.playMode),
-                                revision = revisionCounter.incrementAndGet(),
-                            ),
-                            onStateChanged,
-                        )
+                        if (prefetchedDoc == null) {
+                            // Clear previous track's lyricInfo immediately while new lyrics load
+                            publishState(
+                                SystemLiveMetadataState(
+                                    songKey = songKey,
+                                    hasAnyTranslation = false,
+                                    translationEnabled = config.showTranslation,
+                                    vivoDevice = isVivo,
+                                    vivoLoopMode = playModeToVivoLoopMode(config.playMode),
+                                    revision = revisionCounter.incrementAndGet(),
+                                ),
+                                onStateChanged,
+                            )
+                        }
                     }
 
-                    val document = try {
+                    val document = prefetchedDoc ?: try {
                         lyricsRepository.loadLyrics(
                             song = song,
                             includeWordTimings = true,
@@ -236,29 +252,34 @@ class SystemLiveLyricsBridge @Inject constructor(
                     activeDocument = document
 
                     val rev = revisionCounter.incrementAndGet()
-                    val lyricInfo = buildLyricInfoJson(
-                        songName = song.title,
-                        artist = song.displayArtist,
-                        songId = song.remoteId ?: song.stableKey,
-                        document = document,
-                        includeTranslation = config.showTranslation,
-                        includeRoma = true,
-                        offsetMs = config.offsetMs,
-                        colorOsMode = isColorOs,
-                        album = song.album,
-                        trackKey = songKey,
-                        sessionGeneration = rev,
-                    )
-                    val wholeLrc = document?.let {
-                        buildPlainLrc(it.lines, offsetMs = config.offsetMs, includeInlineTranslation = false)
-                    }?.takeIf(String::isNotBlank)
+                    val (lyricInfo, wholeLrc) = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Default) {
+                        val plainLrc = document?.let {
+                            buildPlainLrc(it.lines, offsetMs = config.offsetMs, includeInlineTranslation = false)
+                        }?.takeIf(String::isNotBlank)
+                        val infoJson = buildLyricInfoJson(
+                            songName = song.title,
+                            artist = song.displayArtist,
+                            songId = song.remoteId ?: song.stableKey,
+                            document = document,
+                            includeTranslation = config.showTranslation,
+                            includeRoma = true,
+                            offsetMs = config.offsetMs,
+                            colorOsMode = isColorOs,
+                            album = song.album,
+                            trackKey = songKey,
+                            sessionGeneration = rev,
+                            precomputedPlainLrc = plainLrc,
+                        )
+                        infoJson to plainLrc
+                    }
                     val carConnected = SystemIslandCapabilities.hasProjectedCarDisplay(context)
                     val posMs = attachedPlayer?.currentPosition?.coerceAtLeast(0L) ?: 0L
                     val currentLine = if (carConnected || FlymeLyricBridge.isSupported()) {
                         findActiveLyricLineText(document, posMs, config.offsetMs, includeTranslation = false)
                     } else null
+                    val playerPlaying = attachedPlayer?.isPlaying == true
                     if (FlymeLyricBridge.isSupported()) {
-                        FlymeLyricBridge.updateLyric(currentLine)
+                        if (playerPlaying) FlymeLyricBridge.updateLyric(currentLine) else FlymeLyricBridge.clear()
                     }
                     publishState(
                         SystemLiveMetadataState(
@@ -299,7 +320,10 @@ class SystemLiveLyricsBridge @Inject constructor(
         attachedPlayer?.removeListener(playerListener)
         attachedPlayer = null
         attachedScope = null
-        FlymeLyricBridge.clear()
+        lastStateCallback = null
+        activeDocument = null
+        activeSongKey = null
+        FlymeLyricBridge.detach()
     }
 
     private var lastStateCallback: ((SystemLiveMetadataState) -> Unit)? = null
@@ -327,8 +351,11 @@ class SystemLiveLyricsBridge @Inject constructor(
         lineTickerJob = scope.launch {
             while (true) {
                 val posMs = player.currentPosition.coerceAtLeast(0L)
+                val playing = player.isPlaying
                 val line = findActiveLyricLineText(doc, posMs, activeOffsetMs, includeTranslation = false)
-                if (needFlyme) FlymeLyricBridge.updateLyric(line)
+                if (needFlyme) {
+                    if (playing) FlymeLyricBridge.updateLyric(line) else FlymeLyricBridge.clear()
+                }
                 if (needCar && callback != null) {
                     val cur = _state.value
                     if (cur.currentLine != line || !cur.includeCarLine) {
@@ -341,7 +368,7 @@ class SystemLiveLyricsBridge @Inject constructor(
                         callback(updated)
                     }
                 }
-                if (!player.isPlaying) break
+                if (!playing) break
                 val speed = player.playbackParameters.speed
                 val waitMs = nextLyricBoundaryDelayMs(doc, posMs, activeOffsetMs, speed) ?: break
                 delay(waitMs)

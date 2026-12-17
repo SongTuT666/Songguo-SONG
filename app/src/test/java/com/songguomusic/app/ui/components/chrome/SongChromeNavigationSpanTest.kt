@@ -1,6 +1,9 @@
 package com.songguomusic.app.ui.components.chrome
 
+import androidx.compose.ui.geometry.Rect
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -76,5 +79,24 @@ class SongChromeNavigationSpanTest {
         )
         assertEquals(expandedInset, expanded.slotLeft(0f, 0f), 1e-3f)
         assertEquals(expandedWidth - expandedInset, expanded.slotLeft(3f, 0f) + expanded.slotWidth, 1e-3f)
+    }
+
+    @Test
+    fun `outer glass contour stays clipped to inner dock body at rest without height jump on rebound`() {
+        val body = Rect(left = 16f, top = 32f, right = 1096f, bottom = 272f)
+        val resting = navigationOuterGlassContour(body, tabCenterFromStart = 200f, isLtr = true, rebound = 0f, density = 4f)
+        assertNotNull("resting dock must return body contour instead of falling back to oversized apron", resting)
+        assertEquals(body, resting!!.materialBody)
+        assertEquals(body.height / 2f, resting.materialCornerRadius, 1e-4f)
+        assertEquals(0f, resting.materialSourceRadius, 1e-4f)
+        assertEquals(0f, resting.smoothness, 1e-4f)
+
+        val rebounding = navigationOuterGlassContour(body, tabCenterFromStart = 200f, isLtr = true, rebound = 0.5f, density = 4f)
+        assertNotNull(rebounding)
+        assertEquals("rebound must keep identical inner dock body bounds", body, rebounding!!.materialBody)
+        assertTrue(rebounding.materialSourceRadius > resting.materialCornerRadius)
+        assertTrue(rebounding.smoothness > 0f)
+
+        assertNull(navigationOuterGlassContour(Rect.Zero, tabCenterFromStart = 0f, isLtr = true, rebound = 0f, density = 4f))
     }
 }

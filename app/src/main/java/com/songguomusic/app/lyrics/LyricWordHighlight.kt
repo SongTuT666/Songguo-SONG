@@ -21,6 +21,7 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.CompositingStrategy
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.nativeCanvas
+import androidx.compose.ui.graphics.toArgb
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.TextLayoutResult
@@ -92,16 +93,17 @@ internal fun WordTimedLyricText(
         DisposableEffect(holder) { onDispose { holder.release() } }
         if (preparation != null && !active) {
             LaunchedEffect(holder, singStartMs) {
-                var remaining = singStartMs - position.value()
+                fun currentPosMs(): Long = exact.value?.invoke()?.toLong() ?: position.value()
+                var remaining = singStartMs - currentPosMs()
                 while (remaining > 6_000L) {
                     // Slow songs / long gaps: sleep until the pre-warm window opens instead of bailing out.
                     delay((remaining - 5_500L).coerceAtMost(5_000L))
-                    remaining = singStartMs - position.value()
+                    remaining = singStartMs - currentPosMs()
                 }
                 if (remaining < LYRIC_PREPARATION_MIN_MS) return@LaunchedEffect
                 delay(lyricPreparationDelayMs(remaining, preparation))
                 val result = layout.value ?: return@LaunchedEffect
-                if (singStartMs - position.value() < 55L || result.size.width.toLong() * result.size.height > 2_097_152L)
+                if (singStartMs - currentPosMs() < 55L || result.size.width.toLong() * result.size.height > 2_097_152L)
                     return@LaunchedEffect
                 with(density) {
                     holder.prepare(result, words, ink, 7.dp.toPx(), 3.dp.toPx(), 2.2.dp.toPx()) { layout.value === result }
@@ -272,8 +274,24 @@ internal fun CoverSingleLineLyricPreview(
                 overflow = TextOverflow.Ellipsis,
             )
         } else {
-            val layoutHolder = remember(targetLine) { mutableStateOf<TextLayoutResult?>(null) }
-            val cuesHolder = remember(targetLine) { mutableStateOf<List<LyricInkCue>>(emptyList()) }
+            // Key layout on `text` (not `targetLine`) so in-place word-timing upgrades never blank
+            // out the cover line when Compose skips relayout for unchanged text/constraints.
+            val layoutHolder = remember(text) { mutableStateOf<TextLayoutResult?>(null) }
+            val cuesState = remember(layoutHolder.value, words, text) {
+                val result = layoutHolder.value
+                if (result == null) emptyList() else {
+                    val visibleEnd = result.getLineEnd(0, visibleEnd = true).coerceAtMost(text.length)
+                    val visibleWords = words.filter { it.startChar < visibleEnd }.map { word ->
+                        if (word.endChar <= visibleEnd) word
+                        else word.copy(
+                            text = text.substring(word.startChar, visibleEnd),
+                            endChar = visibleEnd,
+                        )
+                    }
+                    if (visibleWords.isNotEmpty()) result.lyricInkCues(visibleWords) else emptyList()
+                }
+            }
+            val latestCues = rememberUpdatedState(cuesState)
             Text(
                 text = text,
                 style = style,
@@ -283,32 +301,37 @@ internal fun CoverSingleLineLyricPreview(
                 color = ink,
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis,
-                onTextLayout = { result ->
-                    layoutHolder.value = result
-                    // Only cue slices that actually laid out on visible row 0.
-                    val visibleEnd = result.getLineEnd(0, visibleEnd = true).coerceAtMost(text.length)
-                    val visibleWords = words.filter { it.startChar < visibleEnd }.map { word ->
-                        if (word.endChar <= visibleEnd) word
-                        else word.copy(
-                            text = text.substring(word.startChar, visibleEnd),
-                            endChar = visibleEnd,
-                        )
-                    }
-                    cuesHolder.value = if (visibleWords.isNotEmpty()) result.lyricInkCues(visibleWords) else emptyList()
-                },
+                onTextLayout = { result -> layoutHolder.value = result },
                 modifier = Modifier.drawWithCache {
-                    val featherPx = 14.dp.toPx()
+                    val featherPx = 14.dp.toPx().coerceAtLeast(1f)
                     val dimInk = ink.copy(alpha = 0.48f)
                     val brightInk = ink.copy(alpha = 0.94f)
+                    // Reusable unit-width gradients scaled & translated via Matrix = 0 allocs/frame at 120Hz.
+                    val ltrGradient = android.graphics.LinearGradient(
+                        0f, 0f, 1f, 0f,
+                        brightInk.toArgb(), dimInk.toArgb(),
+                        android.graphics.Shader.TileMode.CLAMP,
+                    )
+                    val rtlGradient = android.graphics.LinearGradient(
+                        0f, 0f, 1f, 0f,
+                        dimInk.toArgb(), brightInk.toArgb(),
+                        android.graphics.Shader.TileMode.CLAMP,
+                    )
+                    val sweepMatrix = android.graphics.Matrix()
+                    val ltrBrush = androidx.compose.ui.graphics.ShaderBrush(ltrGradient)
+                    val rtlBrush = androidx.compose.ui.graphics.ShaderBrush(rtlGradient)
                     onDrawWithContent {
                         val result = layoutHolder.value ?: return@onDrawWithContent
-                        val cues = cuesHolder.value
+                        val cues = latestCues.value
                         if (cues.isEmpty()) {
                             drawText(result, color = dimInk)
                             return@onDrawWithContent
                         }
+                        val isRtl = result.getParagraphDirection(0) == androidx.compose.ui.text.style.ResolvedTextDirection.Rtl
+                        val lineLeft = result.getLineLeft(0).coerceAtLeast(0f)
+                        val lineRight = result.getLineRight(0).coerceAtLeast(lineLeft + 1f)
                         val now = exact.value()
-                        var litEdge = 0f
+                        var litEdge = if (isRtl) lineRight else lineLeft
                         var anyStarted = false
                         var allDone = true
                         for (i in cues.indices) {
@@ -318,33 +341,45 @@ internal fun CoverSingleLineLyricPreview(
                             if (cov <= 0f) continue
                             anyStarted = true
                             val slice = cue.slices.firstOrNull { it.row == 0 } ?: continue
-                            val edge = if (slice.rtl) slice.right else slice.left + slice.width * cov
-                            if (edge > litEdge) litEdge = edge
+                            if (isRtl) {
+                                val edge = slice.right - slice.width * cov
+                                if (edge < litEdge) litEdge = edge
+                            } else {
+                                val edge = slice.left + slice.width * cov
+                                if (edge > litEdge) litEdge = edge
+                            }
                         }
-                        val maxRight = size.width.coerceAtLeast(1f)
-                        if (!anyStarted || litEdge <= 0.5f) {
+                        if (!anyStarted) {
                             drawText(result, color = dimInk)
-                        } else if (allDone || litEdge >= maxRight - 0.5f) {
+                        } else if (allDone) {
                             drawText(result, color = brightInk)
+                        } else if (isRtl) {
+                            val clampedEdge = litEdge.coerceIn(lineLeft, lineRight)
+                            val rem = (clampedEdge - lineLeft).coerceAtLeast(0f)
+                            val activeFeather = minOf(featherPx, rem * 1.4f, (lineRight - clampedEdge).coerceAtLeast(0.5f))
+                            if (rem <= 0.5f) {
+                                drawText(result, color = brightInk)
+                            } else {
+                                val span = activeFeather.coerceAtLeast(0.5f)
+                                sweepMatrix.setScale(span, 1f)
+                                sweepMatrix.postTranslate(clampedEdge, 0f)
+                                rtlGradient.setLocalMatrix(sweepMatrix)
+                                drawText(textLayoutResult = result, brush = rtlBrush, alpha = 1f)
+                            }
                         } else {
-                            val clampedEdge = litEdge.coerceIn(0f, maxRight)
-                            val featherStart = (clampedEdge - featherPx).coerceAtLeast(0f)
-                            val stopBright = (featherStart / maxRight).coerceIn(0f, 1f)
-                            val stopDim = (clampedEdge / maxRight).coerceIn(stopBright, 1f)
-                            drawText(
-                                textLayoutResult = result,
-                                brush = Brush.horizontalGradient(
-                                    colorStops = arrayOf(
-                                        0f to brightInk,
-                                        stopBright to brightInk,
-                                        stopDim to dimInk,
-                                        1f to dimInk,
-                                    ),
-                                    startX = 0f,
-                                    endX = maxRight,
-                                ),
-                                alpha = 1f,
-                            )
+                            val clampedEdge = litEdge.coerceIn(lineLeft, lineRight)
+                            val rem = (lineRight - clampedEdge).coerceAtLeast(0f)
+                            // Taper feather smoothly toward 0 near line end so final glyph never pops.
+                            val activeFeather = minOf(featherPx, rem * 1.4f, (clampedEdge - lineLeft).coerceAtLeast(0.5f))
+                            if (rem <= 0.5f) {
+                                drawText(result, color = brightInk)
+                            } else {
+                                val span = activeFeather.coerceAtLeast(0.5f)
+                                sweepMatrix.setScale(span, 1f)
+                                sweepMatrix.postTranslate(clampedEdge - span, 0f)
+                                ltrGradient.setLocalMatrix(sweepMatrix)
+                                drawText(textLayoutResult = result, brush = ltrBrush, alpha = 1f)
+                            }
                         }
                     }
                 },

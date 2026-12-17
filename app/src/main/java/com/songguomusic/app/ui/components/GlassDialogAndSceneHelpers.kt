@@ -405,6 +405,11 @@ private class SongPacedMarqueeNode(
     private var delayJob: Job? = null
     private var frameJob: Job? = null
     private var marqueeLayer: GraphicsLayer? = null
+    private var lastRecordedWidth = -1
+    private var lastRecordedHeight = -1
+    private var lastRecordedLayer: GraphicsLayer? = null
+    private var lastRecordedAtMs = 0L
+    private var lastDrawnOffset = Float.NaN
 
     private fun setActiveMotion(active: Boolean) {
         if (reportedActive == active) return
@@ -424,6 +429,11 @@ private class SongPacedMarqueeNode(
     private fun releaseMarqueeLayer() {
         val existing = marqueeLayer ?: return
         marqueeLayer = null
+        lastRecordedWidth = -1
+        lastRecordedHeight = -1
+        lastRecordedLayer = null
+        lastRecordedAtMs = 0L
+        lastDrawnOffset = Float.NaN
         if (isAttached && !existing.isReleased) {
             requireGraphicsContext().releaseGraphicsLayer(existing)
         }
@@ -603,6 +613,7 @@ private class SongPacedMarqueeNode(
         val dir = if (rtl) 1f else -1f
         val firstTranslation = if (rtl) (containerWidth - contentWidth) + offset else -offset
         if (offset <= 0.01f) {
+            lastDrawnOffset = Float.NaN
             marqueeLayer?.let { if (!it.isReleased) it.compositingStrategy = CompositingStrategy.Auto }
             clipRect(0f, 0f, clipWidth, size.height) {
                 translate(left = firstTranslation) {
@@ -613,16 +624,32 @@ private class SongPacedMarqueeNode(
         }
         val layerHeight = ceil(size.height).toInt().coerceAtLeast(1)
         val layer = ensureMarqueeLayer()
+        val offsetTickOnly = !lastDrawnOffset.isNaN() && offset != lastDrawnOffset
+        lastDrawnOffset = offset
         if (layer != null && contentWidth > 0) {
             // Rasterize text crisp at integer (0, 0) into a bounded GPU texture so fractional
             // horizontal translation uses hardware bilinear filtering instead of Skia glyph snapping.
-            layer.compositingStrategy = if (marqueeUsesOffscreenSubpixelLayer(contentWidth, layerHeight)) {
-                CompositingStrategy.Offscreen
-            } else {
-                CompositingStrategy.Auto
-            }
-            layer.record(size = IntSize(contentWidth, layerHeight)) {
-                this@draw.drawContent()
+            // Reuse the recorded GPU texture across pure scroll-offset frames (120Hz), while
+            // immediately re-recording on any external draw invalidation (color/alpha/font/text change).
+            val nowMs = SystemClock.uptimeMillis()
+            val needsRecord = !offsetTickOnly ||
+                lastRecordedWidth != contentWidth ||
+                lastRecordedHeight != layerHeight ||
+                lastRecordedLayer !== layer ||
+                (nowMs - lastRecordedAtMs) >= 220L
+            if (needsRecord) {
+                layer.compositingStrategy = if (marqueeUsesOffscreenSubpixelLayer(contentWidth, layerHeight)) {
+                    CompositingStrategy.Offscreen
+                } else {
+                    CompositingStrategy.Auto
+                }
+                layer.record(size = IntSize(contentWidth, layerHeight)) {
+                    this@draw.drawContent()
+                }
+                lastRecordedWidth = contentWidth
+                lastRecordedHeight = layerHeight
+                lastRecordedLayer = layer
+                lastRecordedAtMs = nowMs
             }
         }
         clipRect(0f, 0f, clipWidth, size.height) {
@@ -875,19 +902,28 @@ fun NeteaseQrCode(
     modifier: Modifier = Modifier,
     contentDescription: String = "网易云登录二维码",
 ) {
-    val bitmap = key(content) {
-        val image by produceState<ImageBitmap?>(null) {
-            value = withContext(Dispatchers.Default) { createQrBitmap(content).asImageBitmap() }
+    val qrState = key(content) {
+        val state by produceState<Pair<ImageBitmap?, Boolean>>(null to false) {
+            value = try {
+                withContext(Dispatchers.Default) { createQrBitmap(content).asImageBitmap() } to false
+            } catch (cancelled: kotlinx.coroutines.CancellationException) {
+                throw cancelled
+            } catch (_: Exception) {
+                null to true
+            }
         }
-        image
+        state
     }
+    val (bitmap, failed) = qrState
     val frame = modifier.size(224.dp).background(Color.White).padding(10.dp)
-    if (bitmap == null) {
-        Box(frame, contentAlignment = Alignment.Center) {
+    when {
+        failed -> Box(frame, contentAlignment = Alignment.Center) {
+            Text("二维码生成失败", style = MaterialTheme.typography.bodySmall, color = Color(0xFF333333))
+        }
+        bitmap == null -> Box(frame, contentAlignment = Alignment.Center) {
             CircularProgressIndicator(Modifier.size(34.dp), strokeWidth = 2.6.dp)
         }
-    } else {
-        Image(bitmap, contentDescription, frame)
+        else -> Image(bitmap, contentDescription, frame)
     }
 }
 
@@ -963,11 +999,37 @@ internal fun Modifier.paintOnlyRetiringScene(
         shape = if (retiring()) retainedBounds?.invoke()?.let(::RetiringSceneInputOutline)
             ?: RetiringSceneEmptyOutline else RectangleShape
     }.drawWithContent {
-        recording.record { this@drawWithContent.drawContent() }
-        // During retirement the outer owner paints exactly once. The inner
-        // empty node contains no visible replay, regardless of native clipping.
-        if (!retiring()) drawLayer(recording)
-    }.then(if (retiring()) Modifier.clearAndSetSemantics { } else Modifier)
+        if (retiring()) {
+            // During retirement the outer owner paints exactly once. The inner
+            // empty node contains no visible replay, regardless of native clipping.
+            recording.record { this@drawWithContent.drawContent() }
+        } else {
+            // Active interactive scene paints directly without an extra GraphicsLayer FBO pass.
+            this@drawWithContent.drawContent()
+        }
+    }.then(
+        if (retainedInputBounds == null) RetiringSceneSemanticsElement(retiring) else Modifier,
+    )
+}
+
+private class RetiringSceneSemanticsElement(
+    private val retiring: () -> Boolean,
+) : ModifierNodeElement<RetiringSceneSemanticsNode>() {
+    override fun create(): RetiringSceneSemanticsNode = RetiringSceneSemanticsNode(retiring)
+    override fun update(node: RetiringSceneSemanticsNode) {
+        node.retiring = retiring
+    }
+    override fun equals(other: Any?): Boolean = other is RetiringSceneSemanticsElement && other.retiring === retiring
+    override fun hashCode(): Int = retiring.hashCode()
+    override fun InspectorInfo.inspectableProperties() { name = "retiringSceneSemantics" }
+}
+
+private class RetiringSceneSemanticsNode(
+    var retiring: () -> Boolean,
+) : Modifier.Node(), androidx.compose.ui.node.SemanticsModifierNode {
+    override val shouldClearDescendantSemantics: Boolean
+        get() = retiring()
+    override fun androidx.compose.ui.semantics.SemanticsPropertyReceiver.applySemantics() = Unit
 }
 
 /** Input authority for a retained presentation; route and business guards belong to its owner. */

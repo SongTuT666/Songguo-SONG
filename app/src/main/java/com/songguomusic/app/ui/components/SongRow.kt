@@ -2,6 +2,8 @@ package com.songguomusic.app.ui.components
 
 import java.util.concurrent.atomic.AtomicLong
 
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -18,6 +20,7 @@ import androidx.compose.material.icons.filled.FavoriteBorder
 import androidx.compose.material.icons.filled.PlaylistAdd
 import com.songguomusic.app.ui.components.GlassDropdownMenuItem as DropdownMenuItem
 import androidx.compose.material3.Icon
+import androidx.compose.material3.LocalContentColor
 import com.songguomusic.app.ui.components.GlassIconButton as IconButton
 import androidx.compose.material3.MaterialTheme
 import com.songguomusic.app.ui.theme.SongText as Text
@@ -29,11 +32,19 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.StrokeCap
+import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.graphics.lerp
+import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.songguomusic.app.R
 import com.songguomusic.app.data.model.Song
+import com.songguomusic.app.ui.motion.LocalSongMotion
 import com.songguomusic.app.ui.screens.catalog.CatalogSongMenuItems
 import com.songguomusic.app.ui.motion.rememberSongPlayerLaunch
 import com.songguomusic.app.ui.motion.rememberSurfaceVisual
@@ -41,6 +52,7 @@ import com.songguomusic.app.ui.motion.surfaceControlSource
 import com.songguomusic.app.util.formatTime
 
 private val SongRowMoreId = AtomicLong(0L)
+private val SongRowLightPlayingAccent = Color(0xFFB56A1E)
 
 /**
  * 通用歌曲列表行：序号 + 歌名/歌手 + 时长 + 收藏按钮 + ⋮ 菜单（收藏 / 添加到歌单）。
@@ -58,9 +70,25 @@ fun SongRow(
     onAddToPlaylist: () -> Unit,
     selectionMode: Boolean = false,
     trailing: (@Composable () -> Unit)? = null,
+    isCurrentTrack: Boolean = false,
+    isPlaying: Boolean = false,
+    playbackPhase: () -> Float = { 0f },
 ) {
     val launchPlayer = rememberSongPlayerLaunch(song, onPlay)
     val favoriteFeedback = rememberFavoriteCelebration(song.stableKey, isFavorite)
+    val motion = LocalSongMotion.current
+    val presence = animateFloatAsState(
+        targetValue = if (isCurrentTrack) 1f else 0f,
+        animationSpec = motion.optical(220),
+        label = "songRowPlayingPresence",
+    )
+    val activity = animateFloatAsState(
+        targetValue = if (isCurrentTrack && isPlaying) 1f else 0f,
+        animationSpec = motion.fade(),
+        label = "songRowPlayingActivity",
+    )
+    val darkInk = LocalGlassDarkInk.current
+    val playingAccent = if (darkInk) SongRowLightPlayingAccent else QueueCurrentAccent
 
     Row(
         modifier = Modifier
@@ -71,18 +99,71 @@ fun SongRow(
         verticalAlignment = Alignment.CenterVertically,
     ) {
         index?.let {
-            Text(
-                text = "$it",
-                style = MaterialTheme.typography.bodyMedium,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                modifier = Modifier.width(36.dp),
-            )
+            Box(Modifier.width(36.dp).height(24.dp), contentAlignment = Alignment.CenterStart) {
+                if (presence.value < 0.999f) {
+                    Text(
+                        text = "$it",
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier.graphicsLayer { alpha = (1f - presence.value).coerceIn(0f, 1f) },
+                    )
+                }
+                if (isCurrentTrack || presence.value > 0.001f) {
+                    Canvas(
+                        Modifier
+                            .size(width = 22.dp, height = 18.dp)
+                            .then(if (isCurrentTrack) Modifier.testTag("playlist_playing_indicator") else Modifier)
+                            .graphicsLayer {
+                                val p = presence.value
+                                alpha = p
+                                val s = 0.88f + 0.12f * p
+                                scaleX = s
+                                scaleY = s
+                            },
+                    ) {
+                        val progress = playbackPhase()
+                        val act = activity.value
+                        val barWidth = 2.2.dp.toPx()
+                        val spacing = 5.0.dp.toPx()
+                        val startX = 2.dp.toPx()
+                        val centerY = size.height * 0.5f
+                        val barColor = playingAccent.copy(alpha = 0.85f + 0.15f * act)
+                        repeat(QueueEqualizerBarCount) { bar ->
+                            val level = queueEqualizerLevel(bar, progress)
+                            val barHeight = (3.6f + 12.4f * level * act).dp.toPx()
+                            val x = startX + bar * spacing
+                            drawLine(
+                                color = barColor,
+                                start = Offset(x, centerY - barHeight * 0.5f),
+                                end = Offset(x, centerY + barHeight * 0.5f),
+                                strokeWidth = barWidth,
+                                cap = StrokeCap.Round,
+                            )
+                        }
+                    }
+                }
+            }
+        }
+        val baseTitleColor = LocalContentColor.current
+        val resolvedPlayingTextColor = lerp(baseTitleColor, playingAccent, 0.80f)
+        val titleColor = if (presence.value > 0.001f) {
+            lerp(baseTitleColor, resolvedPlayingTextColor, presence.value)
+        } else {
+            Color.Unspecified
+        }
+        val baseArtistColor = MaterialTheme.colorScheme.onSurfaceVariant
+        val artistColor = if (presence.value > 0.001f) {
+            lerp(baseArtistColor, resolvedPlayingTextColor, presence.value)
+        } else {
+            baseArtistColor
         }
         Column(Modifier.weight(1f).padding(end = 8.dp)) {
             Text(
                 text = song.title,
                 modifier = Modifier.fillMaxWidth().songMetadataMarquee(),
                 style = MaterialTheme.typography.bodyLarge,
+                color = titleColor,
+                fontWeight = if (isCurrentTrack) FontWeight.SemiBold else FontWeight.Normal,
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis,
             )
@@ -90,7 +171,7 @@ fun SongRow(
                 Text(
                     text = song.displayArtist,
                     style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    color = artistColor,
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
                     modifier = Modifier.weight(1f, fill = false).songMetadataMarquee(),

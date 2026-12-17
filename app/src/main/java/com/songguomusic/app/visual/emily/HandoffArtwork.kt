@@ -58,7 +58,10 @@ internal class HandoffArtwork(private val context: Context) {
     fun snapshot(handoff: VisualHandoff?, key: String): JSONObject? {
         val mix = handoff?.takeIf { it.includes(key) }
         if (mix == null) {
-            if (target != null) clear()
+            backdrop?.sample = null
+            // Retain the already-encoded incoming cover for the landed target song so a slightly
+            // delayed submitCover() still hits reuseEncoded() in 0 ms instead of re-encoding JPEG.
+            if (target != null && (target != key || preview == null)) clear()
             return null
         }
         if (target != mix.to || artwork != mix.artwork) {

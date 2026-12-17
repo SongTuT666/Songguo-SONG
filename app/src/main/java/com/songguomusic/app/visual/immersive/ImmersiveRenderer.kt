@@ -90,9 +90,6 @@ internal class ImmersiveRenderer(val backgroundOnly: Boolean = false) {
         lyricRows.values.any {
             it.offsetResponse.isRunning || it.opacityResponse.isRunning || it.yResponse?.isRunning == true
         }
-    // This front cache follows the same keys and twelve-entry insertion order as StageTextures.
-    // Only prepareShelfTexture calls textures.card, so an evicted GL id cannot remain here.
-    private val preparedCards = LinkedHashMap<StageCardTextureKey, StageTexture>()
     private var textColorArgb: Int? = null
     private var artworkUploaded = false
     private var hasArtwork = false
@@ -387,7 +384,7 @@ internal class ImmersiveRenderer(val backgroundOnly: Boolean = false) {
         val front = frame.shelfCards.getOrNull(
             (if (shelfPosition.isFinite()) shelfPosition else 0f).roundToInt().coerceAtLeast(0))
         val visibleFrontMissing = shelf > 0.008f && front != null &&
-            !preparedCards.containsKey(cardTextureKey(front, StagePlaybackGlass.darkInk(frame.playbackGlassParameters), frame.textColorArgb))
+            !textures.hasCard(cardTextureKey(front, StagePlaybackGlass.darkInk(frame.playbackGlassParameters), frame.textColorArgb))
         if (!artworkUploaded || visibleFrontMissing) prepareShelfTexture(frame)
         artworkUploaded = false
         GLES20.glViewport(0, 0, width, height)
@@ -761,9 +758,8 @@ internal class ImmersiveRenderer(val backgroundOnly: Boolean = false) {
                 if (index !in frame.shelfCards.indices) continue
                 val card = frame.shelfCards[index]
                 val key = cardTextureKey(card, StagePlaybackGlass.darkInk(frame.playbackGlassParameters), frame.textColorArgb)
-                if (preparedCards.containsKey(key)) continue
-                preparedCards[key] = textures.card(card, key.width, key.darkInk, key.textColorArgb)
-                if (preparedCards.size > 12) preparedCards.remove(preparedCards.keys.first())
+                if (textures.hasCard(key)) continue
+                textures.card(card, key.width, key.darkInk, key.textColorArgb)
                 return
             }
         }
@@ -772,7 +768,7 @@ internal class ImmersiveRenderer(val backgroundOnly: Boolean = false) {
     private fun drawCard(card: StageCard, distance: Float, frame: StageFrame) {
         val depth = abs(distance)
         val focus = exp(-distance * distance * 2.1f)
-        val texture = preparedCards[cardTextureKey(card, StagePlaybackGlass.darkInk(frame.playbackGlassParameters), frame.textColorArgb)] ?: return
+        val texture = textures.peekCard(cardTextureKey(card, StagePlaybackGlass.darkInk(frame.playbackGlassParameters), frame.textColorArgb)) ?: return
         val placement = StageShelfLayout.card(distance, halfHeight, viewportAspect, shelfCenter, shelfHeight, detail,
             leftInsetFraction = frame.stageHorizontalInsetFraction.takeIf { it > 0f }, cardAspect = shelfAspect)
         val edgeFade = 1f - ((depth - 1f) * 2f).coerceIn(0f, 1f)
@@ -946,7 +942,6 @@ internal class ImmersiveRenderer(val backgroundOnly: Boolean = false) {
         }
         GLES20.glDeleteBuffers(buffers.size, buffers, 0)
         lyricRows.clear()
-        preparedCards.clear()
     }
 
     private fun Float.unit(): Float = if (isFinite()) coerceIn(0f, 1f) else 0f

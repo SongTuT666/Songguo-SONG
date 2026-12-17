@@ -23,6 +23,7 @@ class PluginSignInActivity : Activity() {
     private val refreshRateController by lazy { WindowRefreshRateController(window) }
     private val handler = Handler(Looper.getMainLooper())
     private var returning = false
+    private var pollingStarted = false
     private var cookieUrl = ""
     private var requiredCookies = emptyList<String>()
     private val poll = object : Runnable {
@@ -45,10 +46,12 @@ class PluginSignInActivity : Activity() {
             profileInitialized = true
         }
         val options = runCatching { Json.parseToJsonElement(intent.getStringExtra(EXTRA_OPTIONS).orEmpty()).jsonObject }.getOrNull()
-        val url = options?.get("url")?.jsonPrimitive?.content.orEmpty()
-        cookieUrl = options?.get("cookiesOf")?.jsonPrimitive?.content.orEmpty()
+        val url = (options?.get("url") as? JsonPrimitive)?.contentOrNull.orEmpty()
+        cookieUrl = (options?.get("cookiesOf") as? JsonPrimitive)?.contentOrNull.orEmpty()
         if (url.toHttpUrlOrNull()?.isHttps != true || cookieUrl.toHttpUrlOrNull()?.isHttps != true) { finish(); return }
-        requiredCookies = (options?.get("until") as? JsonArray)?.map { it.jsonPrimitive.content }.orEmpty()
+        requiredCookies = (options?.get("until") as? JsonArray)
+            ?.mapNotNull { (it as? JsonPrimitive)?.contentOrNull?.takeIf(String::isNotBlank) }
+            .orEmpty()
         val layout = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             setBackgroundColor(Color.WHITE)
@@ -65,7 +68,7 @@ class PluginSignInActivity : Activity() {
             settings.domStorageEnabled = true
             settings.allowFileAccess = false
             settings.allowContentAccess = false
-            options?.get("userAgent")?.jsonPrimitive?.contentOrNull?.takeIf { it.isNotBlank() }?.let { settings.userAgentString = it }
+            (options?.get("userAgent") as? JsonPrimitive)?.contentOrNull?.takeIf { it.isNotBlank() }?.let { settings.userAgentString = it }
             webViewClient = object : WebViewClient() {
                 override fun shouldOverrideUrlLoading(web: WebView?, request: android.webkit.WebResourceRequest?): Boolean =
                     request?.url?.scheme !in setOf("https", "http")
@@ -83,6 +86,8 @@ class PluginSignInActivity : Activity() {
             if (!returning) {
                 CookieManager.getInstance().flush()
                 browser.loadUrl(url)
+                pollingStarted = true
+                handler.removeCallbacks(poll)
                 handler.postDelayed(poll, 600)
             }
         }
@@ -99,17 +104,27 @@ class PluginSignInActivity : Activity() {
     override fun onResume() {
         super.onResume()
         refreshRateController.start()
+        if (pollingStarted && !returning) {
+            handler.removeCallbacks(poll)
+            handler.postDelayed(poll, 600)
+        }
     }
 
     override fun onPause() {
+        handler.removeCallbacks(poll)
         refreshRateController.stop()
         super.onPause()
     }
 
     override fun onDestroy() {
         returning = true
+        pollingStarted = false
         handler.removeCallbacks(poll)
-        view?.destroy()
+        view?.let { browser ->
+            browser.stopLoading()
+            (browser.parent as? ViewGroup)?.removeView(browser)
+            browser.destroy()
+        }
         view = null
         super.onDestroy()
     }

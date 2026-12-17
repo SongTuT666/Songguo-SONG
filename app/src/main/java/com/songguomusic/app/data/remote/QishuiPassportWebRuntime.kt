@@ -76,8 +76,16 @@ class QishuiPassportWebRuntime @Inject constructor(
     private val identity by lazy(::loadOrCreateIdentity)
     private val idleHandler = android.os.Handler(android.os.Looper.getMainLooper())
     private val releaseIdleWebView = Runnable {
-        if (!requestMutex.isLocked && !initMutex.isLocked) {
-            destroyWebViewOnMain()
+        if (!requestMutex.tryLock()) return@Runnable
+        try {
+            if (!initMutex.tryLock()) return@Runnable
+            try {
+                destroyWebViewOnMain()
+            } finally {
+                initMutex.unlock()
+            }
+        } finally {
+            requestMutex.unlock()
         }
     }
 
@@ -204,6 +212,12 @@ class QishuiPassportWebRuntime @Inject constructor(
         encryptedBrowserInfo = ""
         pageWaiter?.deferred?.cancel()
         pageWaiter = null
+        val pendingIds = callbacks.keys.toList()
+        pendingIds.forEach { requestId ->
+            callbacks.remove(requestId)?.completeExceptionally(
+                IllegalStateException("汽水登录安全窗口已释放，请重试"),
+            )
+        }
         runCatching {
             current.stopLoading()
             current.removeJavascriptInterface(BRIDGE_NAME)
@@ -314,6 +328,22 @@ class QishuiPassportWebRuntime @Inject constructor(
                         current.deferred.complete(Unit)
                     }
                 }
+
+                override fun onRenderProcessGone(
+                    view: WebView?,
+                    detail: android.webkit.RenderProcessGoneDetail?,
+                ): Boolean {
+                    val cause = IllegalStateException("汽水登录安全页面渲染进程已重启，请重试")
+                    pageWaiter?.let { waiter ->
+                        pageWaiter = null
+                        waiter.deferred.completeExceptionally(cause)
+                    }
+                    callbacks.keys.toList().forEach { key ->
+                        callbacks.remove(key)?.completeExceptionally(cause)
+                    }
+                    destroyWebViewOnMain()
+                    return true
+                }
             }
             val widthSpec = View.MeasureSpec.makeMeasureSpec(980, View.MeasureSpec.EXACTLY)
             val heightSpec = View.MeasureSpec.makeMeasureSpec(760, View.MeasureSpec.EXACTLY)
@@ -363,11 +393,24 @@ class QishuiPassportWebRuntime @Inject constructor(
         withTimeout(PAGE_LOAD_TIMEOUT_MS) { waiter.await() }
     }
 
-    private suspend fun evaluateJavascript(script: String): String = withContext(Dispatchers.Main.immediate) {
+    private suspend fun evaluateJavascript(script: String): String = withTimeout(PAGE_LOAD_TIMEOUT_MS) {
         val result = CompletableDeferred<String>()
-        webView?.evaluateJavascript(script) { value -> result.complete(value ?: "null") }
-            ?: error("汽水登录安全页面未初始化")
-        result.await()
+        val evalKey = "eval:${UUID.randomUUID()}"
+        callbacks[evalKey] = result
+        try {
+            withContext(Dispatchers.Main.immediate) {
+                webView?.evaluateJavascript(script) { value ->
+                    callbacks.remove(evalKey)
+                    result.complete(value ?: "null")
+                } ?: run {
+                    callbacks.remove(evalKey)
+                    error("汽水登录安全页面未初始化")
+                }
+            }
+            result.await()
+        } finally {
+            callbacks.remove(evalKey)
+        }
     }
 
     private suspend fun invokeBridge(functionName: String, payload: JSONObject? = null): String {

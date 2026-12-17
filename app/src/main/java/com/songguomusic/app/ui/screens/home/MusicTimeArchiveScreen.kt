@@ -140,7 +140,7 @@ fun MusicTimeArchiveScreen(
             historyViewModel::loadMore,
             historyViewModel::play,
             historyViewModel::enqueueNext,
-            { historyViewModel.playDay(state.excludedSources) },
+            { historyViewModel.playDay(state.excludedSources, state.includeShortListening) },
             historyViewModel::cancelReplay,
             { historyViewModel.showDay(it.date, it.eventId) },
         ),

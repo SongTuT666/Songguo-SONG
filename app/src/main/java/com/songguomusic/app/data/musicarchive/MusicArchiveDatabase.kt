@@ -86,19 +86,30 @@ interface MusicArchiveDao {
     @Query("SELECT * FROM music_archive_memories ORDER BY id ASC")
     suspend fun memoriesForBackup(): List<MusicArchiveMemoryEntity>
 
-    @Query("""WITH qualifying AS (
-        SELECT s.date, s.eventId, s.listenedMs, e.trackKey, e.accountScopeKey
-        FROM listening_segments s INNER JOIN listening_events e ON e.eventId=s.eventId
-        WHERE s.date BETWEEN :from AND :to AND s.listenedMs>0 AND e.confirmedListenedMs>=:minimumListenedMs
-        $CALENDAR_SOURCE_FILTER_SQL
-    ) SELECT
-        (SELECT COALESCE(SUM(listenedMs),0) FROM qualifying) AS recordedListenedMs,
-        (SELECT COALESCE(SUM(listenedMs),0) FROM listening_legacy_days
-            WHERE :excludedSourceKeys='' AND date BETWEEN :from AND :to) AS legacyListenedMs,
-        (SELECT COUNT(DISTINCT date) FROM qualifying) AS recordedDayCount,
-        (SELECT COUNT(*) FROM listening_legacy_days WHERE :excludedSourceKeys='' AND date BETWEEN :from AND :to) AS legacyDayCount,
-        (SELECT COUNT(*) FROM (SELECT trackKey, accountScopeKey FROM qualifying GROUP BY trackKey, accountScopeKey)) AS totalTrackCount,
-        (SELECT COUNT(DISTINCT eventId) FROM qualifying) AS eventCount""")
+    @Query("""SELECT
+        q.recordedListenedMs AS recordedListenedMs,
+        l.legacyListenedMs AS legacyListenedMs,
+        q.recordedDayCount AS recordedDayCount,
+        l.legacyDayCount AS legacyDayCount,
+        q.totalTrackCount AS totalTrackCount,
+        q.eventCount AS eventCount
+        FROM (
+            SELECT
+                COALESCE(SUM(s.listenedMs),0) AS recordedListenedMs,
+                COUNT(DISTINCT s.date) AS recordedDayCount,
+                COUNT(DISTINCT length(e.trackKey) || ':' || e.trackKey || ':' || e.accountScopeKey) AS totalTrackCount,
+                COUNT(DISTINCT s.eventId) AS eventCount
+            FROM listening_segments s INNER JOIN listening_events e ON e.eventId=s.eventId
+            WHERE s.date BETWEEN :from AND :to AND s.listenedMs>0 AND e.confirmedListenedMs>=:minimumListenedMs
+            $CALENDAR_SOURCE_FILTER_SQL
+        ) q
+        CROSS JOIN (
+            SELECT
+                COALESCE(SUM(listenedMs),0) AS legacyListenedMs,
+                COUNT(*) AS legacyDayCount
+            FROM listening_legacy_days
+            WHERE :excludedSourceKeys='' AND date BETWEEN :from AND :to
+        ) l""")
     suspend fun monthSummary(from: String, to: String, minimumListenedMs: Long,
         excludedSourceKeys: String): MusicArchiveMonthSummaryRow
 
@@ -108,42 +119,39 @@ interface MusicArchiveDao {
         FROM (SELECT e.trackKey,e.accountScopeKey,SUM(s.listenedMs) AS periodListenedMs,
             COUNT(DISTINCT e.eventId) AS eventCount,1 AS recordDays,:date AS firstDate,:date AS lastDate,
             MAX(e.recordedOrder) AS latestOrder,
-            CASE WHEN MAX(e.recordedOrder)=:calendarCoverOrder THEN 1 ELSE 0 END AS calendarCoverRank
+            COALESCE(MAX(CASE WHEN instr(e.metadataJson,'"coverUri":"')>0 THEN e.recordedOrder END),MAX(e.recordedOrder)) AS coverOrder,
+            MAX(CASE WHEN e.recordedOrder=:calendarCoverOrder THEN 1 ELSE 0 END) AS calendarCoverRank
             FROM listening_events e INNER JOIN listening_segments s ON e.eventId=s.eventId
             WHERE s.date=:date AND s.listenedMs>0 AND e.confirmedListenedMs>=:minimumListenedMs
             $CALENDAR_SOURCE_FILTER_SQL
             GROUP BY e.trackKey,e.accountScopeKey
             ORDER BY calendarCoverRank DESC,eventCount DESC,periodListenedMs DESC,latestOrder DESC,e.trackKey ASC,e.accountScopeKey ASC
             LIMIT :limit OFFSET :offset) t
-        INNER JOIN listening_events e ON e.recordedOrder=t.latestOrder
+        INNER JOIN listening_events e ON e.recordedOrder=t.coverOrder
         ORDER BY t.calendarCoverRank DESC,t.eventCount DESC,t.periodListenedMs DESC,t.latestOrder DESC,t.trackKey ASC,t.accountScopeKey ASC""")
     suspend fun dayTracks(date: String, limit: Int, offset: Int, minimumListenedMs: Long,
         excludedSourceKeys: String, calendarCoverOrder: Long? = null): List<MusicArchiveTrackRow>
 
-    /** One real snapshot per day from that day's most-played track (tie-break: listenedMs, latest play), compatible with pre-window-function SQLite. */
-    @Query("""WITH daily_tracks AS (
-        SELECT s.date,e.trackKey,e.accountScopeKey,
-            COUNT(DISTINCT e.eventId) AS eventCount,
-            SUM(s.listenedMs) AS periodListenedMs,
-            MAX(e.recordedOrder) AS latestOrder
-        FROM listening_segments s
-        INNER JOIN listening_events e ON e.eventId=s.eventId
-        WHERE s.date BETWEEN :from AND :to AND s.listenedMs>0 AND e.confirmedListenedMs>=:minimumListenedMs
-        $CALENDAR_SOURCE_FILTER_SQL
-        GROUP BY s.date,e.trackKey,e.accountScopeKey
-    )
-    SELECT d.date,e.eventId,e.recordedOrder,e.trackKey,e.accountScopeKey,e.metadataJson
-    FROM daily_tracks d
-    INNER JOIN listening_events e ON e.recordedOrder=d.latestOrder
-    WHERE NOT EXISTS (
-        SELECT 1 FROM daily_tracks b
-        WHERE b.date=d.date AND (
-            b.eventCount>d.eventCount
-            OR (b.eventCount=d.eventCount AND b.periodListenedMs>d.periodListenedMs)
-            OR (b.eventCount=d.eventCount AND b.periodListenedMs=d.periodListenedMs AND b.latestOrder>d.latestOrder)
-        )
-    )
-    ORDER BY d.date ASC""")
+    /** One real snapshot per day from that day's most-played cover-bearing track (tie-break: listenedMs, latest play), single-pass O(N) & pre-window-function SQLite safe. */
+    @Query("""SELECT winner.date,e.eventId,e.recordedOrder,e.trackKey,e.accountScopeKey,e.metadataJson
+        FROM (
+            SELECT date, CAST(substr(MAX(printf('%d:%010d:%015d:%019d',hasCover,eventCount,periodListenedMs,latestOrder)),30) AS INTEGER) AS bestOrder
+            FROM (
+                SELECT s.date,e.trackKey,e.accountScopeKey,
+                    MAX(CASE WHEN instr(e.metadataJson,'"coverUri":"')>0 THEN 1 ELSE 0 END) AS hasCover,
+                    COUNT(DISTINCT e.eventId) AS eventCount,
+                    SUM(s.listenedMs) AS periodListenedMs,
+                    COALESCE(MAX(CASE WHEN instr(e.metadataJson,'"coverUri":"')>0 THEN e.recordedOrder END),MAX(e.recordedOrder)) AS latestOrder
+                FROM listening_segments s
+                INNER JOIN listening_events e ON e.eventId=s.eventId
+                WHERE s.date BETWEEN :from AND :to AND s.listenedMs>0 AND e.confirmedListenedMs>=:minimumListenedMs
+                $CALENDAR_SOURCE_FILTER_SQL
+                GROUP BY s.date,e.trackKey,e.accountScopeKey
+            )
+            GROUP BY date
+        ) winner
+        INNER JOIN listening_events e ON e.recordedOrder=winner.bestOrder
+        ORDER BY winner.date ASC""")
     suspend fun calendarCovers(from: String, to: String, minimumListenedMs: Long,
         excludedSourceKeys: String): List<MusicArchiveCalendarCoverRow>
 

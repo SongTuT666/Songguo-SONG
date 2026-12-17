@@ -7,7 +7,9 @@ import com.songguomusic.app.data.prefs.dataStore
 import dagger.hilt.android.qualifiers.ApplicationContext
 import javax.inject.Inject
 import javax.inject.Singleton
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.flowOn
 import kotlinx.coroutines.flow.map
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
@@ -17,7 +19,9 @@ import kotlinx.serialization.json.Json
 class ArchiveCollectionRepository @Inject constructor(@ApplicationContext context: Context) {
     private val store = context.dataStore
     private val key = stringPreferencesKey("archive_collection_v1")
-    val collection = store.data.map { ArchiveCollectionCodec.decode(it[key]) }.distinctUntilChanged()
+    val collection = store.data.map { ArchiveCollectionCodec.decode(it[key]) }
+        .distinctUntilChanged()
+        .flowOn(Dispatchers.Default)
 
     suspend fun setCollected(reference: MusicArchiveTrackReference, collected: Boolean) {
         MusicArchiveCodec.validateTrack(reference)

@@ -11,6 +11,8 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.setValue
 import com.songguomusic.app.ui.motion.LocalSongMotion
 import com.songguomusic.app.ui.motion.SongMotionScheme
 import androidx.compose.runtime.snapshotFlow
@@ -55,7 +57,8 @@ internal class SongChromeScrollMotion(
     private var topPullDownDistance = 0f
     private var filteredSpeed = 0f
     private var lastSampleNanos = 0L
-    private var held = false
+    private var held by mutableStateOf(false)
+    val isHeld: Boolean get() = held
     private var heldHorizontalSpeed = 0f
     private var heldVerticalSpeed = 0f
 

@@ -407,7 +407,7 @@ abstract class CatalogViewModel(
                     }
                     val message = resolution.message ?: "这首歌暂时无法播放"
                     _notice.value = message
-                    if (song.source == MusicSource.QISHUI || song.source == MusicSource.BODIAN) AppNoticeCenter.post(message, failure = true)
+                    AppNoticeCenter.post(message, failure = true)
                     return@launch
                 }
                 val queue = if (fullCollection && !randomStart) completeRows() ?: return@launch else selection.songs
@@ -415,10 +415,13 @@ abstract class CatalogViewModel(
                 if (!player.playOnlineQueue(queue, index, playable, queueLabel(), shuffle = shuffle)) {
                     val message = "歌曲信息已变化，请重新选择"
                     _notice.value = message
-                    if (song.source == MusicSource.QISHUI) AppNoticeCenter.post(message, failure = true)
+                    AppNoticeCenter.post(message, failure = true)
                     return@launch
                 }
-                resolution.message?.let { _notice.value = it }
+                resolution.message?.let {
+                    _notice.value = it
+                    AppNoticeCenter.post(it)
+                }
                 onStarted()
             } catch (error: CancellationException) {
                 throw error
@@ -426,7 +429,7 @@ abstract class CatalogViewModel(
                 if (current()) {
                     val message = catalogMessage(error, "播放暂时失败，请稍后重试")
                     _notice.value = message
-                    if (source == MusicSource.QISHUI || source == MusicSource.BODIAN) AppNoticeCenter.post(message, failure = true)
+                    AppNoticeCenter.post(message, failure = true)
                 }
             } finally {
                 _playbackBusy.value = false
@@ -449,17 +452,17 @@ abstract class CatalogViewModel(
                     val next = resolvedQueueSong(song, resolved) ?: run {
                         val message = "歌曲信息已变化，请重新选择"
                         _notice.value = message
-                        if (song.source == MusicSource.QISHUI) AppNoticeCenter.post(message, failure = true)
+                        AppNoticeCenter.post(message, failure = true)
                         return@launch
                     }
                     player.playNext(next)
                     val message = "《${song.title}》已设为下一首"
                     _notice.value = message
-                    if (song.source == MusicSource.QISHUI) AppNoticeCenter.post(message)
+                    AppNoticeCenter.post(message)
                 } ?: run {
                     val message = resolution.message ?: "这首歌暂时无法播放"
                     _notice.value = message
-                    if (song.source == MusicSource.QISHUI || song.source == MusicSource.BODIAN) AppNoticeCenter.post(message, failure = true)
+                    AppNoticeCenter.post(message, failure = true)
                 }
             } catch (error: CancellationException) {
                 throw error
@@ -467,7 +470,7 @@ abstract class CatalogViewModel(
                 if (current()) {
                     val message = catalogMessage(error, "暂时无法设置下一首，请稍后重试")
                     _notice.value = message
-                    if (song.source == MusicSource.QISHUI) AppNoticeCenter.post(message, failure = true)
+                    AppNoticeCenter.post(message, failure = true)
                 }
             } finally { endAction(song) }
         }

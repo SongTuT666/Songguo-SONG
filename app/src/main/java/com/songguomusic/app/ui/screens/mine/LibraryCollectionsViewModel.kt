@@ -102,21 +102,31 @@ class LibraryCollectionsViewModel @Inject constructor(
             previous?.join()
             for (visit in pending) {
                 val artist = visit.artist ?: continue
-                val cachedMatch = runCatching {
+                val cachedMatch = try {
                     history.cachedCollection(visit.source, visit.accountId, artists = true)
                         .firstNotNullOfOrNull { row ->
                             row.artist?.takeIf {
                                 it.stableKey == artist.stableKey && !it.artworkUrl.isNullOrBlank()
                             }
                         }
-                }.getOrNull()
+                } catch (cancelled: CancellationException) {
+                    throw cancelled
+                } catch (_: Exception) {
+                    null
+                }
                 if (cachedMatch != null) {
-                    runCatching { history.updateArtistMetadata(cachedMatch) }
+                    try { history.updateArtistMetadata(cachedMatch) } catch (c: CancellationException) { throw c } catch (_: Exception) {}
                     continue
                 }
-                val resolved = runCatching { catalogRepository.getArtist(artist, force = false).artist }.getOrNull()
+                val resolved = try {
+                    catalogRepository.getArtist(artist, force = false).artist
+                } catch (cancelled: CancellationException) {
+                    throw cancelled
+                } catch (_: Exception) {
+                    null
+                }
                 if (resolved != null && !resolved.artworkUrl.isNullOrBlank()) {
-                    runCatching { history.updateArtistMetadata(resolved) }
+                    try { history.updateArtistMetadata(resolved) } catch (c: CancellationException) { throw c } catch (_: Exception) {}
                 }
             }
         }
@@ -176,6 +186,7 @@ class LibraryCollectionsViewModel @Inject constructor(
         if (!state.value.loading) return
         val artists = category == LibraryCategory.ARTISTS
         job = viewModelScope.launch {
+            val anyFailed = java.util.concurrent.atomic.AtomicBoolean(false)
             supervisorScope {
                 accounts.map { (source, account) -> async {
                     try {
@@ -215,6 +226,7 @@ class LibraryCollectionsViewModel @Inject constructor(
                         }
                     } catch (cancel: CancellationException) { throw cancel
                     } catch (_: Exception) {
+                        anyFailed.set(true)
                         val message = "${source.displayName}加载失败，请下拉刷新重试"
                         if (refreshingSameRequest && stillCurrent()) state.update { current ->
                             failLibraryCollectionSource(current, key, request, generation, message)
@@ -223,7 +235,7 @@ class LibraryCollectionsViewModel @Inject constructor(
                 } }.awaitAll()
             }
             if (stillCurrent()) {
-                refreshedAt = System.currentTimeMillis()
+                refreshedAt = if (anyFailed.get()) 0L else System.currentTimeMillis()
                 state.update { it.copy(loading = false) }
             }
         }

@@ -6,6 +6,7 @@
   let total=0, mode='original', enabled=true, active=false, current=null, plan=null, identity='', epoch=0;
   let worker=null, workerUrl=null, chunkTimer=0, task=0, state='off', stats={}, lastTime=-1, prevMix=null, mix=null, mixAt=0;
   let coldAt=0, rendered=false, cacheHits=0, cacheWrites=0, discards=0, peakDelay=0;
+  let lastGen=-1, lastOriginKey='', lastOrigin='';
   const lanes=['drum','voice','bed','bass','hit','age','air','kick','level','confidence','lift','build'];
   const fx={amount:0,parts:0,section:'',source:'pcm'};
   let partsMix=0,structureMix=0;
@@ -28,7 +29,7 @@
     end('idle');identity='';plan=null;stats={};coldAt=0;peakDelay=0;
   }
   function invalidate(){
-    discard();memory.clear();total=0;prevMix=mix=current=null;epoch=0;resetFx();
+    discard();memory.clear();total=0;prevMix=mix=current=null;epoch=0;lastGen=-1;lastOriginKey='';lastOrigin='';resetFx();
   }
   function suspend(){
     active=false;mix=prevMix=null;resetFx();
@@ -38,8 +39,11 @@
     const before=selected();
     mode=['parts','sections','arrange'].indexOf(value.stageMode)>=0?value.stageMode:'original';
     enabled=value.motionEnabled!==false;
-    if(!selected()&&worker)end('off');
-    return selected()&&!before&&!plan;
+    if(!selected()){
+      if(state==='preview')discard();
+      else if(worker)end('off');
+    }
+    return selected()&&!before&&(!plan||state==='preview');
   }
   function unbase64(s){
     const str=atob(s), out=new Uint8Array(str.length);
@@ -85,25 +89,51 @@
     }catch(ignored){}
     return '';
   }
-  function accept(bytes,prepared,source,key){
+  function accept(bytes,prepared,source,key,skipMemory){
     if(!bytes||!bytes.length||bytes.length%step||(!prepared&&bytes.length>cacheFrames*step))return false;
     plan=prepared||SongStagePlan(bytes);state=source;identity=key||'';
-    remember(key,bytes);
+    if(!skipMemory){
+      remember(key,bytes);
+      if(current&&key){lastGen=current.generation;lastOriginKey=key;lastOrigin=source;}
+    }
     return true;
   }
   function needsAnalysis(){
-    return selected()&&active&&!worker&&!plan&&['idle','off','suspended'].includes(state);
+    return selected()&&active&&!worker&&((!plan&&['idle','off','suspended'].includes(state))||state==='preview');
+  }
+  async function loadPreview(url,ownerGen,ownerEpoch,signal){
+    if(!url||!selected()||!active||plan||worker||!current||current.generation!==ownerGen||current.analysisEpoch!==ownerEpoch)return false;
+    const ticket=task;
+    try{
+      const r=await fetch(url,signal?{signal:signal}:undefined);
+      if(!r||!r.ok||r.status!==200)return false;
+      const bytes=new Uint8Array(await r.arrayBuffer());
+      if(ticket!==task||!active||!selected()||!current||current.generation!==ownerGen||current.analysisEpoch!==ownerEpoch)return false;
+      if(plan&&state!=='preview')return false;
+      if(!bytes||bytes.length<500*step||bytes.length%step||bytes.length>cacheFrames*step)return false;
+      const prepared=SongStagePlan(bytes);
+      return accept(bytes,prepared,'preview','__preview__:'+ownerGen+':'+ownerEpoch,true);
+    }catch(ignored){
+      return false;
+    }
   }
   async function restore(key){
     if(!selected()||!active)return true;
     if(!key)return false;
     if((plan||worker)&&key===identity)return true;
-    const ticket=task, token=cacheToken(key);
+    let ticket=task, token=cacheToken(key);
     let data=memory.get(key),from='memory';
+    if(data&&current&&current.generation===lastGen&&key===lastOriginKey&&lastOrigin){
+      from=lastOrigin;
+    }
     try{
       if(!data&&token){
         const r=await fetch('/emily/stage/'+epoch+'/'+token);
-        if(r.ok){data=new Uint8Array(await r.arrayBuffer());from='disk';}
+        if(r.ok){
+          data=new Uint8Array(await r.arrayBuffer());
+          const origin=r.headers&&r.headers.get('X-Song-Stage-Origin');
+          from=origin==='fresh'?'ready':(origin==='prewarm'?'prewarm':(origin==='memory'?'memory':'disk'));
+        }
       }
     }catch(ignored){}
     if(ticket!==task||!active||!selected())return true;
@@ -112,7 +142,7 @@
     function install(prepared){
       if(ticket!==task||!active||!selected())return;
       stop();
-      if(accept(data,prepared,from,key)){
+      if(accept(data,prepared,from,key,false)){
         cacheHits++;stats={ms:0,copyMs:0,frames:plan.n,ratio:0,elapsed:Math.round(now()-started),complete:true};
       }
     }
@@ -120,8 +150,11 @@
     // envelopes off the rendering thread as well, especially on low-power devices.
     if(data.length>1600*step&&typeof Worker==='function'){
       try{
+        const wasPreview=state==='preview';
+        stop();
+        ticket=task;
         worker=compute(false);
-        identity=key;state='restoring';
+        identity=key;state=wasPreview?'preview':(from==='ready'?'analyzing':'restoring');
         worker.onerror=function(ev){if(ev.preventDefault)ev.preventDefault();install(null);};
         worker.onmessage=function(ev){install(ev.data.plan);};
         worker.postMessage({cached:data});
@@ -156,7 +189,7 @@
     return new Worker(workerUrl);
   }
   function decoded(buffer,key,owner,decodeMs){
-    if(!active||!selected()||!current||owner!==current.generation||plan||worker)return;
+    if(!active||!selected()||!current||owner!==current.generation||(plan&&state!=='preview')||worker)return;
     if(typeof Worker!=='function'||!host.SongStageWeights){end('unavailable');return;}
     const rate=buffer.sampleRate, frames=Math.ceil(buffer.length*frameRate/rate);
     if(!Number.isSafeInteger(frames)||rate<8000||rate>192000||frames<1){end('unsupported');return;}
@@ -199,9 +232,7 @@
           ms+=result.ms;pos=endFrame;
           measure(result.planMs||0);
           if(pos<frames){
-            if(typeof requestAnimationFrame==='function'&&typeof setTimeout==='function'){
-              chunkTimer=setTimeout(function(){chunkTimer=0;advance();},8);
-            }else advance();
+            advance();
             return;
           }
           if(!result.bytes||result.bytes.length!==frames*step||!result.plan||result.plan.n!==frames){
@@ -285,6 +316,6 @@
       cacheHits:cacheHits,cacheWrites:cacheWrites,bytes:total,discards:discards,sections:plan?plan.sections.length:0,
       controls:Object.assign({},fx)};
   }
-  host.SongStage={needsAnalysis:needsAnalysis,settings:settings,transport:transport,suspend:suspend,clear:invalidate,restore:restore,decoded:decoded,
+  host.SongStage={needsAnalysis:needsAnalysis,settings:settings,transport:transport,suspend:suspend,clear:invalidate,restore:restore,loadPreview:loadPreview,decoded:decoded,
     controls:fx,sample:sample,camera:camera,phase:phase,state:stateOf,selected:selected};
 })(window);

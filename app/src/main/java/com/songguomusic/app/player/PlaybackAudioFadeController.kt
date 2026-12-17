@@ -395,10 +395,6 @@ internal class PlaybackAudioFadeController(
         }
     }
 
-    fun setEnabled(newEnabled: Boolean, activePlayer: Player?) {
-        setTransitionMode(if (newEnabled) AudioTransitionMode.CROSSFADE else AudioTransitionMode.OFF, activePlayer)
-    }
-
     fun hasFailedPrepareFor(key: String): Boolean = preArmFailedKey == key
 
     fun isIncomingPreparedFor(key: String): Boolean = preArmed?.key == key
@@ -742,15 +738,16 @@ internal class PlaybackAudioFadeController(
         if (!isOverlapCrossfadeActive) return false
         val outDeck = outgoingPlayer
         if (outDeck == null) {
-            finishOverlapCrossfade()
+            cancelOverlapAndPreArmed(primaryPlayer, restoreVolume = false)
             return false
         }
         val token = ++generation
         crossfadeJob?.cancel()
         crossfadeJob = null
         crossfadePrimary = primaryPlayer
-        val startOut = outDeck.volume.coerceIn(0f, 1f)
-        val startIn = primaryPlayer.volume.coerceIn(0f, 1f)
+        val scale = externalVolumeScale.coerceAtLeast(0.05f)
+        val startOut = (outDeck.volume / scale).coerceIn(0f, 1f)
+        val startIn = (primaryPlayer.volume / scale).coerceIn(0f, 1f)
         if (!enabled || (startOut <= 0.03f && startIn <= 0.03f)) {
             isFadingOutToPause = false
             crossfadePaused = true
@@ -758,8 +755,8 @@ internal class PlaybackAudioFadeController(
                 outDeck.pause()
                 primaryPlayer.pause()
                 val sharedGain = overlapGain?.at(crossfadeProgress) ?: 1f
-                outDeck.volume = sharedGain * equalPowerFadeOutGain(crossfadeProgress)
-                primaryPlayer.volume = sharedGain * equalPowerFadeInGain(crossfadeProgress)
+                writeOutgoingVolume(outDeck, sharedGain * equalPowerFadeOutGain(crossfadeProgress))
+                writePrimaryVolume(primaryPlayer, sharedGain * equalPowerFadeInGain(crossfadeProgress))
             }
             onOverlapStateChanged()
             onPaused()
@@ -775,8 +772,8 @@ internal class PlaybackAudioFadeController(
                     val t = (elapsed.toFloat() / AUDIO_FADE_CROSSFADE_PAUSE_MS.toFloat()).coerceIn(0f, 1f)
                     val env = perceptualFadeOutGain(t)
                     runCatching {
-                        outDeck.volume = (startOut * env).coerceIn(0f, 1f)
-                        primaryPlayer.volume = (startIn * env).coerceIn(0f, 1f)
+                        writeOutgoingVolume(outDeck, startOut * env)
+                        writePrimaryVolume(primaryPlayer, startIn * env)
                     }
                     if (t >= 1f) break
                     delay(AUDIO_FADE_STEP_MS)
@@ -787,8 +784,8 @@ internal class PlaybackAudioFadeController(
                     runCatching {
                         outDeck.pause()
                         primaryPlayer.pause()
-                        outDeck.volume = 0f
-                        primaryPlayer.volume = 0f
+                        writeOutgoingVolume(outDeck, 0f)
+                        writePrimaryVolume(primaryPlayer, 0f)
                     }
                     onOverlapStateChanged()
                     onPaused()
@@ -1037,7 +1034,7 @@ internal class PlaybackAudioFadeController(
         if (!enabled || player == null || !player.isPlaying || currentVol <= 0.04f || durationMs <= 0L ||
             isFadingOutToPause || (!forPause && isRampActive)
         ) {
-            cancelAll(player, restoreVolume = !forPause)
+            cancelAll(player, restoreVolume = !forPause && !isRampActive)
             onComplete()
             if (forPause) writePrimaryVolume(player, 1f)
             return

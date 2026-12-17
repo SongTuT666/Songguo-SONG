@@ -32,10 +32,12 @@ class QishuiPlaybackSession private constructor(
     }
 
     internal companion object {
+        private val KID_HEX_REGEX = Regex("[0-9a-fA-F]{32}")
+
         fun forResponse(song: Song, url: String, kid: String, authorization: String, expiresAtMs: Long): QishuiPlaybackSession? {
             val now = System.currentTimeMillis()
             if (song.source != MusicSource.QISHUI || song.remoteId.isNullOrBlank() || expiresAtMs <= now) return null
-            if (!kid.matches(Regex("[0-9a-fA-F]{32}")) || kid.all { it == '0' }) return null
+            if (!KID_HEX_REGEX.matches(kid) || kid.all { it == '0' }) return null
             val id = ByteArray(16) { kid.substring(it * 2, it * 2 + 2).toInt(16).toByte() }
             val keyId = Base64.getUrlEncoder().withoutPadding().encodeToString(id)
             val checked = readGrant(authorization) ?: return null

@@ -153,7 +153,7 @@ internal fun artworkRequestPlan(source: String, requestedSidePx: Int?): ArtworkR
                 match.groupValues[1].toIntOrNull() ?: return unchanged
             }
             val side = when {
-                pixels <= 160 -> 160 // Dense daily mosaics still receive at least their layout pixels.
+                pixels <= 192 -> 200 // Covers 52–54dp rows up to 3.5x DPI without promoting to 300y300.
                 pixels <= 300 -> 300
                 pixels <= 600 -> 600
                 else -> return unchanged // Keep large artwork and immersive rendering sharp.
@@ -184,23 +184,30 @@ internal fun artworkRequestPlan(source: String, requestedSidePx: Int?): ArtworkR
 }
 
 private const val PALETTE_SAMPLE_SIZE = 192
-private val artworkStageTints = SuspendingLruCache<String, Int>(32, 10 * 60_000L)
-private val artworkPalettes = SuspendingLruCache<String, Palette>(32, 10 * 60_000L)
+private data class ArtworkColorBundle(val palette: Palette, val stageTint: Int?)
+private val artworkColorBundles = SuspendingLruCache<String, ArtworkColorBundle>(40, 10 * 60_000L)
 
-/** Share analysis across MiniPlayer, Now Playing and glass cards; never retain full bitmaps. */
-suspend fun loadArtworkPalette(context: Context, uri: Uri): Palette? = withContext(Dispatchers.IO) {
-    artworkPalettes.getOrLoad(uri.toString()) {
+private suspend fun loadArtworkColorBundle(context: Context, uri: Uri): ArtworkColorBundle? = withContext(Dispatchers.IO) {
+    val key = artworkDisplayIdentity(uri.toString())
+    artworkColorBundles.getOrLoad(key) {
         withReadOnlyArtworkBitmap(context.applicationContext, uri, PALETTE_SAMPLE_SIZE) { bitmap ->
-            Palette.from(bitmap).generate()
+            ArtworkColorBundle(
+                palette = Palette.from(bitmap).generate(),
+                stageTint = stageArtworkTint(bitmap),
+            )
         }
     }
 }
+
+/** Share analysis across MiniPlayer, Now Playing and glass cards; never retain full bitmaps. */
+suspend fun loadArtworkPalette(context: Context, uri: Uri): Palette? =
+    loadArtworkColorBundle(context, uri)?.palette
 
 /**
  * Borrow Coil's decoded software ARGB_8888 bitmap directly for read-only analysis when available,
  * avoiding an extra pixel copy. Only temporary conversions/renders are recycled.
  */
-private suspend fun <T> withReadOnlyArtworkBitmap(
+internal suspend fun <T> withReadOnlyArtworkBitmap(
     context: Context,
     uri: Uri,
     sampleSize: Int = PALETTE_SAMPLE_SIZE,
@@ -217,7 +224,8 @@ private suspend fun <T> withReadOnlyArtworkBitmap(
     val drawable = result.image.asDrawable(context.resources)
     if (drawable is BitmapDrawable) {
         val shared = drawable.bitmap
-        if (!shared.isRecycled && shared.config == Bitmap.Config.ARGB_8888) {
+        if (shared.isRecycled) return null
+        if (shared.config == Bitmap.Config.ARGB_8888) {
             return block(shared)
         }
         val copy = shared.copy(Bitmap.Config.ARGB_8888, false) ?: return null
@@ -260,16 +268,13 @@ suspend fun loadArtworkBitmap(
     if (result.diskCacheKey != null) onDiskCached?.invoke()
     val drawable = result.image.asDrawable(context.resources)
     if (drawable is BitmapDrawable) {
-        return drawable.bitmap.copy(Bitmap.Config.ARGB_8888, false)
+        val source = drawable.bitmap
+        if (source.isRecycled) return null
+        return source.copy(Bitmap.Config.ARGB_8888, false)
     }
     return drawable.toBitmap(config = Bitmap.Config.ARGB_8888)
 }
 
 /** One source of truth for artwork hue across the stage, home cards and playback surfaces. */
-suspend fun loadArtworkStageTint(context: Context, uri: Uri): Int? = withContext(Dispatchers.IO) {
-    artworkStageTints.getOrLoad(uri.toString()) {
-        withReadOnlyArtworkBitmap(context.applicationContext, uri, PALETTE_SAMPLE_SIZE) { bitmap ->
-            stageArtworkTint(bitmap)
-        }
-    }
-}
+suspend fun loadArtworkStageTint(context: Context, uri: Uri): Int? =
+    loadArtworkColorBundle(context, uri)?.stageTint

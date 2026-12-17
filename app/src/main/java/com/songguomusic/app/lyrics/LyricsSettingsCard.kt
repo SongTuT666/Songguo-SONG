@@ -471,6 +471,7 @@ private class LyricsSettingsMorphState {
 
 @Stable
 internal class LyricMatchControls(
+    val songKey: String = "",
     val modeLabel: String,
     val activeSource: MusicSource? = null,
     val onSearch: suspend (String?) -> List<LyricMatchCandidate>,
@@ -942,6 +943,26 @@ private fun LyricsSettingsFluidOverlayHost(
                                     placeContent = { !state.closing },
                                     horizontalPadding = PageCardMetrics.HorizontalPadding,
                                 ) {
+                                    val morphClipShape = remember(state) {
+                                        object : Shape {
+                                            override fun createOutline(
+                                                size: Size,
+                                                layoutDirection: LayoutDirection,
+                                                density: Density,
+                                            ): Outline {
+                                                val live = livePose?.glassPose
+                                                    ?: return Outline.Rectangle(Rect(0f, 0f, size.width, size.height))
+                                                val left = (size.width - live.bounds.width) * 0.5f
+                                                val top = (size.height - live.bounds.height) * 0.5f
+                                                return Outline.Rounded(
+                                                    RoundRect(
+                                                        Rect(left, top, left + live.bounds.width, top + live.bounds.height),
+                                                        CornerRadius(live.cornerRadiusPx),
+                                                    ),
+                                                )
+                                            }
+                                        }
+                                    }
                                     Column(
                                         Modifier.fillMaxWidth()
                                             .heightIn(max = 500.dp)
@@ -961,22 +982,7 @@ private fun LyricsSettingsFluidOverlayHost(
                                                     translationX = offset.x
                                                     translationY = offset.y
                                                     alpha = 1f
-                                                    shape = object : Shape {
-                                                        override fun createOutline(
-                                                            size: Size,
-                                                            layoutDirection: LayoutDirection,
-                                                            density: Density,
-                                                        ): Outline {
-                                                            val left = (size.width - live.bounds.width) * 0.5f
-                                                            val top = (size.height - live.bounds.height) * 0.5f
-                                                            return Outline.Rounded(
-                                                                RoundRect(
-                                                                    Rect(left, top, left + live.bounds.width, top + live.bounds.height),
-                                                                    CornerRadius(live.cornerRadiusPx),
-                                                                ),
-                                                            )
-                                                        }
-                                                    }
+                                                    shape = morphClipShape
                                                     clip = true
                                                 }
                                             }
@@ -1222,20 +1228,36 @@ private fun LyricMatchField(matchControls: LyricMatchControls?) {
     if (matchControls == null) return
     val scope = rememberCoroutineScope()
     val haptic = LocalHapticFeedback.current
-    var expanded by remember { mutableStateOf(false) }
-    var searching by remember { mutableStateOf(false) }
-    var searchedOnce by remember { mutableStateOf(false) }
-    var query by remember { mutableStateOf("") }
-    var candidates by remember { mutableStateOf<List<LyricMatchCandidate>>(emptyList()) }
-    var activeId by remember { mutableStateOf<String?>(null) }
+    val songKey = matchControls.songKey
+    var expanded by remember(songKey) { mutableStateOf(false) }
+    var searching by remember(songKey) { mutableStateOf(false) }
+    var searchedOnce by remember(songKey) { mutableStateOf(false) }
+    var query by remember(songKey) { mutableStateOf("") }
+    var candidates by remember(songKey) { mutableStateOf<List<LyricMatchCandidate>>(emptyList()) }
+    var activeId by remember(songKey) { mutableStateOf<String?>(null) }
+    var searchJob by remember(songKey) { mutableStateOf<kotlinx.coroutines.Job?>(null) }
+    var searchToken by remember(songKey) { mutableIntStateOf(0) }
+
+    DisposableEffect(songKey) {
+        onDispose { searchJob?.cancel() }
+    }
 
     fun triggerSearch(custom: String?) {
-        scope.launch {
+        val token = ++searchToken
+        searchJob?.cancel()
+        searchJob = scope.launch {
             searching = true
             searchedOnce = true
-            candidates = runCatching { matchControls.onSearch(custom?.trim()?.takeIf(String::isNotBlank)) }
-                .getOrDefault(emptyList())
-            searching = false
+            try {
+                val result = matchControls.onSearch(custom?.trim()?.takeIf(String::isNotBlank))
+                if (token == searchToken) candidates = result
+            } catch (cancelled: kotlinx.coroutines.CancellationException) {
+                throw cancelled
+            } catch (_: Exception) {
+                if (token == searchToken) candidates = emptyList()
+            } finally {
+                if (token == searchToken) searching = false
+            }
         }
     }
 

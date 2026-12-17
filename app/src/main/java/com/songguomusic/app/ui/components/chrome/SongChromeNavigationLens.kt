@@ -126,11 +126,13 @@ internal var SemanticsPropertyReceiver.chromeNavigationLensPressed by SongChrome
 
 private data class NavigationPageInput(val position: Float, val settled: Boolean, val dragged: Boolean)
 
+@androidx.compose.runtime.Stable
 private class NavigationMetrics {
     var expandedCell = 1f
     var inset = 0f
 }
 
+@androidx.compose.runtime.Stable
 private class NavigationOuterBodyHolder {
     var rect: Rect = Rect.Zero
 }
@@ -175,7 +177,7 @@ internal fun songChromeNavigationSpan(
 }
 
 /** Grow one shoulder through the existing capsule contour around the selected tab. */
-private fun navigationOuterGlassContour(
+internal fun navigationOuterGlassContour(
     body: Rect,
     tabCenterFromStart: Float,
     isLtr: Boolean,
@@ -184,6 +186,8 @@ private fun navigationOuterGlassContour(
 ): AccountCardFusion? {
     if (body.isEmpty) return null
     val radius = body.size.minDimension / 2f
+    // Always clip and refract to the inner dock body even at rest; returning null would expand the
+    // glass capsule across the outer apron margin and jump back to dock height on tab rebound.
     if (rebound <= .001f) return AccountCardFusion(body, radius, body.center, 0f, 0f)
 
     val discRadius = radius + 4f * density * rebound
@@ -474,6 +478,18 @@ internal fun SongChromeNavigationLens(
                 val outerBodyHolder = remember { NavigationOuterBodyHolder() }
                 // Reserve a fixed drawing margin inside the empty optical layer.
                 // The same contour clips the live backdrop and shapes its refraction.
+                val outerAccountFusion = remember(outerBodyHolder, metrics, motion, isLtr, density, count, elastic) {
+                    {
+                        val body = outerBodyHolder.rect
+                        val collapsed = currentCollapse().coerceIn(0f, 1f)
+                        val tabIndex = touchedTab.takeIf { it in 0 until count } ?: currentSelection
+                        val tabCenter = lerp(metrics.inset + (tabIndex + .5f) * metrics.expandedCell,
+                            body.width / 2f, collapsed)
+                        val rebound = if (elastic) motion.lensReboundProgress *
+                            (1f - chromeSmoothPhase(collapsed, .12f, .84f)) else 0f
+                        navigationOuterGlassContour(body, tabCenter, isLtr, rebound, density)
+                    }
+                }
                 Box(Modifier.fillMaxSize()
                     .layout { measurable, constraints ->
                         val sideApron = 4.dp.roundToPx()
@@ -487,16 +503,7 @@ internal fun SongChromeNavigationLens(
                         layout(width, height) { surface.place(-sideApron, -verticalApron) }
                     }
                     .songChromeNavigationBody(NavigationCapsule, thickness = thickness,
-                        accountFusion = {
-                            val body = outerBodyHolder.rect
-                            val collapsed = currentCollapse().coerceIn(0f, 1f)
-                            val tabIndex = touchedTab.takeIf { it in 0 until count } ?: currentSelection
-                            val tabCenter = lerp(metrics.inset + (tabIndex + .5f) * metrics.expandedCell,
-                                body.width / 2f, collapsed)
-                            val rebound = if (elastic) motion.lensReboundProgress *
-                                (1f - chromeSmoothPhase(collapsed, .12f, .84f)) else 0f
-                            navigationOuterGlassContour(body, tabCenter, isLtr, rebound, density)
-                        }, archiveConsumer = ArchiveRimConsumer.Dock))
+                        accountFusion = outerAccountFusion, archiveConsumer = ArchiveRimConsumer.Dock))
             } else {
                 val outerGlassRebound = if (followPageSelection && elastic) Modifier.graphicsLayer {
                     val expanded = 1f - chromeSmoothPhase(currentCollapse(), .12f, .84f)
@@ -522,36 +529,52 @@ internal fun SongChromeNavigationLens(
                 tapFeedbackIndex = tapFeedbackIndex)
 
             if (recordSelection && material != null) {
+                val replicaSurfaceTint = remember(material.dark, collapse) {
+                    {
+                        Color.White.copy(alpha = (if (material.dark) .14f else .65f) *
+                            (1f - chromeSmoothPhase(collapse())))
+                    }
+                }
+                val replicaKeyState = remember { longArrayOf(Long.MIN_VALUE) }
                 NavigationItems(selectedIndex, items, itemTestTag, itemContent, collapse, verticalCollapse, compact, false, expandedWidthPx,
                     compactWidthPx, motion, replica = true, showDirectSelection = false, onActivate = {},
                     settingsAction = trailingSettings, settingsVisual = settingsVisual, tapFeedbackIndex = tapFeedbackIndex,
                     modifier = Modifier.alpha(0f)
                         .drawWithContent {
                             drawContent()
-                            replicaDrawRevision[0]++
+                            val cBits = collapse().toRawBits().toLong() and 0xFFFFFFFFL
+                            val vBits = verticalCollapse().toRawBits().toLong() and 0xFFFFL
+                            val key = (selectedIndex.toLong() shl 48) or (vBits shl 32) or cBits
+                            if (replicaKeyState[0] != key) {
+                                replicaKeyState[0] = key
+                                replicaDrawRevision[0]++
+                            }
                         }
                         .layerBackdrop(tabsBackdrop)
                         .readyNavigationSource(material.source)
                         .chromeReferenceGlass(material.source.forArchiveRimConsumer(ArchiveRimConsumer.Replica),
                             material.quality, material.dark, NavigationCapsule,
                             ChromeMaterialRole.Navigation, renderEdges = false,
-                            surfaceTint = { Color.White.copy(alpha = (if (material.dark) .14f else .65f) *
-                                (1f - chromeSmoothPhase(collapse()))) })
+                            surfaceTint = replicaSurfaceTint)
                         .clip(NavigationCapsule))
             }
 
+            val currentPresentedPosition by rememberUpdatedState(::presentedPosition)
+            val lensThickness = remember(motion) {
+                {
+                    // Observe the animated lens position so motion.velocity (non-snapshot on
+                    // Animatable) and sliding-lens backdrop re-sampling stay live during glide
+                    // and completely silent once settled.
+                    currentPresentedPosition()
+                    .63f + .88f * motion.pressProgress.coerceIn(0f, 1f) +
+                        .10f * abs(tanh(motion.velocity / 5f))
+                }
+            }
             val lensOptics = if (fullyCompact) Modifier else if (recordSelection && selectionBackdrop != null && material != null)
                 Modifier.readyNavigationSource(material.source)
                 .chromeReferenceGlass(selectionBackdrop, material.quality, material.dark, NavigationCapsule,
                     ChromeMaterialRole.Lens,
-                    thickness = {
-                        // Observe the animated lens position so motion.velocity (non-snapshot on
-                        // Animatable) and sliding-lens backdrop re-sampling stay live during glide
-                        // and completely silent once settled.
-                        presentedPosition()
-                        .63f + .88f * motion.pressProgress.coerceIn(0f, 1f) +
-                            .10f * abs(tanh(motion.velocity / 5f))
-                    })
+                    thickness = lensThickness)
             else Modifier.clip(NavigationCapsule)
                 .background(Color.White.copy(alpha = if (LocalSongChromeDark.current) .14f else .65f))
             Box(Modifier.fillMaxSize().testTag("chrome_navigation_lens")
@@ -598,6 +621,7 @@ internal fun SongChromeNavigationLens(
         }) { children, constraints ->
             val w = constraints.maxWidth
             val h = constraints.maxHeight
+            if (w <= 0 || h <= 0) return@Layout layout(w.coerceAtLeast(0), h.coerceAtLeast(0)) {}
             val c = collapse().coerceIn(0f, 1f)
             val span = songChromeNavigationSpan(
                 widthPx = w.toFloat(),
@@ -612,7 +636,7 @@ internal fun SongChromeNavigationLens(
             val cell = span.cell
             metrics.expandedCell = cell
             metrics.inset = inset
-            val lensW = span.slotWidth.coerceIn(1f, w.toFloat())
+            val lensW = span.slotWidth.coerceIn(1f, w.toFloat().coerceAtLeast(1f))
             val lensH = (h - 2f * inset).coerceAtLeast(1f)
             val surface = children[0].measure(Constraints.fixed(w, h))
             val foreground = children[1].measure(Constraints.fixed(w, h))
@@ -806,6 +830,7 @@ private fun NavigationItems(
     }) { children, constraints ->
         val w = constraints.maxWidth
         val h = constraints.maxHeight
+        if (w <= 0 || h <= 0) return@Layout layout(w.coerceAtLeast(0), h.coerceAtLeast(0)) {}
         val c = collapse().coerceIn(0f, 1f)
         val slotCount = destinations.size + if (settingsAction != null) 1 else 0
         val span = songChromeNavigationSpan(
@@ -819,7 +844,7 @@ private fun NavigationItems(
         )
         val inset = span.inset
         val cell = span.cell
-        val itemW = span.slotWidth.roundToInt().coerceIn(1, w)
+        val itemW = span.slotWidth.roundToInt().coerceIn(1, w.coerceAtLeast(1))
         val itemH = (h - 2f * inset).roundToInt().coerceAtLeast(1)
         val settingsWidth = if (compact) 0 else (cell * (1f - chromeSmoothPhase(c, 0f, .60f)))
             .roundToInt().coerceIn(0, w)

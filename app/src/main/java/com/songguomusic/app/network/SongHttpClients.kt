@@ -16,6 +16,8 @@ class SongHttpClients @Inject constructor() {
     @Volatile
     private var transportInitialized = false
 
+    private val sharedExecutor by lazy { Dispatcher().executorService }
+
     private val transport by lazy {
         transportInitialized = true
         OkHttpClient.Builder()
@@ -35,7 +37,7 @@ class SongHttpClients @Inject constructor() {
 
     /** Existing platform/API defaults; explicit per-request headers still win. */
     val api: OkHttpClient by lazy {
-        val apiDispatcher = Dispatcher().apply {
+        val apiDispatcher = Dispatcher(sharedExecutor).apply {
             maxRequests = 64
             maxRequestsPerHost = 12
         }
@@ -43,6 +45,8 @@ class SongHttpClients @Inject constructor() {
             .dispatcher(apiDispatcher)
             .connectTimeout(10, TimeUnit.SECONDS)
             .readTimeout(15, TimeUnit.SECONDS)
+            .writeTimeout(15, TimeUnit.SECONDS)
+            .callTimeout(30, TimeUnit.SECONDS)
             .addInterceptor { chain ->
                 val original = chain.request()
                 val request = original.newBuilder().apply {
@@ -58,13 +62,15 @@ class SongHttpClients @Inject constructor() {
 
     /** LRCLIB retains its own UA and no API interceptor, cookie jar or authenticator. */
     val lyrics: OkHttpClient by lazy {
-        val lyricsDispatcher = Dispatcher(api.dispatcher.executorService).apply {
+        val lyricsDispatcher = Dispatcher(sharedExecutor).apply {
             maxRequestsPerHost = 10
         }
         transport.newBuilder()
             .dispatcher(lyricsDispatcher)
             .connectTimeout(8, TimeUnit.SECONDS)
             .readTimeout(12, TimeUnit.SECONDS)
+            .writeTimeout(12, TimeUnit.SECONDS)
+            .callTimeout(15, TimeUnit.SECONDS)
             .addInterceptor { chain ->
                 chain.proceed(chain.request().newBuilder().header("User-Agent", LYRICS_USER_AGENT).build())
             }
@@ -72,12 +78,12 @@ class SongHttpClients @Inject constructor() {
     }
 
     /** Same artwork budget/timeouts; Coil continues to own its memory/disk cache. */
-    val artwork: OkHttpClient by lazy { artworkHttpClient(transport, api.dispatcher.executorService) }
+    val artwork: OkHttpClient by lazy { artworkHttpClient(transport, sharedExecutor) }
 
     /** Anonymous update transport; no account/API interceptor may be inherited here. */
     val updates: OkHttpClient by lazy {
         transport.newBuilder()
-            .dispatcher(Dispatcher(api.dispatcher.executorService))
+            .dispatcher(Dispatcher(sharedExecutor))
             .connectTimeout(12, TimeUnit.SECONDS)
             .readTimeout(20, TimeUnit.SECONDS)
             .followSslRedirects(false)

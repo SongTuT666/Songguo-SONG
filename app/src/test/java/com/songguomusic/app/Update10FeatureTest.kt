@@ -343,7 +343,8 @@ class Update10FeatureTest {
     fun postUpdateReleaseNotesMatchesBuildConfigAndShowsOnceOnUpgrade() {
         assertEquals(BuildConfig.VERSION_CODE, com.songguomusic.app.update.CurrentVersionReleaseNotes.VERSION_CODE)
         assertEquals(BuildConfig.VERSION_NAME, com.songguomusic.app.update.CurrentVersionReleaseNotes.VERSION_NAME)
-        assertTrue(com.songguomusic.app.update.CurrentVersionReleaseNotes.MARKDOWN.contains("QQ 音乐 VIP"))
+        assertTrue(com.songguomusic.app.update.CurrentVersionReleaseNotes.MARKDOWN.contains("小情歌"))
+        assertTrue(com.songguomusic.app.update.CurrentVersionReleaseNotes.MARKDOWN.contains("粒子封面"))
         assertTrue(
             com.songguomusic.app.update.shouldShowPostUpdateReleaseNotes(
                 statementAcknowledged = true,
@@ -360,6 +361,35 @@ class Update10FeatureTest {
                 currentVersionCode = BuildConfig.VERSION_CODE,
                 notesVersionCode = com.songguomusic.app.update.CurrentVersionReleaseNotes.VERSION_CODE,
                 notesBody = com.songguomusic.app.update.CurrentVersionReleaseNotes.MARKDOWN,
+            ),
+        )
+        // Once latched open, transient startup/artwork readiness dips must NOT unmount the dialog.
+        assertFalse(
+            com.songguomusic.app.update.shouldKeepPostUpdateReleaseNotesVisible(
+                alreadyPresented = false,
+                shouldShowNotes = true,
+                statementDialogVisible = false,
+            ),
+        )
+        assertTrue(
+            com.songguomusic.app.update.shouldKeepPostUpdateReleaseNotesVisible(
+                alreadyPresented = true,
+                shouldShowNotes = true,
+                statementDialogVisible = false,
+            ),
+        )
+        assertFalse(
+            com.songguomusic.app.update.shouldKeepPostUpdateReleaseNotesVisible(
+                alreadyPresented = true,
+                shouldShowNotes = false,
+                statementDialogVisible = false,
+            ),
+        )
+        assertFalse(
+            com.songguomusic.app.update.shouldKeepPostUpdateReleaseNotesVisible(
+                alreadyPresented = true,
+                shouldShowNotes = true,
+                statementDialogVisible = true,
             ),
         )
     }

@@ -70,8 +70,8 @@ import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.ShaderBrush
 import androidx.compose.ui.graphics.drawscope.DrawScope
 import androidx.compose.ui.graphics.drawscope.Stroke
-import androidx.compose.ui.graphics.drawscope.rotate
 import androidx.compose.ui.graphics.drawscope.translate
+import androidx.compose.ui.graphics.toArgb
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.lerp
 import androidx.compose.ui.layout.onGloballyPositioned
@@ -637,15 +637,15 @@ internal fun OnboardingGuideOverlay(
         val rawRect = if (liveRect != null) {
             if (step.shapeKind == SpotlightShapeKind.CIRCLE) {
                 val diameter = maxOf(liveRect.width, liveRect.height) + padPx * 2f
-                val cx = liveRect.center.x.coerceIn(diameter / 2f + 4f, screenW - diameter / 2f - 4f)
-                val cy = liveRect.center.y.coerceIn(diameter / 2f + 4f, screenH - diameter / 2f - 4f)
+                val cx = liveRect.center.x.safeCoerceIn(diameter / 2f + 4f, screenW - diameter / 2f - 4f)
+                val cy = liveRect.center.y.safeCoerceIn(diameter / 2f + 4f, screenH - diameter / 2f - 4f)
                 Rect(cx - diameter / 2f, cy - diameter / 2f, cx + diameter / 2f, cy + diameter / 2f)
             } else {
                 Rect(
-                    (liveRect.left - padPx).coerceIn(6f, screenW - 24f),
-                    (liveRect.top - padPx).coerceIn(6f, screenH - 24f),
-                    (liveRect.right + padPx).coerceIn(24f, screenW - 6f),
-                    (liveRect.bottom + padPx).coerceIn(24f, screenH - 6f),
+                    (liveRect.left - padPx).safeCoerceIn(6f, screenW - 24f),
+                    (liveRect.top - padPx).safeCoerceIn(6f, screenH - 24f),
+                    (liveRect.right + padPx).safeCoerceIn(24f, screenW - 6f),
+                    (liveRect.bottom + padPx).safeCoerceIn(24f, screenH - 6f),
                 )
             }
         } else {
@@ -702,6 +702,8 @@ internal fun OnboardingGuideOverlay(
         val haloOptics = if (Build.VERSION.SDK_INT >= 33) {
             remember { runCatching { OnboardingRainbowHaloOptics() }.getOrNull() }
         } else null
+        val haloFallbackOptics = remember { OnboardingRainbowHaloFallbackOptics() }
+        val arrowPath = remember { Path() }
 
         AnimatedVisibility(
             visible = entered,
@@ -731,7 +733,7 @@ internal fun OnboardingGuideOverlay(
             }
 
             val pointerTargetX = ((animLeft + animRight) * 0.5f)
-                .coerceIn(horizontalMarginPx + with(density) { 36.dp.toPx() }, screenW - horizontalMarginPx - with(density) { 36.dp.toPx() })
+                .safeCoerceIn(horizontalMarginPx + with(density) { 36.dp.toPx() }, screenW - horizontalMarginPx - with(density) { 36.dp.toPx() })
 
             // Light adaptive liquid-glass palette derived directly from the app's own glass tokens.
             val glassLayers = remember(glassColor) {
@@ -800,6 +802,7 @@ internal fun OnboardingGuideOverlay(
                         )
                     } else {
                         drawOnboardingRainbowHaloFallback(
+                            optics = haloFallbackOptics,
                             phase = haloPhase,
                             topLeft = spotTopLeft,
                             size = spotSize,
@@ -823,15 +826,14 @@ internal fun OnboardingGuideOverlay(
                                 .height(10.dp),
                         ) {
                             val localX = (pointerTargetX - horizontalMarginPx)
-                                .coerceIn(26.dp.toPx(), size.width - 26.dp.toPx())
+                                .safeCoerceIn(26.dp.toPx(), size.width - 26.dp.toPx())
                             val halfW = 10.dp.toPx()
-                            val path = Path().apply {
-                                moveTo(localX, 0f)
-                                lineTo(localX - halfW, size.height)
-                                lineTo(localX + halfW, size.height)
-                                close()
-                            }
-                            drawPath(path, arrowFillColor)
+                            arrowPath.reset()
+                            arrowPath.moveTo(localX, 0f)
+                            arrowPath.lineTo(localX - halfW, size.height)
+                            arrowPath.lineTo(localX + halfW, size.height)
+                            arrowPath.close()
+                            drawPath(arrowPath, arrowFillColor)
                             drawLine(
                                 color = Color.White.copy(alpha = 0.88f),
                                 start = Offset(localX, 0f),
@@ -1002,15 +1004,14 @@ internal fun OnboardingGuideOverlay(
                                 .height(10.dp),
                         ) {
                             val localX = (pointerTargetX - horizontalMarginPx)
-                                .coerceIn(26.dp.toPx(), size.width - 26.dp.toPx())
+                                .safeCoerceIn(26.dp.toPx(), size.width - 26.dp.toPx())
                             val halfW = 10.dp.toPx()
-                            val path = Path().apply {
-                                moveTo(localX, size.height)
-                                lineTo(localX - halfW, 0f)
-                                lineTo(localX + halfW, 0f)
-                                close()
-                            }
-                            drawPath(path, arrowFillColor)
+                            arrowPath.reset()
+                            arrowPath.moveTo(localX, size.height)
+                            arrowPath.lineTo(localX - halfW, 0f)
+                            arrowPath.lineTo(localX + halfW, 0f)
+                            arrowPath.close()
+                            drawPath(arrowPath, arrowFillColor)
                             drawLine(
                                 color = Color.White.copy(alpha = 0.88f),
                                 start = Offset(localX, size.height),
@@ -1064,33 +1065,50 @@ private fun DrawScope.drawOnboardingRainbowHaloOptics(
     }
 }
 
+private class OnboardingRainbowHaloFallbackOptics {
+    private val shader = android.graphics.SweepGradient(
+        0f,
+        0f,
+        OnboardingRainbowStops.map { it.toArgb() }.toIntArray(),
+        null,
+    )
+    private val matrix = android.graphics.Matrix()
+    val brush = ShaderBrush(shader)
+
+    fun update(centerX: Float, centerY: Float, phase: Float) {
+        matrix.setRotate(phase * 360f)
+        matrix.postTranslate(centerX, centerY)
+        shader.setLocalMatrix(matrix)
+    }
+}
+
 private fun DrawScope.drawOnboardingRainbowHaloFallback(
+    optics: OnboardingRainbowHaloFallbackOptics,
     phase: Float,
     topLeft: Offset,
     size: Size,
     cornerRadius: Float,
 ) {
-    val center = Offset(topLeft.x + size.width * 0.5f, topLeft.y + size.height * 0.5f)
-    val sweepBrush = Brush.sweepGradient(OnboardingRainbowStops, center = center)
+    val centerX = topLeft.x + size.width * 0.5f
+    val centerY = topLeft.y + size.height * 0.5f
+    optics.update(centerX, centerY, phase)
     val corner = CornerRadius(cornerRadius, cornerRadius)
-    rotate(degrees = phase * 360f, pivot = center) {
-        drawRoundRect(
-            brush = sweepBrush,
-            topLeft = Offset(topLeft.x - 2.dp.toPx(), topLeft.y - 2.dp.toPx()),
-            size = Size(size.width + 4.dp.toPx(), size.height + 4.dp.toPx()),
-            cornerRadius = CornerRadius(cornerRadius + 2.dp.toPx(), cornerRadius + 2.dp.toPx()),
-            style = Stroke(width = 6.dp.toPx()),
-            alpha = 0.34f,
-        )
-        drawRoundRect(
-            brush = sweepBrush,
-            topLeft = topLeft,
-            size = size,
-            cornerRadius = corner,
-            style = Stroke(width = 2.4.dp.toPx()),
-            alpha = 0.96f,
-        )
-    }
+    drawRoundRect(
+        brush = optics.brush,
+        topLeft = Offset(topLeft.x - 2.dp.toPx(), topLeft.y - 2.dp.toPx()),
+        size = Size(size.width + 4.dp.toPx(), size.height + 4.dp.toPx()),
+        cornerRadius = CornerRadius(cornerRadius + 2.dp.toPx(), cornerRadius + 2.dp.toPx()),
+        style = Stroke(width = 6.dp.toPx()),
+        alpha = 0.34f,
+    )
+    drawRoundRect(
+        brush = optics.brush,
+        topLeft = topLeft,
+        size = size,
+        cornerRadius = corner,
+        style = Stroke(width = 2.4.dp.toPx()),
+        alpha = 0.96f,
+    )
     drawRoundRect(
         color = Color.White.copy(alpha = 0.72f),
         topLeft = topLeft,
@@ -1149,3 +1167,6 @@ private const val OnboardingRainbowHaloShader = """
         return half4(color * alpha, alpha);
     }
 """
+
+private fun Float.safeCoerceIn(minVal: Float, maxVal: Float): Float =
+    if (minVal <= maxVal) coerceIn(minVal, maxVal) else (minVal + maxVal) * 0.5f

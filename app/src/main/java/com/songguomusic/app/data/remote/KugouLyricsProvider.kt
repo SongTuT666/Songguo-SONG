@@ -100,9 +100,9 @@ class KugouLyricsProvider @Inject constructor(
     }
 
     private fun JsonObject.array(key: String): JsonArray? = this[key] as? JsonArray
-    private fun JsonObject.string(key: String): String? = this[key]?.jsonPrimitive?.contentOrNull
+    private fun JsonObject.string(key: String): String? = (this[key] as? JsonPrimitive)?.contentOrNull
     private fun JsonObject.long(key: String): Long? =
-        this[key]?.jsonPrimitive?.longOrNull ?: this[key]?.jsonPrimitive?.contentOrNull?.toLongOrNull()
+        (this[key] as? JsonPrimitive)?.longOrNull ?: (this[key] as? JsonPrimitive)?.contentOrNull?.toLongOrNull()
 
     private companion object {
         const val MOBILE_LYRIC_HOST = "https://lyrics.kugou.com"
@@ -130,17 +130,15 @@ internal fun kugouLyricsHashes(song: Song): List<String> = sequenceOf(
 internal fun kugouCandidateComparator(songDurationMs: Long): Comparator<JsonObject> =
     compareBy<JsonObject> { candidate ->
         if (songDurationMs <= 0L) return@compareBy 0L
-        val raw = candidate["duration"]?.jsonPrimitive?.longOrNull
-            ?: candidate["duration"]?.jsonPrimitive?.contentOrNull?.toLongOrNull()
-            ?: return@compareBy Long.MAX_VALUE
+        val durPrim = candidate["duration"] as? JsonPrimitive
+        val raw = durPrim?.longOrNull ?: durPrim?.contentOrNull?.toLongOrNull() ?: return@compareBy Long.MAX_VALUE
         val durationMs = if (raw in 1..9_999) raw * 1_000L else raw
         kotlin.math.abs(durationMs - songDurationMs)
-    }.thenByDescending { !it["language"]?.jsonPrimitive?.contentOrNull.isNullOrBlank() }
-        .thenByDescending { it["product_from"]?.jsonPrimitive?.contentOrNull?.contains("官方") == true }
+    }.thenByDescending { !(it["language"] as? JsonPrimitive)?.contentOrNull.isNullOrBlank() }
+        .thenByDescending { (it["product_from"] as? JsonPrimitive)?.contentOrNull?.contains("官方") == true }
         .thenByDescending {
-            it["score"]?.jsonPrimitive?.longOrNull
-                ?: it["score"]?.jsonPrimitive?.contentOrNull?.toLongOrNull()
-                ?: 0L
+            val scorePrim = it["score"] as? JsonPrimitive
+            scorePrim?.longOrNull ?: scorePrim?.contentOrNull?.toLongOrNull() ?: 0L
         }
 
 internal fun kugouLyricsSearchUrl(
@@ -185,9 +183,22 @@ internal fun decodeKugouKrcPayload(encodedContent: String, json: Json): Platform
     for (index in KRC_HEADER.size until decoded.size) {
         decoded[index] = (decoded[index].toInt() xor KRC_XOR_KEY[(index - KRC_HEADER.size) % KRC_XOR_KEY.size].toInt()).toByte()
     }
-    val krcText = InflaterInputStream(
+    val krcBytes = InflaterInputStream(
         ByteArrayInputStream(decoded, KRC_HEADER.size, decoded.size - KRC_HEADER.size),
-    ).bufferedReader(Charsets.UTF_8).use { it.readText() }
+    ).use { input ->
+        val out = java.io.ByteArrayOutputStream()
+        val buf = ByteArray(8_192)
+        var total = 0
+        while (true) {
+            val read = input.read(buf)
+            if (read < 0) break
+            total += read
+            if (total > 1_048_576) return@runCatching null
+            out.write(buf, 0, read)
+        }
+        out.toByteArray()
+    }
+    val krcText = String(krcBytes, Charsets.UTF_8).removePrefix("\uFEFF")
     parseKugouKrcText(krcText, json)
 }.getOrNull()
 

@@ -8,8 +8,8 @@ import androidx.compose.animation.core.tween
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.State
-import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateOf
@@ -362,7 +362,7 @@ private fun rememberRequestedPlaylistWallImages(
         }
     }
     val painterStates = painters.mapValues { (identity, painter) ->
-        key(identity, sizePx) { painter.state.collectAsState().value }
+        key(identity, sizePx) { painter.state.collectAsStateWithLifecycle().value }
     }
 
     // Build live identity -> cover map without ever downgrading a ready cover back to empty/alpha=0.
@@ -381,6 +381,17 @@ private fun rememberRequestedPlaylistWallImages(
         }
         if (foregroundIdentity != null && foregroundIdentity !in this) {
             stickyCovers[foregroundIdentity]?.let { put(foregroundIdentity, it) }
+        }
+    }
+    if (stickyCovers.size > PLAYLIST_WALL_MAX_UNIQUE_COVERS * 3) {
+        val activeKeys = distinctEntries.keys
+        val iterator = stickyCovers.entries.iterator()
+        while (stickyCovers.size > PLAYLIST_WALL_MAX_UNIQUE_COVERS * 2 && iterator.hasNext()) {
+            val entry = iterator.next()
+            if (entry.key !in activeKeys && entry.key != foregroundIdentity) {
+                iterator.remove()
+                memoryFullRes.remove(entry.key)
+            }
         }
     }
 

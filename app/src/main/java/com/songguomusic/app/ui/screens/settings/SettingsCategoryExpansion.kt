@@ -470,8 +470,15 @@ internal class SettingsCategoryExpansionState internal constructor(
 internal fun rememberSettingsCategoryExpansion(): SettingsCategoryExpansionState {
     val scope = rememberCoroutineScope()
     val motion = LocalSongMotion.current
-    val state = remember(scope) { SettingsCategoryExpansionState(scope, motion) }
-    SideEffect { state.updateMotion(motion) }
+    var savedCategoryName by androidx.compose.runtime.saveable.rememberSaveable { mutableStateOf<String?>(null) }
+    val state = remember(scope) {
+        val initial = savedCategoryName?.let { name -> SettingsCategory.entries.firstOrNull { it.name == name } }
+        SettingsCategoryExpansionState(scope, motion, initialCategory = initial)
+    }
+    SideEffect {
+        state.updateMotion(motion)
+        savedCategoryName = state.category?.name
+    }
     DisposableEffect(state) { onDispose { state.dispose() } }
     return state
 }

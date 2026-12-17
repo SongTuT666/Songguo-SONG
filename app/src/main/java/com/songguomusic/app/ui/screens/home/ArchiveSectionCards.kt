@@ -197,9 +197,11 @@ private fun archiveSourceLabel(source: String): String =
 private val ARCHIVE_STAMP_FULL: DateTimeFormatter = DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm:ss")
 private val ARCHIVE_STAMP_TIME: DateTimeFormatter = DateTimeFormatter.ofPattern("HH:mm:ss")
 
-private fun archiveRecordStamp(entry: ListeningHistoryEntry, showDate: Boolean): String =
-    Instant.ofEpochMilli(entry.firstDayActivity.epochMs).atZone(ZoneId.of(entry.firstDayActivity.zoneId))
+private fun archiveRecordStamp(entry: ListeningHistoryEntry, showDate: Boolean): String {
+    val zone = runCatching { ZoneId.of(entry.firstDayActivity.zoneId) }.getOrDefault(ZoneId.systemDefault())
+    return Instant.ofEpochMilli(entry.firstDayActivity.epochMs).atZone(zone)
         .format(if (showDate) ARCHIVE_STAMP_FULL else ARCHIVE_STAMP_TIME)
+}
 
 @Composable
 internal fun ArchiveInlineError(message: String, retry: () -> Unit) {

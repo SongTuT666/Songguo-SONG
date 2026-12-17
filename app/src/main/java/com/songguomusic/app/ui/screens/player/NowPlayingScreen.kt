@@ -268,6 +268,7 @@ private data class PlayerLyricSheet(val songKey: String?, val score: PlayerLyric
     // Presentation-only values, read on exit. Never observe the per-word clock in composition.
     var lastIndex = -1
     var lastPositionMs = 0.0
+    var lastCoverLine: com.songguomusic.app.data.model.LyricLine? = null
 }
 
 private class PlayerLyricHandoff(initial: PlayerLyricSheet) {
@@ -653,14 +654,23 @@ fun NowPlayingScreen(
     val lyricFramePositionExact = remember(lyricsSongKey, readClockFrames) {
         mutableDoubleStateOf(viewModel.positionMs.value.toDouble())
     }
+    // Discrete boundary-driven clock for composition/timeline consumers (focus, active row set,
+    // cover lyric index, interlude): stays silent between lyric boundaries so 120 Hz singing frames
+    // invalidate ONLY draw-phase word illumination, not the Recomposer.
+    val lyricFramePositionDiscrete = remember(lyricsSongKey, readClockFrames) {
+        mutableLongStateOf(viewModel.positionMs.value)
+    }
     val lyricPositionExactMs = remember(readClockFrames, lyricFramePositionExact, lyricOffsetMs, positionState) {
         {
             val position = if (readClockFrames) lyricFramePositionExact.doubleValue else positionState.value.toDouble()
             (position + lyricOffsetMs.toDouble()).coerceAtLeast(0.0)
         }
     }
-    val lyricPositionMs = remember(lyricPositionExactMs) {
-        { lyricPositionExactMs().toLong() }
+    val lyricPositionMs = remember(readClockFrames, lyricFramePositionDiscrete, lyricOffsetMs, positionState) {
+        {
+            val position = if (readClockFrames) lyricFramePositionDiscrete.longValue else positionState.value
+            (position + lyricOffsetMs).coerceAtLeast(0L)
+        }
     }
     val alignment = rememberAlignedPage(
         song, score?.document, lighting?.curve, lyricPositionMs,
@@ -681,9 +691,19 @@ fun NowPlayingScreen(
             trackDurationMs = durationMs.takeIf { it > 0L } ?: song?.durationMs ?: 0L,
         ) ?: alignment
     }
-    val bridgeSong = remember(score, trackOffset, showLyrics, effectiveAlignment) {
-        if (showLyrics && score != null) BridgeSong(score, trackOffset, effectiveAlignment) else null
+    val bridgeSong = remember(score, trackOffset, trackTiming.first, lyricsSongKey, showLyrics, effectiveAlignment) {
+        if (showLyrics && score != null && trackTiming.first == lyricsSongKey) {
+            BridgeSong(score, trackOffset, effectiveAlignment)
+        } else null
     }
+    val coverLyricDoc = remember(score, effectiveAlignment) {
+        effectiveAlignment?.takeIf { it.original === score?.document }?.display ?: score?.document ?: score?.source
+    }
+    val coverLyricTimeline = remember(score, effectiveAlignment) {
+        effectiveAlignment?.takeIf { it.original === score?.document }?.timeline ?: score?.timeline
+    }
+    val latestTimeline by rememberUpdatedState(coverLyricTimeline)
+    val latestLyricOffsetMs by rememberUpdatedState(lyricOffsetMs)
     val latestSong by rememberUpdatedState(bridgeSong)
     val latestSampleBridge by rememberUpdatedState(readLyricFrames)
     LaunchedEffect(viewModel, lyricsLifecycle, lyricsSongKey, readClockFrames) {
@@ -691,6 +711,10 @@ fun NowPlayingScreen(
             lyricsLifecycle.repeatOnLifecycle(Lifecycle.State.RESUMED) {
                 lyricClock.reset()
                 val sample = com.songguomusic.app.player.MutableLyricPlaybackClockSample()
+                var lastTimeline: com.songguomusic.app.lyrics.LyricTimeline? = null
+                var lastOffset = Long.MIN_VALUE
+                var boundStart = Long.MAX_VALUE
+                var boundEnd = Long.MIN_VALUE
                 while (true) {
                     withFrameNanos { frameNanos ->
                         if (viewModel.readLyricPlaybackClockSample(lyricsSongKey, sample)) {
@@ -703,31 +727,62 @@ fun NowPlayingScreen(
                                     sample.isActuallyPlaying,
                                 )
                             }
-                            lyricFramePositionExact.doubleValue = lyricClock.sample(
+                            val exact = lyricClock.sample(
                                 frameNanos = frameNanos,
                                 rawPositionMs = sample.positionMs,
                                 isPlaying = sample.isActuallyPlaying,
                                 playbackSpeed = sample.playbackSpeed,
                             )
+                            lyricFramePositionExact.doubleValue = exact
+                            val tl = latestTimeline
+                            val off = latestLyricOffsetMs
+                            val shifted = (exact + off.toDouble()).toLong().coerceAtLeast(0L)
+                            if (tl == null) {
+                                val rawMs = exact.toLong()
+                                if (kotlin.math.abs(rawMs - lyricFramePositionDiscrete.longValue) >= 120L) {
+                                    lyricFramePositionDiscrete.longValue = rawMs
+                                }
+                            } else if (tl !== lastTimeline || off != lastOffset || shifted < boundStart || shifted >= boundEnd) {
+                                lastTimeline = tl
+                                lastOffset = off
+                                val idx = tl.intervalIndexAt(shifted)
+                                boundStart = tl.intervalStartMs(idx)
+                                var nextEnd = tl.intervalEndMs(idx)
+                                val rest = tl.stateAtIndex(idx).interludeState
+                                if (rest != null && rest.kind != com.songguomusic.app.lyrics.LyricRest.END) {
+                                    val preEntryAt = (rest.endMs - 1_550L).coerceAtLeast(0L)
+                                    if (shifted < preEntryAt && preEntryAt < nextEnd) nextEnd = preEntryAt
+                                    val dotStep = if ((rest.endMs - 900L) - shifted in 0L..650L || shifted - rest.startMs <= 460L) 16L else 33L
+                                    if (shifted + dotStep < nextEnd) nextEnd = shifted + dotStep
+                                }
+                                boundEnd = nextEnd
+                                lyricFramePositionDiscrete.longValue = exact.toLong()
+                            }
                         }
                     }
                 }
             }
         }
     }
-    val coverLyricDoc = remember(score, effectiveAlignment) {
-        effectiveAlignment?.takeIf { it.original === score?.document }?.display ?: score?.source
-    }
-    val currentLyricIndexState = remember(coverLyricDoc, lyricPositionMs) {
+    val currentLyricIndexState = remember(coverLyricDoc, coverLyricTimeline, lyricPositionMs) {
         derivedStateOf(structuralEqualityPolicy()) {
-            coverLyricDoc?.indexAt(lyricPositionMs()) ?: -1
+            val pos = lyricPositionMs()
+            val tl = coverLyricTimeline
+            if (tl != null) {
+                val st = tl.at(pos)
+                st.voiceIndex ?: st.activeLineIndices.firstOrNull { idx ->
+                    coverLyricDoc?.lines?.getOrNull(idx)?.let { !it.isBackground && it.text.isNotBlank() } == true
+                } ?: st.focusIndex.takeIf { it >= 0 } ?: -1
+            } else {
+                coverLyricDoc?.indexAt(pos) ?: -1
+            }
         }
     }
     val lyricsLoadingLabel = stringResource(R.string.lyrics_loading)
     val noLyricsLabel = stringResource(R.string.no_lyrics)
     val lyricRequest = remember(lyricsSongKey, score, lyricsLoading) {
         PlayerLyricSheet(lyricsSongKey, score, lyricsLoading).apply {
-            lastPositionMs = lyricPositionExactMs()
+            lastPositionMs = androidx.compose.runtime.snapshots.Snapshot.withoutReadObservation { lyricPositionExactMs() }
         }
     }
     // Capture once at the ownership change, before the audible bridge is released.
@@ -1121,7 +1176,7 @@ fun NowPlayingScreen(
                         Box(
                             Modifier
                                 .fillMaxSize()
-                                .motionFrameRate { readLyricFrames || upperStageTransition.isRunning }
+                                .motionFrameRate { (readLyricFrames && motion.animationsEnabled) || upperStageTransition.isRunning }
                                 .then(lyricsCrop),
                         ) {
                             val sheetPosition = remember(sheet, live, lyricPositionExactMs) {
@@ -1130,8 +1185,10 @@ fun NowPlayingScreen(
                                     sheet.lastPositionMs
                                 }
                             }
-                            val sheetPositionMs = remember(sheetPosition) {
-                                { sheetPosition().toLong() }
+                            val sheetPositionMs = remember(sheet, live, lyricPositionMs) {
+                                {
+                                    if (live) lyricPositionMs() else sheet.lastPositionMs.toLong()
+                                }
                             }
                             val timingControls = remember(globalOffset, live, canAlign, lyricsSongKey, viewModel) {
                                 PlayerTimingControls(globalOffset, live && canAlign) { global, delta ->
@@ -1145,24 +1202,27 @@ fun NowPlayingScreen(
                                         1f + (lighting.light(positionMs - lyricOffsetMs) - 1f) * curveBlend.value
                                 }
                             }
-                            val onLyricSeek = remember(sheet, lyricRequest, viewModel, lyricFramePositionExact, lyricClock) {
+                            val onLyricSeek = remember(sheet, lyricRequest, viewModel, lyricFramePositionExact, lyricFramePositionDiscrete, lyricClock) {
                                 { targetMs: Long ->
                                     if (sheet == lyricRequest && sheet.songKey == viewModel.currentSong.value?.stableKey) {
                                         // Snap the lyric clock immediately so browse-tap exit never jumps back 1 frame.
                                         lyricClock.reset()
                                         lyricFramePositionExact.doubleValue = targetMs.toDouble()
+                                        lyricFramePositionDiscrete.longValue = targetMs
                                         viewModel.seekTo(targetMs)
                                     }
                                 }
                             }
                             val lyricMatchMode by viewModel.lyricMatchModeLabel.collectAsStateWithLifecycle()
                             val lyricMatchSource by viewModel.lyricMatchActiveSource.collectAsStateWithLifecycle()
-                            val matchControls = remember(lyricMatchMode, lyricMatchSource, viewModel) {
+                            val matchControls = remember(song?.stableKey, lyricMatchMode, lyricMatchSource, viewModel) {
+                                val boundKey = song?.stableKey
                                 LyricMatchControls(
+                                    songKey = boundKey.orEmpty(),
                                     modeLabel = lyricMatchMode,
                                     activeSource = lyricMatchSource,
-                                    onSearch = viewModel::searchLyricMatchCandidates,
-                                    onSelect = viewModel::selectLyricMatchCandidate,
+                                    onSearch = { query -> viewModel.searchLyricMatchCandidates(boundKey, query) },
+                                    onSelect = { id, cand -> viewModel.selectLyricMatchCandidate(boundKey, id, cand) },
                                 )
                             }
                             LyricsStage(
@@ -1199,7 +1259,7 @@ fun NowPlayingScreen(
                                 onRequestArtwork = {
                                     upperStage = PlayerUpperStage.ARTWORK
                                 },
-                                isPlaying = live && isPlaying,
+                                isPlaying = live && isPlaying && visibleLyrics,
                                 lyricPositionMs = sheetPositionMs,
                                 lyricPositionExactMs = sheetPosition,
                             )
@@ -1211,11 +1271,14 @@ fun NowPlayingScreen(
                             Spacer(Modifier.weight(1f))
                             // Only the artwork summary needs the original single-line index.
                             val visibleIndex = if (live) currentLyricIndexState.value else sheet.lastIndex
-                            if (live) SideEffect { sheet.lastIndex = visibleIndex }
                             val rawCoverLine = when {
                                 sheet.songKey == null || sheet.loading -> null
                                 live -> coverLyricDoc?.lines?.getOrNull(visibleIndex)
-                                else -> sheet.document?.lines?.getOrNull(visibleIndex)
+                                else -> sheet.lastCoverLine ?: sheet.document?.lines?.getOrNull(visibleIndex)
+                            }
+                            if (live) SideEffect {
+                                sheet.lastIndex = visibleIndex
+                                sheet.lastCoverLine = rawCoverLine
                             }
                             val coverLyricLine = remember(rawCoverLine) {
                                 rawCoverLine?.takeIf { it.text.isNotBlank() }?.let { line ->
@@ -1492,6 +1555,7 @@ private fun NowPlayingNeteaseCommentStateReader(
         loadingMore = stateMatchesSong && commentsUiState.loadingMore,
         hasMore = stateMatchesSong && commentsUiState.hasMore,
         posting = stateMatchesSong && commentsUiState.posting,
+        postedRevision = if (stateMatchesSong) commentsUiState.postedRevision else 0,
         errorMessage = commentsUiState.errorMessage.takeIf { stateMatchesSong },
         paginationErrorMessage = commentsUiState.paginationErrorMessage.takeIf { stateMatchesSong },
         replyThreads = if (stateMatchesSong) commentsUiState.replyThreads else emptyMap(),
@@ -2250,6 +2314,7 @@ private fun AppleMusicProgressBar(
     val changeValue by rememberUpdatedState(onValueChange)
     val commit by rememberUpdatedState(onCommit)
     val cancel by rememberUpdatedState(onCancel)
+    val latestSafeMax by rememberUpdatedState(safeMax)
 
     Box(
         modifier = modifier
@@ -2257,10 +2322,11 @@ private fun AppleMusicProgressBar(
             .onSizeChanged { slotWidth = it.width }
             .semantics {
                 contentDescription = "播放进度"
-                progressBarRangeInfo = androidx.compose.ui.semantics.ProgressBarRangeInfo(latestValueProvider().coerceIn(0f, safeMax), 0f..safeMax)
+                val quantizedMs = ((latestValueProvider().coerceIn(0f, safeMax) / 1000f).toInt() * 1000f).coerceIn(0f, safeMax)
+                progressBarRangeInfo = androidx.compose.ui.semantics.ProgressBarRangeInfo(quantizedMs, 0f..safeMax)
                 setProgress { next -> startDrag(); changeValue(next.coerceIn(0f, safeMax)); commit(); true }
             }
-            .pointerInput(safeMax) {
+            .pointerInput(Unit) {
                 // Feedback begins immediately at contact without blocking parent vertical swipe-to-dismiss.
                 try {
                     awaitEachGesture {
@@ -2281,11 +2347,12 @@ private fun AppleMusicProgressBar(
                     }
                 } finally { isTouched = false; grab.clearContact() }
             }
-            .pointerInput(safeMax) {
+            .pointerInput(Unit) {
                 detectTapGestures(
                     onTap = { offset ->
                         if (size.width <= 0) return@detectTapGestures
-                        val target = (offset.x / size.width * safeMax).coerceIn(0f, safeMax)
+                        val maxNow = latestSafeMax
+                        val target = (offset.x / size.width * maxNow).coerceIn(0f, maxNow)
                         haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
                         startDrag()
                         changeValue(target)
@@ -2293,7 +2360,7 @@ private fun AppleMusicProgressBar(
                     },
                 )
             }
-            .pointerInput(safeMax) {
+            .pointerInput(Unit) {
                 var grabbedPointer = Long.MIN_VALUE
                 var pointerToLogicalX = 0f
                 var lastLogicalX = 0f
@@ -2301,6 +2368,7 @@ private fun AppleMusicProgressBar(
                 var wasAtEdge = false
                 var dragActive = false
                 fun valueAt(x: Float): Float {
+                    val maxNow = latestSafeMax
                     val rawX = x - pointerToLogicalX
                     val clamped = rawX.coerceIn(0f, size.width.toFloat())
                     val over = rawX - clamped
@@ -2311,8 +2379,8 @@ private fun AppleMusicProgressBar(
                         haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
                     }
                     wasAtEdge = atEdge
-                    val next = (clamped / size.width * safeMax).coerceIn(0f, safeMax)
-                    lastLogicalX = next / safeMax * size.width
+                    val next = (clamped / size.width * maxNow).coerceIn(0f, maxNow)
+                    lastLogicalX = next / maxNow * size.width
                     return next
                 }
                 try {

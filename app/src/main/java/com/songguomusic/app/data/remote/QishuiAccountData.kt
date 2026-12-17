@@ -93,6 +93,8 @@ private fun JsonElement?.flag(): Boolean? = when ((this as? JsonPrimitive)?.cont
     else -> null
 }
 
+private val QISHUI_TEMPLATE_PREFIX_REGEX = Regex("[A-Za-z0-9_-]+")
+
 internal fun qishuiArtwork(value: JsonElement?): String? {
     fun url(raw: JsonElement?): HttpUrl? {
         val text = (raw as? JsonPrimitive)?.contentOrNull?.trim() ?: return null
@@ -102,7 +104,7 @@ internal fun qishuiArtwork(value: JsonElement?): String? {
     (listOfNotNull(value["url"]) + (value["url_list"] as? JsonArray).orEmpty())
         .firstNotNullOfOrNull(::url)?.let { return it.toString() }
     val uri = value.text("uri")?.trim('/')?.takeIf { it.isNotEmpty() && it.split('/').none { part -> part in setOf(".", "..", "") } }
-    val template = value.text("template_prefix")?.takeIf { it.matches(Regex("[A-Za-z0-9_-]+")) }
+    val template = value.text("template_prefix")?.takeIf { QISHUI_TEMPLATE_PREFIX_REGEX.matches(it) }
     val urls = (value["urls"] as? JsonArray).orEmpty().mapNotNull(::url)
     urls.firstOrNull { it.pathSegments.last().isNotEmpty() }?.let { return it.toString() }
     if (uri == null) return null
@@ -112,17 +114,25 @@ internal fun qishuiArtwork(value: JsonElement?): String? {
 }
 
 /** User-facing messages are application text. Only numeric provider status codes may be included. */
-internal class QishuiBusinessRejection private constructor(message: String) : IllegalStateException(message) {
+internal class QishuiBusinessRejection private constructor(
+    message: String,
+    val statusCode: Long? = null,
+) : IllegalStateException(message) {
     companion object {
         fun declined(code: Long? = null) = QishuiBusinessRejection(
-            if (code == null) "汽水音乐未接受该请求" else "汽水音乐未接受该请求（业务码 $code）")
+            if (code == null) "汽水音乐未接受该请求" else "汽水音乐未接受该请求（业务码 $code）",
+            statusCode = code,
+        )
 
-        fun httpDenied(code: Int) = QishuiBusinessRejection(when (code) {
-            401 -> "汽水音乐登录授权失效，请重新登录（HTTP 401）"
-            403 -> "汽水音乐未授权本次红心操作（HTTP 403）"
-            429 -> "汽水音乐限制了请求频率，请稍后重试（HTTP 429）"
-            else -> "汽水音乐未接受本次红心操作（HTTP $code）"
-        })
+        fun httpDenied(code: Int) = QishuiBusinessRejection(
+            when (code) {
+                401 -> "汽水音乐登录授权失效，请重新登录（HTTP 401）"
+                403 -> "汽水音乐未授权本次红心操作（HTTP 403）"
+                429 -> "汽水音乐限制了请求频率，请稍后重试（HTTP 429）"
+                else -> "汽水音乐未接受本次红心操作（HTTP $code）"
+            },
+            statusCode = code.toLong(),
+        )
 
         fun loginRequired() = QishuiBusinessRejection("请先在松果的账号入口登录汽水音乐")
 
@@ -130,16 +140,20 @@ internal class QishuiBusinessRejection private constructor(message: String) : Il
 
         fun stateUnavailable() = QishuiBusinessRejection("汽水音乐未能确认这首歌的红心状态，请在音乐库刷新收藏歌曲")
 
-        fun readFailed(code: Int) = QishuiBusinessRejection(when (code) {
-            401 -> "汽水音乐登录授权失效，请在账号入口重新登录（HTTP 401）"
-            403 -> "汽水音乐未授权读取红心状态（HTTP 403）"
-            429 -> "汽水音乐限制了请求频率，请稍后刷新收藏歌曲（HTTP 429）"
-            else -> "汽水红心状态读取失败，请刷新收藏歌曲（HTTP $code）"
-        })
+        fun readFailed(code: Int) = QishuiBusinessRejection(
+            when (code) {
+                401 -> "汽水音乐登录授权失效，请在账号入口重新登录（HTTP 401）"
+                403 -> "汽水音乐未授权读取红心状态（HTTP 403）"
+                429 -> "汽水音乐限制了请求频率，请稍后刷新收藏歌曲（HTTP 429）"
+                else -> "汽水红心状态读取失败，请刷新收藏歌曲（HTTP $code）"
+            },
+            statusCode = code.toLong(),
+        )
 
         fun unconfirmed(acknowledged: Boolean) = QishuiBusinessRejection(
             if (acknowledged) "汽水已接收请求，红心更改尚未确认，请在音乐库刷新收藏歌曲"
-            else "汽水红心操作结果未确认，请在音乐库刷新收藏歌曲")
+            else "汽水红心操作结果未确认，请在音乐库刷新收藏歌曲",
+        )
     }
 }
 

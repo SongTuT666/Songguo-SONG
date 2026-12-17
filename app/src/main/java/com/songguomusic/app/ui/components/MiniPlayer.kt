@@ -278,8 +278,8 @@ internal fun MiniPlayer(
     val preparedCover = preparedPlayerCoverPixels(song?.albumArtUri)
     val currentArtworkUri by rememberUpdatedState(song?.albumArtUri)
     val currentArtworkPrepared by rememberUpdatedState(preparedCover?.fullyOpaque == true)
-    var artworkCoordinates by remember { mutableStateOf<LayoutCoordinates?>(null) }
-    var artworkBounds by remember { mutableStateOf<Rect?>(null) }
+    val artworkCoordinatesRef = remember { arrayOfNulls<LayoutCoordinates>(1) }
+    val artworkBoundsRef = remember { arrayOfNulls<Rect>(1) }
     var artworkRootSize by remember { mutableStateOf(Size.Zero) }
     val density = LocalDensity.current
     val trackEnterDistance = with(density) { 48.dp.roundToPx() }
@@ -308,7 +308,7 @@ internal fun MiniPlayer(
         )
     }
     SideEffect {
-        artworkBounds?.let { bounds ->
+        artworkBoundsRef[0]?.let { bounds ->
             currentArtworkGeometry?.invoke(song?.albumArtUri, bounds, artworkRootSize, preparedCover?.fullyOpaque == true)
         }
         // A retained Mini can change navigation owner without a new layout.
@@ -321,7 +321,7 @@ internal fun MiniPlayer(
                 currentPlaybackBarAnchor?.invoke(anchor)
             }
         }
-        artworkCoordinates?.takeIf { it.isAttached }?.let { coordinates ->
+        artworkCoordinatesRef[0]?.takeIf { it.isAttached }?.let { coordinates ->
             currentPlaybackArtworkBounds?.invoke(Rect(coordinates.localToScreen(Offset.Zero),
                 Size(coordinates.size.width.toFloat(), coordinates.size.height.toFloat())))
         }
@@ -491,13 +491,14 @@ internal fun MiniPlayer(
                                         if (currentExpandStart != null) {
                                             // Freeze the visible anchor once, including any horizontal
                                             // preview transform before this drag chooses its vertical axis.
-                                            artworkCoordinates?.takeIf { it.isAttached }?.let { coordinates ->
+                                            artworkCoordinatesRef[0]?.takeIf { it.isAttached }?.let { coordinates ->
                                                 val bounds = coordinates.boundsInRoot()
                                                 val root = coordinates.findRootCoordinates().size
-                                                artworkBounds = bounds
-                                                artworkRootSize = Size(root.width.toFloat(), root.height.toFloat())
+                                                artworkBoundsRef[0] = bounds
+                                                val nextRootSize = Size(root.width.toFloat(), root.height.toFloat())
+                                                if (artworkRootSize != nextRootSize) artworkRootSize = nextRootSize
                                                 currentArtworkGeometry?.invoke(currentArtworkUri, bounds,
-                                                    artworkRootSize, currentArtworkPrepared)
+                                                    nextRootSize, currentArtworkPrepared)
                                             }
                                             expanding = true
                                             currentExpandStart?.invoke()
@@ -560,15 +561,16 @@ internal fun MiniPlayer(
                         }
                         .clip(compactCorners)
                         .onGloballyPositioned { coordinates ->
-                            artworkCoordinates = coordinates
+                            artworkCoordinatesRef[0] = coordinates
                             queueTrackPartCoordinates[QueueTrackPart.ARTWORK] = coordinates
                             queueTrack?.reportSourcePart(QueueTrackPart.ARTWORK, coordinates, queueBarVisual)
                             val bounds = coordinates.boundsInRoot()
-                            artworkBounds = bounds
+                            artworkBoundsRef[0] = bounds
                             val root = coordinates.findRootCoordinates().size
-                            artworkRootSize = Size(root.width.toFloat(), root.height.toFloat())
+                            val nextRootSize = Size(root.width.toFloat(), root.height.toFloat())
+                            if (artworkRootSize != nextRootSize) artworkRootSize = nextRootSize
                             currentArtworkGeometry?.invoke(song?.albumArtUri, bounds,
-                                artworkRootSize, preparedCover?.fullyOpaque == true)
+                                nextRootSize, preparedCover?.fullyOpaque == true)
                             currentPlaybackArtworkBounds?.invoke(Rect(coordinates.localToScreen(Offset.Zero),
                                 Size(coordinates.size.width.toFloat(), coordinates.size.height.toFloat())))
                         }
@@ -576,7 +578,7 @@ internal fun MiniPlayer(
                         .semantics {
                             this[PlayerCoverSharpHiddenKey] = sharpArtworkHidden
                             this[PlayerCoverCornerRadiiKey] = compactRadii
-                            artworkBounds?.let { this[PlayerCoverBoundsKey] = it }
+                            artworkBoundsRef[0]?.let { this[PlayerCoverBoundsKey] = it }
                             song?.albumArtUri?.let { this[PlayerCoverUriKey] = it.toString() }
                         }
                         .border(0.75.dp, Color.White.copy(alpha = 0.26f), compactCorners),

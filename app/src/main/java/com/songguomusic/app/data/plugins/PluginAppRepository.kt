@@ -123,9 +123,13 @@ class PluginAppRepository @Inject constructor(
 
     suspend fun source(id: String): PluginAppSource {
         plugins.initialize()
-        plugins.capabilities(id)
-        val installed = plugins.store.plugins.value.firstOrNull { it.manifest.id == id && it.enabled }
+        var installed = plugins.store.plugins.value.firstOrNull { it.manifest.id == id && it.enabled }
             ?: throw MusicPluginException("此音源已停用，请重新启用", "disabled")
+        if (installed.capabilities.isEmpty()) {
+            plugins.capabilities(id)
+            installed = plugins.store.plugins.value.firstOrNull { it.manifest.id == id && it.enabled }
+                ?: throw MusicPluginException("此音源已停用，请重新启用", "disabled")
+        }
         return snapshot(installed)
     }
 
@@ -177,7 +181,8 @@ class PluginAppRepository @Inject constructor(
         val current = plugins.store.plugins.value.firstOrNull { it.manifest.id == source.id && it.enabled }?.let(::snapshot)
             ?: return MetadataRefreshState()
         if (current.scope != source.scope || current.contentHash != source.contentHash) return MetadataRefreshState()
-        return snapshots.state(snapshotKey(current, method, resourceId, section))
+        return runCatching { snapshots.state(snapshotKey(current, method, resourceId, section)) }
+            .getOrElse { MetadataRefreshState() }
     }
 
     fun isCurrent(change: PluginSnapshotChange): Boolean {
@@ -316,7 +321,10 @@ class PluginAppRepository @Inject constructor(
             LibraryCategory.ALBUMS -> {
                 val albums = if ("savedAlbums" in current.capabilities) pagedEntities(current, "savedAlbums", "albums")
                     else catalogEntities(current, "albums", force)
-                albums.map { item -> collection(current, "album", item.text("id").orEmpty(), name = item.text("name") ?: "专辑", image = item.text("imageUrl").orEmpty(), count = item.count()) }
+                albums.mapNotNull { item ->
+                    val albumId = item.text("id")?.takeIf(String::isNotBlank) ?: return@mapNotNull null
+                    collection(current, "album", albumId, name = item.text("name") ?: "专辑", image = item.text("imageUrl").orEmpty(), count = item.count())
+                }
             }
             LibraryCategory.ARTISTS -> {
                 val navigation = plugins.store.plugins.value.firstOrNull { it.manifest.id == current.id }?.manifest?.navigation.orEmpty()
@@ -325,7 +333,10 @@ class PluginAppRepository @Inject constructor(
                     val response = invoke(current, "browse", buildJsonObject { put("page", navigation.page.orEmpty()) })
                     nestedEntities(response, "artists")
                 } else catalogEntities(current, "artists", force)
-                artists.map { item -> collection(current, "artist", item.text("id").orEmpty(), name = item.text("name") ?: "艺人", image = item.text("imageUrl").orEmpty()) }
+                artists.mapNotNull { item ->
+                    val artistId = item.text("id")?.takeIf(String::isNotBlank) ?: return@mapNotNull null
+                    collection(current, "artist", artistId, name = item.text("name") ?: "艺人", image = item.text("imageUrl").orEmpty())
+                }
             }
         }
         checkScope(current)
@@ -457,7 +468,8 @@ class PluginAppRepository @Inject constructor(
             rows += nextRows
             more = (next as? JsonObject)?.flag("more") == true
         }
-        return JsonArray(rows)
+        val listKey = if ("episodes" in page && "tracks" !in page) "episodes" else "tracks"
+        return JsonObject(page + (listKey to JsonArray(rows)) + ("more" to JsonPrimitive(false)))
     }
 
     suspend fun createPlaylist(pluginId: String, name: String, expectedScope: String? = null): PlatformPlaylist {

@@ -48,6 +48,8 @@ import com.songguomusic.app.data.plugins.PluginAppSource
 import com.songguomusic.app.data.model.PlaybackQuality
 import com.songguomusic.app.data.model.Song
 import com.songguomusic.app.util.KeyedRequestLanes
+import com.songguomusic.app.util.md5Hex as utilMd5Hex
+import com.songguomusic.app.util.stableMd5LongId
 import kotlinx.coroutines.flow.flowOn
 import com.songguomusic.app.util.RecentAccessIndex
 import dagger.hilt.android.qualifiers.ApplicationContext
@@ -119,7 +121,12 @@ import okhttp3.HttpUrl.Companion.toHttpUrl
 import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
 
-internal val Context.platformAccountStore: DataStore<Preferences> by preferencesDataStore("platform_accounts")
+internal val Context.platformAccountStore: DataStore<Preferences> by preferencesDataStore(
+    name = "platform_accounts",
+    corruptionHandler = androidx.datastore.core.handlers.ReplaceFileCorruptionHandler {
+        androidx.datastore.preferences.core.emptyPreferences()
+    },
+)
 
 @Serializable
 internal data class CachedPlatformDailyPayload(
@@ -175,10 +182,35 @@ data class PlatformSession(
     val credentialGeneration: String = "",
     val qishuiDirectoryIdVerified: Boolean = false,
     val checkedInToday: Boolean = false,
+    val sessionExpired: Boolean = false,
 )
 
 internal val PlatformSession.credentialGenerationOrNull: String?
     get() = credentialGeneration.takeIf(String::isNotBlank)
+
+/**
+ * Resolves the stable login-session generation for an account slot.
+ * Explicit login/logout/edition switches mint a fresh generation; silent same-session ticket
+ * rotations (QQ `musickey` / Kugou `token`) preserve the existing generation so open playlists
+ * and caches are never falsely treated as an account switch.
+ */
+internal fun resolveStableSessionGeneration(
+    encryptedCredential: String?,
+    persistedGeneration: String?,
+    digest: (String) -> String,
+): String {
+    if (encryptedCredential.isNullOrBlank()) return ""
+    return persistedGeneration?.takeIf(String::isNotBlank) ?: digest(encryptedCredential)
+}
+
+internal fun nextGenerationForSilentTokenRotation(
+    previousEncryptedCredential: String?,
+    persistedGeneration: String?,
+    rotatedEncryptedCredential: String,
+    digest: (String) -> String,
+): String = persistedGeneration?.takeIf(String::isNotBlank)
+    ?: previousEncryptedCredential?.takeIf(String::isNotBlank)?.let(digest)
+    ?: digest(rotatedEncryptedCredential)
 
 @Serializable
 data class PlatformPlaylist(
@@ -277,11 +309,18 @@ internal fun orderKugouPlaylists(rows: List<PlatformPlaylist>): List<PlatformPla
     return liked + defaultCollection + others
 }
 
+private val KUGOU_COLLECTION_LIST_ID_REGEX = Regex("collection_\\d+_\\d+_(\\d+)_\\d+")
+private val QQ_JSONP_CALLBACK_REGEX = Regex("[a-zA-Z_$][a-zA-Z0-9_$.]*")
+private val KUGOU_HTML_OUTPUT_REGEX = Regex("window\\.\\\$output\\s*=\\s*(\\{.*?\\})\\s*;\\s*</script>", setOf(RegexOption.DOT_MATCHES_ALL))
+private val QISHUI_DEVICE_ID_REGEX = Regex("^\\d{16}$")
+private val QISHUI_INSTALL_ID_REGEX = Regex("^\\d{15}$")
+private val KUGOU_SENSITIVE_PARAM_REGEX = Regex("(?i)(token|signature|cookie)=[^&;\\s]+")
+
 internal fun parseKugouCloudListId(value: String): String {
     val id = value.trim()
     if (id.isEmpty()) return ""
     if (id.all(Char::isDigit)) return id
-    return Regex("collection_\\d+_\\d+_(\\d+)_\\d+")
+    return KUGOU_COLLECTION_LIST_ID_REGEX
         .find(id)?.groupValues?.getOrNull(1).orEmpty()
 }
 
@@ -750,8 +789,8 @@ internal fun parseQqOwnedCatalog(root: JsonObject, owner: String): List<Platform
     return rows
 }
 
-private fun md5(value: String) = MessageDigest.getInstance("MD5").digest(value.toByteArray()).joinToString("") { "%02x".format(it) }
-internal fun stablePlatformId(value: String) = md5(value).take(15).toLong(16)
+private fun md5(value: String) = utilMd5Hex(value)
+internal fun stablePlatformId(value: String) = stableMd5LongId(value)
 
 internal fun normalizeArtwork(value: String?): String = value.orEmpty().trim().replace("{size}", "500").let {
     when {
@@ -901,6 +940,347 @@ internal fun qqGtkHash(skey: String): Long {
     return hash and 0x7fffffffL
 }
 
+internal sealed interface QqKeyRefreshOutcome {
+    data class Refreshed(val cookie: String) : QqKeyRefreshOutcome
+    data object Expired : QqKeyRefreshOutcome
+    data object Unavailable : QqKeyRefreshOutcome
+}
+
+internal sealed interface KugouTokenRefreshOutcome {
+    data class Refreshed(val cookie: String) : KugouTokenRefreshOutcome
+    data object Expired : KugouTokenRefreshOutcome
+    data object Unavailable : KugouTokenRefreshOutcome
+}
+
+private const val QQ_DEFAULT_KEY_TTL_SEC = 24 * 3600L
+private const val KUGOU_DEFAULT_TOKEN_REFRESH_SEC = 24 * 3600L
+private val QQ_SESSION_EXPIRED_LONG_CODES = setOf(1000L, 104009L, 104400L, 104401L)
+internal val KUGOU_AUTH_EXPIRED_CODES = setOf(20017L, 20018L, 34175L)
+private val KUGOU_TOKEN_REFRESH_EXPIRED_CODES = setOf(20011L, 20012L, 20017L, 20018L, 34175L)
+
+internal fun hasQqRefreshCredentials(cookie: String?): Boolean {
+    if (cookie.isNullOrBlank()) return false
+    val values = cookieMap(cookie)
+    val musicKey = listOf("qm_keyst", "qqmusic_key", "musickey", "music_key", "strMusicKey", "str_music_key")
+        .firstNotNullOfOrNull { values[it]?.takeIf(String::isNotBlank) }
+    val refreshKey = values["refresh_key"] ?: values["refreshKey"]
+    val refreshToken = values["refresh_token"] ?: values["refreshToken"] ?: values["psrf_qqrefresh_token"]
+    return !musicKey.isNullOrBlank() && (!refreshKey.isNullOrBlank() || !refreshToken.isNullOrBlank())
+}
+
+internal fun hasQqMusicKeyTimestamp(cookie: String?): Boolean {
+    if (cookie.isNullOrBlank()) return false
+    val values = cookieMap(cookie)
+    return listOf("musickeyCreateTime", "psrf_musickey_createtime", "musicKeyCreateTime")
+        .any { values[it]?.trim()?.toLongOrNull()?.let { v -> v > 0L } == true }
+}
+
+/**
+ * Returns true when stored QQ Music `musickeyCreateTime` + `keyExpiresIn` (or conservative 24h
+ * fallback when the server omitted `keyExpiresIn`), or `expired_at`, indicates the playback ticket
+ * is expired or within 5 minutes of expiry.
+ */
+internal fun isQqMusicKeyNearExpiry(
+    cookie: String?,
+    nowSec: Long = System.currentTimeMillis() / 1_000L,
+): Boolean {
+    if (!hasQqRefreshCredentials(cookie)) return false
+    val values = cookieMap(cookie.orEmpty())
+    val createdRaw = listOf("musickeyCreateTime", "psrf_musickey_createtime", "musicKeyCreateTime")
+        .firstNotNullOfOrNull { values[it]?.trim()?.toLongOrNull() }
+    if (createdRaw != null) {
+        val createdSec = if (createdRaw > 10_000_000_000L) createdRaw / 1_000L else createdRaw
+        if (createdSec > 0L) {
+            val ttlSec = listOf("keyExpiresIn", "needRefreshKeyIn")
+                .firstNotNullOfOrNull { values[it]?.trim()?.toLongOrNull()?.takeIf { v -> v > 0L } }
+                ?: QQ_DEFAULT_KEY_TTL_SEC
+            return nowSec >= createdSec + ttlSec - 300L
+        }
+    }
+    val expiredRaw = listOf("expired_at", "expiredAt", "psrf_access_token_expiresAt")
+        .firstNotNullOfOrNull { values[it]?.trim()?.toLongOrNull() }
+        ?: return false
+    val expiredSec = if (expiredRaw > 10_000_000_000L) expiredRaw / 1_000L else expiredRaw
+    return expiredSec > 0L && nowSec >= expiredSec - 300L
+}
+
+/** Detects confirmed QQ Music musicu auth-expired responses without misclassifying transient errors. */
+internal fun isQqMusicuAuthExpired(root: JsonObject?): Boolean {
+    if (root == null) return false
+    val rootCode = (root["code"] as? JsonPrimitive)?.contentOrNull?.toLongOrNull()
+    if (rootCode != null && rootCode in QQ_SESSION_EXPIRED_LONG_CODES) return true
+    val req = (root["req"] as? JsonObject) ?: (root["req_0"] as? JsonObject)
+    val reqCode = (req?.get("code") as? JsonPrimitive)?.contentOrNull?.toLongOrNull()
+    if (reqCode != null && reqCode in QQ_SESSION_EXPIRED_LONG_CODES) return true
+    val data = req?.get("data") as? JsonObject
+    val retCode = (data?.get("retcode") as? JsonPrimitive)?.contentOrNull?.toLongOrNull()
+    return retCode != null && retCode in QQ_SESSION_EXPIRED_LONG_CODES
+}
+
+/** Detects Kugou API responses explicitly reporting an invalid or expired login token. */
+internal fun isKugouAuthExpired(root: JsonObject?): Boolean {
+    if (root == null) return false
+    val data = root["data"] as? JsonObject
+    val codes = listOfNotNull(
+        (root["error_code"] as? JsonPrimitive)?.contentOrNull?.toLongOrNull(),
+        (root["errcode"] as? JsonPrimitive)?.contentOrNull?.toLongOrNull(),
+        (root["errno"] as? JsonPrimitive)?.contentOrNull?.toLongOrNull(),
+        (data?.get("error_code") as? JsonPrimitive)?.contentOrNull?.toLongOrNull(),
+        (data?.get("errcode") as? JsonPrimitive)?.contentOrNull?.toLongOrNull(),
+    )
+    return codes.any { it in KUGOU_AUTH_EXPIRED_CODES }
+}
+
+/** Returns true when a stored Kugou session has a refresh timestamp older than 24 hours. */
+internal fun isKugouTokenNearExpiry(
+    cookie: String?,
+    nowSec: Long = System.currentTimeMillis() / 1_000L,
+): Boolean {
+    if (cookie.isNullOrBlank()) return false
+    if (runCatching { kugouAuth(cookie) }.getOrNull() == null) return false
+    val values = cookieMap(cookie)
+    val refreshedRaw = listOf("kg_token_refreshed_at", "token_create_time")
+        .firstNotNullOfOrNull { values[it]?.trim()?.toLongOrNull() }
+        ?: return false
+    val refreshedSec = if (refreshedRaw > 10_000_000_000L) refreshedRaw / 1_000L else refreshedRaw
+    return refreshedSec > 0L && nowSec >= refreshedSec + KUGOU_DEFAULT_TOKEN_REFRESH_SEC
+}
+
+internal fun isQishuiAuthExpiredError(error: Throwable): Boolean = when (error) {
+    is MetadataResponseException -> error.statusCode == 401
+    is QishuiBusinessRejection -> error.statusCode in setOf(401L, 100001L, 100002L) ||
+        error.message.orEmpty().contains("授权失效")
+    else -> false
+}
+
+internal data class KugouTokenRefreshPayload(
+    val body: JsonObject,
+    val tempKey: String,
+    val edition: KugouClientEdition,
+    val auth: KugouAuth,
+    val nowSec: Long,
+)
+
+private const val KUGOU_STD_P3_KEY = "90b8382a1bb4ccdcf063102053fd75b8"
+private const val KUGOU_STD_P3_IV = "f063102053fd75b8"
+private const val KUGOU_LITE_P3_KEY = "c24f74ca2820225badc01946dba4fdf7"
+private const val KUGOU_LITE_P3_IV = "adc01946dba4fdf7"
+private const val KUGOU_LITE_T1_KEY = "5e4ef500e9597fe004bd09a46d8add98"
+private const val KUGOU_LITE_T1_IV = "04bd09a46d8add98"
+private const val KUGOU_LITE_T2_KEY = "fd14b35e3f81af3817a20ae7adae7020"
+private const val KUGOU_LITE_T2_IV = "17a20ae7adae7020"
+private const val KUGOU_TEMP_KEY_CHARS = "0123456789abcdefghijklmnopqrstuvwxyz"
+
+private fun kugouAesCbcEncryptHex(plainText: String, keyUtf8: String, ivUtf8: String): String {
+    val cipher = Cipher.getInstance("AES/CBC/PKCS5Padding")
+    cipher.init(
+        Cipher.ENCRYPT_MODE,
+        SecretKeySpec(keyUtf8.toByteArray(Charsets.UTF_8), "AES"),
+        IvParameterSpec(ivUtf8.toByteArray(Charsets.UTF_8)),
+    )
+    return cipher.doFinal(plainText.toByteArray(Charsets.UTF_8))
+        .joinToString("") { "%02x".format(it.toInt() and 0xff) }
+}
+
+internal fun decryptKugouSecuParams(secuParamsHex: String, tempKey: String): String? {
+    val cleanHex = secuParamsHex.trim()
+    if (cleanHex.isEmpty() || cleanHex.length % 2 != 0) return null
+    return runCatching {
+        val bytes = ByteArray(cleanHex.length / 2) { idx ->
+            cleanHex.substring(idx * 2, idx * 2 + 2).toInt(16).toByte()
+        }
+        val keyMd5 = utilMd5Hex(tempKey)
+        val aesKey = keyMd5.substring(0, 32).toByteArray(Charsets.UTF_8)
+        val aesIv = keyMd5.substring(16, 32).toByteArray(Charsets.UTF_8)
+        val cipher = Cipher.getInstance("AES/CBC/PKCS5Padding")
+        cipher.init(Cipher.DECRYPT_MODE, SecretKeySpec(aesKey, "AES"), IvParameterSpec(aesIv))
+        String(cipher.doFinal(bytes), Charsets.UTF_8).trim()
+    }.getOrNull()?.takeIf(String::isNotEmpty)
+}
+
+internal fun buildKugouTokenRefreshPayload(
+    cookie: String,
+    nowMs: Long = System.currentTimeMillis(),
+    tempKeyOverride: String? = null,
+): KugouTokenRefreshPayload? {
+    val auth = runCatching { kugouAuth(cookie) }.getOrNull() ?: return null
+    val values = cookieMap(cookie)
+    val nowSec = nowMs / 1_000L
+    val isLite = auth.edition == KugouClientEdition.CONCEPT
+    val tempKey = tempKeyOverride ?: run {
+        val random = SecureRandom()
+        CharArray(16) { KUGOU_TEMP_KEY_CHARS[random.nextInt(KUGOU_TEMP_KEY_CHARS.length)] }.concatToString()
+    }
+    val paramsAesKey = utilMd5Hex(tempKey)
+    val paramsHex = kugouAesCbcEncryptHex("{}", paramsAesKey.substring(0, 32), paramsAesKey.substring(16, 32))
+    val p3Plain = buildJsonObject {
+        put("clienttime", nowSec)
+        put("token", auth.token)
+    }.toString()
+    val p3Hex = kugouAesCbcEncryptHex(
+        p3Plain,
+        if (isLite) KUGOU_LITE_P3_KEY else KUGOU_STD_P3_KEY,
+        if (isLite) KUGOU_LITE_P3_IV else KUGOU_STD_P3_IV,
+    )
+    val pkPlain = buildJsonObject {
+        put("clienttime_ms", nowMs)
+        put("key", tempKey)
+    }.toString().toByteArray(Charsets.UTF_8)
+    if (pkPlain.size > 128) return null
+    val pkHex = Cipher.getInstance("RSA/ECB/NoPadding").run {
+        init(Cipher.ENCRYPT_MODE, auth.edition.devicePublicKey())
+        doFinal(pkPlain.copyOf(128))
+    }.joinToString("") { "%02x".format(it.toInt() and 0xff) }
+    val guid = values["KUGOU_API_GUID"].orEmpty()
+    val mac = values["KUGOU_API_MAC"].orEmpty()
+    val dev = values["KUGOU_API_DEV"].orEmpty()
+    val existingT1 = values["t1"].orEmpty()
+    val body = buildJsonObject {
+        put("dfid", auth.dfid)
+        put("p3", p3Hex)
+        put("plat", 1)
+        if (isLite) {
+            val t1Plain = if (existingT1.isNotBlank()) "$existingT1|$nowMs" else "|$nowMs"
+            val t2Plain = "$guid|0f607264fc6318a92b9e13c65db7cd3c|$mac|$dev|$nowMs"
+            put("t1", kugouAesCbcEncryptHex(t1Plain, KUGOU_LITE_T1_KEY, KUGOU_LITE_T1_IV))
+            put("t2", kugouAesCbcEncryptHex(t2Plain, KUGOU_LITE_T2_KEY, KUGOU_LITE_T2_IV))
+        } else {
+            put("t1", 0)
+            put("t2", 0)
+        }
+        put("t3", "MCwwLDAsMCwwLDAsMCwwLDA=")
+        put("pk", pkHex)
+        put("params", paramsHex)
+        put("userid", auth.userId)
+        put("clienttime_ms", nowMs)
+        if (isLite && dev.isNotBlank()) put("dev", dev)
+    }
+    return KugouTokenRefreshPayload(body, tempKey, auth.edition, auth, nowSec)
+}
+
+internal fun mergeRefreshedKugouCookies(
+    existingCookie: String,
+    refreshedData: JsonObject,
+    decryptedSecuParams: String?,
+    jsonParser: Json = Json { ignoreUnknownKeys = true },
+    nowSec: Long = System.currentTimeMillis() / 1_000L,
+): String? {
+    val merged = cookieMap(existingCookie).toMutableMap()
+    val secuObj = decryptedSecuParams?.let { text ->
+        runCatching { jsonParser.parseToJsonElement(text) as? JsonObject }.getOrNull()
+    }
+    val newToken = secuObj?.get("token")?.let { (it as? JsonPrimitive)?.contentOrNull?.trim() }
+        ?.takeIf(String::isNotBlank)
+        ?: decryptedSecuParams?.takeIf { !it.startsWith("{") && !it.startsWith("[") }
+        ?: (refreshedData["token"] as? JsonPrimitive)?.contentOrNull?.trim()?.takeIf(String::isNotBlank)
+        ?: return null
+    secuObj?.forEach { (k, v) ->
+        (v as? JsonPrimitive)?.contentOrNull?.trim()?.takeIf(String::isNotBlank)?.let { merged[k] = it }
+    }
+    merged["token"] = newToken
+    merged["t"] = newToken
+    (refreshedData["t1"] as? JsonPrimitive)?.contentOrNull?.trim()?.takeIf(String::isNotBlank)?.let { merged["t1"] = it }
+    (refreshedData["vip_type"] as? JsonPrimitive)?.contentOrNull?.trim()?.takeIf(String::isNotBlank)?.let { merged["vip_type"] = it }
+    (refreshedData["vip_token"] as? JsonPrimitive)?.contentOrNull?.trim()?.takeIf(String::isNotBlank)?.let { merged["vip_token"] = it }
+    merged["kg_token_refreshed_at"] = nowSec.toString()
+    return merged.entries
+        .filter { (k, v) -> k.isNotBlank() && v.isNotBlank() }
+        .joinToString("; ") { (k, v) -> "$k=$v" }
+}
+
+/**
+ * Builds QQ Music's official `music.login.LoginServer.Login` (`loginMode = 2`) credential refresh
+ * payload for both WeChat (`tmeLoginType = 1`) and QQ (`tmeLoginType = 2`) sessions.
+ */
+internal fun buildQqRefreshPayload(cookie: String): JsonObject? {
+    val values = cookieMap(cookie)
+    val musicKey = listOf("qm_keyst", "qqmusic_key", "musickey", "music_key", "strMusicKey", "str_music_key")
+        .firstNotNullOfOrNull { values[it]?.takeIf(String::isNotBlank) }
+        ?: return null
+    val refreshKey = (values["refresh_key"] ?: values["refreshKey"]).orEmpty().trim()
+    val refreshToken = (values["refresh_token"] ?: values["refreshToken"] ?: values["psrf_qqrefresh_token"]).orEmpty().trim()
+    if (refreshKey.isEmpty() && refreshToken.isEmpty()) return null
+    val uin = listOf("musicid", "str_musicid", "uin", "qqmusic_uin", "wxuin", "userid", "p_uin", "luin")
+        .firstNotNullOfOrNull { normalizeQqNumericUin(values[it]) }
+        ?: return null
+    val tmeLoginType = resolveQqTmeLoginType(values, musicKey).toIntOrNull() ?: 2
+    val openId = (values["openid"] ?: values["openId"] ?: values["psrf_qqopenid"] ?: values["wxopenid"]).orEmpty().trim()
+    val unionId = (values["unionid"] ?: values["unionId"] ?: values["psrf_qqunionid"] ?: values["wxunionid"]).orEmpty().trim()
+    val accessToken = (values["access_token"] ?: values["accessToken"] ?: values["psrf_qqaccess_token"] ?: values["wxaccess_token"]).orEmpty().trim()
+    val expiredAt = (values["expired_at"] ?: values["expiredAt"] ?: values["psrf_access_token_expiresAt"])?.trim()?.toLongOrNull() ?: 0L
+    val gTk = qqGtkHash(musicKey)
+    val param = buildJsonObject {
+        put("openid", openId)
+        put("refresh_token", refreshToken)
+        put("musickey", musicKey)
+        put("refresh_key", refreshKey)
+        put("loginMode", 2)
+        if (tmeLoginType == 1) {
+            put("str_musicid", uin)
+            put("unionid", unionId)
+        } else {
+            put("access_token", accessToken)
+            put("expired_in", expiredAt)
+            put("musicid", uin.toLongOrNull() ?: 0L)
+        }
+    }
+    return buildJsonObject {
+        put("comm", buildJsonObject {
+            put("tmeAppID", "qqmusic")
+            put("tmeLoginType", tmeLoginType)
+            put("g_tk", gTk)
+            put("g_tk_new_20200303", gTk)
+            put("platform", "yqq")
+            put("ct", 24)
+            put("cv", 0)
+            put("uin", uin)
+            put("authst", musicKey)
+        })
+        put("req", buildJsonObject {
+            put("module", "music.login.LoginServer")
+            put("method", "Login")
+            put("param", param)
+        })
+    }
+}
+
+/** Merges refreshed `LoginServer.Login` fields into the existing QQ cookie without losing profile fields. */
+internal fun mergeRefreshedQqCookies(
+    existingCookie: String,
+    refreshedData: JsonObject,
+    responseCookies: Map<String, String> = emptyMap(),
+    nowSec: Long = System.currentTimeMillis() / 1_000L,
+): String? {
+    val existing = cookieMap(existingCookie)
+    val loginType = existing["login_type"]?.takeIf { it in setOf("1", "2") }
+        ?: if (resolveQqTmeLoginType(existing, existing["qm_keyst"] ?: existing["musickey"]) == "1") "2" else "1"
+    val merged = existing.toMutableMap()
+    responseCookies.forEach { (key, value) ->
+        if (key.isNotBlank() && value.isNotBlank()) merged[key] = value
+    }
+    val fresh = qqLoginDataCookies(refreshedData, loginType = loginType)
+    fresh.forEach { (key, value) ->
+        if (value.isNotBlank()) merged[key] = value
+    }
+    val freshHasCreateTime = listOf("musickeyCreateTime", "psrf_musickey_createtime", "musicKeyCreateTime")
+        .any { fresh[it]?.trim()?.toLongOrNull()?.let { v -> v > 0L } == true }
+    if (!freshHasCreateTime && nowSec > 0L) {
+        merged["musickeyCreateTime"] = nowSec.toString()
+        merged["psrf_musickey_createtime"] = nowSec.toString()
+    }
+    val normalized = normalizeQqQrCookies(merged)
+    val newKey = listOf("qm_keyst", "qqmusic_key", "musickey", "music_key")
+        .firstNotNullOfOrNull { normalized[it]?.takeIf(String::isNotBlank) }
+        ?: return null
+    val newUin = listOf("musicid", "str_musicid", "uin", "qqmusic_uin", "wxuin")
+        .firstNotNullOfOrNull { normalizeQqNumericUin(normalized[it]) }
+        ?: return null
+    if (newKey.isBlank() || newUin.isBlank()) return null
+    return normalized.entries
+        .filter { (k, v) -> k.isNotBlank() && v.isNotBlank() }
+        .joinToString("; ") { (k, v) -> "$k=$v" }
+}
+
 /** Kugou Android requests sign sorted query pairs followed by the exact JSON body. */
 internal fun kugouAndroidSignature(params: Map<String, String>, body: String, salt: String): String {
     val signText = params.entries.sortedBy { it.key }.joinToString("") { "${it.key}=${it.value}" }
@@ -921,14 +1301,15 @@ internal fun replaceSourceLikedKeys(
 
 internal fun kugouApiResponseSucceeded(root: JsonObject): Boolean {
     val data = root["data"] as? JsonObject
-    val status = root["status"]?.jsonPrimitive?.longOrNull
-        ?: root["status"]?.jsonPrimitive?.contentOrNull?.toLongOrNull()
-    val dataStatus = data?.get("status")?.jsonPrimitive?.longOrNull
-        ?: data?.get("status")?.jsonPrimitive?.contentOrNull?.toLongOrNull()
+    val statusPrim = root["status"] as? JsonPrimitive
+    val status = statusPrim?.longOrNull ?: statusPrim?.contentOrNull?.toLongOrNull()
+    val dataStatusPrim = data?.get("status") as? JsonPrimitive
+    val dataStatus = dataStatusPrim?.longOrNull ?: dataStatusPrim?.contentOrNull?.toLongOrNull()
     val errorCode = listOf("error_code", "errcode", "errorCode").firstNotNullOfOrNull { key ->
-        root[key]?.jsonPrimitive?.longOrNull ?: root[key]?.jsonPrimitive?.contentOrNull?.toLongOrNull()
-            ?: data?.get(key)?.jsonPrimitive?.longOrNull
-            ?: data?.get(key)?.jsonPrimitive?.contentOrNull?.toLongOrNull()
+        val p1 = root[key] as? JsonPrimitive
+        val p2 = data?.get(key) as? JsonPrimitive
+        p1?.longOrNull ?: p1?.contentOrNull?.toLongOrNull()
+            ?: p2?.longOrNull ?: p2?.contentOrNull?.toLongOrNull()
     }
     val explicitSuccess = status == 1L || status == 200L ||
         dataStatus == 1L || dataStatus == 200L
@@ -938,10 +1319,11 @@ internal fun kugouApiResponseSucceeded(root: JsonObject): Boolean {
 /** Confirms Kugou Concept daily check-in on explicit success or already-claimed (131001). */
 internal fun classifyKugouDailyCheckInResponse(httpOk: Boolean, root: JsonObject?): Boolean {
     if (!httpOk || root == null) return false
-    val status = root["status"]?.jsonPrimitive?.longOrNull
-        ?: root["status"]?.jsonPrimitive?.contentOrNull?.toLongOrNull()
+    val statusPrim = root["status"] as? JsonPrimitive
+    val status = statusPrim?.longOrNull ?: statusPrim?.contentOrNull?.toLongOrNull()
     val code = listOf("error_code", "errcode", "err_code", "errorCode").firstNotNullOfOrNull { key ->
-        root[key]?.jsonPrimitive?.longOrNull ?: root[key]?.jsonPrimitive?.contentOrNull?.toLongOrNull()
+        val p = root[key] as? JsonPrimitive
+        p?.longOrNull ?: p?.contentOrNull?.toLongOrNull()
     } ?: 0L
     return code == 131001L || (status in setOf(1L, 200L) && code in setOf(0L, 200L))
 }
@@ -1172,6 +1554,11 @@ class PlatformAccountRepository @Inject internal constructor(
     private val pluginApp: PluginAppRepository,
 ) {
     private val client: OkHttpClient get() = clientProvider.get()
+    private data class CachedKugouEnrichment(val data: Map<String, String>, val cachedAtMs: Long)
+    private val kugouEnrichmentCache = object : LinkedHashMap<String, CachedKugouEnrichment>(64, 0.75f, true) {
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, CachedKugouEnrichment>?): Boolean =
+            size > 192
+    }
     private val albumCollectionWriteClient by lazy {
         client.newBuilder()
             .retryOnConnectionFailure(false).followRedirects(false).followSslRedirects(false)
@@ -1187,7 +1574,9 @@ class PlatformAccountRepository @Inject internal constructor(
     }
     private object Keys {
         val QQ = stringPreferencesKey("qq_cookie_encrypted")
+        val QQ_SESSION_GENERATION = stringPreferencesKey("qq_session_generation")
         val KUGOU = stringPreferencesKey("kugou_cookie_encrypted")
+        val KUGOU_SESSION_GENERATION = stringPreferencesKey("kugou_session_generation")
         val KUGOU_STANDARD = stringPreferencesKey("kugou_standard_cookie_encrypted")
         val KUGOU_CONCEPT = stringPreferencesKey("kugou_concept_cookie_encrypted")
         val KUGOU_BENEFIT_ATTEMPTS = stringSetPreferencesKey("kugou_concept_checkin_confirmed_v2")
@@ -1308,15 +1697,27 @@ class PlatformAccountRepository @Inject internal constructor(
     private val favoriteRestored = mutableSetOf<MusicSource>()
     private val favoriteReadLanes = KeyedRequestLanes<String>()
     private val favoriteWriteLanes = KeyedRequestLanes<String>()
+    private val sessionRefreshLanes = KeyedRequestLanes<MusicSource>()
+    @Volatile private var qqDailyMemoryCache: Triple<String, String, CachedPlatformDailyPayload>? = null
     private val favoriteCheckedAt = RecentAccessIndex<String>(maxEntries = 512, maxAgeMs = 30_000L)
     private val favoriteKnowledge = MutableStateFlow<Map<MusicSource, AccountFavoriteSnapshot>>(emptyMap())
     internal val favoriteSnapshots = favoriteKnowledge.asStateFlow()
     private val restoredCatalogAccounts = ConcurrentHashMap<MusicSource, String>()
-    private class ParsedAccount(val encrypted: String?, val session: PlatformSession?, val encryptedProfile: String? = null)
+    private class ParsedAccount(
+        val encrypted: String?,
+        val session: PlatformSession?,
+        val encryptedProfile: String? = null,
+        val sessionGeneration: String? = null,
+    )
     private class QishuiLogin(val encrypted: String, val cookie: String, val session: PlatformSession)
     private val qishuiLoginLock = Mutex()
     private val qishuiProfileLanes = KeyedRequestLanes<String>()
+    private val qishuiExpiredGenerations = MutableStateFlow<Set<String>>(emptySet())
     private val qishuiCollectionState = MutableStateFlow(QishuiLibraryCollectionState())
+    // The startup collector and qishuiLibraryCollection can touch session(QISHUI) during
+    // construction; both caches and qishuiExpiredGenerations must exist before them.
+    private val decryptedCookieCache = ConcurrentHashMap<MusicSource, Pair<String, String>>()
+    private val parsedAccounts = ConcurrentHashMap<MusicSource, ParsedAccount>()
     internal val qishuiLibraryCollection: Flow<QishuiLibraryCollectionState> = combine(session(MusicSource.QISHUI), qishuiCollectionState) { session, state ->
         if (session?.loggedIn == true && state.generation == session.credentialGeneration && state.accountId == session.userId) state
         else QishuiLibraryCollectionState(accountId = session?.userId.orEmpty(), generation = session?.credentialGeneration.orEmpty())
@@ -1324,10 +1725,14 @@ class PlatformAccountRepository @Inject internal constructor(
     private val qishuiCollectionReads = MetadataReadCoordinator<MetadataOwner, List<PlatformPlaylist>>(verificationScope)
     private val qishuiCollectionFiles = MetadataSnapshotFiles(java.io.File(context.filesDir, "qishui_library_collection_v1"), json,
         maximumFiles = 6, maximumTotalBytes = 16L * 1024 * 1024)
-    // The startup collector can receive persisted Qishui data on IO before this
-    // constructor returns. Both session caches must exist before init launches it.
-    private val decryptedCookieCache = ConcurrentHashMap<MusicSource, Pair<String, String>>()
-    private val parsedAccounts = ConcurrentHashMap<MusicSource, ParsedAccount>()
+    private val qqKeyRefreshMutex = Mutex()
+    private val qqKeyRefreshCooldownUntilMs = ConcurrentHashMap<String, Long>()
+    private val qqKeyLastRefreshedAtMs = ConcurrentHashMap<String, Long>()
+    private val qqKeyKnownExpiredDigests = ConcurrentHashMap.newKeySet<String>()
+    private val kugouTokenRefreshMutex = Mutex()
+    private val kugouTokenRefreshCooldownUntilMs = ConcurrentHashMap<String, Long>()
+    private val kugouTokenLastRefreshedAtMs = ConcurrentHashMap<String, Long>()
+    private val kugouTokenKnownExpiredDigests = ConcurrentHashMap.newKeySet<String>()
     private val _playlistMutations = MutableSharedFlow<PlatformPlaylistMutation>(extraBufferCapacity = 16)
     val playlistMutations = _playlistMutations.asSharedFlow()
 
@@ -1400,9 +1805,11 @@ class PlatformAccountRepository @Inject internal constructor(
     }
 
     private suspend fun metadataCredentialHash(source: MusicSource): String {
+        if (source in setOf(MusicSource.QQ, MusicSource.KUGOU, MusicSource.QISHUI, MusicSource.BODIAN)) {
+            val prefs = context.platformAccountStore.data.first()
+            return sessionGeneration(prefs, source).ifBlank { credentialDigest("") }
+        }
         val credential = when (source) {
-            MusicSource.QQ, MusicSource.KUGOU, MusicSource.QISHUI, MusicSource.BODIAN ->
-                context.platformAccountStore.data.first()[keyFor(source)].orEmpty()
             MusicSource.SPOTIFY -> {
                 val preferences = context.spotifyDataStore.data.first()
                 preferences[stringPreferencesKey("refresh_token")]?.takeIf(String::isNotBlank)
@@ -1412,6 +1819,19 @@ class PlatformAccountRepository @Inject internal constructor(
         }
         return credentialDigest(credential)
     }
+
+    private fun sessionGenerationKeyFor(source: MusicSource) = when (source) {
+        MusicSource.QQ -> Keys.QQ_SESSION_GENERATION
+        MusicSource.KUGOU -> Keys.KUGOU_SESSION_GENERATION
+        else -> null
+    }
+
+    private fun sessionGeneration(prefs: Preferences, source: MusicSource): String =
+        resolveStableSessionGeneration(
+            encryptedCredential = prefs[keyFor(source)],
+            persistedGeneration = sessionGenerationKeyFor(source)?.let { prefs[it] },
+            digest = ::credentialDigest,
+        )
 
     private fun credentialDigest(credential: String): String = MessageDigest.getInstance("SHA-256")
         .digest(credential.toByteArray()).joinToString("") { "%02x".format(it) }
@@ -1573,22 +1993,29 @@ class PlatformAccountRepository @Inject internal constructor(
         MusicSource.SPOTIFY -> spotify.status.map {
             PlatformSession(source, it.loggedIn, it.loggedIn, message = if (it.configured) "" else "缺少 Spotify Client ID")
         }
-        MusicSource.QISHUI -> context.platformAccountStore.data.map(::qishuiSession).distinctUntilChanged().flowOn(Dispatchers.IO)
+        MusicSource.QISHUI -> combine(context.platformAccountStore.data, qishuiExpiredGenerations) { prefs, expired ->
+            qishuiSession(prefs)?.let { session ->
+                if (session.loggedIn && session.credentialGeneration.isNotBlank() && session.credentialGeneration in expired) {
+                    session.copy(writeReady = false, sessionExpired = true, message = "汽水音乐登录已过期，请重新扫码登录")
+                } else session
+            }
+        }.distinctUntilChanged().flowOn(Dispatchers.IO)
         MusicSource.QQ, MusicSource.KUGOU, MusicSource.BODIAN ->
             kotlinx.coroutines.flow.combine(context.platformAccountStore.data, refreshedSessions) { prefs, refreshed ->
                 // Daily-cache edits in this DataStore must not decrypt/reparse each account again.
                 val encrypted = prefs[keyFor(source)]
+                val stableGen = sessionGeneration(prefs, source)
                 val base = parsedAccounts.compute(source) { _, previous ->
-                    if (previous != null && previous.encrypted == encrypted) previous
+                    if (previous != null && previous.encrypted == encrypted && previous.sessionGeneration == stableGen) previous
                     else ParsedAccount(encrypted, decryptCookie(prefs, source).takeIf(String::isNotBlank)?.let { cookie ->
                         val session = inspectSession(source, cookie)
-                        if (encrypted != null && source in setOf(MusicSource.QQ, MusicSource.KUGOU, MusicSource.BODIAN)) {
-                            session.copy(credentialGeneration = credentialDigest(encrypted))
+                        if (stableGen.isNotBlank() && source in setOf(MusicSource.QQ, MusicSource.KUGOU, MusicSource.BODIAN)) {
+                            session.copy(credentialGeneration = stableGen)
                         } else session
-                    })
+                    }, sessionGeneration = stableGen)
                 }?.session
                 val merged = refreshed[source]?.takeIf { cached ->
-                    base != null && cached.userId == base.userId && cached.loggedIn == base.loggedIn &&
+                    base != null && cached.userId == base.userId &&
                         cached.kugouEdition == base.kugouEdition && cached.credentialGeneration == base.credentialGeneration
                 } ?: base
                 merged?.let { active ->
@@ -1884,51 +2311,75 @@ class PlatformAccountRepository @Inject internal constructor(
 
     /** 重新读取账号公开资料与会员状态；失败时保留可用的本地登录资料。 */
     suspend fun refreshSession(source: MusicSource): PlatformSession? = withContext(Dispatchers.IO) {
-        if (source == MusicSource.QISHUI) {
-            val login = captureQishuiLogin() ?: return@withContext null
-            return@withContext try {
-                identifyQishuiLogin(login, force = true).session
+        sessionRefreshLanes.withLock(source) {
+            if (source == MusicSource.QISHUI) {
+                val login = captureQishuiLogin() ?: return@withLock null
+                return@withLock try {
+                    val identified = identifyQishuiLogin(login, force = true).session
+                    if (login.session.credentialGeneration.isNotBlank()) {
+                        qishuiExpiredGenerations.update { it - login.session.credentialGeneration }
+                    }
+                    identified.copy(sessionExpired = false)
+                } catch (cancelled: CancellationException) {
+                    throw cancelled
+                } catch (error: Exception) {
+                    val current = requireQishuiLogin(login)
+                    reportQishuiProfileFailure(login, error)
+                    if (isQishuiAuthExpiredError(error) && login.session.credentialGeneration.isNotBlank()) {
+                        qishuiExpiredGenerations.update { it + login.session.credentialGeneration }
+                        current.copy(writeReady = false, sessionExpired = true, message = "汽水音乐登录已过期，请重新扫码登录")
+                    } else {
+                        current
+                    }
+                }
+            }
+            if (source !in setOf(MusicSource.QQ, MusicSource.KUGOU, MusicSource.BODIAN)) return@withLock null
+            val prefs = context.platformAccountStore.data.first()
+            val encrypted = prefs[keyFor(source)]
+            val cookie = decryptCookie(prefs, source)
+            if (cookie.isBlank()) {
+                refreshedSessions.update { it - source }
+                return@withLock null
+            }
+            val parsed = inspectSession(source, cookie)
+            val initialGen = sessionGeneration(prefs, source)
+            val base = if (initialGen.isNotBlank() && source in setOf(MusicSource.QQ, MusicSource.KUGOU, MusicSource.BODIAN)) {
+                parsed.copy(credentialGeneration = initialGen)
+            } else parsed
+            val refreshed = try {
+                when (source) {
+                    MusicSource.QQ -> refreshQqSession(base, cookie)
+                    MusicSource.KUGOU -> refreshKugouSession(base, cookie)
+                    MusicSource.BODIAN -> refreshBodianSession(base, cookie)
+                    else -> base
+                }
             } catch (cancelled: CancellationException) {
                 throw cancelled
-            } catch (error: Exception) {
-                val current = requireQishuiLogin(login)
-                reportQishuiProfileFailure(login, error)
-                current
+            } catch (error: BodianApiException) {
+                if (error.signedOut) {
+                    base.copy(
+                        loggedIn = true,
+                        writeReady = false,
+                        sessionExpired = true,
+                        message = "波点音乐登录已过期，请重新扫码登录",
+                    )
+                } else base
+            } catch (_: Exception) { base }
+            val latestPrefs = context.platformAccountStore.data.first()
+            val latestEncrypted = latestPrefs[keyFor(source)]
+            if (latestEncrypted == null) return@withLock null
+            val latestGen = sessionGeneration(latestPrefs, source)
+            val stillCurrentAccount = latestEncrypted == encrypted ||
+                (refreshed.credentialGeneration.isNotBlank() && refreshed.credentialGeneration == latestGen)
+            if (!stillCurrentAccount) return@withLock session(source).first()
+            refreshedSessions.update { it + (source to refreshed) }
+            if (source == MusicSource.KUGOU && !refreshed.sessionExpired && refreshed.kugouEdition == KugouClientEdition.CONCEPT) {
+                verificationScope.launch { maintainKugouConceptBenefit() }
+            } else if (source == MusicSource.BODIAN && refreshed.loggedIn && !refreshed.sessionExpired) {
+                verificationScope.launch { maintainBodianDailyCheckIn() }
             }
+            refreshed
         }
-        if (source !in setOf(MusicSource.QQ, MusicSource.KUGOU, MusicSource.BODIAN)) return@withContext null
-        val prefs = context.platformAccountStore.data.first()
-        val encrypted = prefs[keyFor(source)]
-        val cookie = decryptCookie(prefs, source)
-        if (cookie.isBlank()) {
-            refreshedSessions.update { it - source }
-            return@withContext null
-        }
-        val parsed = inspectSession(source, cookie)
-        val base = if (encrypted != null && source in setOf(MusicSource.QQ, MusicSource.KUGOU, MusicSource.BODIAN)) {
-            parsed.copy(credentialGeneration = credentialDigest(encrypted))
-        } else parsed
-        val refreshed = try {
-            when (source) {
-                MusicSource.QQ -> refreshQqSession(base, cookie)
-                MusicSource.KUGOU -> refreshKugouSession(base, cookie)
-                MusicSource.BODIAN -> refreshBodianSession(base, cookie)
-                else -> base
-            }
-        } catch (cancelled: CancellationException) {
-            throw cancelled
-        } catch (error: BodianApiException) {
-            if (error.signedOut) base.copy(loggedIn = false, writeReady = false, vipKnown = false, vipType = 0)
-            else base
-        } catch (_: Exception) { base }
-        if (context.platformAccountStore.data.first()[keyFor(source)] != encrypted) return@withContext session(source).first()
-        refreshedSessions.update { it + (source to refreshed) }
-        if (source == MusicSource.KUGOU && refreshed.kugouEdition == KugouClientEdition.CONCEPT) {
-            verificationScope.launch { maintainKugouConceptBenefit() }
-        } else if (source == MusicSource.BODIAN && refreshed.loggedIn) {
-            verificationScope.launch { maintainBodianDailyCheckIn() }
-        }
-        refreshed
     }
 
     suspend fun saveWebCookies(source: MusicSource, cookieFragments: List<String>): PlatformSession {
@@ -1971,17 +2422,34 @@ class PlatformAccountRepository @Inject internal constructor(
     }.distinctUntilChanged()
 
     internal suspend fun useSavedKugouEdition(edition: KugouClientEdition): PlatformSession {
-        val encrypted = context.platformAccountStore.data.first()[kugouEditionKey(edition)]
+        val key = kugouEditionKey(edition)
+        val encrypted = context.platformAccountStore.data.first()[key]
         check(!encrypted.isNullOrBlank()) { "请先扫码登录${edition.displayName}" }
-        return saveKugouQrCookies(edition, crypto.decrypt(encrypted))
+        val decrypted = try {
+            crypto.decrypt(encrypted)
+        } catch (_: Exception) {
+            context.platformAccountStore.edit { it.remove(key) }
+            throw IllegalStateException("本地保存的${edition.displayName}登录信息已失效，请重新扫码登录")
+        }
+        return saveKugouQrCookies(edition, decrypted)
     }
 
     private suspend fun persistPlatformCookie(source: MusicSource, cookie: String): PlatformSession {
         val session = inspectSession(source, cookie)
         check(session.loggedIn) { session.message.ifBlank { "${source.displayName}登录票据不完整" } }
         return withMetadataCredentialChange(source) {
-            if (source == MusicSource.KUGOU || source == MusicSource.BODIAN) refreshedSessions.update { it - source }
+            if (source in setOf(MusicSource.QQ, MusicSource.KUGOU, MusicSource.BODIAN)) refreshedSessions.update { it - source }
+            if (source == MusicSource.QQ) {
+                qqKeyKnownExpiredDigests.clear()
+                qqKeyRefreshCooldownUntilMs.clear()
+            } else if (source == MusicSource.KUGOU) {
+                kugouTokenKnownExpiredDigests.clear()
+                kugouTokenRefreshCooldownUntilMs.clear()
+            } else if (source == MusicSource.QISHUI) {
+                qishuiExpiredGenerations.value = emptySet()
+            }
             val encrypted = crypto.encrypt(cookie)
+            val loginGeneration = credentialDigest(encrypted)
             context.platformAccountStore.edit { prefs ->
                 if (source == MusicSource.KUGOU) {
                     val previous = decryptCookie(prefs, source)
@@ -1996,11 +2464,14 @@ class PlatformAccountRepository @Inject internal constructor(
                     prefs.remove(Keys.QISHUI_DAILY_SONGS)
                 }
                 prefs[keyFor(source)] = encrypted
+                sessionGenerationKeyFor(source)?.let { prefs[it] = loginGeneration }
             }
             dailyPreviewState(source).bind(session.userId)
             dailySongsCache.update { caches -> caches.filter { (provider, value) -> provider != source || value.accountId == session.userId } }
             if (source in setOf(MusicSource.QQ, MusicSource.KUGOU, MusicSource.BODIAN)) restoreLiked(source)
-            if (source == MusicSource.QQ || source == MusicSource.QISHUI) session.copy(credentialGeneration = credentialDigest(encrypted)) else session
+            if (source in setOf(MusicSource.QQ, MusicSource.KUGOU, MusicSource.QISHUI, MusicSource.BODIAN)) {
+                session.copy(credentialGeneration = loginGeneration)
+            } else session
         }
     }
 
@@ -2099,7 +2570,9 @@ class PlatformAccountRepository @Inject internal constructor(
                 kept.add(marker)
                 current[Keys.KUGOU_BENEFIT_ATTEMPTS] = kept
             }
-            if (usingActive && context.platformAccountStore.data.first()[Keys.KUGOU] == prefs[Keys.KUGOU]) {
+            if (usingActive && sessionGeneration(context.platformAccountStore.data.first(), MusicSource.KUGOU) ==
+                sessionGeneration(prefs, MusicSource.KUGOU)
+            ) {
                 refreshSession(MusicSource.KUGOU)
             }
         } else {
@@ -2172,12 +2645,13 @@ class PlatformAccountRepository @Inject internal constructor(
         dailyPreviewState(source).clear()
         if (source == MusicSource.SPOTIFY) spotify.logout()
         else {
-            context.platformAccountStore.edit {
-                it.remove(keyFor(source))
-                if (source == MusicSource.QISHUI) it.remove(Keys.QISHUI_PROFILE)
+            context.platformAccountStore.edit { prefs ->
+                prefs.remove(keyFor(source))
+                sessionGenerationKeyFor(source)?.let(prefs::remove)
+                if (source == MusicSource.QISHUI) prefs.remove(Keys.QISHUI_PROFILE)
                 if (source == MusicSource.KUGOU) {
-                    it.remove(Keys.KUGOU_STANDARD)
-                    it.remove(Keys.KUGOU_CONCEPT)
+                    prefs.remove(Keys.KUGOU_STANDARD)
+                    prefs.remove(Keys.KUGOU_CONCEPT)
                 }
             }
             if (source == MusicSource.QISHUI) qishuiPassport.clearSessionCookies()
@@ -2561,11 +3035,18 @@ class PlatformAccountRepository @Inject internal constructor(
                         if (requestedAccount.orEmpty() != read.accountId || !state.isCurrent(read)) {
                             throw CancellationException("Account changed")
                         }
+                        val prevConfirmed = state.confirmed
                         if (requestedAccount == read.accountId &&
                             state.acceptRead(read, key, liked, System.currentTimeMillis())) {
                             favoriteCheckedAt.mark(key)
+                            val updatedConfirmed = state.confirmed
+                            val stateChanged = prevConfirmed == null ||
+                                updatedConfirmed?.complete != prevConfirmed.complete ||
+                                updatedConfirmed?.known != prevConfirmed.known
                             publishFavoriteState(song.source, state)
-                            persistFavoriteState(song.source, state)
+                            if (stateChanged) {
+                                persistFavoriteState(song.source, state)
+                            }
                         }
                         state.lookup(key) ?: liked
                     } else {
@@ -2804,7 +3285,7 @@ class PlatformAccountRepository @Inject internal constructor(
                 val favorite = cachedPlaylists(MusicSource.KUGOU).firstOrNull { it.favorite }
                     ?: loadPlaylists(MusicSource.KUGOU).firstOrNull { it.favorite }
                     ?: error("酷狗喜欢歌单尚未加载，保留已有收藏状态")
-                kugouFindFileId(favorite.id, song.remoteId.orEmpty(), cookie) != null
+                kugouFindFileId(favorite.id, kugouSongLookupHashes(song), cookie) != null
             }
             MusicSource.BODIAN -> bodianIsSongLiked(song)
             else -> false
@@ -2866,7 +3347,7 @@ class PlatformAccountRepository @Inject internal constructor(
                     } else null
                     if (items.isEmpty() && start == 0) {
                         // Fallback in case the account stores collected artists inside the mixed collect/4 list.
-                        val fallback = runCatching {
+                        val fallback = try {
                             bodianApi.get(
                                 path = "service/collect/$BODIAN_SOURCE_OTHERS/list",
                                 params = mapOf("userId" to auth.uid, "fromUid" to auth.uid, "pn" to "1", "rn" to size.toString()),
@@ -2874,7 +3355,11 @@ class PlatformAccountRepository @Inject internal constructor(
                             ).bodianArray("playLists", "list")
                                 .filter { it.bodianInt("sourceType", "source") == BODIAN_SOURCE_ARTIST }
                                 .mapNotNull(::parseBodianArtist)
-                        }.getOrDefault(emptyList())
+                        } catch (cancelled: CancellationException) {
+                            throw cancelled
+                        } catch (_: Exception) {
+                            emptyList()
+                        }
                         if (fallback.isNotEmpty()) items = fallback
                     }
                     com.songguomusic.app.data.model.AccountCollectionPage(artists = items, nextOffset = next)
@@ -2973,7 +3458,7 @@ class PlatformAccountRepository @Inject internal constructor(
                 val euin = listOf("encryptUin", "euin", "wxuin").firstNotNullOfOrNull { values[it]?.takeIf(String::isNotBlank) }
                     ?: run {
                         val url = "https://c.y.qq.com/rsc/fcgi-bin/fcg_get_profile_homepage.fcg?cid=205360838&userid=${qqUin(cookie)}&reqfrom=1&format=json"
-                        val profile = getReadJson(url, cookie, "https://y.qq.com/")
+                        val profile = getReadJson(url, qqRequestCookie(cookie), "https://y.qq.com/")
                         findText(profile, setOf("encrypt_uin", "encryptUin", "EncryptedUin", "encryptuin"))
                     } ?: error("QQ 账号缺少收藏目录标识，请重新登录")
                 val authKey = listOf("qm_keyst", "qqmusic_key", "music_key", "musickey", "p_skey", "skey")
@@ -3517,7 +4002,8 @@ class PlatformAccountRepository @Inject internal constructor(
         if (!forceRefresh && retained != null) {
             val state = catalogRefresh.value[source]?.takeIf { it.owner == owner }?.state ?: MetadataRefreshState()
             publishCatalogRefresh(owner, state.copy(updatedAtMs = retained.updatedAtMs, isCached = true))
-            val bodianLegacyZeroCounts = source == MusicSource.BODIAN && retained.value.any { it.trackCount == 0 }
+            val bodianLegacyZeroCounts = source == MusicSource.BODIAN &&
+                retained.value.any { it.trackCount == 0 && it.platformData["bodian_count_v"] != "2" }
             if (!retained.isFresh() || bodianLegacyZeroCounts) refreshPlaylistsInBackground(source)
             return@withContext retained.value
         }
@@ -3875,7 +4361,12 @@ class PlatformAccountRepository @Inject internal constructor(
         bodianCollectWrite(BODIAN_SOURCE_OTHERS, parsed.rawId, collect, auth)
         requireMetadataOwner(owner)
         catalogReads.invalidate { it.source == source }
-        runCatching { loadPlaylists(source, forceRefresh = true) }
+        try {
+            loadPlaylists(source, forceRefresh = true)
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (_: Exception) {
+        }
         _playlistMutations.emit(PlatformPlaylistMutation(source, playlistId))
     }
 
@@ -4185,10 +4676,12 @@ class PlatformAccountRepository @Inject internal constructor(
             toggleLiked(song, currentlyLiked = true, expectedOwner = expectedOwner)
             return@withContext
         }
-        val boundCookie = if (expectedOwner == null) null else requireCookie(playlist.source, expectedOwner)
+        val boundCookie = if (playlist.source in setOf(MusicSource.KUGOU, MusicSource.BODIAN)) {
+            requireCookie(playlist.source, expectedOwner ?: accountId)
+        } else null
         when (playlist.source) {
             MusicSource.KUGOU -> kugouRemove(playlist, song, boundCookie)
-            MusicSource.BODIAN -> bodianRemoveSong(playlist, song, boundCookie ?: requireCookie(MusicSource.BODIAN))
+            MusicSource.BODIAN -> bodianRemoveSong(playlist, song, requireNotNull(boundCookie))
             else -> error("该来源不支持从云端歌单移除")
         }
         requireMetadataOwner(owner)
@@ -4234,11 +4727,13 @@ class PlatformAccountRepository @Inject internal constructor(
         check(expectedOwner == null || playlist.source in setOf(MusicSource.QQ, MusicSource.KUGOU, MusicSource.BODIAN)) {
             "该来源暂不支持账号隔离的批量写入"
         }
-        val boundCookie = if (expectedOwner == null) null else requireCookie(playlist.source, expectedOwner)
+        val boundCookie = if (playlist.source in setOf(MusicSource.KUGOU, MusicSource.BODIAN)) {
+            requireCookie(playlist.source, expectedOwner ?: accountId)
+        } else null
         when (song.source) {
             MusicSource.SPOTIFY -> spotify.addToPlaylist(playlist.id, song)
             MusicSource.KUGOU -> kugouAdd(playlist, song, boundCookie)
-            MusicSource.BODIAN -> bodianAddSong(playlist, song, boundCookie ?: requireCookie(MusicSource.BODIAN))
+            MusicSource.BODIAN -> bodianAddSong(playlist, song, requireNotNull(boundCookie))
             MusicSource.QISHUI -> error("汽水音乐仅同步歌单目录")
             else -> error("该来源不支持云端歌单写入")
         }
@@ -4273,7 +4768,7 @@ class PlatformAccountRepository @Inject internal constructor(
         _playlistMutations.emit(PlatformPlaylistMutation(playlist.source, playlist.id))
     }
 
-    private val qqDailyReadClient = client.newBuilder().followRedirects(false).followSslRedirects(false).build()
+    private val qqDailyReadClient by lazy { client.newBuilder().followRedirects(false).followSslRedirects(false).build() }
 
     private suspend fun loadAccountQqDaily(forceRefresh: Boolean, allowStaleOnFailure: Boolean): List<Song> {
         val source = MusicSource.QQ
@@ -4282,24 +4777,29 @@ class PlatformAccountRepository @Inject internal constructor(
         val requestedAt = System.currentTimeMillis()
         return dailySongLoadLocks.computeIfAbsent(source) { Mutex() }.withLock {
             val prefs = store.data.first()
-            val credential = prefs[Keys.QQ]
+            val sessionGen = sessionGeneration(prefs, source)
             val cookie = decryptCookie(prefs, source)
             val owner = qqUin(cookie)
-            if (credential == null || owner.isBlank()) {
+            if (sessionGen.isBlank() || owner.isBlank()) {
                 preview.clear()
                 return@withLock emptyList()
             }
             val window = currentDailyWindowDate()
             val token = preview.bind(owner)
-            fun isCurrent(latest: Preferences): Boolean = latest[Keys.QQ] == credential &&
+            fun isCurrent(latest: Preferences): Boolean = sessionGeneration(latest, source) == sessionGen &&
                 preview.isCurrent(token) && currentDailyWindowDate() == window
             suspend fun checkSession() {
                 currentCoroutineContext().ensureActive()
                 check(isCurrent(store.data.first())) { "QQ 音乐账号或推荐日期已变化，请重新加载每日推荐" }
             }
-            val cached = prefs[Keys.QQ_DAILY_SONGS]?.let { encoded ->
-                runCatching { json.decodeFromString<CachedPlatformDailyPayload>(encoded) }.getOrNull()
-            }?.takeIf { it.canRestore(source, owner, window) }
+            val cached = qqDailyMemoryCache
+                ?.takeIf { (gen, own, payload) -> gen == sessionGen && own == owner && payload.canRestore(source, owner, window) }
+                ?.third
+                ?: prefs[Keys.QQ_DAILY_SONGS]?.let { encoded ->
+                    runCatching { json.decodeFromString<CachedPlatformDailyPayload>(encoded) }.getOrNull()
+                }?.takeIf { it.canRestore(source, owner, window) }?.also {
+                    qqDailyMemoryCache = Triple(sessionGen, owner, it)
+                }
             val result = try {
                 val values = normalizeQqQrCookies(cookieMap(cookie))
                 val comm = qqDailyAccountComm(values, owner)
@@ -4314,6 +4814,7 @@ class PlatformAccountRepository @Inject internal constructor(
             } catch (failure: Exception) {
                 checkSession()
                 if (!isTransientMetadataFailure(failure)) {
+                    qqDailyMemoryCache = null
                     preview.discard(token)
                     store.edit { latest -> if (isCurrent(latest)) latest.remove(Keys.QQ_DAILY_SONGS) }
                     throw failure
@@ -4321,9 +4822,12 @@ class PlatformAccountRepository @Inject internal constructor(
                 if (!allowStaleOnFailure || cached == null) throw failure
                 cached
             }
-            if (result !== cached) store.edit { latest ->
-                check(isCurrent(latest)) { "QQ 音乐账号或推荐日期已变化，请重新加载每日推荐" }
-                latest[Keys.QQ_DAILY_SONGS] = json.encodeToString(result)
+            if (result !== cached) {
+                store.edit { latest ->
+                    check(isCurrent(latest)) { "QQ 音乐账号或推荐日期已变化，请重新加载每日推荐" }
+                    latest[Keys.QQ_DAILY_SONGS] = json.encodeToString(result)
+                }
+                qqDailyMemoryCache = Triple(sessionGen, owner, result)
             }
             checkSession()
             check(preview.publish(token, window, result.songs, qualityReady = true)) { "每日推荐已更新，请重新加载" }
@@ -4396,21 +4900,49 @@ class PlatformAccountRepository @Inject internal constructor(
      * Completes the exact 128/320/FLAC/Hi-Res media hashes for old cached and daily rows.
      * Kugou's KMR detail endpoint is keyed by album-audio ID and returns these resources together.
      */
-    suspend fun enrichKugouPlaybackSong(song: Song, playbackCookie: String? = null): Song {
+    suspend fun enrichKugouPlaybackSong(
+        song: Song,
+        playbackCookie: String? = null,
+        requestedQuality: com.songguomusic.app.data.model.PlaybackQuality? = null,
+    ): Song {
         if (song.source != MusicSource.KUGOU) return song
         val existing = song.platformData
         if (listOf("file_hash", "hq_hash", "sq_hash", "res_hash").all {
                 existing[it]?.length == 32
             }) return song
+        val requestedHashAlreadyPresent = when (requestedQuality) {
+            com.songguomusic.app.data.model.PlaybackQuality.STANDARD -> existing["file_hash"]?.length == 32
+            com.songguomusic.app.data.model.PlaybackQuality.HIGH -> existing["hq_hash"]?.length == 32
+            com.songguomusic.app.data.model.PlaybackQuality.LOSSLESS -> existing["sq_hash"]?.length == 32
+            else -> false
+        }
+        if (requestedHashAlreadyPresent) return song
         val cookie = playbackCookie ?: cookieOrNull(MusicSource.KUGOU)
         var working = song
         var albumAudioId = working.platformData["album_audio_id"]?.toLongOrNull()?.takeIf { it > 0L }
+        val enrichCacheKey = (albumAudioId?.let { "aaid:$it" }
+            ?: working.remoteId?.trim()?.lowercase()?.takeIf { it.length == 32 }?.let { "hash:$it" })
+            ?.let { "$it:${cookie != null}" }
+        if (enrichCacheKey != null) {
+            val nowMs = System.currentTimeMillis()
+            val cached = synchronized(kugouEnrichmentCache) {
+                kugouEnrichmentCache[enrichCacheKey]?.takeIf { nowMs - it.cachedAtMs < 15 * 60_000L }
+            }
+            if (cached != null) {
+                return if (cached.data.isEmpty()) working
+                else working.copy(
+                    remoteId = working.remoteId?.takeIf(String::isNotBlank) ?: cached.data["hash"],
+                    platformData = working.platformData + cached.data,
+                )
+            }
+        }
+        var hydratedFields: Map<String, String> = emptyMap()
         // Listening History replays reconstruct Kugou tracks with only remoteId (hash) and empty
         // platformData. Hydrate album_audio_id, album_id, and quality hashes from /api/v3/song/info.
         if (albumAudioId == null) {
             val hash = working.remoteId?.trim()?.takeIf { it.length == 32 }
             if (hash != null) {
-                val infoRoot = runCatching {
+                val infoRoot = try {
                     val req = Request.Builder()
                         .url("https://m.kugou.com/api/v3/song/info?hash=${Uri.encode(hash)}")
                         .get()
@@ -4418,8 +4950,12 @@ class PlatformAccountRepository @Inject internal constructor(
                         .header("User-Agent", KUGOU_PC_UA)
                         .apply { cookie?.let { header("Cookie", kugouRequestCookie(it)) } }
                         .build()
-                    executeJson(req)
-                }.getOrNull()
+                    executeReadJson(req)
+                } catch (cancelled: CancellationException) {
+                    throw cancelled
+                } catch (_: Exception) {
+                    null
+                }
                 val infoData = infoRoot?.obj("data")
                 if (infoData != null) {
                     val extra = infoData.obj("extra")
@@ -4434,20 +4970,29 @@ class PlatformAccountRepository @Inject internal constructor(
                         extra?.firstText("highhash", "hash_high")?.takeIf { it.length == 32 }?.let { put("res_hash", it) }
                     }
                     if (hydrated.isNotEmpty()) {
+                        hydratedFields = hydrated
                         working = working.copy(platformData = working.platformData + hydrated)
                         albumAudioId = working.platformData["album_audio_id"]?.toLongOrNull()?.takeIf { it > 0L }
                     }
                 }
             }
         }
-        if (albumAudioId == null || cookie == null) return working
+        if (albumAudioId == null || cookie == null) {
+            if (enrichCacheKey != null && hydratedFields.isNotEmpty()) {
+                synchronized(kugouEnrichmentCache) {
+                    kugouEnrichmentCache[enrichCacheKey] = CachedKugouEnrichment(hydratedFields, System.currentTimeMillis())
+                }
+            }
+            return working
+        }
         val body = buildJsonObject {
             put("data", buildJsonArray {
                 add(buildJsonObject { put("entity_id", albumAudioId) })
             })
             put("fields", "base,audio_info,album_info")
         }
-        val root = runCatching {
+        var kmrSucceeded = false
+        val root = try {
             kugouAndroidPost(
                 endpoint = "https://gateway.kugou.com/kmr/v2/audio",
                 router = "openapi.kugou.com",
@@ -4455,17 +5000,27 @@ class PlatformAccountRepository @Inject internal constructor(
                 cookie = cookie,
                 failureMessage = "酷狗音质信息加载失败",
                 extraHeaders = mapOf("KG-TID" to "238"),
-            )
-        }.onFailure { error ->
+                readOnly = true,
+            ).also { kmrSucceeded = true }
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (error: Exception) {
             Log.w(
                 "SongguoMusicQuality",
                 "event=metadata source=KUGOU endpoint=kmr_v2 result=error " +
                     "errorClass=${error.javaClass.simpleName}",
             )
-        }.getOrNull() ?: return working
+            null
+        } ?: return working
         val item = findFirstArray(root, setOf("data", "info", "list"))
-            .firstOrNull() as? JsonObject ?: return working
-        val resources = kugouResourceData(item)
+            .firstOrNull() as? JsonObject
+        val resources = item?.let(::kugouResourceData).orEmpty()
+        val combined = hydratedFields + resources
+        if (kmrSucceeded && enrichCacheKey != null) {
+            synchronized(kugouEnrichmentCache) {
+                kugouEnrichmentCache[enrichCacheKey] = CachedKugouEnrichment(combined, System.currentTimeMillis())
+            }
+        }
         if (resources.isEmpty()) return working
         Log.i(
             "SongguoMusicQuality",
@@ -5019,7 +5574,7 @@ class PlatformAccountRepository @Inject internal constructor(
         val text = body.trim()
         val jsonText = if (text.startsWith('{')) text else {
             val open = text.indexOf('(')
-            if (open <= 0 || !text.substring(0, open).trim().matches(Regex("[a-zA-Z_$][a-zA-Z0-9_$.]*"))) return null
+            if (open <= 0 || !QQ_JSONP_CALLBACK_REGEX.matches(text.substring(0, open).trim())) return null
             val call = text.removeSuffix(";").trimEnd()
             if (!call.endsWith(')')) return null
             call.substring(open + 1, call.length - 1)
@@ -5098,11 +5653,11 @@ class PlatformAccountRepository @Inject internal constructor(
         val orderedPlaylists = orderKugouPlaylists(playlistsWithSystemCovers)
         val creator = orderedPlaylists.firstOrNull { it.owned && it.creatorName.isNotBlank() }?.creatorName
         if (!creator.isNullOrBlank()) {
-            refreshedSessions.value[MusicSource.KUGOU]?.let { cached ->
-                if (cached.nickname.isBlank()) {
-                    refreshedSessions.value = refreshedSessions.value +
-                        (MusicSource.KUGOU to cached.copy(nickname = creator))
-                }
+            refreshedSessions.update { current ->
+                val cached = current[MusicSource.KUGOU]
+                if (cached != null && cached.nickname.isBlank() && cached.userId == auth.userId) {
+                    current + (MusicSource.KUGOU to cached.copy(nickname = creator))
+                } else current
             }
         }
         return orderedPlaylists
@@ -5282,10 +5837,7 @@ class PlatformAccountRepository @Inject internal constructor(
                     check(response.isSuccessful) { "酷狗收藏歌单 HTTP ${response.code}" }
                     response.body?.string().orEmpty()
                 }
-                val payload = Regex(
-                    "window\\.\\\$output\\s*=\\s*(\\{.*?})\\s*;\\s*</script>",
-                    setOf(RegexOption.DOT_MATCHES_ALL),
-                ).find(html)?.groupValues?.getOrNull(1) ?: error("酷狗收藏歌单内容不可用")
+                val payload = KUGOU_HTML_OUTPUT_REGEX.find(html)?.groupValues?.getOrNull(1) ?: error("酷狗收藏歌单内容不可用")
                 (json.parseToJsonElement(payload) as? JsonObject)?.obj("info")?.array("songs")
                     .orEmpty().mapNotNull { (it as? JsonObject)?.let(::kugouSong) }
             } else {
@@ -5405,7 +5957,7 @@ class PlatformAccountRepository @Inject internal constructor(
     }
 
     private suspend fun kugouVipInfo(cookie: String): JsonObject {
-        runCatching {
+        readAttemptOrNull {
             val auth = kugouAuth(cookie)
             val now = System.currentTimeMillis().div(1000).toString()
             val params = linkedMapOf(
@@ -5420,12 +5972,12 @@ class PlatformAccountRepository @Inject internal constructor(
             executeJson(
                 Request.Builder().url(url).get().header("Cookie", kugouRequestCookie(cookie))
                     .header("User-Agent", KUGOU_ANDROID_UA).header("dfid", auth.dfid)
-                    .header("clienttime", now).header("mid", auth.mid).header("kg-rc", "1")
+                    .header("clienttime", params["clienttime"] ?: now).header("mid", auth.mid).header("kg-rc", "1")
                     .header("kg-thash", "5d816a0").header("kg-rec", "1")
                     .header("kg-rf", "B9EDA08A64250DEFFBCADDEE00F8F25F").build(),
             )
-        }.getOrNull()?.let { root ->
-            if (kugouVipState(root, KugouClientEdition.fromCookie(cookie)).first) return root
+        }?.let { root ->
+            if (isKugouAuthExpired(root) || kugouVipState(root, KugouClientEdition.fromCookie(cookie)).first) return root
         }
         return executeJson(
             Request.Builder().url("https://vip.kugou.com/recharge/roleinfo").get()
@@ -5498,7 +6050,7 @@ class PlatformAccountRepository @Inject internal constructor(
             albumCollectionOneShotBody(rawBody) else rawBody)
             .header("Cookie", kugouRequestCookie(cookie)).header("Content-Type", "application/json")
             .header("User-Agent", KUGOU_ANDROID_UA).header("dfid", auth.dfid)
-            .header("clienttime", now).header("mid", auth.mid).header("kg-rc", "1")
+            .header("clienttime", params["clienttime"] ?: now).header("mid", auth.mid).header("kg-rc", "1")
             .header("kg-thash", "5d816a0").header("kg-rec", "1")
             .header("kg-rf", "B9EDA08A64250DEFFBCADDEE00F8F25F")
             .apply {
@@ -5580,7 +6132,7 @@ class PlatformAccountRepository @Inject internal constructor(
             put("token", auth.token)
         }.toString()
         val rsa = Cipher.getInstance("RSA/ECB/PKCS1Padding").apply {
-            init(Cipher.ENCRYPT_MODE, KUGOU_DELETE_PUBLIC_KEY)
+            init(Cipher.ENCRYPT_MODE, auth.edition.devicePublicKey())
         }.doFinal(rsaPayload.toByteArray(Charsets.UTF_8))
             .joinToString("") { "%02X".format(it.toInt() and 0xff) }
 
@@ -5693,7 +6245,7 @@ class PlatformAccountRepository @Inject internal constructor(
                 song.platformData["fileid_listid"] == rawListId
             }
             val fileId = scopedFileId
-                ?: kugouFindFileId(favorite.id, song.remoteId.orEmpty(), cookie)
+                ?: kugouFindFileId(favorite.id, kugouSongLookupHashes(song), cookie)
                 ?: error("酷狗收藏歌单中未找到该歌曲，未执行删除")
             val numericFileId = fileId.toLongOrNull() ?: error("酷狗歌曲文件 ID 无效：$fileId")
             val body = buildJsonObject {
@@ -5714,15 +6266,34 @@ class PlatformAccountRepository @Inject internal constructor(
         }
     }
 
-    private suspend fun kugouFindFileId(listId: String, targetHash: String, cookie: String): String? {
+    private fun kugouSongLookupHashes(song: Song): Set<String> = buildSet {
+        listOf(
+            song.remoteId,
+            song.platformData["hash"],
+            song.platformData["file_hash"],
+            song.platformData["hq_hash"],
+            song.platformData["sq_hash"],
+            song.platformData["res_hash"],
+            song.platformData["hash_320"],
+            song.platformData["hash_flac"],
+            song.platformData["hash_high"],
+        ).forEach { candidate ->
+            candidate?.trim()?.takeIf { it.isNotEmpty() }?.lowercase()?.let(::add)
+        }
+    }
+
+    private suspend fun kugouFindFileId(listId: String, targetHashes: Set<String>, cookie: String): String? {
+        if (targetHashes.isEmpty()) return null
         val auth = kugouAuth(cookie)
         val rawListId = kugouListId(listId)
         check(rawListId.all(Char::isDigit)) { "酷狗歌单 ID 无效：$rawListId" }
+        val pageSize = KUGOU_SONG_PAGE_SIZE
         suspend fun page(page: Int): Pair<JsonArray, Int> {
             val body = buildJsonObject {
                 put("listid", rawListId); put("userid", auth.userId)
-                put("area_code", 1); put("pagesize", 50); put("page", page); put("type", 0)
+                put("area_code", 1); put("pagesize", pageSize); put("page", page); put("type", 0)
                 put("token", auth.token); put("allplatform", 1); put("show_cover", 1)
+                put("show_relate_goods", 1)
             }
             val root = kugouAndroidPost(
                 "https://gateway.kugou.com/v4/get_list_all_file",
@@ -5736,25 +6307,47 @@ class PlatformAccountRepository @Inject internal constructor(
             val total = root.obj("data")?.numberOf("count", "total") ?: 0
             return rows to total
         }
-        val (firstRows, total) = page(1)
-        val lastPage = ((total.coerceAtLeast(firstRows.size) + 49) / 50).coerceAtLeast(1)
-        val pageOrder = buildList {
-            for (value in lastPage downTo 1) add(value)
-        }
-        for (pageNumber in pageOrder) {
-            val rows = if (pageNumber == 1) firstRows else page(pageNumber).first
+        fun findInRows(rows: JsonArray): String? {
             rows.forEach { raw ->
                 val item = raw as? JsonObject ?: return@forEach
                 val trans = item.obj("trans_param")
-                val hashes = listOfNotNull(
-                    item.text("hash"), item.text("filehash"), item.text("FileHash"),
-                    item.text("SQFileHash"), item.text("HQFileHash"), item.text("ResFileHash"),
-                    trans?.text("ogg_320_hash"), trans?.text("ogg_128_hash"),
-                )
-                if (hashes.any { it.equals(targetHash, ignoreCase = true) }) {
+                val resourceHashes = kugouResourceData(item).values
+                val hashes = buildList {
+                    listOfNotNull(
+                        item.text("hash"), item.text("filehash"), item.text("FileHash"),
+                        item.text("SQFileHash"), item.text("HQFileHash"), item.text("ResFileHash"),
+                        trans?.text("ogg_320_hash"), trans?.text("ogg_128_hash"),
+                    ).forEach(::add)
+                    addAll(resourceHashes)
+                }
+                if (hashes.any { it.lowercase() in targetHashes }) {
                     return item.text("fileid") ?: item.text("file_id") ?: item.text("id")
                 }
             }
+            return null
+        }
+        val (firstRows, total) = page(1)
+        if (total <= 0) {
+            findInRows(firstRows)?.let { return it }
+            if (firstRows.size < pageSize) return null
+            var prevKeys = kugouRawPageKeys(firstRows)
+            var pageNumber = 2
+            while (pageNumber <= KUGOU_SONG_MAX_PAGES) {
+                val rows = page(pageNumber).first
+                val pageKeys = kugouRawPageKeys(rows)
+                if (rows.isEmpty() || (prevKeys.isNotEmpty() && pageKeys == prevKeys)) break
+                findInRows(rows)?.let { return it }
+                if (rows.size < pageSize) break
+                prevKeys = pageKeys
+                pageNumber++
+            }
+            return null
+        }
+        val lastPage = (((total.coerceAtLeast(firstRows.size) + pageSize - 1) / pageSize)
+            .coerceIn(1, KUGOU_SONG_MAX_PAGES))
+        for (pageNumber in lastPage downTo 1) {
+            val rows = if (pageNumber == 1) firstRows else page(pageNumber).first
+            findInRows(rows)?.let { return it }
         }
         return null
     }
@@ -5807,7 +6400,7 @@ class PlatformAccountRepository @Inject internal constructor(
             song.platformData["fileid_listid"] == rawListId
         }
         val fileId = scopedFileId
-            ?: kugouFindFileId(playlist.id, song.remoteId.orEmpty(), cookie)
+            ?: kugouFindFileId(playlist.id, kugouSongLookupHashes(song), cookie)
             ?: error("酷狗歌单中未找到该歌曲，未执行删除")
         val numericFileId = fileId.toLongOrNull() ?: error("酷狗歌曲文件 ID 无效：$fileId")
         val body = buildJsonObject {
@@ -5856,7 +6449,7 @@ class PlatformAccountRepository @Inject internal constructor(
         val pcData = (pcRoot["data"] as? JsonObject) ?: pcRoot
         val pcItems = pcData["mixed_collections"] as? JsonArray
         if (cursor.isNotEmpty() || (pcItems != null && pcItems.isNotEmpty())) return pcRoot
-        return runCatching {
+        return readAttemptOrNull {
             qishuiLibraryPage(
                 login,
                 "/luna/me/collection/mixed",
@@ -5870,7 +6463,7 @@ class PlatformAccountRepository @Inject internal constructor(
                 ),
                 itemTypes,
             )
-        }.getOrElse { pcRoot }
+        } ?: pcRoot
     }
 
     private fun qishuiPlaylistReader(login: QishuiLogin) = QishuiAccountPlaylists(login.session.userId, login.session.credentialGeneration) { path, query ->
@@ -6163,9 +6756,9 @@ class PlatformAccountRepository @Inject internal constructor(
 
     private fun qishuiPcClientParams(): Map<String, String> {
         val prefs = context.getSharedPreferences("qishui_passport_web_runtime", Context.MODE_PRIVATE)
-        val deviceId = prefs.getString("device_id", null)?.takeIf { it.matches(Regex("^\\d{16}$")) }
+        val deviceId = prefs.getString("device_id", null)?.takeIf { QISHUI_DEVICE_ID_REGEX.matches(it) }
             ?: "7412345678901234"
-        val installId = prefs.getString("install_id", null)?.takeIf { it.matches(Regex("^\\d{15}$")) }
+        val installId = prefs.getString("install_id", null)?.takeIf { QISHUI_INSTALL_ID_REGEX.matches(it) }
             ?: "741234567890123"
         return mapOf(
             "ac" to "wifi",
@@ -6488,8 +7081,18 @@ class PlatformAccountRepository @Inject internal constructor(
         requireMetadataOwner(owner)
         invalidateQishuiCollectionAfterWrite(login)
         catalogReads.invalidate { it.source == MusicSource.QISHUI }
-        runCatching { loadQishuiLibraryCollection(forceRefresh = true) }
-        runCatching { loadPlaylists(MusicSource.QISHUI, forceRefresh = true) }
+        try {
+            loadQishuiLibraryCollection(forceRefresh = true)
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (_: Exception) {
+        }
+        try {
+            loadPlaylists(MusicSource.QISHUI, forceRefresh = true)
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (_: Exception) {
+        }
         _playlistMutations.emit(PlatformPlaylistMutation(MusicSource.QISHUI, playlistId))
     }
 
@@ -6693,23 +7296,437 @@ class PlatformAccountRepository @Inject internal constructor(
             }
         }
 
+    /** Fast in-memory check for whether the active QQ session is known to hold active VIP. */
+    internal fun isQqKnownVip(): Boolean {
+        val refreshed = refreshedSessions.value[MusicSource.QQ]
+        if (refreshed != null && refreshed.loggedIn && refreshed.vipKnown) return refreshed.vipType > 0
+        val parsed = parsedAccounts[MusicSource.QQ]?.session
+        return parsed != null && parsed.loggedIn && parsed.vipKnown && parsed.vipType > 0
+    }
+
+    /** True once the current QQ session's live VIP status has been verified from QQ servers. */
+    internal fun isQqVipVerified(): Boolean {
+        val refreshed = refreshedSessions.value[MusicSource.QQ]
+        return refreshed != null && refreshed.loggedIn && refreshed.vipKnown && !refreshed.sessionExpired
+    }
+
+    /** Records confirmed auth expiry discovered during playback without clearing local account data. */
+    internal suspend fun markSessionExpired(
+        source: MusicSource,
+        expectedCookie: String?,
+        message: String,
+    ) = withContext(Dispatchers.IO) {
+        val prefs = context.platformAccountStore.data.first()
+        if (source == MusicSource.QISHUI) {
+            val encrypted = prefs[Keys.QISHUI] ?: return@withContext
+            val currentCookie = decryptCookie(prefs, MusicSource.QISHUI)
+            if (expectedCookie != null && currentCookie != expectedCookie) return@withContext
+            qishuiExpiredGenerations.update { it + credentialDigest(encrypted) }
+            return@withContext
+        }
+        if (source !in setOf(MusicSource.QQ, MusicSource.KUGOU, MusicSource.BODIAN)) return@withContext
+        val gen = sessionGeneration(prefs, source)
+        if (gen.isBlank()) return@withContext
+        val currentCookie = decryptCookie(prefs, source)
+        if (expectedCookie != null && currentCookie != expectedCookie) return@withContext
+        val base = refreshedSessions.value[source]?.takeIf { it.credentialGeneration == gen }
+            ?: inspectSession(source, currentCookie).copy(credentialGeneration = gen)
+        if (!base.loggedIn) return@withContext
+        refreshedSessions.update {
+            it + (source to base.copy(writeReady = false, sessionExpired = true, message = message))
+        }
+    }
+
+    /**
+     * Refreshes an expiring or rejected Kugou Music login token via `login.user.kugou.com/v5/login_by_token`
+     * and atomically updates both the active Kugou slot and the edition-scoped backup slot.
+     */
+    internal suspend fun refreshKugouTokenIfPossible(
+        staleCookie: String,
+        force: Boolean = false,
+    ): KugouTokenRefreshOutcome = withContext(Dispatchers.IO) {
+        if (staleCookie.isBlank()) return@withContext KugouTokenRefreshOutcome.Unavailable
+        if (runCatching { kugouAuth(staleCookie) }.getOrNull() == null) return@withContext KugouTokenRefreshOutcome.Unavailable
+        if (!force && !isKugouTokenNearExpiry(staleCookie)) return@withContext KugouTokenRefreshOutcome.Unavailable
+        kugouTokenRefreshMutex.withLock {
+            val currentPrefs = context.platformAccountStore.data.first()
+            val liveCookie = decryptCookie(currentPrefs, MusicSource.KUGOU)
+            if (liveCookie.isBlank()) return@withLock KugouTokenRefreshOutcome.Unavailable
+            if (liveCookie != staleCookie) {
+                val liveToken = runCatching { kugouAuth(liveCookie).token }.getOrNull()
+                val staleToken = runCatching { kugouAuth(staleCookie).token }.getOrNull()
+                if (!liveToken.isNullOrBlank() && liveToken != staleToken) {
+                    return@withLock KugouTokenRefreshOutcome.Refreshed(liveCookie)
+                }
+            }
+            val digest = credentialDigest(staleCookie)
+            if (digest in kugouTokenKnownExpiredDigests) return@withLock KugouTokenRefreshOutcome.Expired
+            val nowMs = System.currentTimeMillis()
+            val cooldownUntil = kugouTokenRefreshCooldownUntilMs[digest] ?: 0L
+            if (nowMs < cooldownUntil) return@withLock KugouTokenRefreshOutcome.Unavailable
+            val authForKey = runCatching { kugouAuth(staleCookie) }.getOrNull()
+                ?: return@withLock KugouTokenRefreshOutcome.Unavailable
+            val userKey = "${authForKey.edition.storedValue}:${authForKey.userId}"
+            val lastSuccessMs = kugouTokenLastRefreshedAtMs[userKey] ?: 0L
+            if (!isKugouTokenNearExpiry(staleCookie) && nowMs - lastSuccessMs < 5 * 60_000L) {
+                return@withLock KugouTokenRefreshOutcome.Unavailable
+            }
+            val envelope = buildKugouTokenRefreshPayload(staleCookie, nowMs)
+                ?: return@withLock KugouTokenRefreshOutcome.Unavailable
+            val bodyString = envelope.body.toString()
+            val params = linkedMapOf(
+                "dfid" to envelope.auth.dfid,
+                "mid" to envelope.auth.mid,
+                "uuid" to "-",
+                "appid" to envelope.edition.appId,
+                "clientver" to envelope.edition.clientVersion,
+                "clienttime" to envelope.nowSec.toString(),
+                "token" to envelope.auth.token,
+                "userid" to envelope.auth.userId,
+            )
+            params["signature"] = kugouAndroidSignature(params, bodyString, envelope.edition.androidSalt)
+            val url = Uri.parse("https://login.user.kugou.com/v5/login_by_token").buildUpon().also { builder ->
+                params.forEach { (k, v) -> builder.appendQueryParameter(k, v) }
+            }.build().toString()
+            val request = Request.Builder()
+                .url(url)
+                .post(bodyString.toRequestBody(JSON))
+                .header("Cookie", kugouRequestCookie(staleCookie))
+                .header("User-Agent", KUGOU_ANDROID_UA)
+                .header("dfid", envelope.auth.dfid)
+                .header("clienttime", envelope.nowSec.toString())
+                .header("mid", envelope.auth.mid)
+                .header("kg-rc", "1")
+                .header("kg-thash", "5d816a0")
+                .header("kg-rec", "1")
+                .header("kg-rf", "B9EDA08A64250DEFFBCADDEE00F8F25F")
+                .build()
+            val outcome: KugouTokenRefreshOutcome = try {
+                client.newCall(request).readCancellable { response ->
+                    if (!response.isSuccessful) return@readCancellable KugouTokenRefreshOutcome.Unavailable
+                    val raw = response.body.string()
+                    val root = runCatching { json.parseToJsonElement(raw) as? JsonObject }.getOrNull()
+                        ?: return@readCancellable KugouTokenRefreshOutcome.Unavailable
+                    val status = root.firstLong("status") ?: 0L
+                    val errorCode = root.firstLong("error_code", "errcode", "errno") ?: 0L
+                    if (errorCode in KUGOU_TOKEN_REFRESH_EXPIRED_CODES) {
+                        return@readCancellable KugouTokenRefreshOutcome.Expired
+                    }
+                    if (status != 1L || errorCode != 0L) {
+                        return@readCancellable KugouTokenRefreshOutcome.Unavailable
+                    }
+                    val data = root.obj("data") ?: return@readCancellable KugouTokenRefreshOutcome.Unavailable
+                    val secuParams = data.firstText("secu_params")
+                    val decrypted = secuParams?.let { decryptKugouSecuParams(it, envelope.tempKey) }
+                    val merged = mergeRefreshedKugouCookies(staleCookie, data, decrypted, json, envelope.nowSec)
+                        ?: return@readCancellable KugouTokenRefreshOutcome.Unavailable
+                    KugouTokenRefreshOutcome.Refreshed(merged)
+                }
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (_: Exception) {
+                KugouTokenRefreshOutcome.Unavailable
+            }
+            when (outcome) {
+                is KugouTokenRefreshOutcome.Refreshed -> {
+                    val encrypted = crypto.encrypt(outcome.cookie)
+                    var persistedGen = ""
+                    var persisted = false
+                    context.platformAccountStore.edit { prefs ->
+                        if (decryptCookie(prefs, MusicSource.KUGOU) == staleCookie) {
+                            val stableGen = nextGenerationForSilentTokenRotation(
+                                previousEncryptedCredential = prefs[Keys.KUGOU],
+                                persistedGeneration = prefs[Keys.KUGOU_SESSION_GENERATION],
+                                rotatedEncryptedCredential = encrypted,
+                                digest = ::credentialDigest,
+                            )
+                            prefs[Keys.KUGOU] = encrypted
+                            prefs[kugouEditionKey(envelope.edition)] = encrypted
+                            prefs[Keys.KUGOU_SESSION_GENERATION] = stableGen
+                            persistedGen = stableGen
+                            persisted = true
+                        }
+                    }
+                    if (!persisted) {
+                        val latest = decryptCookie(context.platformAccountStore.data.first(), MusicSource.KUGOU)
+                        return@withLock if (latest.isNotBlank() && latest != staleCookie) {
+                            KugouTokenRefreshOutcome.Refreshed(latest)
+                        } else {
+                            KugouTokenRefreshOutcome.Unavailable
+                        }
+                    }
+                    decryptedCookieCache[MusicSource.KUGOU] = encrypted to outcome.cookie
+                    refreshedSessions.update { current ->
+                        val prev = current[MusicSource.KUGOU]
+                        if (prev != null && prev.userId == envelope.auth.userId && prev.kugouEdition == envelope.edition) {
+                            current + (MusicSource.KUGOU to prev.copy(
+                                credentialGeneration = persistedGen,
+                                writeReady = true,
+                                sessionExpired = false,
+                                message = "",
+                            ))
+                        } else current
+                    }
+                    kugouTokenRefreshCooldownUntilMs.remove(digest)
+                    kugouTokenKnownExpiredDigests.remove(digest)
+                    kugouTokenLastRefreshedAtMs[userKey] = System.currentTimeMillis()
+                    Log.i("KugouAccount", "Refreshed Kugou token successfully (${envelope.edition.storedValue})")
+                    outcome
+                }
+                KugouTokenRefreshOutcome.Expired -> {
+                    kugouTokenKnownExpiredDigests.add(digest)
+                    Log.w("KugouAccount", "Kugou token refresh rejected as expired")
+                    KugouTokenRefreshOutcome.Expired
+                }
+                KugouTokenRefreshOutcome.Unavailable -> {
+                    kugouTokenRefreshCooldownUntilMs[digest] = nowMs + 60_000L
+                    KugouTokenRefreshOutcome.Unavailable
+                }
+            }
+        }
+    }
+
+    /**
+     * Refreshes an expiring or rejected QQ Music `musickey`/`qm_keyst` via `music.login.LoginServer.Login`
+     * (`loginMode = 2`) and atomically persists the rotated ticket without clearing playlists or favorites.
+     */
+    internal suspend fun refreshQqMusicKeyIfPossible(
+        staleCookie: String,
+        force: Boolean = false,
+    ): QqKeyRefreshOutcome = withContext(Dispatchers.IO) {
+        if (!hasQqRefreshCredentials(staleCookie)) return@withContext QqKeyRefreshOutcome.Unavailable
+        if (!force && !isQqMusicKeyNearExpiry(staleCookie)) return@withContext QqKeyRefreshOutcome.Unavailable
+        qqKeyRefreshMutex.withLock {
+            val currentPrefs = context.platformAccountStore.data.first()
+            val liveCookie = decryptCookie(currentPrefs, MusicSource.QQ)
+            if (liveCookie.isBlank()) return@withLock QqKeyRefreshOutcome.Unavailable
+            if (liveCookie != staleCookie) {
+                val liveKey = cookieMap(liveCookie)["qm_keyst"]
+                val staleKey = cookieMap(staleCookie)["qm_keyst"]
+                if (!liveKey.isNullOrBlank() && liveKey != staleKey) {
+                    return@withLock QqKeyRefreshOutcome.Refreshed(liveCookie)
+                }
+            }
+            val digest = credentialDigest(staleCookie)
+            if (digest in qqKeyKnownExpiredDigests) return@withLock QqKeyRefreshOutcome.Expired
+            val nowMs = System.currentTimeMillis()
+            val cooldownUntil = qqKeyRefreshCooldownUntilMs[digest] ?: 0L
+            if (nowMs < cooldownUntil) return@withLock QqKeyRefreshOutcome.Unavailable
+            val uinKey = qqUin(staleCookie)
+            val lastSuccessMs = qqKeyLastRefreshedAtMs[uinKey] ?: 0L
+            if (uinKey.isNotBlank() && !isQqMusicKeyNearExpiry(staleCookie) && nowMs - lastSuccessMs < 5 * 60_000L) {
+                return@withLock QqKeyRefreshOutcome.Unavailable
+            }
+
+            val payload = buildQqRefreshPayload(staleCookie) ?: return@withLock QqKeyRefreshOutcome.Unavailable
+            val safeCookie = qqRequestCookie(staleCookie)
+            var sawAuthExpired = false
+            for (endpoint in QQ_REFRESH_ENDPOINTS) {
+                try {
+                    val request = Request.Builder()
+                        .url(endpoint)
+                        .post(payload.toString().toRequestBody(JSON))
+                        .header("User-Agent", QQ_PC_UA)
+                        .header("Referer", "https://y.qq.com/")
+                        .header("Origin", "https://y.qq.com")
+                        .apply { if (safeCookie.isNotBlank()) header("Cookie", safeCookie) }
+                        .build()
+                    val outcome: QqKeyRefreshOutcome? = client.newCall(request).readCancellable { response ->
+                        if (!response.isSuccessful) return@readCancellable null
+                        val responseCookies = parseResponseCookies(
+                            response.request.url,
+                            response.headers.values("Set-Cookie"),
+                        )
+                        val body = response.body.string()
+                        val root = runCatching { json.parseToJsonElement(body) as? JsonObject }.getOrNull()
+                            ?: return@readCancellable null
+                        val rootCode = root.numberOf("code") ?: 0
+                        val req = root["req"] as? JsonObject
+                        val reqCode = req?.numberOf("code") ?: -1
+                        if (rootCode in QQ_AUTH_EXPIRED_CODES || reqCode in QQ_AUTH_EXPIRED_CODES) {
+                            sawAuthExpired = true
+                            return@readCancellable QqKeyRefreshOutcome.Expired
+                        }
+                        if (rootCode != 0 || reqCode != 0) return@readCancellable null
+                        val data = req?.get("data") as? JsonObject ?: return@readCancellable null
+                        val merged = mergeRefreshedQqCookies(staleCookie, data, responseCookies)
+                            ?: return@readCancellable null
+                        QqKeyRefreshOutcome.Refreshed(merged)
+                    }
+                    if (outcome is QqKeyRefreshOutcome.Refreshed) {
+                        val encrypted = crypto.encrypt(outcome.cookie)
+                        var persistedGen = ""
+                        var persisted = false
+                        context.platformAccountStore.edit { prefs ->
+                            if (decryptCookie(prefs, MusicSource.QQ) == staleCookie) {
+                                val stableGen = nextGenerationForSilentTokenRotation(
+                                    previousEncryptedCredential = prefs[Keys.QQ],
+                                    persistedGeneration = prefs[Keys.QQ_SESSION_GENERATION],
+                                    rotatedEncryptedCredential = encrypted,
+                                    digest = ::credentialDigest,
+                                )
+                                prefs[Keys.QQ] = encrypted
+                                prefs[Keys.QQ_SESSION_GENERATION] = stableGen
+                                persistedGen = stableGen
+                                persisted = true
+                            }
+                        }
+                        if (!persisted) {
+                            val latest = decryptCookie(context.platformAccountStore.data.first(), MusicSource.QQ)
+                            return@withLock if (latest.isNotBlank() && latest != staleCookie) {
+                                QqKeyRefreshOutcome.Refreshed(latest)
+                            } else {
+                                QqKeyRefreshOutcome.Unavailable
+                            }
+                        }
+                        decryptedCookieCache[MusicSource.QQ] = encrypted to outcome.cookie
+                        val updatedUserId = qqUin(outcome.cookie)
+                        refreshedSessions.update { current ->
+                            val prev = current[MusicSource.QQ]
+                            if (prev != null && prev.userId == updatedUserId) {
+                                current + (MusicSource.QQ to prev.copy(
+                                    credentialGeneration = persistedGen,
+                                    writeReady = true,
+                                    sessionExpired = false,
+                                    message = "",
+                                ))
+                            } else current
+                        }
+                        qqKeyRefreshCooldownUntilMs.remove(digest)
+                        qqKeyKnownExpiredDigests.remove(digest)
+                        if (updatedUserId.isNotBlank()) qqKeyLastRefreshedAtMs[updatedUserId] = System.currentTimeMillis()
+                        Log.i("SongQqAuth", "Refreshed QQ musickey successfully")
+                        return@withLock outcome
+                    }
+                    if (outcome is QqKeyRefreshOutcome.Expired) break
+                } catch (cancelled: CancellationException) {
+                    throw cancelled
+                } catch (_: Exception) {
+                    // Try next QQ endpoint.
+                }
+            }
+            if (sawAuthExpired) {
+                qqKeyKnownExpiredDigests.add(digest)
+                Log.w("SongQqAuth", "QQ musickey refresh rejected as expired")
+                return@withLock QqKeyRefreshOutcome.Expired
+            }
+            qqKeyRefreshCooldownUntilMs[digest] = nowMs + 60_000L
+            QqKeyRefreshOutcome.Unavailable
+        }
+    }
+
     private suspend fun refreshQqSession(base: PlatformSession, cookie: String): PlatformSession {
         if (!base.loggedIn) return base
+        var effectiveCookie = cookie
+        var refreshedInCall = false
+        val shouldProactivelyRefresh = isQqMusicKeyNearExpiry(cookie) ||
+            (hasQqRefreshCredentials(cookie) && !hasQqMusicKeyTimestamp(cookie))
+        if (shouldProactivelyRefresh) {
+            when (val outcome = refreshQqMusicKeyIfPossible(cookie, force = !hasQqMusicKeyTimestamp(cookie))) {
+                is QqKeyRefreshOutcome.Refreshed -> {
+                    effectiveCookie = outcome.cookie
+                    refreshedInCall = true
+                }
+                QqKeyRefreshOutcome.Expired -> {
+                    return base.copy(
+                        writeReady = false,
+                        sessionExpired = true,
+                        message = "QQ 音乐登录已过期，请重新登录",
+                    )
+                }
+                QqKeyRefreshOutcome.Unavailable -> Unit
+            }
+        }
+        val cookieValues = cookieMap(effectiveCookie)
+        val authKey = listOf("qm_keyst", "qqmusic_key", "music_key", "musickey", "p_skey", "skey")
+            .firstNotNullOfOrNull { key -> cookieValues[key]?.takeIf(String::isNotBlank) }.orEmpty()
+        val gTk = if (authKey.isNotBlank()) qqGtkHash(authKey).toString() else "5381"
         val url = Uri.parse("https://c.y.qq.com/rsc/fcgi-bin/fcg_get_profile_homepage.fcg").buildUpon().apply {
             linkedMapOf(
                 "cid" to "205360838", "userid" to base.userId, "reqfrom" to "1",
-                "g_tk" to "5381", "loginUin" to base.userId, "hostUin" to "0",
+                "g_tk" to gTk, "loginUin" to base.userId, "hostUin" to "0",
                 "format" to "json", "inCharset" to "utf8", "outCharset" to "utf-8",
                 "notice" to "0", "platform" to "yqq.json", "needNewCode" to "0",
             ).forEach { (key, value) -> appendQueryParameter(key, value) }
         }.build().toString()
-        val safeCookie = qqRequestCookie(cookie)
-        val root = executeJson(
-            Request.Builder().url(url).get().header("Cookie", safeCookie)
-                .header("Referer", "https://y.qq.com/n/ryqq/profile")
-                .header("User-Agent", QQ_PC_UA).build(),
-        )
-        val playlistProfile = runCatching { qqCreatedPlaylistProfile(cookie) }.getOrNull()
+        val safeCookie = qqRequestCookie(effectiveCookie)
+        var (root, playlistProfile, vipRoot) = coroutineScope {
+            val profileJob = async {
+                executeJson(
+                    Request.Builder().url(url).get().header("Cookie", safeCookie)
+                        .header("Referer", "https://y.qq.com/n/ryqq/profile")
+                        .header("User-Agent", QQ_PC_UA).build(),
+                )
+            }
+            val playlistProfileJob = async {
+                try {
+                    qqCreatedPlaylistProfile(effectiveCookie)
+                } catch (cancelled: CancellationException) {
+                    throw cancelled
+                } catch (_: Exception) {
+                    null
+                }
+            }
+            val vipJob = async {
+                try {
+                    qqVipInfo(effectiveCookie)
+                } catch (cancelled: CancellationException) {
+                    throw cancelled
+                } catch (_: Exception) {
+                    null
+                }
+            }
+            Triple(profileJob.await(), playlistProfileJob.await(), vipJob.await())
+        }
+        val authRejected = isQqMusicuAuthExpired(vipRoot) || isQqMusicuAuthExpired(playlistProfile)
+        if (authRejected) {
+            if (!refreshedInCall && hasQqRefreshCredentials(effectiveCookie)) {
+                when (val outcome = refreshQqMusicKeyIfPossible(effectiveCookie, force = true)) {
+                    is QqKeyRefreshOutcome.Refreshed -> {
+                        effectiveCookie = outcome.cookie
+                        vipRoot = runCatching { qqVipInfo(effectiveCookie) }
+                            .onFailure { if (it is CancellationException) throw it }
+                            .getOrNull()
+                        playlistProfile = runCatching { qqCreatedPlaylistProfile(effectiveCookie) }
+                            .onFailure { if (it is CancellationException) throw it }
+                            .getOrNull()
+                        if (isQqMusicuAuthExpired(vipRoot) || isQqMusicuAuthExpired(playlistProfile)) {
+                            val gen = sessionGeneration(context.platformAccountStore.data.first(), MusicSource.QQ)
+                                .ifBlank { base.credentialGeneration }
+                            return base.copy(
+                                writeReady = false,
+                                sessionExpired = true,
+                                message = "QQ 音乐登录已过期，请重新登录",
+                                credentialGeneration = gen,
+                            )
+                        }
+                    }
+                    QqKeyRefreshOutcome.Expired -> {
+                        return base.copy(
+                            writeReady = false,
+                            sessionExpired = true,
+                            message = "QQ 音乐登录已过期，请重新登录",
+                        )
+                    }
+                    QqKeyRefreshOutcome.Unavailable -> {
+                        return base.copy(
+                            writeReady = false,
+                            sessionExpired = true,
+                            message = "QQ 音乐登录已过期，请重新登录",
+                        )
+                    }
+                }
+            } else {
+                val gen = sessionGeneration(context.platformAccountStore.data.first(), MusicSource.QQ)
+                    .ifBlank { base.credentialGeneration }
+                return base.copy(
+                    writeReady = false,
+                    sessionExpired = true,
+                    message = "QQ 音乐登录已过期，请重新登录",
+                    credentialGeneration = gen,
+                )
+            }
+        }
         val nickname = extractQqSessionNickname(root, playlistProfile, fallbackNickname = base.nickname)
         val avatar = (findText(root, setOf("headpic", "avatar", "avatarUrl", "Avatar"))
             ?: playlistProfile?.let { findText(it, setOf("headpic", "avatar", "avatarUrl", "Avatar")) })
@@ -6719,7 +7736,6 @@ class PlatformAccountRepository @Inject internal constructor(
         ))
         val profileVipFlag = findText(root, setOf("isVip", "is_vip", "vipFlag", "vipflag"))
             ?.lowercase()
-        val vipRoot = runCatching { qqVipInfo(cookie) }.getOrNull()
         val (vipKnownFromApi, isMusicVip) = vipRoot?.let(::qqMusicVipState) ?: (false to false)
         val vipKnown = vipKnownFromApi || profileVipValue != null || profileVipFlag != null || base.vipKnown
         val vipType = when {
@@ -6728,11 +7744,18 @@ class PlatformAccountRepository @Inject internal constructor(
             profileVipFlag in setOf("1", "true", "yes") -> 1
             else -> base.vipType
         }
+        val currentGen = sessionGeneration(context.platformAccountStore.data.first(), MusicSource.QQ)
+            .ifBlank { base.credentialGeneration }
+        val hasKey = !cookieMap(effectiveCookie)["qm_keyst"].isNullOrBlank()
         return base.copy(
+            writeReady = hasKey,
+            sessionExpired = false,
+            message = if (hasKey) "" else base.message,
             nickname = nickname.ifBlank { base.nickname },
             avatarUrl = avatar.ifBlank { base.avatarUrl },
             vipType = vipType,
             vipKnown = vipKnown,
+            credentialGeneration = currentGen,
         )
     }
 
@@ -6740,20 +7763,24 @@ class PlatformAccountRepository @Inject internal constructor(
         val map = cookieMap(cookie)
         val authKey = listOf("qm_keyst", "qqmusic_key", "music_key", "musickey", "p_skey", "skey")
             .firstNotNullOfOrNull { key -> map[key]?.takeIf(String::isNotBlank) }.orEmpty()
+        val gTk = if (authKey.isNotBlank()) qqGtkHash(authKey) else 5381L
+        val uin = qqUin(cookie)
         val payload = buildJsonObject {
             put("comm", buildJsonObject {
-                put("ct", 24); put("cv", 0); put("format", "json")
-                put("uin", qqUin(cookie)); put("authst", authKey)
+                put("ct", 24); put("cv", 4747474); put("format", "json")
+                put("uin", uin); put("g_tk", gTk); put("g_tk_new_20200303", gTk)
+                if (authKey.isNotBlank()) put("authst", authKey)
             })
             put("req", buildJsonObject {
                 put("module", "music.musicasset.PlaylistBaseRead")
                 put("method", "GetPlaylistByUin")
-                put("param", buildJsonObject { put("uin", qqUin(cookie)) })
+                put("param", buildJsonObject { put("uin", uin) })
             })
         }
         val request = Request.Builder().url("https://u.y.qq.com/cgi-bin/musicu.fcg")
             .post(payload.toString().toRequestBody(JSON)).header("Cookie", qqRequestCookie(cookie))
-            .header("Referer", "https://y.qq.com/").header("User-Agent", QQ_PC_UA).build()
+            .header("Referer", "https://y.qq.com/").header("Origin", "https://y.qq.com")
+            .header("User-Agent", QQ_PC_UA).build()
         return executeJson(request)
     }
 
@@ -6761,10 +7788,13 @@ class PlatformAccountRepository @Inject internal constructor(
         val map = cookieMap(cookie)
         val authKey = listOf("qm_keyst", "qqmusic_key", "music_key", "musickey", "p_skey", "skey")
             .firstNotNullOfOrNull { key -> map[key]?.takeIf(String::isNotBlank) }.orEmpty()
+        val gTk = if (authKey.isNotBlank()) qqGtkHash(authKey) else 5381L
+        val uin = qqUin(cookie)
         val payload = buildJsonObject {
             put("comm", buildJsonObject {
-                put("ct", 24); put("cv", 0); put("format", "json")
-                put("uin", qqUin(cookie)); put("authst", authKey)
+                put("ct", 24); put("cv", 4747474); put("format", "json")
+                put("uin", uin); put("g_tk", gTk); put("g_tk_new_20200303", gTk)
+                if (authKey.isNotBlank()) put("authst", authKey)
             })
             put("req", buildJsonObject {
                 put("module", "VipLogin.VipLoginInter")
@@ -6774,17 +7804,72 @@ class PlatformAccountRepository @Inject internal constructor(
         }
         val request = Request.Builder().url("https://u.y.qq.com/cgi-bin/musicu.fcg")
             .post(payload.toString().toRequestBody(JSON)).header("Cookie", qqRequestCookie(cookie))
-            .header("Referer", "https://y.qq.com/").header("User-Agent", QQ_PC_UA).build()
+            .header("Referer", "https://y.qq.com/").header("Origin", "https://y.qq.com")
+            .header("User-Agent", QQ_PC_UA).build()
         return executeJson(request)
     }
 
     private suspend fun refreshKugouSession(base: PlatformSession, cookie: String): PlatformSession {
         if (!base.loggedIn) return base
-        val root = kugouVipInfo(cookie)
-        val (responseKnown, isVip) = kugouVipState(root, KugouClientEdition.fromCookie(cookie))
+        var effectiveCookie = cookie
+        var refreshedInCall = false
+        if (isKugouTokenNearExpiry(cookie)) {
+            when (val outcome = refreshKugouTokenIfPossible(cookie, force = false)) {
+                is KugouTokenRefreshOutcome.Refreshed -> {
+                    effectiveCookie = outcome.cookie
+                    refreshedInCall = true
+                }
+                KugouTokenRefreshOutcome.Expired -> {
+                    return base.copy(
+                        writeReady = false,
+                        sessionExpired = true,
+                        message = "酷狗音乐登录已过期，请重新扫码登录",
+                    )
+                }
+                KugouTokenRefreshOutcome.Unavailable -> Unit
+            }
+        }
+        var root = kugouVipInfo(effectiveCookie)
+        if (isKugouAuthExpired(root)) {
+            if (!refreshedInCall) {
+                when (val outcome = refreshKugouTokenIfPossible(effectiveCookie, force = true)) {
+                    is KugouTokenRefreshOutcome.Refreshed -> {
+                        effectiveCookie = outcome.cookie
+                        root = kugouVipInfo(effectiveCookie)
+                    }
+                    KugouTokenRefreshOutcome.Expired, KugouTokenRefreshOutcome.Unavailable -> {
+                        val gen = sessionGeneration(context.platformAccountStore.data.first(), MusicSource.KUGOU)
+                            .ifBlank { base.credentialGeneration }
+                        return base.copy(
+                            writeReady = false,
+                            sessionExpired = true,
+                            message = "酷狗音乐登录已过期，请重新扫码登录",
+                            credentialGeneration = gen,
+                        )
+                    }
+                }
+            }
+            if (isKugouAuthExpired(root)) {
+                val gen = sessionGeneration(context.platformAccountStore.data.first(), MusicSource.KUGOU)
+                    .ifBlank { base.credentialGeneration }
+                return base.copy(
+                    writeReady = false,
+                    sessionExpired = true,
+                    message = "酷狗音乐登录已过期，请重新扫码登录",
+                    credentialGeneration = gen,
+                )
+            }
+        }
+        val (responseKnown, isVip) = kugouVipState(root, KugouClientEdition.fromCookie(effectiveCookie))
+        val currentGen = sessionGeneration(context.platformAccountStore.data.first(), MusicSource.KUGOU)
+            .ifBlank { base.credentialGeneration }
         return base.copy(
+            writeReady = true,
+            sessionExpired = false,
+            message = "",
             vipType = if (isVip) 1 else 0,
             vipKnown = responseKnown,
+            credentialGeneration = currentGen,
         )
     }
 
@@ -6809,6 +7894,9 @@ class PlatformAccountRepository @Inject internal constructor(
             else -> null
         }
         return base.copy(
+            writeReady = true,
+            sessionExpired = false,
+            message = "",
             nickname = nickname,
             avatarUrl = avatar,
             vipType = if (vipActive == true) 1 else 0,
@@ -6819,15 +7907,15 @@ class PlatformAccountRepository @Inject internal constructor(
     private suspend fun loadBodianDailySongs(): List<Song> {
         val cookie = requireCookie(MusicSource.BODIAN)
         val auth = parseBodianAuth(cookie) ?: error("请先登录波点音乐")
-        val dailyDetail = runCatching {
+        val dailyDetail = readAttemptOrNull {
             bodianApi.get("service/home/aiPlaylistDetail", mapOf("index" to "0", "fromUid" to auth.uid), auth)
-        }.getOrNull()
+        }
         val dailySongs = dailyDetail?.let(::parseBodianDailySongsPayload).orEmpty()
         if (dailySongs.isNotEmpty()) return dailySongs
 
-        val discoverModule = runCatching {
+        val discoverModule = readAttemptOrNull {
             bodianApi.get("service/home/module", mapOf("moduleId" to "1", "fromUid" to auth.uid), auth)
-        }.getOrNull()
+        }
         val moduleDaily = discoverModule?.let(::parseBodianDailySongsPayload).orEmpty()
         if (moduleDaily.isNotEmpty()) return moduleDaily
 
@@ -6847,9 +7935,28 @@ class PlatformAccountRepository @Inject internal constructor(
         val result = mutableListOf<PlatformPlaylist>()
         val seenRawIds = mutableSetOf<String>()
 
-        val fondData = runCatching {
-            bodianApi.get("service/playlist/fond", userParams, auth)
-        }.getOrNull()
+        val (fondData, firstCreatedData, firstCollectedData) = coroutineScope {
+            val fondJob = async {
+                readAttemptOrNull { bodianApi.get("service/playlist/fond", userParams, auth) }
+            }
+            val createdPage1Job = async {
+                bodianApi.get(
+                    path = "service/playlist/userCreate",
+                    params = userParams + mapOf("pn" to "1", "rn" to BODIAN_PLAYLIST_PAGE_SIZE.toString()),
+                    auth = auth,
+                )
+            }
+            val collectedPage1Job = async {
+                readAttemptOrNull {
+                    bodianApi.get(
+                        path = "service/collect/$BODIAN_SOURCE_OTHERS/list",
+                        params = userParams + mapOf("pn" to "1", "rn" to BODIAN_PLAYLIST_PAGE_SIZE.toString()),
+                        auth = auth,
+                    )
+                }
+            }
+            Triple(fondJob.await(), createdPage1Job.await(), collectedPage1Job.await())
+        }
         val fondRawId = fondData?.bodianLong("id", "playlistId", "playListId")?.takeIf { it > 0L }?.toString()
         if (fondData != null && fondRawId != null) {
             parseBodianPlaylist(fondData, forcedSource = BODIAN_SOURCE_OWN, owned = true, favorite = true)?.let { fond ->
@@ -6860,7 +7967,7 @@ class PlatformAccountRepository @Inject internal constructor(
 
         var prevCreatedIds = emptyList<Long>()
         for (pn in 1..10) {
-            val createdData = try {
+            val createdData = if (pn == 1) firstCreatedData else try {
                 bodianApi.get(
                     path = "service/playlist/userCreate",
                     params = userParams + mapOf("pn" to pn.toString(), "rn" to BODIAN_PLAYLIST_PAGE_SIZE.toString()),
@@ -6868,8 +7975,8 @@ class PlatformAccountRepository @Inject internal constructor(
                 )
             } catch (cancelled: CancellationException) {
                 throw cancelled
-            } catch (error: Exception) {
-                if (pn == 1) throw error else break
+            } catch (_: Exception) {
+                break
             }
             val createdRows = createdData.bodianArray("playLists", "list")
             val createdIds = bodianRowIds(createdRows)
@@ -6907,38 +8014,40 @@ class PlatformAccountRepository @Inject internal constructor(
             if (!continueCreated) break
         }
 
-        runCatching {
-            var prevCollectedIds = emptyList<Long>()
-            for (pn in 1..20) {
-                val collected = bodianApi.get(
-                    path = "service/collect/$BODIAN_SOURCE_OTHERS/list",
-                    params = userParams + mapOf("pn" to pn.toString(), "rn" to BODIAN_PLAYLIST_PAGE_SIZE.toString()),
-                    auth = auth,
-                )
-                val rows = collected.bodianArray("playLists", "list")
-                val rowIds = bodianRowIds(rows)
-                if (rows.isEmpty() || (prevCollectedIds.isNotEmpty() && rowIds == prevCollectedIds)) break
-                rows.forEach { wire ->
-                    val rawId = wire.bodianLong("id", "playlistId", "playListId")?.takeIf { it > 0L }?.toString() ?: return@forEach
-                    val st = wire.bodianInt("sourceType", "source") ?: BODIAN_SOURCE_OTHERS
-                    if (st != BODIAN_SOURCE_ALBUM && st != BODIAN_SOURCE_ARTIST && seenRawIds.add("c:$rawId")) {
-                        val effectiveSource = st.takeIf { it > 0 } ?: BODIAN_SOURCE_OTHERS
-                        parseBodianPlaylist(wire, forcedSource = effectiveSource, owned = false, favorite = false)?.let {
-                            result += it
+        if (firstCollectedData != null) {
+            readAttemptOrNull {
+                var prevCollectedIds = emptyList<Long>()
+                for (pn in 1..20) {
+                    val collected = if (pn == 1) firstCollectedData else bodianApi.get(
+                        path = "service/collect/$BODIAN_SOURCE_OTHERS/list",
+                        params = userParams + mapOf("pn" to pn.toString(), "rn" to BODIAN_PLAYLIST_PAGE_SIZE.toString()),
+                        auth = auth,
+                    )
+                    val rows = collected.bodianArray("playLists", "list")
+                    val rowIds = bodianRowIds(rows)
+                    if (rows.isEmpty() || (prevCollectedIds.isNotEmpty() && rowIds == prevCollectedIds)) break
+                    rows.forEach { wire ->
+                        val rawId = wire.bodianLong("id", "playlistId", "playListId")?.takeIf { it > 0L }?.toString() ?: return@forEach
+                        val st = wire.bodianInt("sourceType", "source") ?: BODIAN_SOURCE_OTHERS
+                        if (st != BODIAN_SOURCE_ALBUM && st != BODIAN_SOURCE_ARTIST && seenRawIds.add("c:$rawId")) {
+                            val effectiveSource = st.takeIf { it > 0 } ?: BODIAN_SOURCE_OTHERS
+                            parseBodianPlaylist(wire, forcedSource = effectiveSource, owned = false, favorite = false)?.let {
+                                result += it
+                            }
                         }
                     }
+                    val continueCollected = shouldContinueBodianPlaylistPagination(
+                        pageNum = pn,
+                        pageSize = BODIAN_PLAYLIST_PAGE_SIZE,
+                        rawBatchSize = rows.size,
+                        totalCount = collected.bodianInt("total"),
+                        previousPageIds = prevCollectedIds,
+                        currentPageIds = rowIds,
+                        maxPages = 20,
+                    )
+                    prevCollectedIds = rowIds
+                    if (!continueCollected) break
                 }
-                val continueCollected = shouldContinueBodianPlaylistPagination(
-                    pageNum = pn,
-                    pageSize = BODIAN_PLAYLIST_PAGE_SIZE,
-                    rawBatchSize = rows.size,
-                    totalCount = collected.bodianInt("total"),
-                    previousPageIds = prevCollectedIds,
-                    currentPageIds = rowIds,
-                    maxPages = 20,
-                )
-                prevCollectedIds = rowIds
-                if (!continueCollected) break
             }
         }
         return result
@@ -7251,9 +8360,8 @@ class PlatformAccountRepository @Inject internal constructor(
 
     private fun qqUin(cookie: String): String {
         val map = cookieMap(cookie)
-        return listOf("wxuin", "uin", "qqmusic_uin", "musicid", "userid")
-            .firstNotNullOfOrNull { map[it]?.takeIf(String::isNotBlank) }.orEmpty()
-            .removePrefix("o").trimStart('0').filter(Char::isDigit)
+        return listOf("musicid", "str_musicid", "uin", "qqmusic_uin", "wxuin", "userid", "p_uin", "luin")
+            .firstNotNullOfOrNull { normalizeQqNumericUin(map[it]) }.orEmpty()
     }
 
     private fun qqCookieNickname(values: Map<String, String>, uin: String): String =
@@ -7261,16 +8369,16 @@ class PlatformAccountRepository @Inject internal constructor(
     private fun Song.platformKey() = stableKey
     private fun JsonObject.obj(key: String) = this[key] as? JsonObject
     private fun JsonObject.array(key: String) = this[key] as? JsonArray
-    private fun JsonObject.text(key: String) = this[key]?.jsonPrimitive?.contentOrNull
-    private fun JsonObject.number(key: String) = this[key]?.jsonPrimitive?.intOrNull ?: 0
+    private fun JsonObject.text(key: String) = (this[key] as? JsonPrimitive)?.contentOrNull
+    private fun JsonObject.number(key: String) = (this[key] as? JsonPrimitive)?.intOrNull ?: 0
     private fun JsonObject.numberOf(vararg keys: String) = keys.firstNotNullOfOrNull {
-        this[it]?.jsonPrimitive?.intOrNull
+        (this[it] as? JsonPrimitive)?.intOrNull
     } ?: 0
     private fun JsonObject.firstText(vararg keys: String) = keys.firstNotNullOfOrNull { key ->
         text(key)?.trim()?.takeIf(String::isNotBlank)
     }
     private fun JsonObject.firstLong(vararg keys: String) = keys.firstNotNullOfOrNull { key ->
-        this[key]?.jsonPrimitive?.longOrNull ?: text(key)?.toLongOrNull()
+        (this[key] as? JsonPrimitive)?.longOrNull ?: text(key)?.toLongOrNull()
     }
     private fun findFirstArray(element: JsonElement, keys: Set<String>): JsonArray {
         if (element is JsonObject) {
@@ -7332,8 +8440,9 @@ class PlatformAccountRepository @Inject internal constructor(
     }
 
     private fun checkApiSuccess(root: JsonObject, message: String) {
-        val code = root["code"]?.jsonPrimitive?.longOrNull ?: root["status"]?.jsonPrimitive?.longOrNull
-            ?: root["status_code"]?.jsonPrimitive?.longOrNull ?: 0L
+        val code = (root["code"] as? JsonPrimitive)?.longOrNull
+            ?: (root["status"] as? JsonPrimitive)?.longOrNull
+            ?: (root["status_code"] as? JsonPrimitive)?.longOrNull ?: 0L
         check(code == 0L || code == 1L || code == 200L) { "$message（code=$code）" }
     }
 
@@ -7362,7 +8471,7 @@ class PlatformAccountRepository @Inject internal constructor(
             ?: data?.firstLong("error_code", "errcode", "errorCode")
         val message = (root.firstText("error", "msg", "message")
             ?: data?.firstText("error", "msg", "message"))
-            ?.replace(Regex("(?i)(token|signature|cookie)=[^&;\\s]+"), "$1=***")
+            ?.replace(KUGOU_SENSITIVE_PARAM_REGEX, "$1=***")
             ?.take(120)
             .orEmpty()
         return buildList {
@@ -7390,7 +8499,13 @@ class PlatformAccountRepository @Inject internal constructor(
             "MIGfMA0GCSqGSIb3DQEBAQUAA4GNADCBiQKBgQDECi0Np2UR87scwrvTr72L6oO01rBbbBPriSDFPxr3Z5syug0O24QyQO8bg27+0+4kBzTBTBOZ/WWU0WryL1JSXRTXLgFVxtzIY41Pe7lPOgsfTCn5kZcvKhYKJesKnnJDNr5/abvTGf+rHG3YRwsCHcQ08/q6ifSioBszvb3QiwIDAQAB"
         const val KUGOU_ANDROID_UA = "Android15-1070-11083-46-0-DiscoveryDRADProtocol-wifi"
         const val KUGOU_PC_UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/134.0.0.0 Safari/537.36"
-        const val QQ_PC_UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
+        const val QQ_PC_UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/136.0.0.0 Safari/537.36"
+        val QQ_REFRESH_ENDPOINTS = listOf(
+            "https://u.y.qq.com/cgi-bin/musicu.fcg",
+            "https://szu.y.qq.com/cgi-bin/musicu.fcg",
+            "https://shu.y.qq.com/cgi-bin/musicu.fcg",
+        )
+        val QQ_AUTH_EXPIRED_CODES = setOf(1000, 104009, 104400, 104401)
         const val QISHUI_PC_USER_AGENT = "LunaPC/3.7.0(452316191)"
         private val SHANGHAI_ZONE = java.time.ZoneId.of("Asia/Shanghai")
     }
@@ -7401,28 +8516,56 @@ internal class PlatformSecretCrypto {
     @Volatile
     private var cachedKey: SecretKey? = null
 
+    private fun generateNewKey(): SecretKey =
+        KeyGenerator.getInstance(KeyProperties.KEY_ALGORITHM_AES, "AndroidKeyStore").run {
+            init(
+                KeyGenParameterSpec.Builder(alias, KeyProperties.PURPOSE_ENCRYPT or KeyProperties.PURPOSE_DECRYPT)
+                    .setBlockModes(KeyProperties.BLOCK_MODE_GCM)
+                    .setEncryptionPaddings(KeyProperties.ENCRYPTION_PADDING_NONE)
+                    .build(),
+            )
+            generateKey()
+        }
+
+    private fun recreateKey(): SecretKey = synchronized(this) {
+        cachedKey = null
+        runCatching { KeyStore.getInstance("AndroidKeyStore").apply { load(null); deleteEntry(alias) } }
+        generateNewKey().also { cachedKey = it }
+    }
+
     private fun key(): SecretKey {
         cachedKey?.let { return it }
         return synchronized(this) {
             cachedKey?.let { return@synchronized it }
             val store = KeyStore.getInstance("AndroidKeyStore").apply { load(null) }
-            val resolved = (store.getKey(alias, null) as? SecretKey)
-                ?: KeyGenerator.getInstance(KeyProperties.KEY_ALGORITHM_AES, "AndroidKeyStore").run {
-                    init(KeyGenParameterSpec.Builder(alias, KeyProperties.PURPOSE_ENCRYPT or KeyProperties.PURPOSE_DECRYPT)
-                        .setBlockModes(KeyProperties.BLOCK_MODE_GCM).setEncryptionPaddings(KeyProperties.ENCRYPTION_PADDING_NONE).build())
-                    generateKey()
-                }
+            val existing = runCatching { store.getKey(alias, null) as? SecretKey }.getOrNull()
+            val resolved = existing ?: run {
+                runCatching { store.deleteEntry(alias) }
+                generateNewKey()
+            }
             cachedKey = resolved
             resolved
         }
     }
-    fun encrypt(value: String): String {
-        val cipher = Cipher.getInstance("AES/GCM/NoPadding").apply { init(Cipher.ENCRYPT_MODE, key()) }
-        val payload = cipher.iv + cipher.doFinal(value.toByteArray(Charsets.UTF_8))
+
+    private fun encryptWithKey(bytes: ByteArray, secretKey: SecretKey): String {
+        val cipher = Cipher.getInstance("AES/GCM/NoPadding").apply { init(Cipher.ENCRYPT_MODE, secretKey) }
+        val payload = cipher.iv + cipher.doFinal(bytes)
         return Base64.getEncoder().encodeToString(payload)
     }
+
+    fun encrypt(value: String): String {
+        val bytes = value.toByteArray(Charsets.UTF_8)
+        return try {
+            encryptWithKey(bytes, key())
+        } catch (_: java.security.GeneralSecurityException) {
+            encryptWithKey(bytes, recreateKey())
+        }
+    }
+
     fun decrypt(value: String): String {
         val payload = Base64.getDecoder().decode(value)
+        require(payload.size > 12) { "Invalid encrypted platform session" }
         val cipher = Cipher.getInstance("AES/GCM/NoPadding").apply {
             init(Cipher.DECRYPT_MODE, key(), GCMParameterSpec(128, payload.copyOfRange(0, 12)))
         }

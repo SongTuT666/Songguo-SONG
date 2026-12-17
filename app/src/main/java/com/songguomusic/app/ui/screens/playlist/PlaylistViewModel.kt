@@ -139,7 +139,9 @@ class PlaylistViewModel @Inject constructor(
     fun playNextBatch(selected: List<Song>) {
         if (batchBusy.value) return
         playerController.playNextBatch(selected)
-        notice.value = "已将 ${selected.distinctBy(Song::stableKey).size} 首歌曲设为下一首"
+        val message = "已将 ${selected.distinctBy(Song::stableKey).size} 首歌曲设为下一首"
+        notice.value = message
+        AppNoticeCenter.post(message)
     }
 
     fun addBatchToPlaylist(targetPlaylistId: Long, selected: List<Song>) = runBatch(selected, "收藏") {
@@ -155,9 +157,15 @@ class PlaylistViewModel @Inject constructor(
                 val id = playlistRepository.createPlaylist(name.trim())
                 var completed = 0
                 for (song in targets) { playlistRepository.addSongToPlaylist(id, song.id); completed++ }
-                notice.value = "已新建歌单并收藏 $completed 首歌曲"
+                val message = "已新建歌单并收藏 $completed 首歌曲"
+                notice.value = message
+                AppNoticeCenter.post(message)
             } catch (cancel: kotlinx.coroutines.CancellationException) { throw cancel }
-            catch (_: Exception) { notice.value = "创建或收藏未全部完成，请查看目标歌单后重试" }
+            catch (_: Exception) {
+                val message = "创建或收藏未全部完成，请查看目标歌单后重试"
+                notice.value = message
+                AppNoticeCenter.post(message, failure = true)
+            }
             finally { batchBusy.value = false }
         }
     }
@@ -178,8 +186,10 @@ class PlaylistViewModel @Inject constructor(
                     catch (cancel: kotlinx.coroutines.CancellationException) { throw cancel }
                     catch (_: Exception) { /* Continue only independent rows; report partial completion. */ }
                 }
-                notice.value = if (completed == targets.size) "已$action $completed 首歌曲"
+                val message = if (completed == targets.size) "已$action $completed 首歌曲"
                     else "已$action $completed 首，${targets.size - completed} 首未完成"
+                notice.value = message
+                AppNoticeCenter.post(message, failure = completed != targets.size)
             } finally { batchBusy.value = false }
         }
     }
@@ -187,7 +197,9 @@ class PlaylistViewModel @Inject constructor(
     fun deletePlaylist(onDeleted: () -> Unit) {
         if (deletingPlaylist.value) return
         if (playlistId == FAVORITES_PLAYLIST_ID || playlist.value == null) {
-            notice.value = "该歌单不可删除"
+            val message = "该歌单不可删除"
+            notice.value = message
+            AppNoticeCenter.post(message, failure = true)
             return
         }
         deletingPlaylist.value = true
@@ -196,7 +208,11 @@ class PlaylistViewModel @Inject constructor(
             deletingPlaylist.value = false
             result
                 .onSuccess { onDeleted() }
-                .onFailure { error -> notice.value = error.message ?: "删除歌单失败" }
+                .onFailure { error ->
+                    val message = error.message ?: "删除歌单失败"
+                    notice.value = message
+                    AppNoticeCenter.post(message, failure = true)
+                }
         }
     }
 

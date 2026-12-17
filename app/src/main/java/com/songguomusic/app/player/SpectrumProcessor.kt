@@ -55,11 +55,11 @@ class SpectrumProcessor : BaseAudioProcessor() {
     internal val observerActive: StateFlow<Boolean> = mutableObserverActive.asStateFlow()
     internal val hasActiveObserver: Boolean
         get() = worker != null || emilyPcm.hasConsumers
-    private var streamBytePosition = 0L
+    @Volatile private var streamBytePosition = 0L
     @Volatile private var clockEnabled = false
     @Volatile private var presentationPositionUs = Long.MIN_VALUE
-    private var inputTimeUs = Long.MIN_VALUE
-    private var inputTimeBytePosition = 0L
+    @Volatile private var inputTimeUs = Long.MIN_VALUE
+    @Volatile private var inputTimeBytePosition = 0L
     internal fun usePresentationClock() { clockEnabled = true }
     internal fun beginSinkBuffer(timeUs: Long) {
         inputTimeUs = if (timeUs == C.TIME_UNSET) Long.MIN_VALUE else timeUs
@@ -74,8 +74,13 @@ class SpectrumProcessor : BaseAudioProcessor() {
     ) {
         if (observedEpoch != generation.get()) return
         presentationPositionUs = timeUs
-        emilyPcm.updatePresentationPosition(timeUs, sampledAtMs, uncertaintyMs, observedEpoch)
-        worker?.wake()
+        if (emilyPcm.hasConsumers) {
+            emilyPcm.updatePresentationPosition(timeUs, sampledAtMs, uncertaintyMs, observedEpoch)
+        }
+        val active = worker
+        if (active != null && active.shouldWakeForPresentation(timeUs)) {
+            active.wake()
+        }
     }
     internal fun clearPresentationClock() {
         presentationPositionUs = Long.MIN_VALUE
@@ -238,6 +243,10 @@ class SpectrumProcessor : BaseAudioProcessor() {
         fun stop() { running = false; wake() }
         fun wake() = LockSupport.unpark(thread)
 
+        @Volatile private var nextDuePresentationUs = Long.MAX_VALUE
+
+        fun shouldWakeForPresentation(timeUs: Long): Boolean = timeUs >= nextDuePresentationUs
+
         fun offer(input: ByteBuffer, position: Long, epoch: Long, rate: Int, channels: Int, encoding: VisualPcmEncoding, timeUs: Long) {
             // tryLock never waits for visual work. Overflow/contention sacrifices visuals only.
             if (queue.offer(input, position, epoch, rate, channels, encoding, timeUs)) wake()
@@ -287,6 +296,29 @@ class SpectrumProcessor : BaseAudioProcessor() {
             val pending = VisualPresentationQueue()
             var lastSampleAt = 0L
             var analysisMode = NativeAudioAnalysisMode.NONE
+            var lastClockPosUs = Long.MIN_VALUE
+            var lastClockAdvanceAt = 0L
+            // Reusable callback fields so decode() never allocates a closure per 8 KB PCM packet.
+            var activeAnalyzer: AudioVisualAnalyzer? = null
+            var activeRhythm: RhythmTransientAnalyzer? = null
+            var activeRequestedMode = NativeAudioAnalysisMode.NONE
+            var activeRhythmOffset = 0L
+            var activeRhythmOwner = 0L
+            val frameConsumer: (Float, FloatArray, Long, Long) -> Unit = { sample, samples, sourceFrame, timeUs ->
+                activeRhythm?.addFrame(samples, sourceFrame, timeUs)?.let { frame ->
+                    if (rhythmCadence.accepts(frame)) emilyPcm.offerRhythm(frame, packet.generation, activeRhythmOffset, activeRhythmOwner)
+                }
+                if (activeRequestedMode != NativeAudioAnalysisMode.NONE) {
+                    activeAnalyzer?.addSample(sample, packet.capturedAtMs, timeUs)?.let { frame ->
+                        if (clockEnabled) {
+                            if (timeUs != Long.MIN_VALUE) {
+                                pending.offer(frame)
+                                nextDuePresentationUs = pending.earliestTimeUs()
+                            }
+                        } else publish(frame, packet.generation)
+                    }
+                }
+            }
             try {
                 while (running) {
                     if (!hasConsumers() || epoch != generation.get()) {
@@ -295,15 +327,25 @@ class SpectrumProcessor : BaseAudioProcessor() {
                         rhythm?.reset()
                         rhythmCadence.reset()
                         pending.clear()
+                        nextDuePresentationUs = Long.MAX_VALUE
                         epoch = generation.get()
                         lastSampleAt = 0L
+                        lastClockPosUs = Long.MIN_VALUE
+                        lastClockAdvanceAt = 0L
                         synchronized(stateLock) { if (worker === this) clearPublishedState() }
                     }
-                    val due = if (clockEnabled && presentationPositionUs != Long.MIN_VALUE)
-                        pending.takeDue(presentationPositionUs) else null
+                    val clockPos = presentationPositionUs
+                    if (clockPos != lastClockPosUs) {
+                        lastClockPosUs = clockPos
+                        lastClockAdvanceAt = SystemClock.elapsedRealtime()
+                    }
+                    val due = if (clockEnabled && clockPos != Long.MIN_VALUE) {
+                        pending.takeDue(clockPos).also { nextDuePresentationUs = pending.earliestTimeUs() }
+                    } else null
                     if (due != null) publish(due, epoch)
                     if (!queue.poll(packet)) {
-                        if (pending.isEmpty && lastSampleAt > 0L && SystemClock.elapsedRealtime() - lastSampleAt > 180L) {
+                        val now = SystemClock.elapsedRealtime()
+                        if (pending.isEmpty && lastSampleAt > 0L && now - lastSampleAt > 180L) {
                             analyzer?.reset()
                             decoder?.reset()
                             rhythm?.reset()
@@ -311,7 +353,9 @@ class SpectrumProcessor : BaseAudioProcessor() {
                             lastSampleAt = 0L
                             synchronized(stateLock) { if (worker === this) clearPublishedState() }
                         }
-                        if (lastSampleAt == 0L && pending.isEmpty) LockSupport.park()
+                        val clockStalled = clockEnabled && !pending.isEmpty &&
+                            (lastClockAdvanceAt == 0L || now - lastClockAdvanceAt > 200L)
+                        if ((lastSampleAt == 0L && pending.isEmpty) || clockStalled) LockSupport.park()
                         else LockSupport.parkNanos(10_000_000L)
                         continue
                     }
@@ -362,21 +406,13 @@ class SpectrumProcessor : BaseAudioProcessor() {
                     }
                     expectedBytePosition = packet.startBytePosition + packet.size
                     lastSampleAt = packet.capturedAtMs
-                    val activeAnalyzer = analyzer
-                    val activeRhythm = rhythm
-                    val rhythmOffset = outputStreamOffsetUs
-                    val rhythmOwner = rhythmRevision
+                    activeAnalyzer = analyzer
+                    activeRhythm = rhythm
+                    activeRequestedMode = requested
+                    activeRhythmOffset = outputStreamOffsetUs
+                    activeRhythmOwner = rhythmRevision
                     decoder!!.decode(packet.bytes, packet.size, packet.startBytePosition, packet.presentationTimeUs,
-                        includeChannels = activeRhythm != null) { sample, samples, sourceFrame, timeUs ->
-                        activeRhythm?.addFrame(samples, sourceFrame, timeUs)?.let { frame ->
-                            if (rhythmCadence.accepts(frame)) emilyPcm.offerRhythm(frame, packet.generation, rhythmOffset, rhythmOwner)
-                        }
-                        if (requested != NativeAudioAnalysisMode.NONE) activeAnalyzer?.addSample(sample, packet.capturedAtMs, timeUs)?.let { frame ->
-                            if (clockEnabled) {
-                                if (timeUs != Long.MIN_VALUE) pending.offer(frame)
-                            } else publish(frame, packet.generation)
-                        }
-                    }
+                        includeChannels = activeRhythm != null, frameConsumer)
                 }
             } catch (error: Exception) {
                 // Observation is optional; an analyzer failure must not terminate music playback.

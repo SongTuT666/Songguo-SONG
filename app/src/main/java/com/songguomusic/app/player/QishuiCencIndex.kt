@@ -3,7 +3,7 @@ package com.songguomusic.app.player
 import java.nio.ByteBuffer
 
 /**
- * ISO 14496-12/23001-7 sample index for a fast-start, single-track CENC M4A.
+ * ISO 14496-12/23001-7 sample index for a fast-start CENC M4A with one audio track.
  * Ordinary MP4 has no moof. Bind auxiliary data to absolute sample offsets so a seek,
  * edit list or partial network read can never move the crypto metadata to another sample.
  * Only the bounded movie header is held in memory. No media payload or license is read here.
@@ -38,21 +38,25 @@ internal class QishuiCencIndex private constructor(
             require(at in 0 until length)
             return bytes.get(body + at).toInt() and 255
         }
-        fun childOrNull(name: String, skip: Int = 0): Box? {
+        fun forEachChild(name: String, skip: Int = 0, visit: (Box) -> Unit) {
             val kind = tag(name)
-            var found: Box? = null
             var pos = body + skip
+            require(pos in body..end)
             while (pos < end) {
                 require(end - pos >= 8)
                 val size = bytes.getInt(pos)
                 require(size in 8..end - pos)
                 val type = bytes.getInt(pos + 4)
                 require(type != PSSH && type != MVEX)
-                if (type == kind) {
-                    require(found == null)
-                    found = Box(bytes, pos, pos + size)
-                }
+                if (type == kind) visit(Box(bytes, pos, pos + size))
                 pos += size
+            }
+        }
+        fun childOrNull(name: String, skip: Int = 0): Box? {
+            var found: Box? = null
+            forEachChild(name, skip) {
+                require(found == null)
+                found = it
             }
             return found
         }
@@ -67,13 +71,36 @@ internal class QishuiCencIndex private constructor(
         private val PSSH = tag("pssh")
         private val MVEX = tag("mvex")
         private val CENC = tag("cenc")
+        private val AUDIO = tag("soun")
+        private val TEXT_HANDLERS = setOf(tag("text"), tag("sbtl"), tag("subt"))
+
+        // Some albums carry a QuickTime chapter track alongside the AAC stream. Its samples
+        // have their own offsets and must never participate in the audio sample/IV mapping.
+        private fun audioTable(movie: Box): Box {
+            var audio: Box? = null
+            movie.forEachChild("trak") { track ->
+                val media = track.child("mdia")
+                val handler = media.childOrNull("hdlr")?.int(8)
+                val table = media.child("minf").child("stbl")
+                if (handler in TEXT_HANDLERS) {
+                    val desc = table.child("stsd")
+                    require(desc.int(0) == 0 && desc.int(4) == 1)
+                    val entry = desc.childOrNull("text", 8) ?: desc.child("tx3g", 8)
+                    require(entry.length + 16 == desc.length && table.childOrNull("senc") == null)
+                } else {
+                    require((handler == null || handler == AUDIO) && audio == null)
+                    audio = table
+                }
+            }
+            return requireNotNull(audio)
+        }
 
         fun parse(moov: ByteArray, moovOffset: Long, fileSize: Long): QishuiCencIndex {
             require(moov.size in 8..MAX_HEADER && fileSize in 12..MAX_LENGTH)
             require(moovOffset in 0..fileSize - moov.size)
             val bytes = ByteBuffer.wrap(moov)
             require(bytes.getInt(0) == moov.size && bytes.getInt(4) == tag("moov"))
-            val table = Box(bytes, 0, moov.size).child("trak").child("mdia").child("minf").child("stbl")
+            val table = audioTable(Box(bytes, 0, moov.size))
             val desc = table.child("stsd")
             require(desc.int(0) == 0 && desc.int(4) == 1)
             val audio = desc.child("enca", 8)

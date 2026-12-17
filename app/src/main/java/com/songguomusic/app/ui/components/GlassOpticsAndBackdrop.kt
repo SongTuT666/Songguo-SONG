@@ -669,6 +669,11 @@ internal class SettingsLiquidRimLight {
     private val segment = Path()
     private val measure = PathMeasure()
     private val colours = Array(12) { spectrum(it / 11f) }
+    private var cachedDensity = Float.NaN
+    private var glowStroke = Stroke(0f, cap = StrokeCap.Round)
+    private var bandStroke = Stroke(0f, cap = StrokeCap.Round)
+    private var coreStroke = Stroke(0f, cap = StrokeCap.Round)
+    private var filamentStroke = Stroke(0f, cap = StrokeCap.Round)
 
     fun draw(scope: DrawScope, outline: Outline, phase: Float, energy: Float) {
         val intensity = energy.takeIf { it.isFinite() }?.coerceIn(0f, 1f) ?: return
@@ -688,10 +693,17 @@ internal class SettingsLiquidRimLight {
             val head = ((.04f + .89f * phase.coerceIn(0f, 1f)) % 1f) * length
             val tail = min(length * .30f, 240.dp.toPx())
             val part = tail / 12f
-            val glow = Stroke(7.dp.toPx(), cap = StrokeCap.Round)
-            val band = Stroke(3.dp.toPx(), cap = StrokeCap.Round)
-            val core = Stroke(1.35.dp.toPx(), cap = StrokeCap.Round)
-            val filament = Stroke(.4.dp.toPx(), cap = StrokeCap.Round)
+            if (cachedDensity != density) {
+                cachedDensity = density
+                glowStroke = Stroke(7.dp.toPx(), cap = StrokeCap.Round)
+                bandStroke = Stroke(3.dp.toPx(), cap = StrokeCap.Round)
+                coreStroke = Stroke(1.35.dp.toPx(), cap = StrokeCap.Round)
+                filamentStroke = Stroke(.4.dp.toPx(), cap = StrokeCap.Round)
+            }
+            val glow = glowStroke
+            val band = bandStroke
+            val core = coreStroke
+            val filament = filamentStroke
             clipPath(boundary) {
                 for (i in 11 downTo 0) {
                     val end = head - i * part

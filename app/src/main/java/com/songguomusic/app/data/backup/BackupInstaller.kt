@@ -2,6 +2,7 @@ package com.songguomusic.app.data.backup
 
 import com.songguomusic.app.data.db.AppDatabase
 import java.io.File
+import java.io.FileInputStream
 import java.io.FileOutputStream
 
 /** Runs in attachBaseContext, before Room, DataStore, providers or player are created. */
@@ -24,6 +25,20 @@ internal object BackupInstaller {
         check(file.parentFile!!.isDirectory || file.parentFile!!.mkdirs())
         FileOutputStream(file).use { it.write(bytes); it.fd.sync() }
     }
+    private fun copyFile(source: File, destination: File) {
+        check(destination.parentFile!!.isDirectory || destination.parentFile!!.mkdirs())
+        val buffer = ByteArray(64 * 1024)
+        FileInputStream(source).use { input ->
+            FileOutputStream(destination).use { output ->
+                while (true) {
+                    val read = input.read(buffer)
+                    if (read < 0) break
+                    output.write(buffer, 0, read)
+                }
+                output.fd.sync()
+            }
+        }
+    }
     fun install(dataDir: File) {
         val root = folder(dataDir)
         if (!File(root, "ready").exists()) return
@@ -40,13 +55,13 @@ internal object BackupInstaller {
         try {
             for (path in targets) {
                 val old = File(dataDir, path)
-                if (old.exists()) write(File(rollback, path), old.readBytes())
+                if (old.exists()) copyFile(old, File(rollback, path))
             }
             write(File(root, "applying"), byteArrayOf(1))
             for (path in targets) {
                 val staged = File(root, "new/$path")
                 val target = File(dataDir, path)
-                if (staged.exists()) replace(target, staged.readBytes())
+                if (staged.exists()) replace(target, staged)
                 else check(!target.exists() || target.delete())
             }
             // Removing this marker commits the transaction. Leftover rollback files are harmless.
@@ -71,12 +86,12 @@ internal object BackupInstaller {
         for (path in targets) {
             val old = File(backup, path)
             val target = File(dataDir, path)
-            if (old.exists()) replace(target, old.readBytes()) else check(!target.exists() || target.delete())
+            if (old.exists()) replace(target, old) else check(!target.exists() || target.delete())
         }
     }
-    private fun replace(target: File, bytes: ByteArray) {
+    private fun replace(target: File, source: File) {
         val temp = File(target.parentFile, target.name + ".restore")
-        write(temp, bytes)
+        copyFile(source, temp)
         check(temp.renameTo(target)) { "Cannot replace local data" }
     }
 }

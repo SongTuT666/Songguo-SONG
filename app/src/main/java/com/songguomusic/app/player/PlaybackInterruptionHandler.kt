@@ -95,6 +95,7 @@ internal class PlaybackInterruptionHandler(
     private val isRecoveryInFlight: () -> Boolean = { false },
     private val isDelayedFocusPending: () -> Boolean = { false },
     private val currentTrackKey: () -> String? = { null },
+    private val onAutoResumeDisarmed: () -> Unit = {},
     private val resume: () -> Unit,
 ) : Player.Listener {
     private val audioManager = context.getSystemService(AudioManager::class.java)
@@ -124,7 +125,11 @@ internal class PlaybackInterruptionHandler(
     }
     private val noisyReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context?, intent: Intent?) {
-            if (intent?.action == AudioManager.ACTION_AUDIO_BECOMING_NOISY) cancelResume()
+            if (intent?.action == AudioManager.ACTION_AUDIO_BECOMING_NOISY) {
+                val wasWatching = isWatching
+                cancelResume()
+                if (wasWatching) onAutoResumeDisarmed()
+            }
         }
     }
 
@@ -146,7 +151,7 @@ internal class PlaybackInterruptionHandler(
      */
     private var watchedTrackId: String? = null
 
-    private fun activeTrackId(): String? = player.currentMediaItem?.mediaId ?: currentTrackKey()
+    private fun activeTrackId(): String? = currentTrackKey() ?: player.currentMediaItem?.mediaId
 
     fun onExternalFocusLoss(transient: Boolean) {
         Log.i("SongInterruption", "externalFocusLoss transient=$transient ignoring=${shouldIgnoreFocusLoss()} recovering=$recoveryAttemptActive")
@@ -181,7 +186,9 @@ internal class PlaybackInterruptionHandler(
                 watchInterruption(transient = true)
             }
         } else if (!playWhenReady && reason == Player.PLAY_WHEN_READY_CHANGE_REASON_AUDIO_BECOMING_NOISY) {
+            val wasWatching = isWatching
             cancelResume()
+            if (wasWatching) onAutoResumeDisarmed()
         } else if (playWhenReady && !isTransientlySuppressed() && recoveryAttemptActive) {
             // Recovery succeeded; let the verification loop see `player.isPlaying` and finish cleanly.
             watchWakeups?.trySend(Unit)
@@ -257,6 +264,7 @@ internal class PlaybackInterruptionHandler(
                 ) {
                     Log.i("SongInterruption", "external output disconnected during interruption; cancelling auto-resume")
                     cancelResume()
+                    onAutoResumeDisarmed()
                 }
             }
         }
@@ -274,18 +282,27 @@ internal class PlaybackInterruptionHandler(
         }
 
         watch = scope.launch {
+            var disarmedByPolicy = false
             try {
                 var lastActivity: AudioActivity? = null
                 var retryCount = 0
+                var restolenCount = 0
+                var continuousActivePolls = 0
                 while (gate.pending && request == generation) {
                     val now = SystemClock.elapsedRealtime()
                     if (now - watchStartMs >= MAX_INTERRUPTION_WATCH_MS) {
                         Log.i("SongInterruption", "interruption watch expired after ${MAX_INTERRUPTION_WATCH_MS}ms")
+                        disarmedByPolicy = true
                         break
                     }
                     val pollMs = when {
-                        lastActivity?.communicating == true && Build.VERSION.SDK_INT >= 31 -> CALL_POLL_INTERVAL_MS
-                        lastActivity?.active == true -> ACTIVE_AUDIO_POLL_INTERVAL_MS
+                        lastActivity?.communicating == true && Build.VERSION.SDK_INT >= 31 -> API31_CALL_POLL_INTERVAL_MS
+                        isDelayedFocusPending() && lastActivity != null && !lastActivity.active && !lastActivity.communicating -> DELAYED_FOCUS_RECHECK_MS
+                        lastActivity?.active == true -> when {
+                            continuousActivePolls >= 12 -> 2_000L
+                            continuousActivePolls >= 4 -> 1_000L
+                            else -> ACTIVE_AUDIO_POLL_INTERVAL_MS
+                        }
                         else -> POLL_INTERVAL_MS
                     }
                     withTimeoutOrNull(gate.nextPollMs(now, pollMs)) { changes.receive() }
@@ -309,6 +326,10 @@ internal class PlaybackInterruptionHandler(
                     // multi-video session never exhausts retries before the user finishes.
                     if (activity.active || activity.communicating) {
                         retryCount = 0
+                        restolenCount = 0
+                        continuousActivePolls++
+                    } else {
+                        continuousActivePolls = 0
                     }
                     val shouldResume = gate.sample(liveTrackId, sampleNow,
                         activity.active, activity.communicating, activity.cleared)
@@ -316,6 +337,7 @@ internal class PlaybackInterruptionHandler(
                         // Last-instant headphone check before requesting audio focus.
                         if (startedWithExternalOutput && !hasExternalAudioOutput()) {
                             Log.i("SongInterruption", "skipping resume: external output no longer connected")
+                            disarmedByPolicy = true
                             break
                         }
                         Log.i("SongInterruption", "quiet recovery attempt=${retryCount + 1} transient=${isTransientlySuppressed()}")
@@ -341,16 +363,20 @@ internal class PlaybackInterruptionHandler(
                             )
                         if (recovered) break
                         val delayedByOs = isDelayedFocusPending()
+                        if (focusReStolenDuringVerify && restolenCount >= MAX_RESTOLEN_RETRIES) {
+                            Log.i("SongInterruption", "stopping interruption watch after $restolenCount focus re-steals")
+                            break
+                        }
                         if (!delayedByOs && !focusReStolenDuringVerify && retryCount >= RECOVERY_RETRY_DELAYS_MS.size) {
                             Log.i("SongInterruption", "recovery did not stick after ${retryCount + 1} quiet attempts")
                             break
                         }
                         val retryWaitMs = when {
-                            focusReStolenDuringVerify -> RESTOLEN_BACKOFF_DELAYS_MS[minOf(retryCount, RESTOLEN_BACKOFF_DELAYS_MS.lastIndex)]
+                            focusReStolenDuringVerify -> RESTOLEN_BACKOFF_DELAYS_MS[minOf(restolenCount, RESTOLEN_BACKOFF_DELAYS_MS.lastIndex)]
                             delayedByOs -> DELAYED_FOCUS_RECHECK_MS
                             else -> RECOVERY_RETRY_DELAYS_MS[minOf(retryCount, RECOVERY_RETRY_DELAYS_MS.lastIndex)]
                         }
-                        if (!delayedByOs) retryCount++
+                        if (focusReStolenDuringVerify) restolenCount++ else if (!delayedByOs) retryCount++
                         val retryId = activeTrackId() ?: break
                         watchedTrackId = retryId
                         val rearmTransient = !focusReStolenDuringVerify && delayedByOs
@@ -367,7 +393,10 @@ internal class PlaybackInterruptionHandler(
                 recoveryAttemptActive = false
                 if (watchWakeups === changes) watchWakeups = null
                 changes.close()
-                if (request == generation) stopWatching()
+                if (request == generation) {
+                    stopWatching()
+                    if (disarmedByPolicy) onAutoResumeDisarmed()
+                }
             }
         }
     }
@@ -434,9 +463,10 @@ internal class PlaybackInterruptionHandler(
         private const val MAX_INTERRUPTION_WATCH_MS = 30 * 60_000L
         private const val POLL_INTERVAL_MS = 350L
         private const val ACTIVE_AUDIO_POLL_INTERVAL_MS = 500L
-        private const val CALL_POLL_INTERVAL_MS = 1_200L
+        private const val API31_CALL_POLL_INTERVAL_MS = 10_000L
         private const val RESUME_VERIFY_DELAY_MS = 450L
         private const val DELAYED_FOCUS_RECHECK_MS = 3_000L
+        private const val MAX_RESTOLEN_RETRIES = 6
         private val RECOVERY_RETRY_DELAYS_MS = longArrayOf(700L, 1_100L, 1_600L, 2_200L, 3_000L)
         private val RESTOLEN_BACKOFF_DELAYS_MS = longArrayOf(3_000L, 5_000L, 8_000L, 12_000L)
 

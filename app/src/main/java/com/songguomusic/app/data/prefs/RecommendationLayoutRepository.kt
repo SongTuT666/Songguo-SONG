@@ -21,6 +21,9 @@ import kotlinx.serialization.json.Json
 internal val Context.recommendationLayoutStore: DataStore<Preferences> by
     preferencesDataStore(
         name = "recommendation_layout",
+        corruptionHandler = androidx.datastore.core.handlers.ReplaceFileCorruptionHandler {
+            androidx.datastore.preferences.core.emptyPreferences()
+        },
         produceMigrations = { listOf(ListeningCurveLayoutMigration, CompactDiscoveryModesLayoutMigration) },
     )
 

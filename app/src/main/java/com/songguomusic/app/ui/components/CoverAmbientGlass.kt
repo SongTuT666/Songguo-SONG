@@ -284,27 +284,40 @@ private object AmbientPageBackgroundCache {
     )
 
     private val entries = LinkedHashMap<Key, ImageBitmap>(6, 0.75f, true)
+    private var lastBakeUptimeMs = 0L
 
     @Synchronized
     fun getOrCreate(hue: Color, diffuse: android.graphics.Bitmap?, aspectWidth: Float, aspectHeight: Float): ImageBitmap? {
         if (!aspectWidth.isFinite() || !aspectHeight.isFinite() || aspectWidth <= 0f || aspectHeight <= 0f) return null
-        val targetW = 256
-        val targetH = ((targetW.toFloat() * aspectHeight / aspectWidth).roundToInt()).coerceIn(192, 640)
+        val targetW = 160
+        val targetH = ((targetW.toFloat() * aspectHeight / aspectWidth).roundToInt()).coerceIn(128, 400)
         val liveDiffuse = diffuse?.takeUnless { it.isRecycled }
+        val nowMs = android.os.SystemClock.uptimeMillis()
+        val rawArgb = hue.toArgb()
+        // During rapid song-change color animation (< 90ms between frames), quantize hue to 8-step
+        // RGB buckets so animateColorAsState doesn't CPU-rasterize 60 full bitmaps on the Main thread.
+        val effectiveArgb = if (nowMs - lastBakeUptimeMs < 90L) {
+            (rawArgb and 0xFF000000.toInt()) or
+                (((rawArgb ushr 16) and 0xF8) shl 16) or
+                (((rawArgb ushr 8) and 0xF8) shl 8) or
+                (rawArgb and 0xF8)
+        } else rawArgb
+        val effectiveHue = if (effectiveArgb == rawArgb) hue else Color(effectiveArgb)
         val key = Key(
-            hueArgb = hue.toArgb(),
+            hueArgb = effectiveArgb,
             diffuseIdentity = if (liveDiffuse != null) System.identityHashCode(liveDiffuse) else 0,
             diffuseGenId = liveDiffuse?.generationId ?: 0,
             width = targetW,
             height = targetH,
         )
         entries[key]?.let { return it }
+        lastBakeUptimeMs = nowMs
         val bitmap = android.graphics.Bitmap.createBitmap(targetW, targetH, android.graphics.Bitmap.Config.ARGB_8888)
         val canvas = android.graphics.Canvas(bitmap)
         val w = targetW.toFloat()
         val h = targetH.toFloat()
-        val base = coverAmbientBase(hue).toArgb()
-        val depth = coverAmbientCenter(hue).toArgb()
+        val base = coverAmbientBase(effectiveHue).toArgb()
+        val depth = coverAmbientCenter(effectiveHue).toArgb()
         val paint = android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG or android.graphics.Paint.DITHER_FLAG)
         paint.shader = android.graphics.LinearGradient(
             0f, 0f, w * .7f, h,
@@ -318,7 +331,7 @@ private object AmbientPageBackgroundCache {
             if (radius <= 0f) return
             paint.shader = android.graphics.RadialGradient(
                 cx, cy, radius,
-                intArrayOf(hue.copy(alpha = alpha).toArgb(), 0x00000000),
+                intArrayOf(effectiveHue.copy(alpha = alpha).toArgb(), 0x00000000),
                 null,
                 android.graphics.Shader.TileMode.CLAMP,
             )
@@ -345,9 +358,9 @@ private object AmbientPageBackgroundCache {
                     })
                 }
                 colorFilter = android.graphics.ColorMatrixColorFilter(floatArrayOf(
-                    .546f, 0f, 0f, 0f, hue.red * 255f * .36f,
-                    0f, .546f, 0f, 0f, hue.green * 255f * .36f,
-                    0f, 0f, .546f, 0f, hue.blue * 255f * .36f,
+                    .546f, 0f, 0f, 0f, effectiveHue.red * 255f * .36f,
+                    0f, .546f, 0f, 0f, effectiveHue.green * 255f * .36f,
+                    0f, 0f, .546f, 0f, effectiveHue.blue * 255f * .36f,
                     0f, 0f, 0f, 1f, 0f,
                 ))
                 alpha = (255f * .90f).roundToInt().coerceIn(0, 255)

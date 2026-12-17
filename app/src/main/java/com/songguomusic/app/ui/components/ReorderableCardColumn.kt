@@ -389,7 +389,10 @@ internal fun <T, K : Any> ReorderableCardColumn(
     fun topOf(session: CardDrag<K>, clampToSlots: Boolean = !freeDrag): Float {
         val top = session.startTop + session.pointer.y - session.startPointer.y + latestScroll() - session.startScroll
         if (!clampToSlots) return top
-        val totalHeight = compactSlotsTotalHeight(baseSlots2D.values)
+        val totalHeight = maxOf(
+            compactSlotsTotalHeight(baseSlots2D.values),
+            compactSlotsTotalHeight(previewSlots2D.values),
+        )
         val maxTop = (totalHeight - (heights[session.key] ?: 0)).coerceAtLeast(0f)
         return top.coerceIn(0f, maxTop)
     }
@@ -470,7 +473,7 @@ internal fun <T, K : Any> ReorderableCardColumn(
         drag = updated.copy(
             target = if (returning || droppedOutside) updated.from else updated.target,
             releaseTop = topOf(updated),
-            releaseLeft = if (freeDrag) leftOf(updated) else 0f,
+            releaseLeft = if (freeDrag || use2DLayout) leftOf(updated) else 0f,
             releaseVelocity = releaseMotion.velocity(SystemClock.uptimeMillis(), returning, motion.spatialMotionEnabled),
             droppedOutside = droppedOutside,
         )
@@ -840,8 +843,12 @@ private fun ReorderableCardFrame(
             }
             settleReorderPosition(position, targetTop, motion, initialVelocity = if (freshRelease)
                     reorderAnimationVelocity(releaseVelocity, motion.systemDurationScale, true)
-                else position.velocity, completedEpoch = epoch.takeIf { releaseTop != null },
-                latestSettled = latestSettled)
+                else position.velocity, completedEpoch = null, latestSettled = latestSettled)
+            if (releaseTop != null && (horizontal == null ||
+                    (!horizontal.isRunning && kotlin.math.abs(horizontal.value - targetLeft) < 0.5f))
+            ) {
+                latestSettled.value(epoch)
+            }
         }
     }
     if (horizontal != null) {
@@ -856,7 +863,7 @@ private fun ReorderableCardFrame(
                 }
                 if (motion.spatialMotionEnabled) horizontal.animateTo(targetLeft, motion.surface(.5f))
                 else horizontal.snapTo(targetLeft)
-                if (releaseTop != null && !position.isRunning && position.value == targetTop) {
+                if (releaseTop != null && !position.isRunning && kotlin.math.abs(position.value - targetTop) < 0.5f) {
                     latestSettled.value(epoch)
                 }
             }

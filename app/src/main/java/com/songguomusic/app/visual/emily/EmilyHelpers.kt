@@ -66,6 +66,7 @@ internal class EmilyPositionSettingsJsonCache(settingsJson: String, motionEnable
 internal class EmilyTransportCadence<T> {
     companion object {
         const val CLOCK_INTERVAL_MS = 80L
+        const val MIX_HANDOFF_INTERVAL_MS = 32L
         const val PAUSED_HEALTH_INTERVAL_MS = 1_000L
     }
 
@@ -79,7 +80,12 @@ internal class EmilyTransportCadence<T> {
         return !healthCheck || !stablePause || seed || sample != published
     }
 
-    fun didPublish(sample: T) { published = sample }
+    fun didPublish(sample: T, activeMixHandoff: Boolean = false) {
+        published = sample
+        if (intervalMs != PAUSED_HEALTH_INTERVAL_MS) {
+            intervalMs = if (activeMixHandoff) MIX_HANDOFF_INTERVAL_MS else CLOCK_INTERVAL_MS
+        }
+    }
 
     fun reset() {
         intervalMs = CLOCK_INTERVAL_MS
@@ -96,5 +102,7 @@ internal fun isEmilyTransportSettledPause(
     mediaKey: String,
     presentedKey: String?,
     presentationPending: Boolean,
-): Boolean = !playing && !playWhenReady && ready && !hasError && timelineConfirmed &&
+    settledIdleOrEnded: Boolean = false,
+): Boolean = !playing && !playWhenReady &&
+    ((ready && timelineConfirmed) || settledIdleOrEnded || hasError) &&
     mediaKey.isNotBlank() && mediaKey == presentedKey && !presentationPending

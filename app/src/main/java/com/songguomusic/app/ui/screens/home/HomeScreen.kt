@@ -324,17 +324,22 @@ fun HomeScreen(
             else -> null
         }
     }
-    val requestedContent = HomeSourcePresentation(
-        source = browsingSource,
-        recommendations = recommendations,
-        radarPlaylists = visibleRadarPlaylists,
-        recommendedPlaylists = visibleRecommendedPlaylists,
-        recommendedPlaylistsSource = activeRecommendedSource,
-        discoveryModesSource = activeDiscoveryModesSource,
-        plugin = selectedPlugin,
-        pluginState = pluginHomeState,
-        pluginResolved = resolvedPluginSelection != null,
-    )
+    val requestedContent = remember(
+        browsingSource, recommendations, visibleRadarPlaylists, visibleRecommendedPlaylists,
+        activeRecommendedSource, activeDiscoveryModesSource, selectedPlugin, pluginHomeState, resolvedPluginSelection,
+    ) {
+        HomeSourcePresentation(
+            source = browsingSource,
+            recommendations = recommendations,
+            radarPlaylists = visibleRadarPlaylists,
+            recommendedPlaylists = visibleRecommendedPlaylists,
+            recommendedPlaylistsSource = activeRecommendedSource,
+            discoveryModesSource = activeDiscoveryModesSource,
+            plugin = selectedPlugin,
+            pluginState = pluginHomeState,
+            pluginResolved = resolvedPluginSelection != null,
+        )
+    }
     var lastReadyContent by remember(viewModel) { mutableStateOf<HomeSourcePresentation?>(null) }
     val retainedContent = lastReadyContent?.takeIf { it.source != browsingSource && !dataReady }
     val displayedContent = retainedContent ?: requestedContent
@@ -482,17 +487,21 @@ fun HomeScreen(
     val visibleTopInset = WindowInsets.statusBars.getTop(density) + with(density) { 68.dp.toPx() }
     val visibleBottomInset = with(density) { contentBottomPadding.toPx() }
     val homeInWindowRef = remember { arrayOf(Rect.Zero) }
-    val availableModules = displayedContent.availableModules()
-    val hiddenModules = homeModuleOrder?.let { order ->
-        displayedContent.source.configurableHomeModules()
-            .filterNot(order::contains)
-            .filter { module ->
-                module.compactSource == null ||
-                    module.compactSource == displayedContent.discoveryModesSource ||
-                    displayedContent.source?.key == null
-            }
-    }.orEmpty()
-    val visibleModules = homeModuleOrder.orEmpty().filter { it in availableModules }
+    val availableModules = remember(displayedContent) { displayedContent.availableModules() }
+    val hiddenModules = remember(homeModuleOrder, displayedContent.source, displayedContent.discoveryModesSource) {
+        homeModuleOrder?.let { order ->
+            displayedContent.source.configurableHomeModules()
+                .filterNot(order::contains)
+                .filter { module ->
+                    module.compactSource == null ||
+                        module.compactSource == displayedContent.discoveryModesSource ||
+                        displayedContent.source?.key == null
+                }
+        }.orEmpty()
+    }
+    val visibleModules = remember(homeModuleOrder, availableModules) {
+        homeModuleOrder.orEmpty().filter { it in availableModules }
+    }
     val moduleHeights = remember(displayedContent.source) { mutableStateMapOf<HomeModule, Int>() }
     var unscrolledModuleTop by remember(displayedContent.source) { mutableFloatStateOf(Float.NaN) }
     var unscrolledModuleLeft by remember(displayedContent.source) { mutableFloatStateOf(Float.NaN) }
@@ -571,6 +580,7 @@ fun HomeScreen(
         }
         val before = index?.let(visibleModules::getOrNull)
         committingDrop = preview
+        trayDrag = null
         if (editMotion.spatialMotionEnabled && origin != null && module in availableModules) {
             returningCard = HomeModuleReturn(module, origin, fromDrag = dropPoint != null)
         }
@@ -622,6 +632,15 @@ fun HomeScreen(
     }
     val homeLifecycle = LocalLifecycleOwner.current.lifecycle
     val homeLifecycleState by homeLifecycle.currentStateAsState()
+    LaunchedEffect(isPageActive, editingCards, searchVisible, selectedSourceKey) {
+        if (!isPageActive || editingCards || searchVisible || selectedSourceKey != "builtin:KUGOU") {
+            showKugouBrushPicker = false
+        }
+        if (!isPageActive || editingCards || searchVisible || selectedSourceKey != "builtin:QQ") {
+            showQqBrushPicker = false
+        }
+    }
+
     val acceptsHomePlayback = isPageActive && !editingCards && !searchVisible && homeLifecycleState == Lifecycle.State.RESUMED
     var playbackRequest by remember(acceptsHomePlayback, browsingSource) { mutableStateOf<HomePlaybackRequest?>(null) }
     LaunchedEffect(playbackRequest, acceptsHomePlayback, browsingSource) {
@@ -1147,8 +1166,8 @@ fun HomeScreen(
             }.then(if (hideSearchSemantics) Modifier.clearAndSetSemantics { } else Modifier),
         )
         if (showEditToolbar) {
-            HomeEditToolbar(
-                progress = editProgressState.value,
+            HomeEditToolbarSlot(
+                progressState = editProgressState,
                 trayTargeted = trayTargeted,
                 onTrayPositioned = { trayCoordinates = it },
                 onAdd = ::openModuleTray,
@@ -1173,7 +1192,7 @@ fun HomeScreen(
             }
         }
 
-        if (showKugouBrushPicker) {
+        if (showKugouBrushPicker && isPageActive && !editingCards && !searchVisible) {
             KugouBrushPickerDialog(
                 selection = kugouBrushSelection,
                 scenes = kugouBrushScenes,
@@ -1189,7 +1208,7 @@ fun HomeScreen(
                 onDismiss = { showKugouBrushPicker = false },
             )
         }
-        if (showQqBrushPicker) {
+        if (showQqBrushPicker && isPageActive && !editingCards && !searchVisible) {
             QqBrushPickerDialog(
                 selection = qqBrushSelection,
                 options = qqBrushOptions,
@@ -1818,4 +1837,23 @@ internal fun Modifier.cacheHomeCardRaster(): Modifier =
     if (android.os.Build.VERSION.SDK_INT < 31) this else graphicsLayer {
         compositingStrategy = CompositingStrategy.Offscreen
     }
+
+@Composable
+private fun BoxScope.HomeEditToolbarSlot(
+    progressState: androidx.compose.runtime.State<Float>,
+    trayTargeted: Boolean,
+    onTrayPositioned: (androidx.compose.ui.layout.LayoutCoordinates) -> Unit,
+    onAdd: () -> Unit,
+    onDone: () -> Unit,
+    interactive: Boolean,
+) {
+    HomeEditToolbar(
+        progress = progressState.value,
+        trayTargeted = trayTargeted,
+        onTrayPositioned = onTrayPositioned,
+        onAdd = onAdd,
+        onDone = onDone,
+        interactive = interactive,
+    )
+}
 

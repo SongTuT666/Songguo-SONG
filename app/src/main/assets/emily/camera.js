@@ -453,16 +453,28 @@ function resetAudioVisualState(options) {
   if (djMode.active && !preserveEnvelope) resetDjModeMeter();
 }
 
+var _beatBandCacheLen = -1;
+var _beatBandCacheSr = -1;
+var _beatBandCacheFft = -1;
+var _beatBandCacheMap = Object.create(null);
+
 function beatBandRms(data, sampleRate, fftSize, hz0, hz1) {
-  var binHz = sampleRate / fftSize;
-  var cacheKey = data.length + '|' + sampleRate + '|' + fftSize + '|' + hz0 + '|' + hz1;
-  var range = beatBandRangeCache[cacheKey];
+  var len = data.length;
+  if (len !== _beatBandCacheLen || sampleRate !== _beatBandCacheSr || fftSize !== _beatBandCacheFft) {
+    _beatBandCacheLen = len;
+    _beatBandCacheSr = sampleRate;
+    _beatBandCacheFft = fftSize;
+    _beatBandCacheMap = Object.create(null);
+  }
+  var numKey = hz0 * 65536 + hz1;
+  var range = _beatBandCacheMap[numKey];
   if (!range) {
+    var binHz = sampleRate / fftSize;
     range = {
       a: Math.max(1, Math.floor(hz0 / binHz)),
-      b: Math.min(data.length - 1, Math.ceil(hz1 / binHz))
+      b: Math.min(len - 1, Math.ceil(hz1 / binHz))
     };
-    beatBandRangeCache[cacheKey] = range;
+    _beatBandCacheMap[numKey] = range;
   }
   var a = range.a;
   var b = range.b;

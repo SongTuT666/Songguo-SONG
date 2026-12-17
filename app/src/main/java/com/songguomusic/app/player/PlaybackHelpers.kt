@@ -33,12 +33,6 @@ internal fun <T> playNextBatchInsertionOrder(items: List<T>, queueIsEmpty: Boole
     if (queueIsEmpty && items.isNotEmpty()) listOf(items.first()) + items.drop(1).asReversed()
     else items.asReversed()
 
-/** A system rating may only change the source-qualified item that is still actually playing. */
-internal fun isCurrentSystemFavoriteRatingRequest(
-    mediaId: String?, currentMediaId: String?, currentSongKey: String?, favoriteSongKey: String?,
-): Boolean = currentSongKey != null && mediaId == currentSongKey &&
-    currentMediaId == currentSongKey && favoriteSongKey == currentSongKey
-
 internal enum class VisualPcmEncoding(val bytesPerSample: Int) { PCM_16(2), PCM_FLOAT(4) }
 
 /** A byte anchor, not packet arrival, determines the PTS of each complete source frame. */
@@ -115,6 +109,7 @@ internal fun nativeAudioAnalysisMode(
 internal class VisualPresentationQueue {
     private val frames = ArrayDeque<AudioVisualFrame>()
     val isEmpty: Boolean get() = frames.isEmpty()
+    fun earliestTimeUs(): Long = frames.firstOrNull()?.features?.presentationTimeUs ?: Long.MAX_VALUE
     fun clear() = frames.clear()
     fun offer(frame: AudioVisualFrame) {
         if (frames.size == 384) frames.removeFirst()
@@ -319,6 +314,9 @@ internal class StartupPlaybackActions {
     private var restoring = false
     private data class PendingAction(val startsPlayback: Boolean, val run: () -> Unit)
     private val pending = ArrayList<PendingAction>()
+
+    val hasPendingPlayback: Boolean
+        get() = restoring && pending.any { it.startsPlayback }
 
     fun begin() { restoring = true }
 

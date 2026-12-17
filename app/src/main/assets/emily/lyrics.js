@@ -458,6 +458,10 @@ function disposeLyricStarRiver() {
 function updateLyricStarRiver(dt) {
   var river = ensureLyricStarRiver();
   if (!river || !river.material || !river.material.uniforms) return;
+  if (!river.geometry || !river.geometry.attributes || !river.geometry.attributes.position) {
+    river.visible = false;
+    return;
+  }
   var u = river.material.uniforms;
   if (fx && fx.preset === SKULL_PRESET_INDEX) {
     river.visible = false;
@@ -1002,49 +1006,64 @@ function setLyricMaterialColor(mat, color) {
   if (!mat || !color) return;
   if (mat.uniforms && mat.uniforms.uColor) mat.uniforms.uColor.value.copy(color);
   else if (mat.color) mat.color.copy(color);
-  mat.needsUpdate = true;
 }
 function applyLyricPaletteToMesh(mesh) {
   if (!mesh || !mesh.userData || !mesh.userData.lyric) return;
   var pal = stageLyrics.palette || {};
   var data = mesh.userData.lyric;
+  var baseCol = lyricThreeColor(pal.primary, '#d6f8ff', 0.38);
+  var hiCol = lyricThreeColor(pal.highlight || pal.primary, '#fff0b8', 0.48);
+  var glowCol = lyricStageGlowThreeColor(pal, '#9cffdf', 0.36);
+  var solarCol = lyricBeatGlowThreeColor(pal, '#fff0b8', 0.50);
   if (data.textMat && data.textMat.uniforms) {
     var u = data.textMat.uniforms;
-    if (u.uBaseColor) u.uBaseColor.value.copy(lyricThreeColor(pal.primary, '#d6f8ff', 0.38));
-    if (u.uHiColor) u.uHiColor.value.copy(lyricThreeColor(pal.highlight || pal.primary, '#fff0b8', 0.48));
-    if (u.uGlowColor) u.uGlowColor.value.copy(lyricStageGlowThreeColor(pal, '#9cffdf', 0.36));
-    if (u.uSolarColor) u.uSolarColor.value.copy(lyricBeatGlowThreeColor(pal, '#fff0b8', 0.50));
+    if (u.uBaseColor) u.uBaseColor.value.copy(baseCol);
+    if (u.uHiColor) u.uHiColor.value.copy(hiCol);
+    if (u.uGlowColor) u.uGlowColor.value.copy(glowCol);
+    if (u.uSolarColor) u.uSolarColor.value.copy(solarCol);
     if (u.uSolar && !isFinite(u.uSolar.value)) u.uSolar.value = 0;
     if (u.uOpacity && !isFinite(u.uOpacity.value)) u.uOpacity.value = 0;
-    data.textMat.needsUpdate = true;
   }
-  if (data.glowMat) data.glowMat.color.copy(lyricStageGlowThreeColor(pal, '#9cffdf', 0.36));
-  if (data.contextMat) data.contextMat.color.copy(lyricThreeColor(pal.primary || pal.secondary, '#d6f8ff', 0.34));
-  if (data.rowLayers) {
-    data.rowLayers.forEach(function (row) {
-      if (!row || !row.mat) return;
-      if (row.glowMat) setLyricMaterialColor(row.glowMat, lyricRowGlowThreeColor(pal, !!row.isTranslation));
+  if (data.glowMat) data.glowMat.color.copy(glowCol);
+  var primaryRowCol = null;
+  var transRowCol = null;
+  if (data.contextMat) {
+    primaryRowCol = lyricThreeColor(pal.primary || pal.secondary, '#d6f8ff', 0.34);
+    data.contextMat.color.copy(primaryRowCol);
+  }
+  if (data.rowLayers && data.rowLayers.length) {
+    if (!primaryRowCol) primaryRowCol = lyricThreeColor(pal.primary || pal.secondary, '#d6f8ff', 0.34);
+    transRowCol = lyricThreeColor(pal.highlight || pal.primary, '#eaf6ff', 0.42);
+    var rowGlowPrimary = null;
+    var rowGlowTrans = null;
+    for (var ri = 0; ri < data.rowLayers.length; ri++) {
+      var row = data.rowLayers[ri];
+      if (!row || !row.mat) continue;
+      if (row.glowMat) {
+        if (row.isTranslation) {
+          if (!rowGlowTrans) rowGlowTrans = lyricRowGlowThreeColor(pal, true);
+          setLyricMaterialColor(row.glowMat, rowGlowTrans);
+        } else {
+          if (!rowGlowPrimary) rowGlowPrimary = lyricRowGlowThreeColor(pal, false);
+          setLyricMaterialColor(row.glowMat, rowGlowPrimary);
+        }
+      }
       if (row.mat.uniforms) {
         var ru = row.mat.uniforms;
-        if (ru.uBaseColor) ru.uBaseColor.value.copy(lyricThreeColor(pal.primary, '#d6f8ff', 0.38));
-        if (ru.uHiColor) ru.uHiColor.value.copy(lyricThreeColor(pal.highlight || pal.primary, '#fff0b8', 0.48));
-        if (ru.uGlowColor) ru.uGlowColor.value.copy(lyricStageGlowThreeColor(pal, '#9cffdf', 0.36));
-        if (ru.uSolarColor) ru.uSolarColor.value.copy(lyricBeatGlowThreeColor(pal, '#fff0b8', 0.50));
-        if (ru.uColor) ru.uColor.value.copy(row.isTranslation
-          ? lyricThreeColor(pal.highlight || pal.primary, '#eaf6ff', 0.42)
-          : lyricThreeColor(pal.primary || pal.secondary, '#d6f8ff', 0.34));
-        row.mat.needsUpdate = true;
-        return;
+        if (ru.uBaseColor) ru.uBaseColor.value.copy(baseCol);
+        if (ru.uHiColor) ru.uHiColor.value.copy(hiCol);
+        if (ru.uGlowColor) ru.uGlowColor.value.copy(glowCol);
+        if (ru.uSolarColor) ru.uSolarColor.value.copy(solarCol);
+        if (ru.uColor) ru.uColor.value.copy(row.isTranslation ? transRowCol : primaryRowCol);
+        continue;
       }
       if (row.mat.color) {
-        row.mat.color.copy(row.isTranslation
-          ? lyricThreeColor(pal.highlight || pal.primary, '#eaf6ff', 0.42)
-          : lyricThreeColor(pal.primary || pal.secondary, '#d6f8ff', 0.34));
+        row.mat.color.copy(row.isTranslation ? transRowCol : primaryRowCol);
       }
-    });
+    }
   }
   if (data.sparkMat) setLyricSparkColor(data, lyricBeatGlowThreeColor(pal, '#fff0b8', 0.46));
-  if (data.sunMat) data.sunMat.color.copy(lyricBeatGlowThreeColor(pal, '#fff0b8', 0.50));
+  if (data.sunMat) data.sunMat.color.copy(solarCol);
 }
 function effectiveLyricPalette(pal) {
   var src = pal || stageLyrics.coverPalette || stageLyrics.palette || {};
@@ -1120,13 +1139,13 @@ function setStageLyricPalette(pal, opts) {
     var eased = (typeof visualEase === 'function') ? visualEase(raw) : (raw * raw * (3 - 2 * raw));
     applyStageLyricPaletteNow(mixStageLyricPalette(current, target, eased));
     if (raw < 1) {
-      lyricPaletteTween = { raf: requestAnimationFrame(step) };
+      lyricPaletteTween = { raf: emilyLyricRequestAnimationFrame(step) };
     } else {
       applyStageLyricPaletteNow(target);
       lyricPaletteTween = null;
     }
   }
-  lyricPaletteTween = { raf: requestAnimationFrame(step) };
+  lyricPaletteTween = { raf: emilyLyricRequestAnimationFrame(step) };
 }
 function lyricTextPaletteFromHsl(hsl, avgL, chroma, opts) {
   opts = opts || {};
@@ -1281,12 +1300,30 @@ function lyricCurrentCoverPaletteKey() {
     return '';
   }
 }
+var _paletteSampleCanvas = null;
+var _paletteSampleCtx = null;
 function updateLyricPaletteFromCover(coverCanvas, extractOnly) {
   if (!coverCanvas) return;
   try {
-    var ctx = coverCanvas.getContext('2d');
-    var img = ctx.getImageData(0, 0, coverCanvas.width, coverCanvas.height).data;
-    var w = coverCanvas.width, h = coverCanvas.height;
+    var sw = coverCanvas.width || 0, sh = coverCanvas.height || 0;
+    if (sw <= 0 || sh <= 0) return;
+    var w, h, step, img;
+    if (sw >= 128 && sh >= 128) {
+      if (!_paletteSampleCanvas) {
+        _paletteSampleCanvas = document.createElement('canvas');
+        _paletteSampleCanvas.width = 64;
+        _paletteSampleCanvas.height = 64;
+        _paletteSampleCtx = _paletteSampleCanvas.getContext('2d', { willReadFrequently: true });
+      }
+      w = 64; h = 64; step = 1;
+      _paletteSampleCtx.clearRect(0, 0, 64, 64);
+      _paletteSampleCtx.drawImage(coverCanvas, 0, 0, 64, 64);
+      img = _paletteSampleCtx.getImageData(0, 0, 64, 64).data;
+    } else {
+      var ctx = coverCanvas.getContext('2d');
+      w = sw; h = sh; step = 8;
+      img = ctx.getImageData(0, 0, w, h).data;
+    }
     var sumR = 0, sumG = 0, sumB = 0, count = 0;
     var sumChroma = 0, maxChroma = 0, colorfulCount = 0, usableColorfulCount = 0;
     var best = { score: -1, r: 143, g: 233, b: 255 };
@@ -1296,8 +1333,8 @@ function updateLyricPaletteFromCover(coverCanvas, extractOnly) {
     var dark = { score: -1, r: 18, g: 22, b: 30 };
     var accent = { score: -1, r: 255, g: 154, b: 190 };
     var areaBuckets = {};
-    for (var y = 0; y < h; y += 8) {
-      for (var x = 0; x < w; x += 8) {
+    for (var y = 0; y < h; y += step) {
+      for (var x = 0; x < w; x += step) {
         var di = (y * w + x) * 4;
         var r = img[di], g = img[di + 1], b = img[di + 2], a = img[di + 3] / 255;
         if (a < 0.5) continue;
@@ -1911,7 +1948,7 @@ function configureLyricTextureSampling(texture) {
   var maxAnisotropy = renderer && renderer.capabilities && renderer.capabilities.getMaxAnisotropy
     ? Math.max(1, Number(renderer.capabilities.getMaxAnisotropy()) || 1) : 1;
   var profile = typeof runtimeHardwareProfile !== 'undefined' ? runtimeHardwareProfile : null;
-  var anisotropyBudget = profile && profile.lowSpec ? 4 : (profile && profile.balancedSpec ? 8 : 16);
+  var anisotropyBudget = profile && profile.lowSpec ? 4 : (profile && profile.balancedSpec ? 8 : (profile ? 8 : 4));
   texture.magFilter = THREE.LinearFilter;
   texture.minFilter = mipmapsAllowed && THREE.LinearMipmapLinearFilter != null
     ? THREE.LinearMipmapLinearFilter : THREE.LinearFilter;
@@ -1933,8 +1970,12 @@ function beginLyricMaskLayoutBuild(input, layoutOverride) {
   var entries = payload && payload.entries && payload.entries.length ? payload.entries : [{ text: '', role: 'current', alpha: 1, scale: 1 }];
   var desiredLines = Math.max(1, entries.length);
   var H = desiredLines > 9 ? 1344 : (desiredLines > 8 ? 1216 : (desiredLines > 7 ? 1088 : (desiredLines > 6 ? 960 : (desiredLines > 5 ? 832 : (desiredLines > 4 ? 704 : (desiredLines > 3 ? 608 : (desiredLines > 2 ? 512 : 384)))))));
-  var measureCanvas = document.createElement('canvas');
-  var ctx = measureCanvas.getContext('2d');
+  if (!beginLyricMaskLayoutBuild._measureCtx) {
+    var mc = document.createElement('canvas');
+    mc.width = 4; mc.height = 4;
+    beginLyricMaskLayoutBuild._measureCtx = mc.getContext('2d');
+  }
+  var ctx = beginLyricMaskLayoutBuild._measureCtx;
   var maxLines = Math.max(STAGE_LYRIC_MAX_LINES, entries.length);
   var lockedFontSize = Number(layoutOverride.fontSize);
   var lines = entries.map(function (entry) { return entry.text; });
@@ -2922,41 +2963,56 @@ function makeLyricShaderMaterial(mask, pal) {
       'float hash2(vec2 p){ return fract(sin(dot(p, vec2(127.1,311.7))) * 43758.5453123); }',
       'void main(){',
       '  vec2 uv = gl_FrontFacing ? vUv : vec2(1.0 - vUv.x, vUv.y);',
-      '  float sliceRows = mix(16.0, 38.0, clamp(uGlitchSlice / 1.4, 0.0, 1.0));',
-      '  float row = floor((uv.y + hash(uGlitchSeed) * 0.035) * sliceRows);',
-      '  float timeSlot = floor(uTime * mix(7.0, 24.0, clamp(uGlitchRate / 2.2, 0.0, 1.0)) + hash(uGlitchSeed * 1.37) * 5.0);',
-      '  float rowRnd = hash2(vec2(row + uGlitchSeed, timeSlot));',
-      '  float phaseRnd = hash2(vec2(timeSlot + uGlitchSeed * 0.71, row * 3.17));',
-      '  float glitchGate = smoothstep(0.74, 0.99, rowRnd + uGlitchBurst * 0.28) * step(0.001, uGlitch);',
-      '  float glitchDir = hash2(vec2(row * 5.11, timeSlot + uGlitchSeed)) < 0.5 ? -1.0 : 1.0;',
-      '  float micro = hash2(vec2(floor(uv.x * 19.0) + row, timeSlot * 1.31 + uGlitchSeed));',
-      '  float glitchWave = (phaseRnd * 2.0 - 1.0) * (0.55 + micro * 0.95);',
-      '  float glitchWidth = (0.0020 + rowRnd * rowRnd * 0.0085) * (0.55 + uGlitchBurst * 1.85);',
-      '  vec2 sampleUv = uv + vec2(glitchGate * glitchDir * glitchWave * uGlitch * uGlitchSlice * glitchWidth, 0.0);',
+      '  float glitchGate = 0.0;',
+      '  float glitchDir = 1.0;',
+      '  float phaseRnd = 0.0;',
+      '  vec2 sampleUv = uv;',
+      '  if(uGlitch > 0.001){',
+      '    float sliceRows = mix(16.0, 38.0, clamp(uGlitchSlice / 1.4, 0.0, 1.0));',
+      '    float row = floor((uv.y + hash(uGlitchSeed) * 0.035) * sliceRows);',
+      '    float timeSlot = floor(uTime * mix(7.0, 24.0, clamp(uGlitchRate / 2.2, 0.0, 1.0)) + hash(uGlitchSeed * 1.37) * 5.0);',
+      '    float rowRnd = hash2(vec2(row + uGlitchSeed, timeSlot));',
+      '    phaseRnd = hash2(vec2(timeSlot + uGlitchSeed * 0.71, row * 3.17));',
+      '    glitchGate = smoothstep(0.74, 0.99, rowRnd + uGlitchBurst * 0.28);',
+      '    glitchDir = hash2(vec2(row * 5.11, timeSlot + uGlitchSeed)) < 0.5 ? -1.0 : 1.0;',
+      '    float micro = hash2(vec2(floor(uv.x * 19.0) + row, timeSlot * 1.31 + uGlitchSeed));',
+      '    float glitchWave = (phaseRnd * 2.0 - 1.0) * (0.55 + micro * 0.95);',
+      '    float glitchWidth = (0.0020 + rowRnd * rowRnd * 0.0085) * (0.55 + uGlitchBurst * 1.85);',
+      '    sampleUv = uv + vec2(glitchGate * glitchDir * glitchWave * uGlitch * uGlitchSlice * glitchWidth, 0.0);',
+      '  }',
       '  float mask = texture2D(uMap, sampleUv).a;',
       '  if(mask < 0.01) discard;',
       '  float activeMix = clamp(uActiveMix, 0.0, 1.0);',
-      '  float denom = max(0.001, uTextMax - uTextMin);',
-      '  float p = clamp((uv.x - uTextMin) / denom, 0.0, 1.0);',
-      '  float filled = (1.0 - smoothstep(uProgress, uProgress + uFeather, p)) * activeMix;',
-      '  float edge = (1.0 - smoothstep(0.0, uFeather * 2.8, abs(p - uProgress))) * activeMix;',
-      '  float sweepPhase = fract(uTime * (0.28 + uSweep * 0.10));',
-      '  float sweepLine = (1.0 - smoothstep(0.0, 0.080, abs((uv.x + uv.y * 0.42) - (sweepPhase * 1.42 - 0.18)))) * activeMix;',
-      '  float fineLine = pow(max(0.0, sin((uv.x - uv.y * 0.18 + uTime * 0.82) * 42.0)), 24.0) * uShimmer * activeMix;',
-      '  float chromaOffset = (0.0028 + phaseRnd * 0.0048 + uGlitchBurst * 0.0038) * uGlitch * uGlitchChroma;',
-      '  float chromaR = texture2D(uMap, sampleUv + vec2(chromaOffset * glitchDir, 0.0)).a;',
-      '  float chromaB = texture2D(uMap, sampleUv - vec2(chromaOffset * glitchDir, 0.0)).a;',
-      '  vec3 color = mix(uBaseColor, uHiColor, filled * 0.88);',
-      '  color += uGlowColor * edge * 0.14 * uEdgeBoost;',
-      '  color += uSolarColor * sweepLine * uSweep * (0.12 + filled * 0.30);',
-      '  color += uGlowColor * fineLine * (0.08 + filled * 0.18);',
-      '  color += vec3(chromaR, mask * 0.18, chromaB) * glitchGate * uGlitch * uGlitchChroma * activeMix * (0.20 + uGlitchBurst * 0.22);',
-      '  vec3 solar = uSolarColor;',
-      '  color = mix(color, color + solar * 0.34, uSolar * activeMix * (0.25 + filled * 0.45));',
-      '  color += solar * edge * uSolar * 0.22;',
+      '  float chromaR = mask;',
+      '  float chromaB = mask;',
+      '  if(uGlitch > 0.001 && uGlitchChroma > 0.001){',
+      '    float chromaOffset = (0.0028 + phaseRnd * 0.0048 + uGlitchBurst * 0.0038) * uGlitch * uGlitchChroma;',
+      '    chromaR = texture2D(uMap, sampleUv + vec2(chromaOffset * glitchDir, 0.0)).a;',
+      '    chromaB = texture2D(uMap, sampleUv - vec2(chromaOffset * glitchDir, 0.0)).a;',
+      '  }',
+      '  vec3 color = uBaseColor;',
+      '  if(activeMix > 0.001){',
+      '    float denom = max(0.001, uTextMax - uTextMin);',
+      '    float p = clamp((uv.x - uTextMin) / denom, 0.0, 1.0);',
+      '    float filled = (1.0 - smoothstep(uProgress, uProgress + uFeather, p)) * activeMix;',
+      '    float edge = (1.0 - smoothstep(0.0, uFeather * 2.8, abs(p - uProgress))) * activeMix;',
+      '    float sweepPhase = fract(uTime * (0.28 + uSweep * 0.10));',
+      '    float sweepLine = (1.0 - smoothstep(0.0, 0.080, abs((uv.x + uv.y * 0.42) - (sweepPhase * 1.42 - 0.18)))) * activeMix;',
+      '    float fineLine = pow(max(0.0, sin((uv.x - uv.y * 0.18 + uTime * 0.82) * 42.0)), 24.0) * uShimmer * activeMix;',
+      '    color = mix(uBaseColor, uHiColor, filled * 0.88);',
+      '    color += uGlowColor * edge * 0.14 * uEdgeBoost;',
+      '    color += uSolarColor * sweepLine * uSweep * (0.12 + filled * 0.30);',
+      '    color += uGlowColor * fineLine * (0.08 + filled * 0.18);',
+      '    if(uGlitch > 0.001 && uGlitchChroma > 0.001){',
+      '      color += vec3(chromaR, mask * 0.18, chromaB) * glitchGate * uGlitch * uGlitchChroma * activeMix * (0.20 + uGlitchBurst * 0.22);',
+      '    }',
+      '    vec3 solar = uSolarColor;',
+      '    color = mix(color, color + solar * 0.34, uSolar * activeMix * (0.25 + filled * 0.45));',
+      '    color += solar * edge * uSolar * 0.22;',
+      '  }',
       '  float lum = dot(color, vec3(0.299, 0.587, 0.114));',
       '  color += vec3(max(0.0, 0.30 - lum));',
-      '  float alpha = max(mask, max(chromaR, chromaB) * glitchGate * uGlitch * (0.30 + uGlitchBurst * 0.32));',
+      '  float alpha = uGlitch > 0.001 ? max(mask, max(chromaR, chromaB) * glitchGate * uGlitch * (0.30 + uGlitchBurst * 0.32)) : mask;',
       '  gl_FragColor = vec4(color, alpha * uOpacity * uLyricFade);',
       '}',
     ].join('\n'),
@@ -5184,7 +5240,10 @@ function cancelCooperativeLyricMeshBuild(state) {
   state.layoutState = null;
   state.activeMask = null;
   state.rowBaseMask = null;
-  if (state.rowState && state.rowState.root) disposeLyricMesh(state.rowState.root);
+  if (state.rowState) {
+    if (typeof cancelLyricRowLayerGroupBuild === 'function') cancelLyricRowLayerGroupBuild(state.rowState);
+    else if (state.rowState.root) disposeLyricMesh(state.rowState.root);
+  }
   state.rowState = null;
 }
 
@@ -7044,10 +7103,16 @@ function runStageLyricCooperativePrewarm(job) {
   }
   var startedAt = stageLyricNowMs();
   var done = false;
+  var coverHandoffBusy = !!(typeof window !== 'undefined' && window.SongCoverHandoff &&
+    typeof window.SongCoverHandoff.state === 'function' && window.SongCoverHandoff.state() &&
+    window.SongCoverHandoff.state().live);
   try {
     // Spend the existing post-paint slice on the first visible lyrics. Later
-    // prefetch work still yields between phases. Input always wins this slice.
-    done = stepCooperativeLyricMeshBuild(job.state, stageLyrics.current ? 1 : 18, 4.2);
+    // prefetch work still yields between phases. During an active AutoMix particle cover
+    // handoff, keep background lyric mesh prewarm to 1 phase / 1.2 ms so 120 Hz cover motion never stalls.
+    var maxPhases = coverHandoffBusy ? 1 : (stageLyrics.current ? 1 : 18);
+    var budgetMs = coverHandoffBusy ? 1.2 : 4.2;
+    done = stepCooperativeLyricMeshBuild(job.state, maxPhases, budgetMs);
     job.advancedAt = stageLyricNowMs();
   } catch (e) {
     cancelStageLyricPrewarmBuildOnly();
@@ -7056,12 +7121,14 @@ function runStageLyricCooperativePrewarm(job) {
   var chunkMs = stageLyricNowMs() - startedAt;
   job.lastPhase = job.state && job.state.lastPhase || '';
   updateStageLyricBuildStats(job, true, chunkMs);
+  var nextDelay = coverHandoffBusy ? Math.max(24, stageLyricCooperativeNextDelay(job, chunkMs))
+    : stageLyricCooperativeNextDelay(job, chunkMs);
   if (done) {
     job.readyToFinish = true;
-    scheduleStageLyricCooperativeWork(job, stageLyricCooperativeNextDelay(job, chunkMs));
+    scheduleStageLyricCooperativeWork(job, nextDelay);
     return;
   }
-  scheduleStageLyricCooperativeWork(job, stageLyricCooperativeNextDelay(job, chunkMs));
+  scheduleStageLyricCooperativeWork(job, nextDelay);
 }
 
 function startStageLyricCooperativePrewarm(payload, key, token, lightweight, reason) {
@@ -8546,6 +8613,32 @@ function tickLyricsParticles() {
 
 function disposeLyricsParticles() {
   clearStageLyrics();
+  if (lyricPaletteTween && lyricPaletteTween.raf) {
+    emilyLyricCancelAnimationFrame(lyricPaletteTween.raf);
+    lyricPaletteTween = null;
+  }
+  if (lyricDisposeTimer) {
+    clearTimeout(lyricDisposeTimer);
+    lyricDisposeTimer = 0;
+  }
+  while (lyricDisposeQueue.length) {
+    var job = lyricDisposeQueue.shift();
+    for (var i = job.index; i < job.objects.length; i++) {
+      var obj = job.objects[i];
+      if (obj && obj.material) {
+        if (Array.isArray(obj.material)) obj.material.forEach(disposeLyricMaterial);
+        else disposeLyricMaterial(obj.material);
+      }
+      if (obj && obj.geometry) obj.geometry.dispose();
+    }
+    (job.masks || []).forEach(function (mask) {
+      if (mask && mask.texture) disposeOwnedLyricTexture(mask.texture);
+    });
+  }
+  if (lyricSunBloomTexture) {
+    lyricSunBloomTexture.dispose();
+    lyricSunBloomTexture = null;
+  }
   if (stageLyrics.starRiver) {
     if (stageLyrics.starRiver.parent) stageLyrics.starRiver.parent.remove(stageLyrics.starRiver);
     if (stageLyrics.starRiver.geometry) stageLyrics.starRiver.geometry.dispose();
@@ -8993,13 +9086,16 @@ function renderLyrics(options) {
     // Assist only when post-paint work is delayed. Avoid a second full build
     // slice on the same frame, retaining the cooperative builder and all layers.
     var bootstrap=stageLyricPrewarm&&stageLyricPrewarm.build;
+    var handoffBusy=!!(window.SongCoverHandoff&&SongCoverHandoff.state&&SongCoverHandoff.state()&&SongCoverHandoff.state().live);
+    var duetActive=!!(window.SongDuet&&SongDuet.opacity&&SongDuet.opacity()>0.01);
     if(!stageLyrics.current&&bootstrap&&!bootstrap.readyToFinish
-        &&stageLyricNowMs()-(bootstrap.advancedAt||bootstrap.startedAt)>28
+        &&!(handoffBusy&&duetActive)
+        &&stageLyricNowMs()-(bootstrap.advancedAt||bootstrap.startedAt)>(handoffBusy?48:28)
         &&bootstrap.token===stageLyricPrewarm.token
         &&stageLyricPrewarmBuildGuardKey()===bootstrap.guardKey
         &&!stageLyricShouldYieldToPendingInput()){
       var buildStart=stageLyricNowMs();
-      var buildDone=stepCooperativeLyricMeshBuild(bootstrap.state,12,4.2);
+      var buildDone=stepCooperativeLyricMeshBuild(bootstrap.state,handoffBusy?2:12,handoffBusy?1.2:4.2);
       bootstrap.advancedAt=stageLyricNowMs();
       bootstrap.lastPhase=bootstrap.state&&bootstrap.state.lastPhase||'';
       updateStageLyricBuildStats(bootstrap,true,stageLyricNowMs()-buildStart);

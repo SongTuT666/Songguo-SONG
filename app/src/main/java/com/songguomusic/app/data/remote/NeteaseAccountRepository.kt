@@ -26,6 +26,9 @@ import com.songguomusic.app.data.remote.catalog.toCatalogAlbum
 import com.songguomusic.app.data.remote.catalog.toCatalogArtist
 import com.songguomusic.app.data.model.hasPlaybackQualityAvailability
 import com.songguomusic.app.util.KeyedRequestLanes
+import com.songguomusic.app.util.md5Hex
+import com.songguomusic.app.util.toHexLower
+import com.songguomusic.app.util.toHexUpper
 import dagger.hilt.android.qualifiers.ApplicationContext
 import java.security.KeyStore
 import java.security.MessageDigest
@@ -98,8 +101,18 @@ internal fun List<Song>.withNeteasePlaylistTrack(songId: Long, added: Song?): Li
 /** Stable playlist key shared between Home and PlayerController for endless Netease Personal FM. */
 internal const val NETEASE_PERSONAL_FM_PLAYLIST_KEY = "NETEASE:FM"
 
-internal val Context.neteaseAuthStore: DataStore<Preferences> by preferencesDataStore(name = "netease_auth")
-internal val Context.neteaseDailyCacheStore: DataStore<Preferences> by preferencesDataStore(name = "netease_daily_cache")
+internal val Context.neteaseAuthStore: DataStore<Preferences> by preferencesDataStore(
+    name = "netease_auth",
+    corruptionHandler = androidx.datastore.core.handlers.ReplaceFileCorruptionHandler {
+        androidx.datastore.preferences.core.emptyPreferences()
+    },
+)
+internal val Context.neteaseDailyCacheStore: DataStore<Preferences> by preferencesDataStore(
+    name = "netease_daily_cache",
+    corruptionHandler = androidx.datastore.core.handlers.ReplaceFileCorruptionHandler {
+        androidx.datastore.preferences.core.emptyPreferences()
+    },
+)
 
 private val dailySongsCacheKey = stringPreferencesKey("daily_songs_json")
 private val privateRadarCacheKey = stringPreferencesKey("private_radar_json")
@@ -296,25 +309,13 @@ class NeteaseAccountRepository @Inject constructor(
     private val privateRadarLoadLock = Mutex()
     private val radarPlaylistsCache = MutableStateFlow<CachedRecommendedPlaylistsPayload?>(null)
     private val radarPlaylistsLoadLock = Mutex()
-    val radarPlaylists: StateFlow<List<NeteaseRecommendedPlaylist>> = radarPlaylistsCache
-        .map { it?.playlists.orEmpty() }
-        .stateIn(cacheRefreshScope, SharingStarted.Eagerly, emptyList())
     private val recommendedPlaylistsCache = MutableStateFlow<CachedRecommendedPlaylistsPayload?>(null)
     private val recommendedPlaylistsLoadLock = Mutex()
     private val exclusiveFallbackCursor = AtomicLong(0L)
-    val recommendedPlaylists: StateFlow<List<NeteaseRecommendedPlaylist>> = recommendedPlaylistsCache
-        .map { it?.playlists.orEmpty() }
-        .stateIn(cacheRefreshScope, SharingStarted.Eagerly, emptyList())
     private val personalFmPreviewCache = MutableStateFlow<CachedPersonalFmPreviewPayload?>(null)
     private val personalFmPreviewLoadLock = Mutex()
-    val personalFmPreviewSongs: StateFlow<List<Song>> = personalFmPreviewCache
-        .map { it?.songs.orEmpty() }
-        .stateIn(cacheRefreshScope, SharingStarted.Eagerly, emptyList())
     private val heartbeatPreviewCache = MutableStateFlow<CachedPersonalFmPreviewPayload?>(null)
     private val heartbeatPreviewLoadLock = Mutex()
-    val heartbeatPreviewSongs: StateFlow<List<Song>> = heartbeatPreviewCache
-        .map { it?.songs.orEmpty() }
-        .stateIn(cacheRefreshScope, SharingStarted.Eagerly, emptyList())
     val likedPlaylistCoverUrl: Flow<String?> = playlistCatalog
         .map { rows -> rows.firstOrNull { it.favorite }?.coverUrl?.takeIf(String::isNotBlank) }
         .distinctUntilChanged()
@@ -365,6 +366,26 @@ class NeteaseAccountRepository @Inject constructor(
             it.owner.accountId == active?.profile?.userId && it.owner.epoch == playlistAccountEpoch.get()
         }?.state ?: MetadataRefreshState()
     }.stateIn(cacheRefreshScope, SharingStarted.Eagerly, MetadataRefreshState())
+
+    val radarPlaylists: StateFlow<List<NeteaseRecommendedPlaylist>> = combine(session, radarPlaylistsCache) { active, cached ->
+        val expectedId = active?.profile?.userId?.toString().orEmpty()
+        cached?.takeIf { it.accountId == expectedId }?.playlists.orEmpty()
+    }.stateIn(cacheRefreshScope, SharingStarted.Eagerly, emptyList())
+
+    val recommendedPlaylists: StateFlow<List<NeteaseRecommendedPlaylist>> = combine(session, recommendedPlaylistsCache) { active, cached ->
+        val expectedId = active?.profile?.userId?.toString().orEmpty()
+        cached?.takeIf { it.accountId == expectedId }?.playlists.orEmpty()
+    }.stateIn(cacheRefreshScope, SharingStarted.Eagerly, emptyList())
+
+    val personalFmPreviewSongs: StateFlow<List<Song>> = combine(session, personalFmPreviewCache) { active, cached ->
+        val expectedId = active?.profile?.userId?.toString()
+        if (expectedId.isNullOrBlank()) emptyList() else cached?.takeIf { it.accountId == expectedId }?.songs.orEmpty()
+    }.stateIn(cacheRefreshScope, SharingStarted.Eagerly, emptyList())
+
+    val heartbeatPreviewSongs: StateFlow<List<Song>> = combine(session, heartbeatPreviewCache) { active, cached ->
+        val expectedId = active?.profile?.userId?.toString()
+        if (expectedId.isNullOrBlank()) emptyList() else cached?.takeIf { it.accountId == expectedId }?.songs.orEmpty()
+    }.stateIn(cacheRefreshScope, SharingStarted.Eagerly, emptyList())
 
     /** Synchronous memory-only peek for Frame 0 seeding (never touches disk or network). */
     fun peekActiveAccountId(): String? =
@@ -438,8 +459,28 @@ class NeteaseAccountRepository @Inject constructor(
 
     suspend fun validateStoredSession(): Boolean {
         val current = session.first() ?: return false
-        val profile = try {
-            fetchProfile(current.cookie, current.profile)
+        val (profile, prefetchedSvip) = try {
+            coroutineScope {
+                val profileJob = async { fetchProfile(current.cookie, current.profile) }
+                val svipJob = if (current.profile.userId > 0L) {
+                    async {
+                        try {
+                            refreshProfileSvip(current.cookie, current.profile)
+                        } catch (cancelled: CancellationException) {
+                            throw cancelled
+                        } catch (_: Exception) {
+                            null
+                        }
+                    }
+                } else null
+                val fetchedProfile = profileJob.await()
+                if (fetchedProfile == null) {
+                    svipJob?.cancel()
+                    null to null
+                } else {
+                    fetchedProfile to svipJob?.await()
+                }
+            }
         } catch (cancelled: CancellationException) {
             throw cancelled
         } catch (_: Exception) {
@@ -450,7 +491,20 @@ class NeteaseAccountRepository @Inject constructor(
             clearSession()
             return false
         }
-        saveSession(current.cookie, refreshProfileSvip(current.cookie, profile))
+        val refreshed = if (prefetchedSvip != null && profile.userId == current.profile.userId) {
+            if (prefetchedSvip.svipKnown) {
+                profile.copy(
+                    svipKnown = true,
+                    svipActive = prefetchedSvip.svipActive,
+                    svipExpireTime = prefetchedSvip.svipExpireTime,
+                )
+            } else profile
+        } else {
+            refreshProfileSvip(current.cookie, profile)
+        }
+        if (refreshed != current.profile) {
+            saveSession(current.cookie, refreshed)
+        }
         return true
     }
 
@@ -1062,7 +1116,7 @@ class NeteaseAccountRepository @Inject constructor(
                     discardCachedPlaylistSongs(metadataOwner, playlist.id)
                 }
             }
-            libraryRevision.value += 1
+            libraryRevision.update { it + 1L }
             favoriteIndex.isCurrent(account)
         }
     }
@@ -1095,7 +1149,9 @@ class NeteaseAccountRepository @Inject constructor(
         expectedOwner: String?,
     ): Boolean {
         require(songId > 0 && (song == null || song.neteaseServiceId() == songId)) { "网易云歌曲标识无效" }
-        if (cachedPlaylist(playlistId)?.favorite == true) {
+        if (cachedPlaylist(playlistId)?.favorite == true ||
+            playlistSongsCache.get(playlistId)?.value?.first?.favorite == true
+        ) {
             // The same confirmed index backs both the heart button and the system favorite list.
             return setSongLikedConfirmed(songId, liked = operation != "del", song = song, expectedOwner = expectedOwner)
         }
@@ -1119,7 +1175,7 @@ class NeteaseAccountRepository @Inject constructor(
         } else {
             discardCachedPlaylistSongs(metadataOwner, playlistId)
         }
-        libraryRevision.value += 1
+        libraryRevision.update { it + 1L }
         return true
     }
 
@@ -1406,9 +1462,15 @@ class NeteaseAccountRepository @Inject constructor(
     }
 
     private suspend fun writeRadarToDisk(payload: CachedPrivateRadarPayload) {
-        if (session.first()?.profile?.userId?.toString() != payload.accountId) return
-        context.neteaseDailyCacheStore.edit { prefs ->
-            if (privateRadarCache.value == payload) prefs[privateRadarCacheKey] = json.encodeToString(payload)
+        try {
+            if (session.first()?.profile?.userId?.toString() != payload.accountId) return
+            context.neteaseDailyCacheStore.edit { prefs ->
+                if (privateRadarCache.value == payload) prefs[privateRadarCacheKey] = json.encodeToString(payload)
+            }
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (_: Exception) {
+            // Best-effort cache write; never crash background scope.
         }
     }
 
@@ -1639,9 +1701,13 @@ class NeteaseAccountRepository @Inject constructor(
                     ordered
                 } else {
                     // Fallback to the official single Private Radar playlist if homepage blocks temporarily omit MGC.
-                    val (playlist, songs) = runCatching {
+                    val (playlist, songs) = try {
                         loadPrivateRadar(forceRefresh = forceRefresh, allowStaleOnFailure = true)
-                    }.getOrDefault(null to emptyList())
+                    } catch (cancelled: CancellationException) {
+                        throw cancelled
+                    } catch (_: Exception) {
+                        null to emptyList()
+                    }
                     val cover = playlist?.coverUrl?.takeIf(String::isNotBlank)
                         ?: songs.firstOrNull()?.remoteArtworkUrl.orEmpty()
                     if (playlist != null || songs.isNotEmpty()) {
@@ -1667,8 +1733,10 @@ class NeteaseAccountRepository @Inject constructor(
                     playlists = list,
                     accountId = accountId,
                 )
-                radarPlaylistsCache.value = payload
-                writeRadarPlaylistsToDisk(payload)
+                if (session.first()?.profile?.userId?.toString().orEmpty() == accountId) {
+                    radarPlaylistsCache.value = payload
+                    writeRadarPlaylistsToDisk(payload)
+                }
                 list
             } catch (cancelled: CancellationException) {
                 throw cancelled
@@ -1689,7 +1757,9 @@ class NeteaseAccountRepository @Inject constructor(
             return@withContext it.playlists
         }
         val disk = readRecommendedPlaylistsFromDisk(accountId) ?: return@withContext emptyList()
-        if (recommendedPlaylistsCache.value?.playlists.isNullOrEmpty()) {
+        if (recommendedPlaylistsCache.value?.let { it.accountId == accountId && it.playlists.isNotEmpty() } != true &&
+            session.first()?.profile?.userId?.toString().orEmpty() == accountId
+        ) {
             recommendedPlaylistsCache.value = disk
         }
         disk.playlists
@@ -1740,16 +1810,15 @@ class NeteaseAccountRepository @Inject constructor(
                     // Fallback pool rotated 6 at a time if the primary exclusive endpoint is temporarily unreachable.
                     val pool = LinkedHashMap<Long, NeteaseRecommendedPlaylist>()
                     if (active != null) {
-                        runCatching { cryptoClient.recommendResource(active.cookie) }
-                            .getOrNull()
+                        readAttemptOrNull { cryptoClient.recommendResource(active.cookie) }
                             ?.let(::parseNeteaseRecommendedPlaylists)
                             ?.forEach { pool.putIfAbsent(it.id, it) }
                     }
-                    val personalized = runCatching {
+                    val personalized = readAttemptOrNull {
                         cryptoClient.personalizedPlaylists(active?.cookie.orEmpty(), limit = 24)
-                    }.getOrNull() ?: runCatching {
+                    } ?: readAttemptOrNull {
                         cryptoClient.personalizedPlaylistsPublic(limit = 24)
-                    }.getOrNull()
+                    }
                     personalized?.let(::parseNeteaseRecommendedPlaylists)?.forEach {
                         pool.putIfAbsent(it.id, it)
                     }
@@ -1773,8 +1842,10 @@ class NeteaseAccountRepository @Inject constructor(
                     playlists = list,
                     accountId = accountId,
                 )
-                recommendedPlaylistsCache.value = payload
-                writeRecommendedPlaylistsToDisk(payload)
+                if (session.first()?.profile?.userId?.toString().orEmpty() == accountId) {
+                    recommendedPlaylistsCache.value = payload
+                    writeRecommendedPlaylistsToDisk(payload)
+                }
                 list
             } catch (cancelled: CancellationException) {
                 throw cancelled
@@ -1792,13 +1863,17 @@ class NeteaseAccountRepository @Inject constructor(
         cookie: String?,
         refresh: Boolean,
     ): List<NeteaseRecommendedPlaylist> {
-        val raw = runCatching {
+        val raw = try {
             cryptoClient.exclusiveRecommendedPlaylists(
                 cookie = cookie,
                 limit = EXCLUSIVE_PLAYLIST_BATCH_SIZE,
                 refresh = refresh,
             )
-        }.getOrNull() ?: return emptyList()
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (_: Exception) {
+            null
+        } ?: return emptyList()
         return parseNeteaseExclusiveRecommendedPlaylists(raw)
             .filterNot { it.id == PRIVATE_RADAR_PLAYLIST_ID }
             .take(EXCLUSIVE_PLAYLIST_BATCH_SIZE)
@@ -1812,7 +1887,7 @@ class NeteaseAccountRepository @Inject constructor(
             return@withContext it.songs
         }
         val disk = readPersonalFmPreviewFromDisk(accountId) ?: return@withContext emptyList()
-        if (personalFmPreviewCache.value?.songs.isNullOrEmpty()) {
+        if (personalFmPreviewCache.value?.let { it.accountId == accountId && it.songs.isNotEmpty() } != true) {
             personalFmPreviewCache.value = disk
         }
         disk.songs
@@ -1852,8 +1927,10 @@ class NeteaseAccountRepository @Inject constructor(
                 songs = sanitized,
                 accountId = accountId,
             )
-            personalFmPreviewCache.value = payload
-            writePersonalFmPreviewToDisk(payload)
+            if (session.first()?.profile?.userId?.toString() == accountId) {
+                personalFmPreviewCache.value = payload
+                writePersonalFmPreviewToDisk(payload)
+            }
             sanitized
         }
     }
@@ -1895,13 +1972,16 @@ class NeteaseAccountRepository @Inject constructor(
         if (selectedIds.isEmpty()) error("网易云私人漫游暂未返回歌曲，请稍后重试")
         val enriched = enrichNeteaseSongsByIds(selectedIds.toList(), fallbackById, current.cookie)
         if (updatePreviewCache && enriched.isNotEmpty()) {
+            val accountId = current.profile.userId.toString()
             val payload = CachedPersonalFmPreviewPayload(
                 loadedAt = System.currentTimeMillis(),
                 songs = enriched.take(6).map(::sanitizeDailySong),
-                accountId = current.profile.userId.toString(),
+                accountId = accountId,
             )
-            personalFmPreviewCache.value = payload
-            writePersonalFmPreviewToDisk(payload)
+            if (session.first()?.profile?.userId?.toString() == accountId) {
+                personalFmPreviewCache.value = payload
+                writePersonalFmPreviewToDisk(payload)
+            }
         }
         enriched
     }
@@ -1913,7 +1993,7 @@ class NeteaseAccountRepository @Inject constructor(
         val likedPlaylist = playlists.firstOrNull { it.favorite }
             ?: playlists.firstOrNull { it.owned }
             ?: error("未找到网易云“我喜欢的音乐”歌单，无法开启心动模式")
-        val likedIds = runCatching { refreshLikedSongs(forceRefresh = false) }.getOrDefault(emptySet())
+        val likedIds = readAttemptOrNull { refreshLikedSongs(forceRefresh = false) }.orEmpty()
         val seedId = when {
             preferredSeedSongId != null && preferredSeedSongId > 0L &&
                 (likedIds.isEmpty() || preferredSeedSongId in likedIds) -> preferredSeedSongId
@@ -1937,13 +2017,16 @@ class NeteaseAccountRepository @Inject constructor(
         }
         val enriched = enrichNeteaseSongsByIds(orderedIds.toList(), fallbackById, current.cookie)
         if (enriched.isNotEmpty()) {
+            val accountId = current.profile.userId.toString()
             val payload = CachedPersonalFmPreviewPayload(
                 loadedAt = System.currentTimeMillis(),
                 songs = enriched.take(8).map(::sanitizeDailySong),
-                accountId = current.profile.userId.toString(),
+                accountId = accountId,
             )
-            heartbeatPreviewCache.value = payload
-            writeHeartbeatPreviewToDisk(payload)
+            if (session.first()?.profile?.userId?.toString() == accountId) {
+                heartbeatPreviewCache.value = payload
+                writeHeartbeatPreviewToDisk(payload)
+            }
         }
         enriched
     }
@@ -1956,7 +2039,7 @@ class NeteaseAccountRepository @Inject constructor(
             return@withContext it.songs
         }
         val disk = readHeartbeatPreviewFromDisk(accountId) ?: return@withContext emptyList()
-        if (heartbeatPreviewCache.value?.songs.isNullOrEmpty()) {
+        if (heartbeatPreviewCache.value?.let { it.accountId == accountId && it.songs.isNotEmpty() } != true) {
             heartbeatPreviewCache.value = disk
         }
         disk.songs
@@ -1988,13 +2071,13 @@ class NeteaseAccountRepository @Inject constructor(
                 return@withLock currentCache.songs
             }
             val playlists = playlistCatalog.value.ifEmpty {
-                runCatching { loadPlaylists(forceRefresh = false) }.getOrDefault(emptyList())
+                readAttemptOrNull { loadPlaylists(forceRefresh = false) }.orEmpty()
             }
             val likedPlaylist = playlists.firstOrNull { it.favorite } ?: playlists.firstOrNull { it.owned }
                 ?: return@withLock currentCache?.songs.orEmpty()
-            val likedIds = runCatching { refreshLikedSongs(forceRefresh = false) }.getOrDefault(emptySet())
+            val likedIds = readAttemptOrNull { refreshLikedSongs(forceRefresh = false) }.orEmpty()
             val seedId = likedIds.randomOrNull() ?: run {
-                runCatching { loadPlaylistSongs(likedPlaylist.id, forceRefresh = false).second.randomOrNull()?.neteaseServiceId() }.getOrNull()
+                readAttemptOrNull { loadPlaylistSongs(likedPlaylist.id, forceRefresh = false).second.randomOrNull()?.neteaseServiceId() }
             } ?: return@withLock currentCache?.songs.orEmpty()
             val root = cryptoClient.heartbeatList(
                 cookie = active.cookie,
@@ -2010,8 +2093,10 @@ class NeteaseAccountRepository @Inject constructor(
                 songs = sanitized,
                 accountId = accountId,
             )
-            heartbeatPreviewCache.value = payload
-            writeHeartbeatPreviewToDisk(payload)
+            if (session.first()?.profile?.userId?.toString() == accountId) {
+                heartbeatPreviewCache.value = payload
+                writeHeartbeatPreviewToDisk(payload)
+            }
             sanitized
         }
     }
@@ -2030,7 +2115,7 @@ class NeteaseAccountRepository @Inject constructor(
                 async {
                     detailGate.withPermit {
                         val c = batch.joinToString(prefix = "[", postfix = "]") { "{\"id\":$it}" }
-                        runCatching { api.songDetails(c, cookie) }.getOrNull()
+                        readAttemptOrNull { api.songDetails(c, cookie) }
                     }
                 }
             }.awaitAll()
@@ -2058,7 +2143,7 @@ class NeteaseAccountRepository @Inject constructor(
         }
 
     private suspend fun writeRadarPlaylistsToDisk(payload: CachedRecommendedPlaylistsPayload) {
-        runCatching {
+        try {
             val activeAccountId = session.first()?.profile?.userId?.toString().orEmpty()
             if (activeAccountId != payload.accountId) return
             context.neteaseDailyCacheStore.edit { prefs ->
@@ -2066,6 +2151,9 @@ class NeteaseAccountRepository @Inject constructor(
                     prefs[radarPlaylistsCacheKey] = json.encodeToString(payload)
                 }
             }
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (_: Exception) {
         }
     }
 
@@ -2096,7 +2184,7 @@ class NeteaseAccountRepository @Inject constructor(
         }
 
     private suspend fun writePersonalFmPreviewToDisk(payload: CachedPersonalFmPreviewPayload) {
-        runCatching {
+        try {
             val activeAccountId = session.first()?.profile?.userId?.toString().orEmpty()
             if (activeAccountId != payload.accountId) return
             context.neteaseDailyCacheStore.edit { prefs ->
@@ -2104,6 +2192,9 @@ class NeteaseAccountRepository @Inject constructor(
                     prefs[personalFmPreviewCacheKey] = json.encodeToString(payload)
                 }
             }
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (_: Exception) {
         }
     }
 
@@ -2118,7 +2209,7 @@ class NeteaseAccountRepository @Inject constructor(
         }
 
     private suspend fun writeHeartbeatPreviewToDisk(payload: CachedPersonalFmPreviewPayload) {
-        runCatching {
+        try {
             val activeAccountId = session.first()?.profile?.userId?.toString().orEmpty()
             if (activeAccountId != payload.accountId) return
             context.neteaseDailyCacheStore.edit { prefs ->
@@ -2126,11 +2217,14 @@ class NeteaseAccountRepository @Inject constructor(
                     prefs[heartbeatPreviewCacheKey] = json.encodeToString(payload)
                 }
             }
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (_: Exception) {
         }
     }
 
     private suspend fun writeRecommendedPlaylistsToDisk(payload: CachedRecommendedPlaylistsPayload) {
-        runCatching {
+        try {
             val activeAccountId = session.first()?.profile?.userId?.toString().orEmpty()
             if (activeAccountId != payload.accountId) return
             context.neteaseDailyCacheStore.edit { prefs ->
@@ -2138,6 +2232,9 @@ class NeteaseAccountRepository @Inject constructor(
                     prefs[recommendedPlaylistsCacheKey] = json.encodeToString(payload)
                 }
             }
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (_: Exception) {
         }
     }
 
@@ -2228,9 +2325,13 @@ class NeteaseAccountRepository @Inject constructor(
                     cachedCommentVoiceUrl(nosKey)?.let { return@async nosKey to it }
                     commentVoiceUrlResolveGate.withPermit {
                         // Re-check after waiting for the gate in case a concurrent page populated it.
-                        cachedCommentVoiceUrl(nosKey) ?: runCatching {
+                        cachedCommentVoiceUrl(nosKey) ?: try {
                             cryptoClient.resolveCommentVoiceUrl(sessionCookie, nosKey)
-                        }.getOrNull()?.takeIf(String::isNotBlank)?.also { url ->
+                        } catch (cancelled: CancellationException) {
+                            throw cancelled
+                        } catch (_: Exception) {
+                            null
+                        }?.takeIf(String::isNotBlank)?.also { url ->
                             cacheCommentVoiceUrl(nosKey, url)
                         }
                     }?.let { nosKey to it }
@@ -2408,11 +2509,17 @@ class NeteaseAccountRepository @Inject constructor(
     private suspend fun saveSession(cookie: String, profile: NeteaseSessionProfile) {
         metadataSessionWriteLock.withLock {
             val previous = session.first()
+            if (previous != null && previous.cookie == cookie && previous.profile == profile) {
+                return@withLock
+            }
             withMetadataSessionChange<Unit>(previous?.profile?.userId != profile.userId || previous.cookie != cookie) {
-                val encrypted = crypto.encrypt(cookie)
+                val existingEncrypted = if (previous?.cookie == cookie) {
+                    context.neteaseAuthStore.data.first()[encryptedCookieKey]
+                } else null
+                val encrypted = existingEncrypted ?: crypto.encrypt(cookie)
                 val profileJson = json.encodeToString(profile)
                 context.neteaseAuthStore.edit {
-                    it[encryptedCookieKey] = encrypted
+                    if (it[encryptedCookieKey] != encrypted) it[encryptedCookieKey] = encrypted
                     it[profileKey] = profileJson
                 }
                 dailyPreviewState.bind(profile.userId.toString())
@@ -2420,6 +2527,8 @@ class NeteaseAccountRepository @Inject constructor(
                 if (privateRadarCache.value?.accountId != profile.userId.toString()) privateRadarCache.value = null
                 if (radarPlaylistsCache.value?.accountId != profile.userId.toString()) radarPlaylistsCache.value = null
                 if (recommendedPlaylistsCache.value?.accountId != profile.userId.toString()) recommendedPlaylistsCache.value = null
+                if (personalFmPreviewCache.value?.accountId != profile.userId.toString()) personalFmPreviewCache.value = null
+                if (heartbeatPreviewCache.value?.accountId != profile.userId.toString()) heartbeatPreviewCache.value = null
                 if (likedSongsAccountId != profile.userId) {
                     favoriteIndex.selectAccount(profile.userId)
                     likedSongsAccountId = profile.userId
@@ -2593,7 +2702,7 @@ private class NeteaseCryptoClient(
         json.parseToJsonElement(weapiPost(
             if (artists) "/api/artist/sublist" else "/api/album/sublist", cookie,
             buildJsonObject { put("offset", JsonPrimitive(offset)); put("limit", JsonPrimitive(100)); put("total", JsonPrimitive(true)) },
-        )) as JsonObject
+        )) as? JsonObject ?: error("网易云返回格式无效")
     }
 
     suspend fun subscribePlaylist(cookie: String, playlistId: Long): NeteaseMutationResponse =
@@ -2634,7 +2743,7 @@ private class NeteaseCryptoClient(
             sessionCookie = cookie?.takeIf(String::isNotBlank),
             androidClient = true,
         )
-        json.parseToJsonElement(body) as JsonObject
+        json.parseToJsonElement(body) as? JsonObject ?: error("网易云返回格式无效")
     }
 
     suspend fun exclusiveRecommendedPlaylists(
@@ -2651,7 +2760,7 @@ private class NeteaseCryptoClient(
             sessionCookie = cookie?.takeIf(String::isNotBlank),
             androidClient = true,
         )
-        json.parseToJsonElement(body) as JsonObject
+        json.parseToJsonElement(body) as? JsonObject ?: error("网易云返回格式无效")
     }
 
     suspend fun recommendResource(cookie: String): JsonObject = withContext(Dispatchers.IO) {
@@ -2660,7 +2769,7 @@ private class NeteaseCryptoClient(
             sessionCookie = cookie,
             payload = buildJsonObject {},
         )
-        json.parseToJsonElement(body) as JsonObject
+        json.parseToJsonElement(body) as? JsonObject ?: error("网易云返回格式无效")
     }
 
     suspend fun personalizedPlaylists(cookie: String, limit: Int = 16): JsonObject = withContext(Dispatchers.IO) {
@@ -2673,7 +2782,7 @@ private class NeteaseCryptoClient(
                 put("n", JsonPrimitive(1000))
             },
         )
-        json.parseToJsonElement(body) as JsonObject
+        json.parseToJsonElement(body) as? JsonObject ?: error("网易云返回格式无效")
     }
 
     suspend fun personalizedPlaylistsPublic(limit: Int = 16): JsonObject = withContext(Dispatchers.IO) {
@@ -2686,7 +2795,7 @@ private class NeteaseCryptoClient(
         client.newCall(request).execute().use { response ->
             val body = response.body?.string().orEmpty()
             if (!response.isSuccessful || body.isBlank()) error("网易云推荐歌单接口异常（${response.code}）")
-            json.parseToJsonElement(body) as JsonObject
+            json.parseToJsonElement(body) as? JsonObject ?: error("网易云返回格式无效")
         }
     }
 
@@ -2696,7 +2805,7 @@ private class NeteaseCryptoClient(
             sessionCookie = cookie,
             payload = buildJsonObject {},
         )
-        json.parseToJsonElement(body) as JsonObject
+        json.parseToJsonElement(body) as? JsonObject ?: error("网易云返回格式无效")
     }
 
     suspend fun heartbeatList(cookie: String, songId: Long, playlistId: Long): JsonObject = withContext(Dispatchers.IO) {
@@ -2711,7 +2820,7 @@ private class NeteaseCryptoClient(
                 put("count", JsonPrimitive(1))
             },
         )
-        json.parseToJsonElement(body) as JsonObject
+        json.parseToJsonElement(body) as? JsonObject ?: error("网易云返回格式无效")
     }
 
     suspend fun manipulatePlaylistTracks(
@@ -2854,7 +2963,7 @@ private class NeteaseCryptoClient(
         val payload = buildJsonObject {
             put("ids", JsonPrimitive(ids))
             put("level", JsonPrimitive(level))
-            put("encodeType", JsonPrimitive(if (level == "sky") "mp3" else "flac"))
+            put("encodeType", JsonPrimitive(com.songguomusic.app.data.model.neteaseEncodeTypeForLevel(level)))
             immerseType?.takeIf(String::isNotBlank)?.let { put("immerseType", JsonPrimitive(it)) }
         }
         val (body, _) = eapiPost(
@@ -2898,14 +3007,11 @@ private class NeteaseCryptoClient(
         }
         val text = json.encodeToString(JsonObject.serializer(), data)
         val message = "nobody${path}use${text}md5forencrypt"
-        val digest = MessageDigest.getInstance("MD5")
-            .digest(message.toByteArray(Charsets.UTF_8))
-            .joinToString("") { "%02x".format(it.toInt() and 0xff) }
+        val digest = md5Hex(message)
         val plain = "$path-36cd479b6b5-$text-36cd479b6b5-$digest"
         val cipher = Cipher.getInstance("AES/ECB/PKCS5Padding")
         cipher.init(Cipher.ENCRYPT_MODE, SecretKeySpec(EAPI_KEY.toByteArray(), "AES"))
-        val params = cipher.doFinal(plain.toByteArray(Charsets.UTF_8))
-            .joinToString("") { "%02X".format(it.toInt() and 0xff) }
+        val params = cipher.doFinal(plain.toByteArray(Charsets.UTF_8)).toHexUpper()
         val cookie = header.entries.joinToString("; ") {
             "${URLEncoder.encode(it.key, "UTF-8")}=${URLEncoder.encode(it.value, "UTF-8")}"
         }
@@ -2943,8 +3049,7 @@ private class NeteaseCryptoClient(
         val params = aesCbcBase64(first, secretKey)
         val rsa = Cipher.getInstance("RSA/ECB/NoPadding")
         rsa.init(Cipher.ENCRYPT_MODE, publicKey)
-        val encSecKey = rsa.doFinal(secretKey.reversed().toByteArray(Charsets.UTF_8))
-            .joinToString("") { "%02x".format(it.toInt() and 0xff) }
+        val encSecKey = rsa.doFinal(secretKey.reversed().toByteArray(Charsets.UTF_8)).toHexLower()
         val cookieHeader = buildString {
             append(sessionCookie.trim().trimEnd(';'))
             if (isNotEmpty()) append("; ")
@@ -3020,9 +3125,19 @@ internal class NeteaseSessionCrypto {
     private var cachedKey: SecretKey? = null
 
     fun encrypt(value: String): String {
+        val bytes = value.toByteArray(Charsets.UTF_8)
+        return try {
+            encryptWithKey(bytes, getOrCreateKey())
+        } catch (error: java.security.GeneralSecurityException) {
+            // Recover automatically if the OEM/OS invalidated or corrupted the KeyStore key.
+            encryptWithKey(bytes, recreateKey())
+        }
+    }
+
+    private fun encryptWithKey(bytes: ByteArray, key: SecretKey): String {
         val cipher = Cipher.getInstance("AES/GCM/NoPadding")
-        cipher.init(Cipher.ENCRYPT_MODE, getOrCreateKey())
-        val encrypted = cipher.doFinal(value.toByteArray(Charsets.UTF_8))
+        cipher.init(Cipher.ENCRYPT_MODE, key)
+        val encrypted = cipher.doFinal(bytes)
         return Base64.encodeToString(cipher.iv + encrypted, Base64.NO_WRAP)
     }
 
@@ -3034,19 +3149,31 @@ internal class NeteaseSessionCrypto {
         return String(cipher.doFinal(bytes.copyOfRange(12, bytes.size)), Charsets.UTF_8)
     }
 
+    private fun recreateKey(): SecretKey = synchronized(this) {
+        cachedKey = null
+        runCatching { keyStore.deleteEntry(alias) }
+        generateNewKey().also { cachedKey = it }
+    }
+
+    private fun generateNewKey(): SecretKey {
+        val generator = KeyGenerator.getInstance(KeyProperties.KEY_ALGORITHM_AES, "AndroidKeyStore")
+        generator.init(
+            KeyGenParameterSpec.Builder(alias, KeyProperties.PURPOSE_ENCRYPT or KeyProperties.PURPOSE_DECRYPT)
+                .setBlockModes(KeyProperties.BLOCK_MODE_GCM)
+                .setEncryptionPaddings(KeyProperties.ENCRYPTION_PADDING_NONE)
+                .build(),
+        )
+        return generator.generateKey()
+    }
+
     private fun getOrCreateKey(): SecretKey {
         cachedKey?.let { return it }
         return synchronized(this) {
             cachedKey?.let { return@synchronized it }
-            val resolved = (keyStore.getKey(alias, null) as? SecretKey) ?: run {
-                val generator = KeyGenerator.getInstance(KeyProperties.KEY_ALGORITHM_AES, "AndroidKeyStore")
-                generator.init(
-                    KeyGenParameterSpec.Builder(alias, KeyProperties.PURPOSE_ENCRYPT or KeyProperties.PURPOSE_DECRYPT)
-                        .setBlockModes(KeyProperties.BLOCK_MODE_GCM)
-                        .setEncryptionPaddings(KeyProperties.ENCRYPTION_PADDING_NONE)
-                        .build(),
-                )
-                generator.generateKey()
+            val existing = runCatching { keyStore.getKey(alias, null) as? SecretKey }.getOrNull()
+            val resolved = existing ?: run {
+                runCatching { keyStore.deleteEntry(alias) }
+                generateNewKey()
             }
             cachedKey = resolved
             resolved

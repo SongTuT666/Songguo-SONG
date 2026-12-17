@@ -40,6 +40,7 @@ internal data class MusicAccountUiModel(
     val loading: Boolean,
     val statusMessage: String,
     val checkedInToday: Boolean = false,
+    val sessionExpired: Boolean = false,
 )
 
 internal sealed interface PlaylistDestination {
@@ -288,6 +289,7 @@ internal fun buildMusicAccountModels(
             statusMessage = session?.message?.takeIf(String::isNotBlank)
                 ?: "登录后同步账号音乐",
             checkedInToday = session?.checkedInToday == true,
+            sessionExpired = session?.sessionExpired == true,
         )
     }
 }

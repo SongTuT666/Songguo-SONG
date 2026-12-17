@@ -31,7 +31,6 @@ import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.intOrNull
 import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.serialization.json.put
-import okhttp3.Cookie
 import okhttp3.FormBody
 import okhttp3.HttpUrl
 import okhttp3.HttpUrl.Companion.toHttpUrl
@@ -71,29 +70,77 @@ internal fun parseQqOAuthCode(baseUrl: HttpUrl, location: String): String? =
  */
 internal fun parseResponseCookies(url: HttpUrl, values: List<String>): Map<String, String> = buildMap {
     fun keep(name: String, value: String) {
+        if (name.isBlank()) return
         if (value.isNotBlank() || get(name).isNullOrBlank()) put(name, value)
     }
+    fun parsePair(segment: String): Pair<String, String>? {
+        val eq = segment.indexOf('=')
+        if (eq <= 0) return null
+        val name = segment.substring(0, eq).trim()
+        if (name.isEmpty() || !COOKIE_TOKEN_REGEX.matches(name)) return null
+        val rawVal = segment.substring(eq + 1).trim()
+        val value = if (rawVal.length >= 2 && rawVal.startsWith('"') && rawVal.endsWith('"')) {
+            rawVal.substring(1, rawVal.length - 1)
+        } else {
+            rawVal
+        }
+        return name to value
+    }
     values.forEach { raw ->
-        Cookie.parse(url, raw)?.let { keep(it.name, it.value) }
-        // Some gateways illegally fold several Set-Cookie fields into one comma-delimited header.
-        // Match only the start of that header or text immediately after a comma, never attributes
-        // following a semicolon (Domain, Path, Expires, SameSite, ...).
-        RAW_SET_COOKIE.findAll(raw).forEach { match ->
-            val name = match.groupValues[1]
-            val value = match.groupValues[2].trim().removeSurrounding("\"")
-            keep(name, value)
+        // Split folded comma-delimited Set-Cookie headers safely without breaking commas inside
+        // quoted cookie values or inside Expires="Wed, 21 Oct 2026 ... GMT" date attributes.
+        var start = 0
+        var inQuotes = false
+        val segments = mutableListOf<String>()
+        var i = 0
+        while (i < raw.length) {
+            val ch = raw[i]
+            when {
+                ch == '"' -> inQuotes = !inQuotes
+                !inQuotes && ch == ',' -> {
+                    // Split only when the text after ',' starts a valid `token=` cookie pair before
+                    // the next ';' or ',', which never matches date fragments like "21 Oct ... GMT".
+                    val rest = raw.substring(i + 1)
+                    val nextSemi = rest.indexOf(';').let { if (it < 0) rest.length else it }
+                    val nextComma = rest.indexOf(',').let { if (it < 0) rest.length else it }
+                    val limit = minOf(nextSemi, nextComma)
+                    val nextEq = rest.indexOf('=')
+                    if (nextEq in 1 until limit &&
+                        COOKIE_TOKEN_REGEX.matches(rest.substring(0, nextEq).trim())
+                    ) {
+                        segments += raw.substring(start, i)
+                        start = i + 1
+                    }
+                }
+            }
+            i++
+        }
+        segments += raw.substring(start)
+        segments.forEach { entry ->
+            // Leading name=value ends at the first unquoted semicolon.
+            var semi = -1
+            var q = false
+            for (idx in entry.indices) {
+                val c = entry[idx]
+                if (c == '"') q = !q
+                else if (c == ';' && !q) { semi = idx; break }
+            }
+            val lead = if (semi >= 0) entry.substring(0, semi) else entry
+            parsePair(lead)?.let { (k, v) -> keep(k, v) }
         }
     }
 }
 
-private val RAW_SET_COOKIE = Regex("(?:^|,\\s*)([!#$%&'*+.^_`|~0-9A-Za-z-]+)=([^;,\\r\\n]*)")
+private val COOKIE_TOKEN_REGEX = Regex("^[!#$%&'*+.^_`|~0-9A-Za-z-]+$")
 
 internal fun mergeQqSessionCookies(
     target: MutableMap<String, String>,
     responseUrl: HttpUrl,
     setCookieHeaders: List<String>,
 ) {
-    parseResponseCookies(responseUrl, setCookieHeaders).forEach { (key, value) -> target[key] = value }
+    parseResponseCookies(responseUrl, setCookieHeaders).forEach { (key, value) ->
+        if (value.isNotBlank() || target[key].isNullOrBlank()) target[key] = value
+    }
 }
 
 private fun safeCookieNames(names: Collection<String>): List<String> = names
@@ -187,15 +234,20 @@ internal fun normalizeQqQrCookies(values: Map<String, String>): Map<String, Stri
         values[key]?.trim()?.takeIf(String::isNotBlank)
     }.orEmpty()
 
-    val uin = firstValue(
-        "uin", "ptui_loginuin", "luin", "pt2gguin", "superuin", "p_uin",
-        "musicid", "str_musicid", "qqmusic_uin", "userid", "wxuin",
-    )
+    val uin = listOf(
+        "musicid", "str_musicid", "uin", "qqmusic_uin", "ptui_loginuin", "luin", "pt2gguin",
+        "superuin", "p_uin", "userid", "wxuin",
+    ).firstNotNullOfOrNull { key -> normalizeQqNumericUin(values[key]) }
+        ?: firstValue(
+            "uin", "ptui_loginuin", "luin", "pt2gguin", "superuin", "p_uin",
+            "musicid", "str_musicid", "qqmusic_uin", "userid", "wxuin",
+        )
     val musicKey = firstValue("qm_keyst", "qqmusic_key", "musickey", "music_key", "strMusicKey", "str_music_key")
     if (uin.isNotBlank()) {
+        val canonicalNumeric = normalizeQqNumericUin(uin) != null
         put("uin", uin)
-        putIfAbsent("musicid", uin)
-        putIfAbsent("qqmusic_uin", uin)
+        if (canonicalNumeric || normalizeQqNumericUin(get("musicid")) == null) put("musicid", uin)
+        if (canonicalNumeric || normalizeQqNumericUin(get("qqmusic_uin")) == null) put("qqmusic_uin", uin)
     }
     if (musicKey.isNotBlank()) {
         put("musickey", musicKey)
@@ -334,32 +386,36 @@ class PlatformQrLoginRepository @Inject internal constructor(
         )
         val request = Request.Builder().url(url(QQ_QR_CHECK, params)).get().header("User-Agent", DESKTOP_UA)
             .header("Referer", "https://xui.ptlogin2.qq.com/")
-            .header("Cookie", joinCookies(state.cookies))
+            .apply {
+                qqRequestCookie(joinCookies(state.cookies)).takeIf(String::isNotBlank)?.let { header("Cookie", it) }
+            }
             .build()
-        client.newCall(request).execute().use { response ->
+        val values = client.newCall(request).readCancellable { response ->
             mergeQqSessionCookies(state.cookies, response.request.url, response.headers.values("Set-Cookie"))
             val raw = response.body?.string().orEmpty()
-            val values = Regex("'([^']*)'").findAll(raw).map { it.groupValues[1] }.toList()
-            if (values.size < 5) return PlatformQrLoginResult.Failed("QQ 登录状态返回格式异常")
-            if (values[0] == "67" || values[0] == "0") {
-                Log.i(LOGIN_LOG_TAG, "QQ poll status=${values[0]} cookieNames=${safeCookieNames(state.cookies.keys)}")
-            }
-            return when (values[0]) {
-                "65" -> expired(ticket)
-                "66" -> PlatformQrLoginResult.Waiting
-                "67" -> PlatformQrLoginResult.Scanned
-                "0" -> {
-                    try {
-                        completeQqConnectLogin(ticket, values[2], state.cookies.toMutableMap())
-                    } catch (cancelled: kotlinx.coroutines.CancellationException) {
-                        throw cancelled
-                    } catch (error: Exception) {
-                        pending.remove(ticket.id)
-                        PlatformQrLoginResult.Failed(error.message ?: "QQ 音乐授权票据交换失败，请刷新二维码重试")
-                    }
+            Regex("'([^']*)'").findAll(raw).map { it.groupValues[1] }.toList()
+        }
+        currentCoroutineContext().ensureActive()
+        if (values.size < 5) return PlatformQrLoginResult.Failed("QQ 登录状态返回格式异常")
+        if (values[0] == "67" || values[0] == "0") {
+            Log.i(LOGIN_LOG_TAG, "QQ poll status=${values[0]} cookieNames=${safeCookieNames(state.cookies.keys)}")
+        }
+        return when (values[0]) {
+            "65" -> expired(ticket)
+            "66" -> PlatformQrLoginResult.Waiting
+            "67" -> PlatformQrLoginResult.Scanned
+            "0" -> {
+                try {
+                    currentCoroutineContext().ensureActive()
+                    completeQqConnectLogin(ticket, values[2], state.cookies.toMutableMap())
+                } catch (cancelled: kotlinx.coroutines.CancellationException) {
+                    throw cancelled
+                } catch (error: Exception) {
+                    pending.remove(ticket.id)
+                    PlatformQrLoginResult.Failed(error.message ?: "QQ 音乐授权票据交换失败，请刷新二维码重试")
                 }
-                else -> PlatformQrLoginResult.Failed(values[4].ifBlank { "QQ 登录失败（${values[0]}）" })
             }
+            else -> PlatformQrLoginResult.Failed(values[4].ifBlank { "QQ 登录失败（${values[0]}）" })
         }
     }
 
@@ -383,7 +439,7 @@ class PlatformQrLoginRepository @Inject internal constructor(
             .header("User-Agent", DESKTOP_UA)
             .header("Referer", "https://xui.ptlogin2.qq.com/")
             .apply {
-                joinCookies(cookies).takeIf(String::isNotBlank)?.let { header("Cookie", it) }
+                qqRequestCookie(joinCookies(cookies)).takeIf(String::isNotBlank)?.let { header("Cookie", it) }
             }.build()
         noRedirect.newCall(checkSigRequest).execute().use { response ->
             val setCookieHeaders = response.headers.values("Set-Cookie")
@@ -422,11 +478,12 @@ class PlatformQrLoginRepository @Inject internal constructor(
             .header("Referer", QQ_LOGIN_JUMP)
             .header("Origin", "https://graph.qq.com")
             .header("Accept", "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8")
-            .header("Cookie", joinCookies(cookies))
+            .apply {
+                qqRequestCookie(joinCookies(cookies)).takeIf(String::isNotBlank)?.let { header("Cookie", it) }
+            }
             .build()
         val oauthCode = noRedirect.newCall(authorizeRequest).execute().use { response ->
-            responseCookies(response.request.url, response.headers.values("Set-Cookie"))
-                .forEach { (key, value) -> cookies[key] = value }
+            mergeQqSessionCookies(cookies, response.request.url, response.headers.values("Set-Cookie"))
             val location = response.header("Location").orEmpty()
             check(response.code in 300..399 && location.isNotBlank()) {
                 "QQ OAuth 授权未返回跳转地址（HTTP ${response.code}）"
@@ -443,28 +500,34 @@ class PlatformQrLoginRepository @Inject internal constructor(
             try {
                 // QQ's web client sends the JSON RPC envelope with this legacy content type.
                 // Keep it for parity with the working browser protocol.
+                val attemptCookies = cookies.toMutableMap()
                 val request = Request.Builder().url(endpoint).post(payload.toRequestBody(FORM))
                     .header("User-Agent", DESKTOP_UA)
                     .header("Referer", QQ_REDIRECT)
                     .header("Origin", "https://y.qq.com")
                     .header("Accept", "application/json, text/plain, */*")
-                    .header("Cookie", joinCookies(cookies))
+                    .apply {
+                        qqRequestCookie(joinCookies(attemptCookies)).takeIf(String::isNotBlank)?.let { header("Cookie", it) }
+                    }
                     .build()
                 client.newCall(request).execute().use { response ->
                     check(response.isSuccessful) { "HTTP ${response.code}" }
-                    responseCookies(response.request.url, response.headers.values("Set-Cookie"))
-                        .forEach { (key, value) -> cookies[key] = value }
+                    mergeQqSessionCookies(attemptCookies, response.request.url, response.headers.values("Set-Cookie"))
                     val raw = response.body?.string().orEmpty()
                     val root = runCatching { json.parseToJsonElement(raw) as? JsonObject }.getOrNull()
-                    val req = root?.get("req") as? JsonObject
-                    if (root != null) {
-                        check((root.int("code") ?: 0) == 0 && (req?.int("code") ?: 0) == 0) {
-                            req?.text("message") ?: req?.text("msg") ?: root.text("message") ?: "接口拒绝登录"
-                        }
-                        val data = req?.get("data") as? JsonObject ?: JsonObject(emptyMap())
-                        qqLoginDataCookies(data, loginType = "1").forEach { (key, value) -> cookies[key] = value }
+                    check(root != null) { "QQ 登录接口返回格式异常" }
+                    val req = root["req"] as? JsonObject
+                    check((root.int("code") ?: 0) == 0 && (req?.int("code") ?: 0) == 0) {
+                        req?.text("message") ?: req?.text("msg") ?: root.text("message") ?: "接口拒绝登录"
                     }
-                    return saveQq(ticket, cookies)
+                    val data = req?.get("data") as? JsonObject ?: JsonObject(emptyMap())
+                    qqLoginDataCookies(data, loginType = "1").forEach { (key, value) -> attemptCookies[key] = value }
+                    val normalizedCheck = normalizeQqQrCookies(attemptCookies)
+                    check(
+                        first(normalizedCheck, "uin", "musicid", "qqmusic_uin").isNotBlank() &&
+                            first(normalizedCheck, "qm_keyst", "qqmusic_key", "musickey", "music_key").isNotBlank(),
+                    ) { "QQ 登录接口未返回播放票据" }
+                    return saveQq(ticket, attemptCookies)
                 }
             } catch (cancelled: kotlinx.coroutines.CancellationException) {
                 throw cancelled
@@ -504,20 +567,24 @@ class PlatformQrLoginRepository @Inject internal constructor(
         val request = Request.Builder().url(url(QQ_WX_CHECK, linkedMapOf(
             "uuid" to state.uuid, "_" to System.currentTimeMillis().toString(),
         ))).get().header("User-Agent", DESKTOP_UA).header("Referer", QQ_WX_CONNECT).build()
-        client.newCall(request).execute().use { response ->
-            val raw = response.body?.string().orEmpty()
-            val code = Regex("wx_errcode\\s*=\\s*'?([0-9]+)'?").find(raw)?.groupValues?.get(1).orEmpty()
-            return when (code) {
-                "402" -> expired(ticket)
-                "404" -> PlatformQrLoginResult.Scanned
-                "408" -> PlatformQrLoginResult.Waiting
-                "405" -> {
-                    val wxCode = Regex("wx_code\\s*=\\s*[\"']([^\"']*)[\"']").find(raw)?.groupValues?.get(1).orEmpty()
-                    if (wxCode.isBlank()) PlatformQrLoginResult.Failed("微信授权成功，但未返回授权码")
-                    else loginQqWithWechat(ticket, wxCode)
+        val raw = client.newCall(request).readCancellable { response ->
+            response.body?.string().orEmpty()
+        }
+        currentCoroutineContext().ensureActive()
+        val code = Regex("wx_errcode\\s*=\\s*'?([0-9]+)'?").find(raw)?.groupValues?.get(1).orEmpty()
+        return when (code) {
+            "402" -> expired(ticket)
+            "404" -> PlatformQrLoginResult.Scanned
+            "408" -> PlatformQrLoginResult.Waiting
+            "405" -> {
+                val wxCode = Regex("wx_code\\s*=\\s*[\"']([^\"']*)[\"']").find(raw)?.groupValues?.get(1).orEmpty()
+                if (wxCode.isBlank()) PlatformQrLoginResult.Failed("微信授权成功，但未返回授权码")
+                else {
+                    currentCoroutineContext().ensureActive()
+                    loginQqWithWechat(ticket, wxCode)
                 }
-                else -> PlatformQrLoginResult.Failed("微信登录状态异常${code.takeIf(String::isNotBlank)?.let { "（$it）" }.orEmpty()}")
             }
+            else -> PlatformQrLoginResult.Failed("微信登录状态异常${code.takeIf(String::isNotBlank)?.let { "（$it）" }.orEmpty()}")
         }
     }
 
@@ -549,6 +616,11 @@ class PlatformQrLoginRepository @Inject internal constructor(
                     }
                     val data = req?.get("data") as? JsonObject ?: JsonObject(emptyMap())
                     qqLoginDataCookies(data, loginType = "2").forEach { (key, value) -> cookies[key] = value }
+                    val normalizedCheck = normalizeQqQrCookies(cookies)
+                    check(
+                        first(normalizedCheck, "uin", "musicid", "qqmusic_uin").isNotBlank() &&
+                            first(normalizedCheck, "qm_keyst", "qqmusic_key", "musickey", "music_key").isNotBlank(),
+                    ) { "QQ 微信登录未返回播放票据" }
                     return saveQq(ticket, cookies)
                 }
             } catch (cancelled: kotlinx.coroutines.CancellationException) {
@@ -557,6 +629,7 @@ class PlatformQrLoginRepository @Inject internal constructor(
                 lastError = error.message ?: lastError
             }
         }
+        pending.remove(ticket.id)
         return PlatformQrLoginResult.Failed(lastError)
     }
 
@@ -573,7 +646,7 @@ class PlatformQrLoginRepository @Inject internal constructor(
         return PlatformQrLoginResult.Success(session)
     }
 
-    private fun createKugou(type: PlatformQrLoginType): PlatformQrLoginTicket {
+    private suspend fun createKugou(type: PlatformQrLoginType): PlatformQrLoginTicket {
         val edition = checkNotNull(type.kugouEdition)
         val device = initKugouDevice()
         val root = kugouLoginGet(KUGOU_QR_CREATE, linkedMapOf(
@@ -600,7 +673,7 @@ class PlatformQrLoginRepository @Inject internal constructor(
             -1, 0, 5, 6 -> expired(ticket)
             4 -> {
                 val token = data.text("token").orEmpty()
-                val userId = data.text("userid").orEmpty().ifBlank { data["userid"]?.jsonPrimitive?.contentOrNull.orEmpty() }
+                val userId = data.text("userid").orEmpty().ifBlank { (data["userid"] as? JsonPrimitive)?.contentOrNull.orEmpty() }
                 if (token.isBlank() || userId.isBlank() || userId == "0") {
                     PlatformQrLoginResult.Failed("酷狗扫码成功，但账号票据不完整")
                 } else {
@@ -616,6 +689,7 @@ class PlatformQrLoginRepository @Inject internal constructor(
                     state.cookies["userid"] = userId
                     state.cookies["kg_mid"] = state.cookies["KUGOU_API_MID"].orEmpty()
                     runCatching { registerKugouDevice(state.cookies, state.edition) }
+                    currentCoroutineContext().ensureActive()
                     state.cookies["kg_dfid"] = state.cookies["dfid"].orEmpty()
                     val session = accounts.saveKugouQrCookies(state.edition, kugouQrSessionCookie(state.cookies))
                     pending.remove(ticket.id)
@@ -794,7 +868,7 @@ class PlatformQrLoginRepository @Inject internal constructor(
                 .build()
             runCatching {
                 noRedirectClient.newCall(request).execute().use { response ->
-                    cookies.putAll(responseCookies(response.request.url, response.headers("Set-Cookie")))
+                    mergeQqSessionCookies(cookies, response.request.url, response.headers("Set-Cookie"))
                     val location = response.header("Location")?.trim().orEmpty()
                     if (response.code in 300..399 && location.isNotBlank()) {
                         currentUrl = response.request.url.resolve(location)?.toString().orEmpty()
@@ -894,7 +968,7 @@ class PlatformQrLoginRepository @Inject internal constructor(
         }
     }
 
-    private fun kugouLoginGet(api: String, extra: Map<String, String>, cookies: Map<String, String>, edition: KugouClientEdition): JsonObject {
+    private suspend fun kugouLoginGet(api: String, extra: Map<String, String>, cookies: Map<String, String>, edition: KugouClientEdition): JsonObject {
         val now = System.currentTimeMillis().div(1000).toString()
         val params = linkedMapOf(
             "dfid" to cookies["dfid"].orDash(), "mid" to cookies["KUGOU_API_MID"].orDash(), "uuid" to "-",
@@ -902,10 +976,10 @@ class PlatformQrLoginRepository @Inject internal constructor(
         ).apply { putAll(extra) }
         params["signature"] = kugouWebSignature(params)
         val request = Request.Builder().url(url(api, params)).get().applyKugouHeaders(params, cookies).build()
-        client.newCall(request).execute().use { response ->
+        return client.newCall(request).readCancellable { response ->
             val raw = response.body?.string().orEmpty()
             check(response.isSuccessful) { "酷狗登录服务 HTTP ${response.code}" }
-            return json.parseToJsonElement(raw) as? JsonObject ?: error("酷狗登录返回格式无效")
+            json.parseToJsonElement(raw) as? JsonObject ?: error("酷狗登录返回格式无效")
         }
     }
 
@@ -918,7 +992,11 @@ class PlatformQrLoginRepository @Inject internal constructor(
         val deviceJson = """{"availableRamSize":4983533568,"availableRomSize":48114719,"availableSDSize":48114717,"basebandVer":"","batteryLevel":100,"batteryStatus":3,"brand":"Redmi","buildSerial":"unknown","device":"marble","imei":"$guid","imsi":"","manufacturer":"Xiaomi","uuid":"$guid","accelerometer":false,"accelerometerValue":"","gravity":false,"gravityValue":"","gyroscope":false,"gyroscopeValue":"","light":false,"lightValue":"","magnetic":false,"magneticValue":"","orientation":false,"orientationValue":"","pressure":false,"pressureValue":"","step_counter":false,"step_counterValue":"","temperature":false,"temperatureValue":""}"""
         val encrypted = aesCbc(deviceJson.toByteArray(), key, iv, Cipher.ENCRYPT_MODE)
         val data = Base64.getEncoder().encodeToString(encrypted)
-        val rsaPayload = """{"aes":"$seed","token":"${cookies["token"]}","uid":"${cookies["userid"]}"}"""
+        val rsaPayload = kotlinx.serialization.json.buildJsonObject {
+            put("aes", JsonPrimitive(seed))
+            put("token", JsonPrimitive(cookies["token"].orEmpty()))
+            put("uid", JsonPrimitive(cookies["userid"].orEmpty()))
+        }.toString()
         val p = Cipher.getInstance("RSA/ECB/PKCS1Padding").run {
             init(Cipher.ENCRYPT_MODE, edition.devicePublicKey())
             doFinal(rsaPayload.toByteArray())
@@ -1025,7 +1103,7 @@ class PlatformQrLoginRepository @Inject internal constructor(
     }.build().toString()
 
     private fun JsonObject.text(key: String) = (this[key] as? JsonPrimitive)?.contentOrNull
-    private fun JsonObject.int(key: String) = this[key]?.jsonPrimitive?.intOrNull
+    private fun JsonObject.int(key: String) = (this[key] as? JsonPrimitive)?.intOrNull
     private fun String?.orDash() = this?.takeIf(String::isNotBlank) ?: "-"
     private fun md5(value: String) = MessageDigest.getInstance("MD5").digest(value.toByteArray()).joinToString("") { "%02x".format(it) }
 

@@ -78,6 +78,7 @@ class QqLyricsProvider internal constructor(
                         put("crypt", 1)
                         put("qrc", 1)
                         put("trans", 1)
+                        put("roma", 1)
                     }
                 })
             })
@@ -86,7 +87,7 @@ class QqLyricsProvider internal constructor(
             .url(QQ_MUSICU_URL)
             .header("User-Agent", WEB_USER_AGENT)
             .header("Referer", "https://y.qq.com/")
-            .apply { cookie?.let { header("Cookie", it) } }
+            .apply { cookie?.let(::qqRequestCookie)?.takeIf(String::isNotBlank)?.let { header("Cookie", it) } }
             .post(payload.toString().toRequestBody(JSON_MEDIA_TYPE))
             .build()
         val root = executeJson(request) ?: return null
@@ -113,7 +114,7 @@ class QqLyricsProvider internal constructor(
             .url(url)
             .header("User-Agent", WEB_USER_AGENT)
             .header("Referer", "https://y.qq.com/portal/player.html")
-            .apply { cookie?.let { header("Cookie", it) } }
+            .apply { cookie?.let(::qqRequestCookie)?.takeIf(String::isNotBlank)?.let { header("Cookie", it) } }
             .get()
             .build()
         val root = executeJson(request) ?: return null
@@ -161,7 +162,7 @@ private fun decodeQqLyricEnvelope(value: String?): String {
     val raw = value.orEmpty().removePrefix("\uFEFF").trim()
     if (raw.isBlank()) return ""
     QqQrcDecoder.decode(raw)?.let { return it }
-    val unescaped = decodeQqHtmlEntities(raw)
+    val unescaped = decodeQqLyricHtmlEntities(raw)
     val compact = unescaped.filterNot(Char::isWhitespace)
     val looksLikeBase64 = compact.length >= 8 && compact.length % 4 == 0 &&
         QQ_BASE64.matches(compact)
@@ -173,7 +174,7 @@ private fun decodeQqLyricEnvelope(value: String?): String {
     } ?: raw
 }
 
-private fun normalizeQqLyricText(text: String): String = decodeQqHtmlEntities(text)
+private fun normalizeQqLyricText(text: String): String = decodeQqLyricHtmlEntities(text)
     .replace("\r\n", "\n")
     .replace('\r', '\n')
     .trim()
@@ -203,7 +204,7 @@ internal fun decodeQqWordTimedLyrics(value: String?): String {
 internal fun decodeQqWordTimedSource(value: String?): String = qqWordBody(decodeQqLyricEnvelope(value))
 
 private fun qqWordBody(text: String): String {
-    val match = QQ_QRC_CONTENT.find(text) ?: QQ_QRC_CONTENT.find(decodeQqHtmlEntities(text))
+    val match = QQ_QRC_CONTENT.find(text) ?: QQ_QRC_CONTENT.find(decodeQqLyricHtmlEntities(text))
     val body = match?.groupValues?.get(2)?.replace("\\n", "\n") ?: text
     return normalizeQqLyricText(body)
 }
@@ -245,32 +246,32 @@ internal fun qqCookieUin(cookie: String?): String {
         if (index <= 0) null
         else segment.substring(0, index).trim() to segment.substring(index + 1).trim()
     }.toMap()
-    return sequenceOf("wxuin", "uin", "qqmusic_uin", "musicid", "userid")
-        .mapNotNull { values[it]?.takeIf(String::isNotBlank) }
-        .firstOrNull().orEmpty()
-        .removePrefix("o")
-        .trimStart('0')
-        .filter(Char::isDigit)
-        .ifBlank { "0" }
+    return sequenceOf("musicid", "str_musicid", "uin", "qqmusic_uin", "wxuin", "userid", "p_uin", "luin")
+        .mapNotNull { normalizeQqNumericUin(values[it]) }
+        .firstOrNull()
+        ?: "0"
 }
 
-private fun decodeQqHtmlEntities(value: String): String {
-    var decoded = value.replace(QQ_HEX_ENTITY) { match ->
-        codePointText(match.groupValues[1].toIntOrNull(16)) ?: match.value
-    }.replace(QQ_DECIMAL_ENTITY) { match ->
-        codePointText(match.groupValues[1].toIntOrNull()) ?: match.value
+internal fun decodeQqLyricHtmlEntities(value: String): String {
+    var current = value
+    repeat(2) {
+        val before = current
+        var decoded = current.replace(QQ_HEX_ENTITY) { match ->
+            codePointText(match.groupValues[1].toIntOrNull(16)) ?: match.value
+        }.replace(QQ_DECIMAL_ENTITY) { match ->
+            codePointText(match.groupValues[1].toIntOrNull()) ?: match.value
+        }
+        decoded = decoded
+            .replace("&quot;", "\"", ignoreCase = true)
+            .replace("&apos;", "'", ignoreCase = true)
+            .replace("&lt;", "<", ignoreCase = true)
+            .replace("&gt;", ">", ignoreCase = true)
+            .replace("&nbsp;", " ", ignoreCase = true)
+            .replace("&amp;", "&", ignoreCase = true)
+        current = decoded
+        if (current == before) return current
     }
-    listOf(
-        "&quot;" to "\"",
-        "&apos;" to "'",
-        "&lt;" to "<",
-        "&gt;" to ">",
-        "&nbsp;" to " ",
-        "&amp;" to "&",
-    ).forEach { (entity, replacement) ->
-        decoded = decoded.replace(Regex(Regex.escape(entity), RegexOption.IGNORE_CASE), replacement)
-    }
-    return decoded
+    return current
 }
 
 private fun codePointText(codePoint: Int?): String? = codePoint

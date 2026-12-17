@@ -4,6 +4,7 @@ import android.content.Context
 import com.songguomusic.app.data.model.MusicSource
 import com.songguomusic.app.data.model.Song
 import com.songguomusic.app.data.model.withoutResolvedPlaybackQuality
+import com.songguomusic.app.data.remote.ApiHttpException
 import com.songguomusic.app.data.remote.PlatformPlaylist
 import com.songguomusic.app.data.remote.RemotePlaylist
 import dagger.hilt.android.qualifiers.ApplicationContext
@@ -28,7 +29,6 @@ import kotlinx.serialization.Serializable
 import kotlinx.serialization.SerializationException
 import kotlinx.serialization.builtins.ListSerializer
 import kotlinx.serialization.json.Json
-import retrofit2.HttpException
 
 /** A successful metadata read keeps its original age when restored from disk. */
 data class MetadataSnapshot<T>(val value: T, val updatedAtMs: Long) {
@@ -149,7 +149,7 @@ class MetadataResponseException(val statusCode: Int, message: String) : Exceptio
 fun isTransientMetadataFailure(error: Throwable): Boolean = when (error) {
     is CancellationException -> false
     is MetadataResponseException -> error.statusCode == 408 || error.statusCode == 429 || error.statusCode in 500..599
-    is HttpException -> error.code() == 408 || error.code() == 429 || error.code() in 500..599
+    is ApiHttpException -> error.statusCode == 408 || error.statusCode == 429 || error.statusCode in 500..599
     is SSLException -> false
     is IOException -> true
     else -> false

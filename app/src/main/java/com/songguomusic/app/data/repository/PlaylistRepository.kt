@@ -65,15 +65,13 @@ class PlaylistRepository @Inject constructor(
 
     suspend fun deletePlaylist(id: Long) {
         require(id != FAVORITES_PLAYLIST_ID) { "“我喜欢的音乐”是固定歌单，不能删除" }
-        playlistDao.deleteById(id)
-        playlistDao.deleteSongsOfPlaylist(id)
+        playlistDao.deletePlaylistAndSongs(id)
     }
 
     suspend fun addSongToPlaylist(playlistId: Long, songId: Long) {
         if (playlistId == FAVORITES_PLAYLIST_ID) {
-            val wasFavorite = songId in favoriteIds.first()
-            favoriteDao.insert(FavoriteEntity(songId, System.currentTimeMillis()))
-            if (!wasFavorite) dailyHearts.recordConfirmed("LOCAL", "", songId.toString(), liked = true)
+            val inserted = favoriteDao.insertIgnore(FavoriteEntity(songId, System.currentTimeMillis())) != -1L
+            if (inserted) dailyHearts.recordConfirmed("LOCAL", "", songId.toString(), liked = true)
         } else {
             playlistDao.addSong(PlaylistSongEntity(playlistId, songId, System.currentTimeMillis()))
         }
@@ -89,12 +87,7 @@ class PlaylistRepository @Inject constructor(
     }
 
     suspend fun toggleFavorite(songId: Long) {
-        if (favoriteIds.first().contains(songId)) {
-            favoriteDao.deleteById(songId)
-            dailyHearts.recordConfirmed("LOCAL", "", songId.toString(), liked = false)
-        } else {
-            favoriteDao.insert(FavoriteEntity(songId, System.currentTimeMillis()))
-            dailyHearts.recordConfirmed("LOCAL", "", songId.toString(), liked = true)
-        }
+        val nowLiked = favoriteDao.toggle(songId, System.currentTimeMillis())
+        dailyHearts.recordConfirmed("LOCAL", "", songId.toString(), liked = nowLiked)
     }
 }

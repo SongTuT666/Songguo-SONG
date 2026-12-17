@@ -12,11 +12,11 @@ import android.view.Window
 import android.view.WindowManager
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.compositionLocalOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
-import androidx.compose.runtime.staticCompositionLocalOf
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.composed
 import androidx.compose.ui.graphics.graphicsLayer
@@ -83,7 +83,7 @@ private fun Display.highestRefreshMode(maxRefreshRateHz: Float = Float.POSITIVE_
 }
 
 internal val LocalDisplayRefreshRatePreference =
-    staticCompositionLocalOf { DisplayRefreshRatePreference.FOLLOW_DISPLAY }
+    compositionLocalOf { DisplayRefreshRatePreference.FOLLOW_DISPLAY }
 
 internal object DisplayRefreshRateRuntime {
     @Volatile
@@ -276,7 +276,7 @@ internal class WindowRefreshRateController private constructor(
         viewRateRefreshPosted = false
         if (active) {
             if (decor.display?.displayId != displayId) updateWindowRate()
-            updateViewRates(decor)
+            if (Build.VERSION.SDK_INT >= 35) updateViewRates(decor)
         }
     }
     private val layoutListener = ViewTreeObserver.OnGlobalLayoutListener {
@@ -356,14 +356,14 @@ internal class WindowRefreshRateController private constructor(
     fun refresh() {
         if (!active) return
         updateWindowRate()
-        updateViewRates(decor)
+        if (Build.VERSION.SDK_INT >= 35) updateViewRates(decor)
     }
 
     internal fun refreshMotionViewRates(owner: View) {
         if (active && (owner.rootView === decor.rootView ||
                 (!owner.isAttachedToWindow && originalViewRates.containsKey(owner)))) {
             updateWindowRate()
-            updateViewRates(decor)
+            if (Build.VERSION.SDK_INT >= 35) updateViewRates(decor)
         }
     }
 
@@ -456,7 +456,9 @@ internal class WindowRefreshRateController private constructor(
         if (view is RendererWebView) {
             view.highRefreshRateOverride = webViewRate ?: 0f
         }
-        if (!previous.isFinite() || abs(previous - requested) >= .01f) {
+        val unchanged = (previous.isNaN() && requested.isNaN()) ||
+            (previous.isFinite() && requested.isFinite() && abs(previous - requested) < .01f)
+        if (!unchanged) {
             view.requestedFrameRate = requested
         }
         if (view is ViewGroup) {

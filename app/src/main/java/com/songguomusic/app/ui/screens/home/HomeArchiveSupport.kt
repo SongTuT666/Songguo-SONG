@@ -236,19 +236,6 @@ internal fun homeModuleRevealDelta(card: Rect, viewportTop: Float, viewportBotto
     }
 }
 
-/** Classify against the measured Home list without the active preview's displacement. */
-internal fun homeTrayInsertionIndex(pointerY: Float, listTop: Float, heights: List<Int>, spacing: Int): Int? {
-    if (!pointerY.isFinite()) return null
-    if (heights.isEmpty()) return 0
-    if (!listTop.isFinite() || heights.any { it <= 0 }) return null
-    var itemTop = listTop
-    for ((index, height) in heights.withIndex()) {
-        if (pointerY < itemTop + height * .5f) return index
-        itemTop += height + spacing
-    }
-    return heights.size
-}
-
 /** 2D tray insertion classification supporting paired half-width compact cards and empty right halves. */
 internal fun homeTrayInsertionIndex2D(
     pointerX: Float,

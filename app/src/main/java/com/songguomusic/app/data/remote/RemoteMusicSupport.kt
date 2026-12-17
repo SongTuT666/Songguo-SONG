@@ -357,9 +357,8 @@ interface PlatformLyricsProvider {
 internal fun isUsableTimedLyrics(value: String): Boolean {
     val contentLines = value.lineSequence().mapNotNull { raw ->
         if (!PLATFORM_TIMED_LINE_START.containsMatchIn(raw)) return@mapNotNull null
-        val timingTags = PLATFORM_TIMING_TAG.findAll(raw).toList()
-        if (timingTags.isEmpty()) return@mapNotNull null
-        raw.substring(timingTags.last().range.last + 1)
+        if (!PLATFORM_TIMING_TAG.containsMatchIn(raw)) return@mapNotNull null
+        raw.replace(PLATFORM_TIMING_TAG, "")
             .replace(PLATFORM_WORD_TIMING, "")
             .trim()
             .takeIf(String::isNotBlank)

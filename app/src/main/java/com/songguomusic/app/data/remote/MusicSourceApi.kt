@@ -1,14 +1,20 @@
 package com.songguomusic.app.data.remote
 
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
+import kotlinx.serialization.KSerializer
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.SerialName
+import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonObject
-import retrofit2.http.Field
-import retrofit2.http.FormUrlEncoded
-import retrofit2.http.GET
-import retrofit2.http.Header
-import retrofit2.http.POST
-import retrofit2.http.Query
+import okhttp3.FormBody
+import okhttp3.HttpUrl.Companion.toHttpUrl
+import okhttp3.OkHttpClient
+import okhttp3.Request
+
+/** HTTP non-2xx error replacing Retrofit's HttpException without reflective proxy overhead. */
+class ApiHttpException(val statusCode: Int, statusMessage: String = "") :
+    RuntimeException("HTTP $statusCode $statusMessage".trim())
 
 /**
  * 在线音源抽象接口。
@@ -20,94 +26,248 @@ import retrofit2.http.Query
 interface MusicSourceApi {
 
     /** 按关键词搜索歌曲（旧版回退入口） */
-    @GET("api/search/get/web")
     suspend fun search(
-        @Query("s") keyword: String,
-        @Query("type") type: Int = 1,
-        @Query("limit") limit: Int = 20,
-        @Query("offset") offset: Int = 0,
+        keyword: String,
+        type: Int = 1,
+        limit: Int = 20,
+        offset: Int = 0,
     ): JsonObject
 
     /** 按关键词搜索歌曲（云搜索主入口，规避 GET api/search/get/web 的 405 风控拦截） */
-    @FormUrlEncoded
-    @POST("api/cloudsearch/pc")
     suspend fun cloudSearch(
-        @Field("s") keyword: String,
-        @Field("type") type: Int = 1,
-        @Field("limit") limit: Int = 20,
-        @Field("offset") offset: Int = 0,
-        @Header("Referer") referer: String = "https://music.163.com/",
-        @Header("Cookie") cookie: String? = null,
+        keyword: String,
+        type: Int = 1,
+        limit: Int = 20,
+        offset: Int = 0,
+        referer: String = "https://music.163.com/",
+        cookie: String? = null,
     ): JsonObject
 
     /** 匿名获取标准音质播放地址；仅返回平台允许匿名播放/试听的内容。 */
-    @FormUrlEncoded
-    @POST("api/song/enhance/player/url/v1")
     suspend fun playbackUrl(
-        @Field("ids") ids: String,
-        @Field("level") level: String = "standard",
-        @Field("encodeType") encodeType: String = "aac",
-        @Field("immerseType") immerseType: String? = null,
-        @Header("Cookie") cookie: String? = null,
+        ids: String,
+        level: String = "standard",
+        encodeType: String = "aac",
+        immerseType: String? = null,
+        cookie: String? = null,
     ): NeteasePlaybackResponse
 
     /** 旧版公开歌词兼容入口，按同一歌曲 ID 取平台原始 LRC 和译文。 */
-    @GET("api/song/lyric?lv=-1&kv=-1&tv=-1")
-    suspend fun lyric(@Query("id") id: Long): NeteaseLyricResponse
+    suspend fun lyric(id: Long): NeteaseLyricResponse
 
     /** Anonymous same-song fallback for the versioned endpoint, including YRC. */
-    @GET("api/song/lyric/v1?cp=false&lv=0&tv=0&rv=0&kv=0&yv=0&ytv=0&yrv=0")
-    suspend fun lyricV1(@Query("id") id: Long): NeteaseLyricResponse
+    suspend fun lyricV1(id: Long): NeteaseLyricResponse
 
-    @GET("api/nuser/account/get")
     suspend fun account(
-        @Header("Cookie") cookie: String,
-        @Query("timestamp") timestamp: Long = System.currentTimeMillis(),
+        cookie: String,
+        timestamp: Long = System.currentTimeMillis(),
     ): NeteaseAccountResponse
 
-    @GET("api/user/playlist")
     suspend fun userPlaylists(
-        @Query("uid") uid: Long,
-        @Query("limit") limit: Int = 100,
-        @Query("offset") offset: Int = 0,
-        @Header("Cookie") cookie: String,
+        uid: Long,
+        limit: Int = 100,
+        offset: Int = 0,
+        cookie: String,
     ): NeteaseUserPlaylistsResponse
 
-    @GET("api/v6/playlist/detail")
     suspend fun playlistDetail(
-        @Query("id") id: Long,
-        @Query("n") count: Int = 100000,
-        @Query("s") subscribers: Int = 0,
-        @Header("Cookie") cookie: String,
+        id: Long,
+        count: Int = 100000,
+        subscribers: Int = 0,
+        cookie: String,
     ): NeteasePlaylistDetailResponse
 
-    @GET("api/v3/song/detail")
     suspend fun songDetails(
-        @Query("c") idsJson: String,
-        @Header("Cookie") cookie: String? = null,
+        idsJson: String,
+        cookie: String? = null,
     ): NeteaseSongDetailResponse
 
     /** Per-song file catalog, including special formats omitted by /api/v3/song/detail. */
-    @GET("api/song/music/detail/get")
     suspend fun songQualityCatalog(
-        @Query("songId") songId: Long,
-        @Header("Cookie") cookie: String? = null,
+        songId: Long,
+        cookie: String? = null,
     ): NeteaseQualityCatalogResponse
 
-    @FormUrlEncoded
-    @POST("api/v3/discovery/recommend/songs")
     suspend fun dailyRecommendedSongs(
-        @Field("timestamp") timestamp: Long = System.currentTimeMillis(),
-        @Header("Cookie") cookie: String,
+        timestamp: Long = System.currentTimeMillis(),
+        cookie: String,
     ): NeteaseDailySongsResponse
 
-    @GET("api/song/like/get")
     suspend fun likedSongs(
-        @Query("uid") uid: Long,
-        @Header("Cookie") cookie: String,
-        @Query("timestamp") timestamp: Long = System.currentTimeMillis(),
+        uid: Long,
+        cookie: String,
+        timestamp: Long = System.currentTimeMillis(),
     ): NeteaseLikedSongsResponse
+}
 
+internal class OkHttpMusicSourceApi(
+    private val client: OkHttpClient,
+    private val json: Json,
+) : MusicSourceApi {
+    private suspend fun <T> execute(request: Request, serializer: KSerializer<T>): T =
+        withContext(Dispatchers.IO) {
+            client.newCall(request).readCancellable { response ->
+                if (!response.isSuccessful) throw ApiHttpException(response.code, response.message)
+                val body = response.body.string()
+                json.decodeFromString(serializer, body)
+            }
+        }
+
+    override suspend fun search(keyword: String, type: Int, limit: Int, offset: Int): JsonObject {
+        val url = "${NETEASE_BASE}api/search/get/web".toHttpUrl().newBuilder()
+            .addQueryParameter("s", keyword)
+            .addQueryParameter("type", type.toString())
+            .addQueryParameter("limit", limit.toString())
+            .addQueryParameter("offset", offset.toString())
+            .build()
+        return execute(Request.Builder().url(url).get().build(), JsonObject.serializer())
+    }
+
+    override suspend fun cloudSearch(
+        keyword: String,
+        type: Int,
+        limit: Int,
+        offset: Int,
+        referer: String,
+        cookie: String?,
+    ): JsonObject {
+        val form = FormBody.Builder()
+            .add("s", keyword)
+            .add("type", type.toString())
+            .add("limit", limit.toString())
+            .add("offset", offset.toString())
+            .build()
+        val req = Request.Builder()
+            .url("${NETEASE_BASE}api/cloudsearch/pc")
+            .header("Referer", referer)
+            .apply { if (cookie != null) header("Cookie", cookie) }
+            .post(form)
+            .build()
+        return execute(req, JsonObject.serializer())
+    }
+
+    override suspend fun playbackUrl(
+        ids: String,
+        level: String,
+        encodeType: String,
+        immerseType: String?,
+        cookie: String?,
+    ): NeteasePlaybackResponse {
+        val form = FormBody.Builder()
+            .add("ids", ids)
+            .add("level", level)
+            .add("encodeType", encodeType)
+            .apply { if (immerseType != null) add("immerseType", immerseType) }
+            .build()
+        val req = Request.Builder()
+            .url("${NETEASE_BASE}api/song/enhance/player/url/v1")
+            .apply { if (cookie != null) header("Cookie", cookie) }
+            .post(form)
+            .build()
+        return execute(req, NeteasePlaybackResponse.serializer())
+    }
+
+    override suspend fun lyric(id: Long): NeteaseLyricResponse {
+        val url = "${NETEASE_BASE}api/song/lyric?lv=-1&kv=-1&tv=-1".toHttpUrl().newBuilder()
+            .addQueryParameter("id", id.toString())
+            .build()
+        return execute(Request.Builder().url(url).get().build(), NeteaseLyricResponse.serializer())
+    }
+
+    override suspend fun lyricV1(id: Long): NeteaseLyricResponse {
+        val url = "${NETEASE_BASE}api/song/lyric/v1?cp=false&lv=0&tv=0&rv=0&kv=0&yv=0&ytv=0&yrv=0".toHttpUrl()
+            .newBuilder()
+            .addQueryParameter("id", id.toString())
+            .build()
+        return execute(Request.Builder().url(url).get().build(), NeteaseLyricResponse.serializer())
+    }
+
+    override suspend fun account(cookie: String, timestamp: Long): NeteaseAccountResponse {
+        val url = "${NETEASE_BASE}api/nuser/account/get".toHttpUrl().newBuilder()
+            .addQueryParameter("timestamp", timestamp.toString())
+            .build()
+        val req = Request.Builder().url(url).header("Cookie", cookie).get().build()
+        return execute(req, NeteaseAccountResponse.serializer())
+    }
+
+    override suspend fun userPlaylists(
+        uid: Long,
+        limit: Int,
+        offset: Int,
+        cookie: String,
+    ): NeteaseUserPlaylistsResponse {
+        val url = "${NETEASE_BASE}api/user/playlist".toHttpUrl().newBuilder()
+            .addQueryParameter("uid", uid.toString())
+            .addQueryParameter("limit", limit.toString())
+            .addQueryParameter("offset", offset.toString())
+            .build()
+        val req = Request.Builder().url(url).header("Cookie", cookie).get().build()
+        return execute(req, NeteaseUserPlaylistsResponse.serializer())
+    }
+
+    override suspend fun playlistDetail(
+        id: Long,
+        count: Int,
+        subscribers: Int,
+        cookie: String,
+    ): NeteasePlaylistDetailResponse {
+        val url = "${NETEASE_BASE}api/v6/playlist/detail".toHttpUrl().newBuilder()
+            .addQueryParameter("id", id.toString())
+            .addQueryParameter("n", count.toString())
+            .addQueryParameter("s", subscribers.toString())
+            .build()
+        val req = Request.Builder().url(url).header("Cookie", cookie).get().build()
+        return execute(req, NeteasePlaylistDetailResponse.serializer())
+    }
+
+    override suspend fun songDetails(idsJson: String, cookie: String?): NeteaseSongDetailResponse {
+        val url = "${NETEASE_BASE}api/v3/song/detail".toHttpUrl().newBuilder()
+            .addQueryParameter("c", idsJson)
+            .build()
+        val req = Request.Builder()
+            .url(url)
+            .apply { if (cookie != null) header("Cookie", cookie) }
+            .get()
+            .build()
+        return execute(req, NeteaseSongDetailResponse.serializer())
+    }
+
+    override suspend fun songQualityCatalog(songId: Long, cookie: String?): NeteaseQualityCatalogResponse {
+        val url = "${NETEASE_BASE}api/song/music/detail/get".toHttpUrl().newBuilder()
+            .addQueryParameter("songId", songId.toString())
+            .build()
+        val req = Request.Builder()
+            .url(url)
+            .apply { if (cookie != null) header("Cookie", cookie) }
+            .get()
+            .build()
+        return execute(req, NeteaseQualityCatalogResponse.serializer())
+    }
+
+    override suspend fun dailyRecommendedSongs(timestamp: Long, cookie: String): NeteaseDailySongsResponse {
+        val form = FormBody.Builder()
+            .add("timestamp", timestamp.toString())
+            .build()
+        val req = Request.Builder()
+            .url("${NETEASE_BASE}api/v3/discovery/recommend/songs")
+            .header("Cookie", cookie)
+            .post(form)
+            .build()
+        return execute(req, NeteaseDailySongsResponse.serializer())
+    }
+
+    override suspend fun likedSongs(uid: Long, cookie: String, timestamp: Long): NeteaseLikedSongsResponse {
+        val url = "${NETEASE_BASE}api/song/like/get".toHttpUrl().newBuilder()
+            .addQueryParameter("uid", uid.toString())
+            .addQueryParameter("timestamp", timestamp.toString())
+            .build()
+        val req = Request.Builder().url(url).header("Cookie", cookie).get().build()
+        return execute(req, NeteaseLikedSongsResponse.serializer())
+    }
+
+    private companion object {
+        const val NETEASE_BASE = "https://music.163.com/"
+    }
 }
 
 @Serializable

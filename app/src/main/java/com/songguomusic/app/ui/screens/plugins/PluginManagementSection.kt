@@ -1,5 +1,8 @@
 package com.songguomusic.app.ui.screens.plugins
 
+import android.app.Activity
+import android.content.ActivityNotFoundException
+import android.content.ContextWrapper
 import android.net.Uri
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
@@ -43,6 +46,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalUriHandler
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.Role
@@ -55,6 +59,7 @@ import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.LifecycleResumeEffect
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.songguomusic.app.data.plugins.InstalledMusicPlugin
+import com.songguomusic.app.ui.components.AppNoticeCenter
 import com.songguomusic.app.ui.components.ArtworkImage
 import com.songguomusic.app.ui.components.GlassDropdownMenuItem
 import com.songguomusic.app.ui.components.GlassIconButton
@@ -114,14 +119,30 @@ internal fun PluginManagementSection(
     val showSwitchBusy = visibleOperation != null
     var prompt by remember { mutableStateOf<PluginTextPrompt?>(null) }
     var confirmation by remember { mutableStateOf<PluginConfirmation?>(null) }
+    val context = LocalContext.current
+    val hostActivity = remember(context) {
+        generateSequence(context) { (it as? ContextWrapper)?.baseContext }
+            .filterIsInstance<Activity>()
+            .firstOrNull()
+    }
     val importZip = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
         uri?.let(viewModel::install)
     }
     LaunchedEffect(Unit) { viewModel.initialize() }
     LaunchedEffect(showDialogs, state.loginInProgress) {
-        if (!showDialogs && state.loginInProgress) viewModel.leaveSection()
+        if (!showDialogs) {
+            prompt = null
+            confirmation = null
+            if (state.loginInProgress) viewModel.leaveSection()
+        }
     }
-    DisposableEffect(viewModel) { onDispose { viewModel.leaveSection() } }
+    DisposableEffect(viewModel, hostActivity) {
+        onDispose {
+            if (hostActivity?.isChangingConfigurations != true) {
+                viewModel.leaveSection()
+            }
+        }
+    }
     LaunchedEffect(state.pluginId, state.pages.size, page?.method, page?.arguments) { listState.scrollToItem(0) }
 
     Column(modifier.testTag("settings_plugin_management")) {
@@ -145,7 +166,13 @@ internal fun PluginManagementSection(
                 add("import") {
                     Row(Modifier.fillMaxWidth().padding(18.dp), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                         PluginAction("导入 ZIP", {
-                            if (!busy) importZip.launch(arrayOf("application/zip", "application/x-zip-compressed", "application/octet-stream"))
+                            if (!busy) {
+                                try {
+                                    importZip.launch(arrayOf("application/zip", "application/x-zip-compressed", "application/octet-stream"))
+                                } catch (_: ActivityNotFoundException) {
+                                    AppNoticeCenter.post("当前设备没有可用的文件选择器", failure = true)
+                                }
+                            }
                         }, Modifier.weight(1f), !showSwitchBusy)
                         PluginAction("从 GitHub 安装", {
                             if (!busy) prompt = PluginTextPrompt("从 GitHub 安装", "仓库地址或 owner/repo", confirm = viewModel::installRepository)
@@ -283,19 +310,20 @@ internal fun PluginManagementSection(
                     PluginPageActions(page, state, viewModel,
                         requestText = { prompt = it }, requestConfirmation = { confirmation = it })
                 }
+                var runningTrackIndex = 0
                 rows.forEachIndexed { index, row ->
+                    val currentTrackIndex = if (row.kind == "track") runningTrackIndex++ else -1
                     add("catalog:$index:${row.kind}:${row.value.pluginText("id")}") {
                         when (row.kind) {
                             "heading" -> PluginHeading(row.title, row.subtitle)
                             "empty" -> Text(row.title, Modifier.padding(18.dp), style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                             "track" -> {
-                                val trackIndex = rows.take(index).count { it.kind == "track" }
                                 PluginTrackRow(row, state, !busy,
                                     onPlay = {
                                         val owner = playbackOwner
-                                        if (owner != null) viewModel.play(page, rows, trackIndex) { playbackOwner === owner }
+                                        if (owner != null) viewModel.play(page, rows, currentTrackIndex) { playbackOwner === owner }
                                     },
-                                    viewModel = viewModel, trackIndex = trackIndex)
+                                    viewModel = viewModel, trackIndex = currentTrackIndex)
                             }
                             "comment" -> PluginCommentRow(row, state, viewModel)
                             else -> PluginNavigationRow(row.title, row.subtitle, row.image,

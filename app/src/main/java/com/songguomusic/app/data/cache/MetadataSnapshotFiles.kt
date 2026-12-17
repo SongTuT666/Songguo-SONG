@@ -48,7 +48,7 @@ internal class MetadataSnapshotFiles(
 
     suspend fun <T> read(
         source: String, accountId: String, resourceId: String, serializer: KSerializer<T>,
-        decodeValueDirectly: Boolean = false,
+        decodeValueDirectly: Boolean = true,
     ): MetadataSnapshot<T>? =
         withContext(Dispatchers.IO) {
             if (accountId.isBlank() || resourceId.isBlank()) return@withContext null
@@ -93,8 +93,8 @@ internal class MetadataSnapshotFiles(
             var temporary: File? = null
             try {
                 val payload = MetadataFilePayload(source = source, accountId = accountId, resourceId = resourceId,
-                    updatedAtMs = updatedAtMs, value = json.encodeToJsonElement(serializer, value))
-                val bytes = json.encodeToString(payload).toByteArray(Charsets.UTF_8)
+                    updatedAtMs = updatedAtMs, value = value)
+                val bytes = json.encodeToString(MetadataFilePayload.serializer(serializer), payload).toByteArray(Charsets.UTF_8)
                 if (bytes.size > maximumBytes || bytes.size > maximumTotalBytes) return@withLock
                 directory.mkdirs()
                 val target = file(source, accountId, resourceId)

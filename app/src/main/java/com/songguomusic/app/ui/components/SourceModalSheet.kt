@@ -330,12 +330,12 @@ internal fun SourceModalSheet(
         )
         val view = LocalView.current
         val window = (view.parent as? DialogWindowProvider)?.window
-        DisposableEffect(window, view) {
+        DisposableEffect(window, view, softInputAdjustMode) {
             window?.apply {
                 androidx.core.view.WindowCompat.setDecorFitsSystemWindows(this, false)
                 // Compose owns IME insets. Platform pan would lift the entire window as well,
                 // leaving a second keyboard-sized gap underneath the comment composer.
-                setSoftInputMode(android.view.WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE)
+                setSoftInputMode(softInputAdjustMode ?: android.view.WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE)
                 addFlags(android.view.WindowManager.LayoutParams.FLAG_DRAWS_SYSTEM_BAR_BACKGROUNDS)
                 clearFlags(android.view.WindowManager.LayoutParams.FLAG_TRANSLUCENT_STATUS or
                     android.view.WindowManager.LayoutParams.FLAG_TRANSLUCENT_NAVIGATION)

@@ -241,7 +241,16 @@ internal class CatalogMetadataCache(
     }
 
     private fun remember(key: CatalogMetadataChange, snapshot: MetadataSnapshot<CatalogMetadataPayload>) {
-        val bytes = json.encodeToString(snapshot.value).toByteArray(Charsets.UTF_8).size.toLong()
+        // Fast structural byte estimate avoids full JSON re-serialization + UTF-8 copy on every read/write.
+        val payload = snapshot.value
+        val bytes = 512L +
+            (payload.artist?.artist?.name?.length ?: 0) * 3L +
+            (payload.artist?.description?.length ?: 0) * 3L +
+            (payload.album?.album?.name?.length ?: 0) * 3L +
+            (payload.album?.description?.length ?: 0) * 3L +
+            (payload.album?.songs?.items?.size ?: 0) * 384L +
+            (payload.songs?.items?.size ?: 0) * 384L +
+            (payload.albums?.items?.size ?: 0) * 256L
         if (bytes > 4L * 1024 * 1024) return
         synchronized(memory) {
             memory.put(key, Entry(snapshot, bytes))?.let { retainedBytes -= it.bytes }

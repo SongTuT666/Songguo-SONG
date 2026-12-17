@@ -105,6 +105,7 @@ internal fun StemSettings(palette: ListeningCardPalette, enabled: Boolean) {
     PlaybackSettingSwitch(
         title = "AI 混音增强", checked = state.enabled, tag = "settings_ai_stems",
         palette = palette, enabled = enabled && !state.busy,
+        visuallyEnabled = !state.busy,
         onChange = {
             confirm = false
             pickerFailed = false
@@ -305,7 +306,14 @@ internal fun ClearMixCacheRow(enabled: Boolean, clear: suspend () -> Long?) {
                     clearing = true
                     scope.launch {
                         try {
-                            result = when (val bytes = clear()) {
+                            val bytes = try {
+                                clear()
+                            } catch (cancelled: kotlinx.coroutines.CancellationException) {
+                                throw cancelled
+                            } catch (_: Exception) {
+                                null
+                            }
+                            result = when (bytes) {
                                 null -> "清除未完成，请重试"
                                 0L -> "混音缓存已清空"
                                 else -> "已清除 " + android.text.format.Formatter.formatShortFileSize(context, bytes)

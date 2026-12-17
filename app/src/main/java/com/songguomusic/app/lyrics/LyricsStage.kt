@@ -48,6 +48,7 @@ import androidx.compose.material.icons.rounded.Share
 import androidx.compose.material3.Icon
 import androidx.compose.material3.LocalTextStyle
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.MutableState
@@ -552,8 +553,9 @@ private fun LyricsFlow(
         }
     }
 
-    val browseFocus by remember(listState) {
+    val browseFocusState = remember(listState, followMotion) {
         derivedStateOf {
+            if (!manualBrowse) return@derivedStateOf null
             val info = listState.layoutInfo
             val anchor = lyricViewportAnchor(info.viewportStartOffset, info.viewportEndOffset)
             info.visibleItemsInfo.minByOrNull { item ->
@@ -609,11 +611,6 @@ private fun LyricsFlow(
             state = listState,
             modifier = Modifier
                 .fillMaxSize()
-                .graphicsLayer {
-                    if (android.os.Build.VERSION.SDK_INT >= 33) {
-                        compositingStrategy = CompositingStrategy.Offscreen
-                    }
-                }
                 .drawWithCache {
                     val edge = 18.dp.toPx().coerceAtMost(size.height * .25f)
                     val topRect = androidx.compose.ui.geometry.Rect(0f, 0f, size.width, edge)
@@ -659,28 +656,10 @@ private fun LyricsFlow(
                             drawContent()
                             return@onDrawWithContent
                         }
-                        // On API 33+, render the LazyColumn ONCE into its Offscreen layer and apply
-                        // only the active 18 dp DstIn edge strips (eliminates 2x-3x drawContent + saveLayer).
-                        if (android.os.Build.VERSION.SDK_INT >= 33) {
-                            drawContent()
-                            if (needsTopFade) {
-                                drawRect(
-                                    brush = topMask,
-                                    topLeft = androidx.compose.ui.geometry.Offset.Zero,
-                                    size = topRect.size,
-                                    blendMode = BlendMode.DstIn,
-                                )
-                            }
-                            if (needsBottomFade) {
-                                drawRect(
-                                    brush = bottomMask,
-                                    topLeft = bottomRect.topLeft,
-                                    size = bottomRect.size,
-                                    blendMode = BlendMode.DstIn,
-                                )
-                            }
-                            return@onDrawWithContent
-                        }
+                        // Draw middle rows directly to the main framebuffer (each row owns its own
+                        // graphicsLayer RenderNode, so Skia quick-rejects non-edge rows) and isolate
+                        // only the active 18 dp edge strips with tiny saveLayers instead of a 12 MB
+                        // full-viewport offscreen FBO on every 120 Hz frame.
                         val middleTop = if (needsTopFade) edge else 0f
                         val middleBottom = if (needsBottomFade) bottomTop else size.height
                         clipRect(
@@ -749,7 +728,7 @@ private fun LyricsFlow(
                     derivedStateOf(structuralEqualityPolicy()) { intervalState.value.row(index) }
                 }
                 val rowAnchor = section.focusIndex
-                val visualIndex = if (manualBrowse) browseFocus ?: rowAnchor else rowAnchor
+                val visualIndex = if (manualBrowse) browseFocusState.value ?: rowAnchor else rowAnchor
                 val relativeIndex = if (visualIndex >= 0) index - visualIndex else Int.MAX_VALUE
                 val playingLine = section.active
                 val window = timeline.window(index)
@@ -775,6 +754,14 @@ private fun LyricsFlow(
                         else -> 1f / CURRENT_LYRIC_SIZE_RATIO
                     }, typeMotion, visibilityThreshold = .002f, label = "currentLyricSize",
                 )
+                val preEntry by remember(dim, focusDistance, interlude, lyricPositionMs) {
+                    derivedStateOf(structuralEqualityPolicy()) {
+                        if (!dim || focusDistance != 0) false else {
+                            val restEnd = interlude.value?.endMs ?: 0L
+                            restEnd > 0L && (restEnd - lyricPositionMs()) in 0L..1_550L
+                        }
+                    }
+                }
                 val lyricAlpha = animateFloatAsState(
                     when {
                         selectionMode -> if (index in selectedIndices) 1f else .34f
@@ -783,8 +770,6 @@ private fun LyricsFlow(
                         singing -> if (line.isBackground) .85f else 1f
                         dim -> if (focusDistance == 0) {
                             // Gently warm upcoming row right before vocal entry so eyes lock onto the first word.
-                            val restEnd = interlude.value?.endMs ?: 0L
-                            val preEntry = restEnd > 0L && (restEnd - lyricPositionMs()) in 0L..1_550L
                             if (preEntry) .74f else .55f
                         } else .39f
                         focusDistance == 0 -> .74f
@@ -830,10 +815,12 @@ private fun LyricsFlow(
                             onLongClick = {
                                 if (line.text.isNotBlank()) {
                                     haptic.performHapticFeedback(HapticFeedbackType.LongPress)
-                                    selectedIndices = if (index in selectedIndices) {
-                                        selectedIndices - index
+                                    if (index in selectedIndices) {
+                                        selectedIndices = selectedIndices - index
+                                    } else if (selectedIndices.size < MAX_SHARE_LYRIC_LINES) {
+                                        selectedIndices = selectedIndices + index
                                     } else {
-                                        selectedIndices + index
+                                        Toast.makeText(context, "最多同时选择 $MAX_SHARE_LYRIC_LINES 句歌词", Toast.LENGTH_SHORT).show()
                                     }
                                 }
                             },
@@ -881,7 +868,7 @@ private fun LyricsFlow(
                         modifier = Modifier
                             .fillMaxWidth()
                             .then(
-                                if (playingLine && isPlaying && activeLyricHighHz > 60f) {
+                                if (playingLine && isPlaying && motion.animationsEnabled && activeLyricHighHz > 60f) {
                                     Modifier.preferredFrameRate(activeLyricHighHz)
                                 } else Modifier
                             )
@@ -948,7 +935,7 @@ private fun LyricsFlow(
             val animate = motion.animationsEnabled
             val dots = remember(rest, lyricPositionMs, animate) {
                 derivedStateOf(structuralEqualityPolicy()) {
-                    rest.indicatorAlphas(if (animate) lyricPositionMs() else 0L, animate)
+                    rest.indicatorAndCoalesce(if (animate) lyricPositionMs() else 0L, animate)
                 }
             }
             val smoothedEnergy = remember(rest) { floatArrayOf(0f) }
@@ -959,12 +946,7 @@ private fun LyricsFlow(
                 val rawEnergy = if (animate) interludeEnergy.floatValue else 0f
                 smoothedEnergy[0] += (rawEnergy - smoothedEnergy[0]) * 0.18f
                 val pulse = smoothedEnergy[0].coerceIn(0f, 1f)
-                val nowMs = if (animate) lyricPositionMs() else 0L
-                val remainingBeforePrepare = (rest.endMs - 900L) - nowMs
-                // Smoothly coalesce outer dots inward during final 600ms before upcoming line enters focus.
-                val coalesce = if (animate && remainingBeforePrepare in 0L..600L) {
-                    (remainingBeforePrepare / 600f).coerceIn(0f, 1f)
-                } else 1f
+                val coalesce = ((packed ushr 24) and 255) / 255f
                 val spacing = 10.dp.toPx() * (0.68f + 0.32f * coalesce)
                 for (i in 0..2) {
                     val alphaInt = (packed ushr (8 * i)) and 255
@@ -984,10 +966,12 @@ private fun LyricsFlow(
             }
         }
         // Feature 1: Standalone transparent liquid-glass browse time capsule at the reading focus line.
-        val focusedBrowseLine = if (manualBrowse && !selectionMode) rows.getOrNull(browseFocus ?: -1) else null
+        val focusedBrowseLine = if (manualBrowse && !selectionMode) rows.getOrNull(browseFocusState.value ?: -1) else null
         val focusedBrowseSeekMs = focusedBrowseLine
             ?.takeIf { it.text.isNotBlank() }
             ?.let { lyricSeekPosition(it.sungStartMs, offsetMs) }
+        var lastBrowseSeekMs by remember { mutableLongStateOf(0L) }
+        if (focusedBrowseSeekMs != null) lastBrowseSeekMs = focusedBrowseSeekMs
         AnimatedVisibility(
             visible = manualBrowse && !selectionMode && focusedBrowseSeekMs != null,
             modifier = Modifier
@@ -996,17 +980,19 @@ private fun LyricsFlow(
             enter = fadeIn(motion.optical(140)) + scaleIn(motion.optical(160), initialScale = 0.92f),
             exit = fadeOut(motion.optical(110)) + scaleOut(motion.optical(120), targetScale = 0.94f),
         ) {
-            val targetMs = focusedBrowseSeekMs ?: 0L
+            val targetMs = focusedBrowseSeekMs ?: lastBrowseSeekMs
             Box(
                 modifier = Modifier
                     .testTag("lyrics_browse_time_pill")
                     .clip(CircleShape)
                     .clickable(
+                        enabled = focusedBrowseSeekMs != null,
                         role = Role.Button,
                         onClickLabel = "跳转到当前预览歌词时间",
                     ) {
+                        val seekMs = focusedBrowseSeekMs ?: return@clickable
                         haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                        onSeek(targetMs)
+                        onSeek(seekMs)
                         returnToLive()
                     },
                 contentAlignment = Alignment.Center,
