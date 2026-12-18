@@ -88,6 +88,10 @@ import androidx.compose.ui.unit.Density
 import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.zIndex
 import com.songguomusic.app.ui.motion.PlayerSurfaceSession
+import com.songguomusic.app.widget.WidgetLaunchDestination
+import com.songguomusic.app.widget.WidgetLaunchRouter
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.withTimeoutOrNull
 import com.songguomusic.app.ui.motion.PlayerSurfaceRegrabState
 import com.songguomusic.app.ui.motion.SongMotionDurations
 import com.songguomusic.app.ui.motion.immersiveCompactControlsAlpha
@@ -308,7 +312,11 @@ internal fun shouldRenderHomeBarDuringImmersive(immersiveVisible: Boolean, fromP
 
 @Composable
 @OptIn(androidx.compose.ui.ExperimentalComposeUiApi::class)
-fun AppRoot(measureHomeStartup: Boolean = true, motionSettingsReady: Boolean = true) {
+fun AppRoot(
+    measureHomeStartup: Boolean = true,
+    motionSettingsReady: Boolean = true,
+    widgetLaunchRouter: WidgetLaunchRouter? = null,
+) {
     // The saved material configuration remains the rendering source after removal of its editor UI.
     val glassViewModel: com.songguomusic.app.ui.glass.GlassTuningViewModel = hiltViewModel()
     val glassState by glassViewModel.state.collectAsStateWithLifecycle()
@@ -324,7 +332,8 @@ fun AppRoot(measureHomeStartup: Boolean = true, motionSettingsReady: Boolean = t
                     com.songguomusic.app.ui.screens.home.RetainedDailyCdSceneHost {
                         com.songguomusic.app.visual.emily.RetainedEmilySceneHost {
                             AppRootContent(measureHomeStartup, motionSettingsReady, surfaceSource, settingsPopupVisible,
-                                onSettingsVisibilityChanged = { settingsPopupVisible = it })
+                                onSettingsVisibilityChanged = { settingsPopupVisible = it },
+                                widgetLaunchRouter = widgetLaunchRouter)
                         }
                     }
                 }
@@ -387,7 +396,8 @@ private fun UpdateTopLevelPagerSystemBars(
 @OptIn(androidx.compose.ui.ExperimentalComposeUiApi::class, androidx.compose.foundation.ExperimentalFoundationApi::class)
 private fun AppRootContent(measureHomeStartup: Boolean, motionSettingsReady: Boolean, surfaceSource: SurfaceSource,
     settingsPopupVisible: Boolean,
-    onSettingsVisibilityChanged: (Boolean) -> Unit) {
+    onSettingsVisibilityChanged: (Boolean) -> Unit,
+    widgetLaunchRouter: WidgetLaunchRouter? = null) {
     val motion = LocalSongMotion.current
     val navController = rememberNavController()
     val queueBackDispatcherOwner = checkNotNull(androidx.activity.compose.LocalOnBackPressedDispatcherOwner.current)
@@ -1038,6 +1048,48 @@ private fun AppRootContent(measureHomeStartup: Boolean, motionSettingsReady: Boo
     LaunchedEffect(isTopLevelRoute, rootEntry?.id, rootCardOpenedOwner, playerOwnsInput) {
         if (rootCardState.present && (!isTopLevelRoute || playerOwnsInput ||
             rootCardOpenedOwner != rootEntry?.id)) rootCardState.finishImmediately()
+    }
+
+    val pendingWidgetLaunch by (widgetLaunchRouter?.pending?.collectAsStateWithLifecycle()
+        ?: remember { mutableStateOf(null) })
+    LaunchedEffect(pendingWidgetLaunch) {
+        val event = pendingWidgetLaunch ?: return@LaunchedEffect
+        try {
+            showQueue = false
+            finishRetiringRootCard()
+            rootAccountsVisible = false
+            homeAccountsActive = false
+            when (val dest = event.destination) {
+                WidgetLaunchDestination.OpenPlayer -> {
+                    if (playerViewModel.song.value == null) {
+                        withTimeoutOrNull(2_500L) {
+                            playerViewModel.song.first { it != null }
+                        }
+                    }
+                    if (playerViewModel.song.value != null) {
+                        openPlayer()
+                    }
+                }
+                WidgetLaunchDestination.OpenArchive -> {
+                    playerSessions[playerOwner]?.takeIf { it.present }?.settle(appScope, 0f, motion)
+                    if (currentRoute != Routes.ROOT) {
+                        navController.popBackStack(Routes.ROOT, inclusive = false)
+                    }
+                    topLevelPagerState.scrollToPage(SongChromeDestination.Archive.ordinal)
+                }
+                is WidgetLaunchDestination.OpenDailyRecommendation -> {
+                    playerSessions[playerOwner]?.takeIf { it.present }?.settle(appScope, 0f, motion)
+                    val targetRoute = Routes.daily(dest.source)
+                    if (currentRoute != Routes.DAILY_PATTERN) {
+                        navController.navigate(targetRoute) {
+                            launchSingleTop = true
+                        }
+                    }
+                }
+            }
+        } finally {
+            widgetLaunchRouter?.consume(event.id)
+        }
     }
 
     fun navigateTo(route: String, expectedOwner: String? = playerOwner, prepareCollectionArtwork: Boolean = false) {

@@ -1,0 +1,14 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Calibrated for ProgressStyle tracker anchor (+3dp vertical offset so the bead centers cleanly on the track). -->
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="18dp"
+    android:height="18dp"
+    android:viewportWidth="18"
+    android:viewportHeight="18">
+    <path
+        android:fillColor="#48FFFFFF"
+        android:pathData="M9,6.6a5.4,5.4 0 1,0 0,10.8a5.4,5.4 0 1,0 0,-10.8z" />
+    <path
+        android:fillColor="#FFFFFFFF"
+        android:pathData="M9,8.8a3.2,3.2 0 1,0 0,6.4a3.2,3.2 0 1,0 0,-6.4z" />
+</vector>

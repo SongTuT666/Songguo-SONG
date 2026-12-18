@@ -98,6 +98,32 @@ data class PlaybackInterruptionSettings(
     val allowConcurrentPlayback: Boolean = false,
 )
 
+/** 按系统 / 生态分级的媒体与岛屿歌词通道配置。 */
+data class SystemLiveLyricsChannelsConfig(
+    val masterEnabled: Boolean = true,
+    val colorOs: Boolean = true,
+    val standard: Boolean = true,
+    val vivo: Boolean = true,
+    val flyme: Boolean = true,
+    val carWith: Boolean = true,
+    val superLyric: Boolean = true,
+) {
+    val activeChannelCount: Int
+        get() = listOf(colorOs, standard, vivo, flyme, carWith, superLyric).count { it }
+}
+
+/** 按功能分级的 Android 16+ / ColorOS 16+ 原生实况胶囊配置。 */
+data class FluidLiveUpdatesFeatureConfig(
+    val masterEnabled: Boolean = true,
+    val sleepTimer: Boolean = true,
+    val modelDownload: Boolean = true,
+    val updateDownload: Boolean = true,
+    val experimentalLyric: Boolean = false,
+) {
+    val activeFeatureCount: Int
+        get() = listOf(sleepTimer, modelDownload, updateDownload, experimentalLyric).count { it }
+}
+
 data class BackgroundImageSelection(
     val imageName: String?,
     val sourceName: String?,
@@ -130,6 +156,17 @@ class SettingsRepository internal constructor(
         val IMMERSIVE_SHELF_OPEN = booleanPreferencesKey("immersive_shelf_open")
         val SHOW_LYRICS_TRANSLATION = booleanPreferencesKey("show_lyrics_translation")
         val SYSTEM_LIVE_LYRICS_ENABLED = booleanPreferencesKey("system_live_lyrics_enabled_v1")
+        val LIVE_LYRICS_COLOROS_ENABLED = booleanPreferencesKey("live_lyrics_coloros_enabled_v1")
+        val LIVE_LYRICS_STANDARD_ENABLED = booleanPreferencesKey("live_lyrics_standard_enabled_v1")
+        val LIVE_LYRICS_VIVO_ENABLED = booleanPreferencesKey("live_lyrics_vivo_enabled_v1")
+        val LIVE_LYRICS_FLYME_ENABLED = booleanPreferencesKey("live_lyrics_flyme_enabled_v1")
+        val LIVE_LYRICS_CARWITH_ENABLED = booleanPreferencesKey("live_lyrics_carwith_enabled_v1")
+        val FLUID_LIVE_UPDATES_ENABLED = booleanPreferencesKey("fluid_live_updates_enabled_v1")
+        val FLUID_LIVE_UPDATE_SLEEP_TIMER_ENABLED = booleanPreferencesKey("fluid_live_update_sleep_timer_enabled_v1")
+        val FLUID_LIVE_UPDATE_MODEL_DOWNLOAD_ENABLED = booleanPreferencesKey("fluid_live_update_model_download_enabled_v1")
+        val FLUID_LIVE_UPDATE_UPDATE_DOWNLOAD_ENABLED = booleanPreferencesKey("fluid_live_update_update_download_enabled_v1")
+        val SUPER_LYRIC_ENABLED = booleanPreferencesKey("super_lyric_enabled_v1")
+        val EXPERIMENTAL_LIVE_LYRIC_CAPSULE_ENABLED = booleanPreferencesKey("experimental_live_lyric_capsule_enabled_v1")
         val LYRICS_OFFSET_MS = longPreferencesKey("lyrics_offset_ms")
         val LYRICS_FONT_SIZE_SP = floatPreferencesKey("lyrics_font_size_sp")
         val PLAY_MODE = stringPreferencesKey("play_mode")
@@ -519,6 +556,51 @@ class SettingsRepository internal constructor(
         .map { it.asMap()[Keys.SYSTEM_LIVE_LYRICS_ENABLED] as? Boolean ?: true }
         .distinctUntilChanged()
 
+    /** 是否在 Android 16+ / ColorOS 16+ 上以原生实况胶囊展示睡眠定时、AI 模型与更新下载进度。 */
+    val fluidLiveUpdatesEnabled: Flow<Boolean> = store.data
+        .map { it.asMap()[Keys.FLUID_LIVE_UPDATES_ENABLED] as? Boolean ?: true }
+        .distinctUntilChanged()
+
+    /** 是否向本机已安装的 SuperLyric 协议服务端发布整首歌词文档（无服务端时静默跳过）。 */
+    val superLyricEnabled: Flow<Boolean> = store.data
+        .map { it.asMap()[Keys.SUPER_LYRIC_ENABLED] as? Boolean ?: true }
+        .distinctUntilChanged()
+
+    /** 按系统分级的媒体与岛屿歌词通道总配置。 */
+    val systemLiveLyricsChannelsConfig: Flow<SystemLiveLyricsChannelsConfig> = store.data
+        .map { prefs ->
+            val raw = prefs.asMap()
+            SystemLiveLyricsChannelsConfig(
+                masterEnabled = raw[Keys.SYSTEM_LIVE_LYRICS_ENABLED] as? Boolean ?: true,
+                colorOs = raw[Keys.LIVE_LYRICS_COLOROS_ENABLED] as? Boolean ?: true,
+                standard = raw[Keys.LIVE_LYRICS_STANDARD_ENABLED] as? Boolean ?: true,
+                vivo = raw[Keys.LIVE_LYRICS_VIVO_ENABLED] as? Boolean ?: true,
+                flyme = raw[Keys.LIVE_LYRICS_FLYME_ENABLED] as? Boolean ?: true,
+                carWith = raw[Keys.LIVE_LYRICS_CARWITH_ENABLED] as? Boolean ?: true,
+                superLyric = raw[Keys.SUPER_LYRIC_ENABLED] as? Boolean ?: true,
+            )
+        }
+        .distinctUntilChanged()
+
+    /** 按功能分级的 Android 16+ 原生实况胶囊总配置。 */
+    val fluidLiveUpdatesFeatureConfig: Flow<FluidLiveUpdatesFeatureConfig> = store.data
+        .map { prefs ->
+            val raw = prefs.asMap()
+            FluidLiveUpdatesFeatureConfig(
+                masterEnabled = raw[Keys.FLUID_LIVE_UPDATES_ENABLED] as? Boolean ?: true,
+                sleepTimer = raw[Keys.FLUID_LIVE_UPDATE_SLEEP_TIMER_ENABLED] as? Boolean ?: true,
+                modelDownload = raw[Keys.FLUID_LIVE_UPDATE_MODEL_DOWNLOAD_ENABLED] as? Boolean ?: true,
+                updateDownload = raw[Keys.FLUID_LIVE_UPDATE_UPDATE_DOWNLOAD_ENABLED] as? Boolean ?: true,
+                experimentalLyric = raw[Keys.EXPERIMENTAL_LIVE_LYRIC_CAPSULE_ENABLED] as? Boolean ?: false,
+            )
+        }
+        .distinctUntilChanged()
+
+    /** 实验性：在 Android 16+ 上用独立实况通知展示当前短句歌词（默认关闭，通知栏会并存双卡）。 */
+    val experimentalLiveLyricCapsuleEnabled: Flow<Boolean> = store.data
+        .map { it.asMap()[Keys.EXPERIMENTAL_LIVE_LYRIC_CAPSULE_ENABLED] as? Boolean ?: false }
+        .distinctUntilChanged()
+
     /** 只影响歌词时间轴，不改变音频播放位置。 */
     // Stable keys include the provider (and plugin id). Never persist a media URL or lyric text.
     internal fun trackLyricOffset(key: String): Flow<Long> {
@@ -609,6 +691,50 @@ class SettingsRepository internal constructor(
 
     suspend fun setSystemLiveLyricsEnabled(enabled: Boolean) {
         store.edit { it[Keys.SYSTEM_LIVE_LYRICS_ENABLED] = enabled }
+    }
+
+    suspend fun setLiveLyricsColorOsEnabled(enabled: Boolean) {
+        store.edit { it[Keys.LIVE_LYRICS_COLOROS_ENABLED] = enabled }
+    }
+
+    suspend fun setLiveLyricsStandardEnabled(enabled: Boolean) {
+        store.edit { it[Keys.LIVE_LYRICS_STANDARD_ENABLED] = enabled }
+    }
+
+    suspend fun setLiveLyricsVivoEnabled(enabled: Boolean) {
+        store.edit { it[Keys.LIVE_LYRICS_VIVO_ENABLED] = enabled }
+    }
+
+    suspend fun setLiveLyricsFlymeEnabled(enabled: Boolean) {
+        store.edit { it[Keys.LIVE_LYRICS_FLYME_ENABLED] = enabled }
+    }
+
+    suspend fun setLiveLyricsCarWithEnabled(enabled: Boolean) {
+        store.edit { it[Keys.LIVE_LYRICS_CARWITH_ENABLED] = enabled }
+    }
+
+    suspend fun setFluidLiveUpdatesEnabled(enabled: Boolean) {
+        store.edit { it[Keys.FLUID_LIVE_UPDATES_ENABLED] = enabled }
+    }
+
+    suspend fun setFluidLiveUpdateSleepTimerEnabled(enabled: Boolean) {
+        store.edit { it[Keys.FLUID_LIVE_UPDATE_SLEEP_TIMER_ENABLED] = enabled }
+    }
+
+    suspend fun setFluidLiveUpdateModelDownloadEnabled(enabled: Boolean) {
+        store.edit { it[Keys.FLUID_LIVE_UPDATE_MODEL_DOWNLOAD_ENABLED] = enabled }
+    }
+
+    suspend fun setFluidLiveUpdateUpdateDownloadEnabled(enabled: Boolean) {
+        store.edit { it[Keys.FLUID_LIVE_UPDATE_UPDATE_DOWNLOAD_ENABLED] = enabled }
+    }
+
+    suspend fun setSuperLyricEnabled(enabled: Boolean) {
+        store.edit { it[Keys.SUPER_LYRIC_ENABLED] = enabled }
+    }
+
+    suspend fun setExperimentalLiveLyricCapsuleEnabled(enabled: Boolean) {
+        store.edit { it[Keys.EXPERIMENTAL_LIVE_LYRIC_CAPSULE_ENABLED] = enabled }
     }
 
     suspend fun setOnlyLoggedInSearchSources(enabled: Boolean) {

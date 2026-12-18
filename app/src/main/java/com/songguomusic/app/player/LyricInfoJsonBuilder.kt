@@ -3,7 +3,6 @@ package com.songguomusic.app.player
 import com.songguomusic.app.data.model.LyricDocument
 import com.songguomusic.app.data.model.LyricLine
 import com.songguomusic.app.data.model.LyricTimingSource
-import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.put
 
@@ -21,6 +20,79 @@ internal const val ACTION_CYCLE_PLAY_MODE = "com.songguomusic.app.CYCLE_PLAY_MOD
 
 /** Binder IPC safety cap for whole-LRC metadata strings (leaves ample headroom for artwork & extras). */
 internal const val MAX_WHOLE_LRC_CHARS = 48_000
+
+private val CREDIT_LINE_PREFIX_REGEX = Regex(
+    """^(?:作词|作曲|编曲|词|曲|词曲|制作人|制作|混音|混音师|母带|母带处理|录音|录音师|录音棚|监制|出品|出品人|发行|版权|统筹|企划|宣传|和声|和声编写|吉他|贝斯|鼓|键盘|钢琴|弦乐|演唱|原唱|翻唱|OP|SP|Lyrics?\s*by|Composed?\s*by|Arranged?\s*by|Produced?\s*by|Mixed?\s*by|Mastered?\s*by|Written?\s*by)\s*[:：]""",
+    RegexOption.IGNORE_CASE,
+)
+
+private val INSTRUMENTAL_NOTICE_REGEX = Regex(
+    """^(?:纯音乐[，,\s]*请欣赏|此歌曲为没有填词的纯音乐[，,\s]*(?:请您欣赏|请欣赏)?|该歌曲为纯音乐|无歌词|Instrumental)$""",
+    RegexOption.IGNORE_CASE,
+)
+
+private val PLACEHOLDER_TRANSLATION_REGEX = Regex("""^(?:/+|-+|—+|–+|\.{2,}|…+|·+|\s*)$""")
+
+/** Returns true when a lyric line is a non-sung credit or instrumental notice (e.g. `作词：xxx`). */
+internal fun isSystemLyricCreditOrNoticeLine(text: String): Boolean {
+    val trimmed = sanitizeSingleLineLrc(text).trim()
+    if (trimmed.isEmpty()) return true
+    return CREDIT_LINE_PREFIX_REGEX.containsMatchIn(trimmed) ||
+        INSTRUMENTAL_NOTICE_REGEX.matches(trimmed)
+}
+
+/** Returns true when [translation] carries meaningful text distinct from [original]. */
+internal fun isValidSystemTranslation(original: String, translation: String?): Boolean {
+    val cleanTrans = sanitizeSingleLineLrc(translation.orEmpty()).trim()
+    if (cleanTrans.isEmpty()) return false
+    if (PLACEHOLDER_TRANSLATION_REGEX.matches(cleanTrans)) return false
+    val cleanOrig = sanitizeSingleLineLrc(original).trim()
+    if (cleanTrans.equals(cleanOrig, ignoreCase = true)) return false
+    if (isSystemLyricCreditOrNoticeLine(cleanTrans)) return false
+    return true
+}
+
+/**
+ * Normalizes multi-voice / TTML lyric lines into a clean single-track monotonic sequence
+ * suitable for OEM Fluid Cloud / status bar / car parsers:
+ * - Drops background vocal tracks and blank lines
+ * - Stable-sorts by start timestamp
+ * - Resolves same-timestamp multi-voice collisions by keeping the richer line
+ * - Strips credit/notice metadata lines when genuine sung lines remain
+ */
+internal fun normalizeSystemLyricLines(
+    lines: List<LyricLine>,
+    stripCredits: Boolean = true,
+): List<LyricLine> {
+    val nonBg = lines.filter { !it.isBackground && sanitizeSingleLineLrc(it.text).trim().isNotEmpty() }
+    if (nonBg.isEmpty()) return emptyList()
+
+    val sorted = nonBg.sortedBy { it.timeMs }
+    val deduped = ArrayList<LyricLine>(sorted.size)
+    for (candidate in sorted) {
+        val prev = deduped.lastOrNull()
+        if (prev != null && prev.timeMs == candidate.timeMs) {
+            val prevText = sanitizeSingleLineLrc(prev.text).trim()
+            val candText = sanitizeSingleLineLrc(candidate.text).trim()
+            val preferCandidate = when {
+                candText.equals(prevText, ignoreCase = true) ->
+                    candidate.hasAuthenticWordTiming() && !prev.hasAuthenticWordTiming()
+                candidate.hasAuthenticWordTiming() != prev.hasAuthenticWordTiming() ->
+                    candidate.hasAuthenticWordTiming()
+                else -> candText.length > prevText.length
+            }
+            if (preferCandidate) {
+                deduped[deduped.lastIndex] = candidate
+            }
+        } else {
+            deduped.add(candidate)
+        }
+    }
+
+    if (!stripCredits) return deduped
+    val sungOnly = deduped.filterNot { isSystemLyricCreditOrNoticeLine(it.text) }
+    return if (sungOnly.isNotEmpty()) sungOnly else deduped
+}
 
 private fun formatTimeTag(open: Char, close: Char, ms: Long): String {
     val safe = ms.coerceAtLeast(0L)
@@ -48,25 +120,39 @@ internal fun formatLrcLineTag(ms: Long): String = formatTimeTag('[', ']', ms)
 /** Formats milliseconds into ELRC word tag `<mm:ss.xxx>`. */
 internal fun formatElrcWordTag(ms: Long): String = formatTimeTag('<', '>', ms)
 
-private fun LyricLine.hasAuthenticWordTiming(): Boolean =
+internal fun LyricLine.hasAuthenticWordTiming(): Boolean =
     words.isNotEmpty() && (timingSource == LyricTimingSource.NATIVE_WORD || timingSource == LyricTimingSource.AI_ALIGNED)
 
-private fun shiftLyricMs(rawMs: Long, offsetMs: Long): Long = (rawMs - offsetMs).coerceAtLeast(0L)
+internal fun shiftLyricMs(rawMs: Long, offsetMs: Long): Long = (rawMs - offsetMs).coerceAtLeast(0L)
 
-/** Returns true when at least one main lyric line carries a non-blank translation. */
+private fun splitsUtf16SurrogatePair(text: String, startChar: Int, endChar: Int): Boolean {
+    if (startChar in 1 until text.length &&
+        text[startChar - 1].isHighSurrogate() && text[startChar].isLowSurrogate()
+    ) return true
+    if (endChar in 1 until text.length &&
+        text[endChar - 1].isHighSurrogate() && text[endChar].isLowSurrogate()
+    ) return true
+    return false
+}
+
+/** Returns true when at least one main lyric line carries a valid distinct translation. */
 internal fun hasPushableTranslation(document: LyricDocument?, includeTranslation: Boolean): Boolean {
     if (!includeTranslation || document == null) return false
-    return document.lines.any { !it.isBackground && it.text.isNotBlank() && !it.translation.isNullOrBlank() }
+    return normalizeSystemLyricLines(document.lines).any {
+        isValidSystemTranslation(it.text, it.translation)
+    }
 }
 
 /** Returns true when at least one lyric line carries real translation regardless of current toggle state. */
 internal fun hasAnyTranslation(document: LyricDocument?): Boolean {
     if (document == null) return false
-    return document.lines.any { !it.isBackground && it.text.isNotBlank() && !it.translation.isNullOrBlank() }
+    return normalizeSystemLyricLines(document.lines).any {
+        isValidSystemTranslation(it.text, it.translation)
+    }
 }
 
 /** Replaces embedded CR/LF (e.g. from TTML `<br/>`) 1:1 with spaces so LRC/ELRC lines and UTF-16 word spans stay intact. */
-private fun sanitizeSingleLineLrc(value: String): String =
+internal fun sanitizeSingleLineLrc(value: String): String =
     if ('\n' in value || '\r' in value) value.replace('\r', ' ').replace('\n', ' ') else value
 
 /** Builds plain `[mm:ss.xxx]text` LRC for `lyric`, `ucar.media.metadata.LYRICS_WHOLE`, and `android.media.metadata.LYRICS`. */
@@ -76,18 +162,18 @@ internal fun buildPlainLrc(
     includeInlineTranslation: Boolean = false,
     maxChars: Int = MAX_WHOLE_LRC_CHARS,
 ): String {
-    val buf = StringBuilder(lines.size * 36)
-    for (line in lines) {
-        if (line.isBackground) continue
+    val normalized = normalizeSystemLyricLines(lines)
+    val buf = StringBuilder(normalized.size * 36)
+    for (line in normalized) {
         val text = sanitizeSingleLineLrc(line.text).trim()
         if (text.isEmpty()) continue
         val ts = formatLrcLineTag(shiftLyricMs(line.timeMs, offsetMs))
         val entryLen = ts.length + text.length + 1
         if (buf.length + entryLen > maxChars) break
         buf.append(ts).append(text).append('\n')
-        if (includeInlineTranslation) {
+        if (includeInlineTranslation && isValidSystemTranslation(text, line.translation)) {
             val trans = sanitizeSingleLineLrc(line.translation.orEmpty()).trim()
-            if (trans.isNotEmpty() && buf.length + ts.length + trans.length + 1 <= maxChars) {
+            if (buf.length + ts.length + trans.length + 1 <= maxChars) {
                 buf.append(ts).append(trans).append('\n')
             }
         }
@@ -95,55 +181,80 @@ internal fun buildPlainLrc(
     return buf.toString().trimEnd()
 }
 
-/** Builds authentic ELRC `[mm:ss.xxx]<mm:ss.xxx>word...` for `rawLyric`; never fabricates fake word timings. */
+/**
+ * Builds authentic ELRC `[mm:ss.xxx]<mm:ss.xxx>word...` for `rawLyric`;
+ * never fabricates fake word timings, enforces monotonic word timestamps, and protects
+ * UTF-16 surrogate-pair boundaries so ColorOS / HyperOS parsers never stall on malformed lines.
+ */
 internal fun buildAuthenticRawLyric(
     lines: List<LyricLine>,
     offsetMs: Long = 0L,
     includeTrailingEndTag: Boolean = true,
     maxChars: Int = MAX_WHOLE_LRC_CHARS,
 ): String {
-    val mainLines = lines.filter { !it.isBackground && it.text.isNotBlank() }
+    val mainLines = normalizeSystemLyricLines(lines)
     if (mainLines.none { it.hasAuthenticWordTiming() }) return ""
     val buf = StringBuilder(mainLines.size * 64)
+    var emittedAuthenticWordLine = false
     for (line in mainLines) {
         val lineStart = shiftLyricMs(line.timeMs, offsetMs)
         val lineBuf = StringBuilder()
         lineBuf.append(formatLrcLineTag(lineStart))
+        var lineUsedAuthenticWords = false
         if (line.hasAuthenticWordTiming()) {
             val text = sanitizeSingleLineLrc(line.text)
-            val validSpans = line.words.isNotEmpty() && run {
-                var prevEnd = 0
+            val monotonicTimings = run {
+                var prevStart = Long.MIN_VALUE
                 line.words.all { w ->
-                    val ok = w.startChar in prevEnd..text.length &&
-                        w.endChar in w.startChar..text.length
-                    if (ok) prevEnd = w.endChar
+                    val ok = w.timeMs >= 0L && w.durationMs >= 0L && w.timeMs >= prevStart
+                    if (ok) prevStart = w.timeMs
                     ok
                 }
             }
-            if (validSpans) {
-                var cursor = 0
-                for (word in line.words) {
-                    if (word.startChar > cursor) {
-                        lineBuf.append(text, cursor, word.startChar)
+            if (monotonicTimings) {
+                val hasExplicitSpans = line.words.any { it.startChar != 0 || it.endChar != 0 }
+                val validSpans = hasExplicitSpans && run {
+                    var prevEnd = 0
+                    line.words.all { w ->
+                        val ok = w.startChar in prevEnd..text.length &&
+                            w.endChar in w.startChar..text.length &&
+                            !splitsUtf16SurrogatePair(text, w.startChar, w.endChar)
+                        if (ok) prevEnd = w.endChar
+                        ok
                     }
-                    lineBuf.append(formatElrcWordTag(shiftLyricMs(word.timeMs, offsetMs)))
-                    lineBuf.append(text, word.startChar, word.endChar)
-                    cursor = word.endChar
                 }
-                if (cursor < text.length) {
-                    lineBuf.append(text, cursor, text.length)
-                }
-            } else {
-                for (word in line.words) {
-                    lineBuf.append(formatElrcWordTag(shiftLyricMs(word.timeMs, offsetMs)))
-                    lineBuf.append(sanitizeSingleLineLrc(word.text))
+                if (validSpans) {
+                    var cursor = 0
+                    for (word in line.words) {
+                        if (word.startChar > cursor) {
+                            lineBuf.append(text, cursor, word.startChar)
+                        }
+                        lineBuf.append(formatElrcWordTag(shiftLyricMs(word.timeMs, offsetMs)))
+                        lineBuf.append(text, word.startChar, word.endChar)
+                        cursor = word.endChar
+                    }
+                    if (cursor < text.length) {
+                        lineBuf.append(text, cursor, text.length)
+                    }
+                    lineUsedAuthenticWords = true
+                } else if (!hasExplicitSpans) {
+                    for (word in line.words) {
+                        lineBuf.append(formatElrcWordTag(shiftLyricMs(word.timeMs, offsetMs)))
+                        lineBuf.append(sanitizeSingleLineLrc(word.text))
+                    }
+                    lineUsedAuthenticWords = true
                 }
             }
-            if (includeTrailingEndTag) {
-                val last = line.words.last()
-                if (last.durationMs > 0L) {
-                    lineBuf.append(formatElrcWordTag(shiftLyricMs(last.timeMs + last.durationMs, offsetMs)))
+            if (lineUsedAuthenticWords) {
+                emittedAuthenticWordLine = true
+                if (includeTrailingEndTag) {
+                    val last = line.words.last()
+                    if (last.durationMs > 0L) {
+                        lineBuf.append(formatElrcWordTag(shiftLyricMs(last.timeMs + last.durationMs, offsetMs)))
+                    }
                 }
+            } else {
+                lineBuf.append(text.trim())
             }
         } else {
             lineBuf.append(sanitizeSingleLineLrc(line.text).trim())
@@ -152,7 +263,7 @@ internal fun buildAuthenticRawLyric(
         if (buf.length + lineBuf.length > maxChars) break
         buf.append(lineBuf)
     }
-    return buf.toString().trimEnd()
+    return if (emittedAuthenticWordLine) buf.toString().trimEnd() else ""
 }
 
 /** Builds standalone translation lane `[mm:ss.xxx]translation` for `translationLyric` / `translation`. */
@@ -161,11 +272,11 @@ internal fun buildTranslationLrc(
     offsetMs: Long = 0L,
     maxChars: Int = MAX_WHOLE_LRC_CHARS / 2,
 ): String {
+    val normalized = normalizeSystemLyricLines(lines)
     val buf = StringBuilder()
-    for (line in lines) {
-        if (line.isBackground || line.text.isBlank()) continue
+    for (line in normalized) {
+        if (!isValidSystemTranslation(line.text, line.translation)) continue
         val trans = sanitizeSingleLineLrc(line.translation.orEmpty()).trim()
-        if (trans.isEmpty()) continue
         val ts = formatLrcLineTag(shiftLyricMs(line.timeMs, offsetMs))
         if (buf.length + ts.length + trans.length + 1 > maxChars) break
         buf.append(ts).append(trans).append('\n')
@@ -179,11 +290,11 @@ internal fun buildRomanizationLrc(
     offsetMs: Long = 0L,
     maxChars: Int = MAX_WHOLE_LRC_CHARS / 2,
 ): String {
+    val normalized = normalizeSystemLyricLines(lines)
     val buf = StringBuilder()
-    for (line in lines) {
-        if (line.isBackground || line.text.isBlank()) continue
+    for (line in normalized) {
         val roma = sanitizeSingleLineLrc(line.romanization.orEmpty()).trim()
-        if (roma.isEmpty()) continue
+        if (roma.isEmpty() || PLACEHOLDER_TRANSLATION_REGEX.matches(roma)) continue
         val ts = formatLrcLineTag(shiftLyricMs(line.timeMs, offsetMs))
         if (buf.length + ts.length + roma.length + 1 > maxChars) break
         buf.append(ts).append(roma).append('\n')
@@ -282,6 +393,39 @@ internal fun buildLyricInfoJson(
     return obj.toString()
 }
 
+internal data class ActiveSystemLyricSnapshot(
+    val text: String,
+    val translation: String?,
+)
+
+/** Finds the active normalized lyric line + denoised translation for status bar / car / experimental capsule. */
+internal fun findActiveSystemLyricSnapshot(
+    document: LyricDocument?,
+    positionMs: Long,
+    offsetMs: Long = 0L,
+): ActiveSystemLyricSnapshot? {
+    if (document == null || document.lines.isEmpty()) return null
+    val normalized = normalizeSystemLyricLines(document.lines)
+    if (normalized.isEmpty()) return null
+    val adjustedMs = positionMs + offsetMs
+    var active: LyricLine? = null
+    for (line in normalized) {
+        if (line.timeMs <= adjustedMs) {
+            active = line
+        } else if (active != null) {
+            break
+        } else {
+            return null
+        }
+    }
+    val line = active ?: return null
+    val text = sanitizeSingleLineLrc(line.text).trim()
+    if (text.isEmpty()) return null
+    val translation = line.translation?.takeIf { isValidSystemTranslation(text, it) }
+        ?.let(::sanitizeSingleLineLrc)?.trim()
+    return ActiveSystemLyricSnapshot(text = text, translation = translation)
+}
+
 /** Finds the active lyric line text for a given playback position (for Flyme status bar & CarWith single-line display). */
 internal fun findActiveLyricLineText(
     document: LyricDocument?,
@@ -289,24 +433,10 @@ internal fun findActiveLyricLineText(
     offsetMs: Long = 0L,
     includeTranslation: Boolean = false,
 ): String {
-    if (document == null || document.lines.isEmpty()) return ""
-    val adjustedMs = positionMs + offsetMs
-    var active: LyricLine? = null
-    for (line in document.lines) {
-        if (line.isBackground || line.text.isBlank()) continue
-        if (line.timeMs <= adjustedMs) {
-            active = line
-        } else if (active != null) {
-            break
-        } else {
-            return ""
-        }
-    }
-    val line = active ?: return ""
-    val text = sanitizeSingleLineLrc(line.text).trim()
-    if (!includeTranslation) return text
-    val trans = sanitizeSingleLineLrc(line.translation.orEmpty()).trim()
-    return if (trans.isNotEmpty() && trans != text) "$text  $trans" else text
+    val snapshot = findActiveSystemLyricSnapshot(document, positionMs, offsetMs) ?: return ""
+    if (!includeTranslation) return snapshot.text
+    val trans = snapshot.translation.orEmpty()
+    return if (trans.isNotEmpty()) "${snapshot.text}  $trans" else snapshot.text
 }
 
 /** Computes exact millisecond delay until the next lyric line transition (zero polling). */
@@ -317,10 +447,11 @@ internal fun nextLyricBoundaryDelayMs(
     playbackSpeed: Float = 1f,
 ): Long? {
     if (document == null || document.lines.isEmpty()) return null
+    val normalized = normalizeSystemLyricLines(document.lines)
+    if (normalized.isEmpty()) return null
     val adjustedMs = positionMs + offsetMs
     var nextTimeMs: Long? = null
-    for (line in document.lines) {
-        if (line.isBackground || line.text.isBlank()) continue
+    for (line in normalized) {
         if (line.timeMs > adjustedMs) {
             nextTimeMs = line.timeMs
             break

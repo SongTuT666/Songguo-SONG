@@ -1,6 +1,7 @@
 package com.songguomusic.app
 
 import android.Manifest
+import android.content.Intent
 import android.content.pm.PackageManager
 import android.content.res.Configuration
 import android.os.Build
@@ -24,6 +25,8 @@ import com.songguomusic.app.data.prefs.SettingsRepository
 import com.songguomusic.app.player.PlayerController
 import com.songguomusic.app.ui.AppRoot
 import com.songguomusic.app.ui.theme.MineradioTheme
+import com.songguomusic.app.widget.SongWidgetUpdater
+import com.songguomusic.app.widget.WidgetLaunchRouter
 import dagger.Lazy
 import dagger.hilt.android.AndroidEntryPoint
 import javax.inject.Inject
@@ -33,6 +36,8 @@ class MainActivity : ComponentActivity() {
     @Inject lateinit var settingsRepository: SettingsRepository
     @Inject lateinit var mainActivityStartState: MainActivityStartState
     @Inject lateinit var playerController: Lazy<PlayerController>
+    @Inject lateinit var widgetLaunchRouter: WidgetLaunchRouter
+    @Inject lateinit var widgetUpdater: Lazy<SongWidgetUpdater>
     private val refreshRateController by lazy { WindowRefreshRateController(window) }
     private var returnedFromStop = false
 
@@ -55,6 +60,7 @@ class MainActivity : ComponentActivity() {
         if (savedInstanceState == null) {
             requestNotificationPermissionIfNeeded()
         }
+        widgetLaunchRouter.dispatchFromIntent(intent)
         setContent {
             // Keep business startup concurrent; the existing AppRoot first-draw gate waits for
             // these disk settings so its first visible frame uses the saved speed and text color.
@@ -76,6 +82,7 @@ class MainActivity : ComponentActivity() {
                         AppRoot(
                             measureHomeStartup = savedInstanceState == null,
                             motionSettingsReady = animationSpeed != null && fontColor != null,
+                            widgetLaunchRouter = widgetLaunchRouter,
                         )
                     }
                 }
@@ -83,9 +90,16 @@ class MainActivity : ComponentActivity() {
         }
     }
 
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        widgetLaunchRouter.dispatchFromIntent(intent)
+    }
+
     override fun onConfigurationChanged(newConfig: Configuration) {
         super.onConfigurationChanged(newConfig)
         refreshRateController.refresh()
+        widgetUpdater.get().refreshAllInstalledWidgets()
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
             window.isNavigationBarContrastEnforced = false
             // Activity 1.13 also reapplies edge-to-edge from a decor child. Restore

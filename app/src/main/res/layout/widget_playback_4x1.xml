@@ -1,0 +1,198 @@
+<?xml version="1.0" encoding="utf-8"?>
+<FrameLayout xmlns:android="http://schemas.android.com/apk/res/android"
+    android:id="@android:id/background"
+    android:layout_width="match_parent"
+    android:layout_height="match_parent">
+
+    <ImageView
+        android:id="@+id/widget_backdrop"
+        android:layout_width="match_parent"
+        android:layout_height="match_parent"
+        android:contentDescription="@null"
+        android:scaleType="fitXY" />
+
+    <!-- In-App MiniPlayer Pill Bar Style (4x1 & wider nx1): Cover | Title+Artist/Lyric | Heart · Play/Pause · Next -->
+    <LinearLayout
+        android:id="@+id/widget_root_click"
+        android:layout_width="match_parent"
+        android:layout_height="match_parent"
+        android:gravity="center_vertical"
+        android:orientation="horizontal"
+        android:paddingStart="12dp"
+        android:paddingTop="6dp"
+        android:paddingEnd="10dp"
+        android:paddingBottom="6dp">
+
+        <ImageView
+            android:id="@+id/widget_cover"
+            android:layout_width="46dp"
+            android:layout_height="46dp"
+            android:layout_marginEnd="11dp"
+            android:contentDescription="@string/app_name"
+            android:scaleType="centerCrop" />
+
+        <LinearLayout
+            android:layout_width="0dp"
+            android:layout_height="46dp"
+            android:layout_weight="1"
+            android:gravity="center_vertical"
+            android:orientation="vertical"
+            android:paddingEnd="6dp">
+
+            <LinearLayout
+                android:layout_width="match_parent"
+                android:layout_height="21dp"
+                android:gravity="center_vertical"
+                android:orientation="horizontal">
+
+                <FrameLayout
+                    android:layout_width="0dp"
+                    android:layout_height="match_parent"
+                    android:layout_weight="1">
+
+                    <TextView
+                        android:id="@+id/widget_title"
+                        android:layout_width="match_parent"
+                        android:layout_height="match_parent"
+                        android:ellipsize="end"
+                        android:gravity="center_vertical|start"
+                        android:includeFontPadding="false"
+                        android:maxLines="1"
+                        android:text="@string/app_name"
+                        android:textColor="#FFFFFFFF"
+                        android:textSize="14.5sp"
+                        android:textStyle="bold" />
+
+                    <ViewFlipper
+                        android:id="@+id/widget_title_flipper_s"
+                        android:layout_width="match_parent"
+                        android:layout_height="match_parent"
+                        android:autoStart="true"
+                        android:flipInterval="5800"
+                        android:inAnimation="@anim/widget_scroll_peek_short"
+                        android:outAnimation="@anim/widget_scroll_swap_out"
+                        android:visibility="gone">
+
+                        <TextView
+                            android:id="@+id/widget_title_s_0"
+                            android:layout_width="440dp"
+                            android:layout_height="match_parent"
+                            android:layout_gravity="start|center_vertical"
+                            android:ellipsize="end"
+                            android:gravity="center_vertical|start"
+                            android:includeFontPadding="false"
+                            android:maxLines="1"
+                            android:textColor="#FFFFFFFF"
+                            android:textSize="14.5sp"
+                            android:textStyle="bold" />
+
+                        <TextView
+                            android:id="@+id/widget_title_s_1"
+                            android:layout_width="440dp"
+                            android:layout_height="match_parent"
+                            android:layout_gravity="start|center_vertical"
+                            android:ellipsize="end"
+                            android:gravity="center_vertical|start"
+                            android:includeFontPadding="false"
+                            android:maxLines="1"
+                            android:textColor="#FFFFFFFF"
+                            android:textSize="14.5sp"
+                            android:textStyle="bold" />
+                    </ViewFlipper>
+
+                    <ViewFlipper
+                        android:id="@+id/widget_title_flipper_m"
+                        android:layout_width="match_parent"
+                        android:layout_height="match_parent"
+                        android:autoStart="true"
+                        android:flipInterval="6600"
+                        android:inAnimation="@anim/widget_scroll_peek_medium"
+                        android:outAnimation="@anim/widget_scroll_swap_out"
+                        android:visibility="gone">
+
+                        <TextView
+                            android:id="@+id/widget_title_m_0"
+                            android:layout_width="440dp"
+                            android:layout_height="match_parent"
+                            android:layout_gravity="start|center_vertical"
+                            android:ellipsize="end"
+                            android:gravity="center_vertical|start"
+                            android:includeFontPadding="false"
+                            android:maxLines="1"
+                            android:textColor="#FFFFFFFF"
+                            android:textSize="14.5sp"
+                            android:textStyle="bold" />
+
+                        <TextView
+                            android:id="@+id/widget_title_m_1"
+                            android:layout_width="440dp"
+                            android:layout_height="match_parent"
+                            android:layout_gravity="start|center_vertical"
+                            android:ellipsize="end"
+                            android:gravity="center_vertical|start"
+                            android:includeFontPadding="false"
+                            android:maxLines="1"
+                            android:textColor="#FFFFFFFF"
+                            android:textSize="14.5sp"
+                            android:textStyle="bold" />
+                    </ViewFlipper>
+                </FrameLayout>
+
+                <ImageView
+                    android:id="@+id/widget_source_icon"
+                    android:layout_width="14dp"
+                    android:layout_height="14dp"
+                    android:layout_marginStart="5dp"
+                    android:contentDescription="音乐来源"
+                    android:scaleType="fitCenter"
+                    android:src="@drawable/local_music_source_mark" />
+            </LinearLayout>
+
+            <TextView
+                android:id="@+id/widget_subtitle"
+                android:layout_width="match_parent"
+                android:layout_height="18dp"
+                android:layout_marginTop="2dp"
+                android:ellipsize="end"
+                android:gravity="center_vertical|start"
+                android:includeFontPadding="false"
+                android:maxLines="1"
+                android:text="轻触打开播放页"
+                android:textColor="#CCFFFFFF"
+                android:textSize="12.5sp" />
+        </LinearLayout>
+
+        <!-- 3 MiniPlayer-Style SoftLiquid Controls: Previous · Play/Pause · Next -->
+        <ImageButton
+            android:id="@+id/widget_btn_prev"
+            android:layout_width="36dp"
+            android:layout_height="36dp"
+            android:background="@android:color/transparent"
+            android:contentDescription="上一首"
+            android:padding="6dp"
+            android:scaleType="fitCenter"
+            android:src="@drawable/soft_liquid_previous" />
+
+        <ImageButton
+            android:id="@+id/widget_btn_play_pause"
+            android:layout_width="38dp"
+            android:layout_height="38dp"
+            android:layout_marginStart="2dp"
+            android:background="@android:color/transparent"
+            android:contentDescription="播放或暂停"
+            android:padding="6dp"
+            android:scaleType="fitCenter"
+            android:src="@drawable/soft_liquid_play" />
+
+        <ImageButton
+            android:id="@+id/widget_btn_next"
+            android:layout_width="36dp"
+            android:layout_height="36dp"
+            android:layout_marginStart="2dp"
+            android:background="@android:color/transparent"
+            android:contentDescription="下一首"
+            android:padding="6dp"
+            android:scaleType="fitCenter"
+            android:src="@drawable/soft_liquid_next" />
+    </LinearLayout>
+</FrameLayout>

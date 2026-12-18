@@ -39,18 +39,27 @@ internal enum class SettingsCategory(
 ) {
     PLAYBACK(
         title = "播放与搜索",
-        description = "过渡、解码、焦点与搜索",
+        description = "音频过渡、解码、后台与搜索",
         sectionKeys = setOf(
             "audio-fade", "audio-crossfade-duration", "ai-stems", "fusion-cache-limit", "fusion-cache-clear",
             "audio-decoder", "auto-adapt-quality",
             "resume-after-interruption", "concurrent-playback", "background-playback",
-            "neighbor-prefetch", "auto-skip-unavailable-songs", "system-live-lyrics", "logged-in-sources", "private-playback",
+            "neighbor-prefetch", "auto-skip-unavailable-songs",
+            "logged-in-sources", "private-playback",
         ),
     ),
     APPEARANCE(
         title = "外观与动效",
-        description = "背景、字体、帧率与 AI 舞台",
+        description = "背景配色、帧率与 AI 舞台",
         sectionKeys = setOf("home-background", "font-color", "refresh-rate", "animation-speed", "ai-stage"),
+    ),
+    SYSTEM_LIVE(
+        title = "桌面与实况",
+        description = "桌面小组件、流体云与系统歌词",
+        sectionKeys = setOf(
+            "desktop-widgets",
+            "system-live-lyrics", "fluid-live-updates", "super-lyric-protocol",
+        ),
     ),
     LISTENING(
         title = "聆听藏馆",
@@ -69,13 +78,8 @@ internal enum class SettingsCategory(
     ),
     UPDATES(
         title = "软件更新",
-        description = "检查更新与备用下载",
-        sectionKeys = setOf("version-update", "backup-downloads"),
-    ),
-    STATEMENT(
-        title = "使用声明",
-        description = "免责说明与开源致谢",
-        sectionKeys = setOf("app-statement"),
+        description = "版本更新、备用下载与使用声明",
+        sectionKeys = setOf("version-update", "backup-downloads", "app-statement"),
     );
 
     val returnKey: String get() = "settings-category:$name"
@@ -84,6 +88,53 @@ internal enum class SettingsCategory(
     companion object {
         fun forSection(key: String): SettingsCategory? = entries.firstOrNull { key in it.sectionKeys }
     }
+}
+
+/** Focused child subpages inside heavier categories so every settings screen stays short and scannable. */
+internal enum class SettingsSubpage(
+    val parent: SettingsCategory,
+    val title: String,
+    val description: String,
+    val glyph: SoftLiquidGlyph,
+) {
+    PLAYBACK_AUDIO(
+        parent = SettingsCategory.PLAYBACK,
+        title = "音频过渡与解码",
+        description = "过渡模式、AI 混音缓存、音频解码与自适应音质",
+        glyph = SoftLiquidGlyph.PLAYBACK_SEARCH,
+    ),
+    PLAYBACK_BEHAVIOR(
+        parent = SettingsCategory.PLAYBACK,
+        title = "播放行为与后台",
+        description = "打断续播、同时播放、后台保活与相邻预加载",
+        glyph = SoftLiquidGlyph.QUEUE,
+    ),
+    APPEARANCE_VISUAL(
+        parent = SettingsCategory.APPEARANCE,
+        title = "主页背景与字体配色",
+        description = "自定义壁纸裁剪模糊与全局字体取色",
+        glyph = SoftLiquidGlyph.WALLPAPER,
+    ),
+    SYSTEM_DESKTOP_WIDGETS(
+        parent = SettingsCategory.SYSTEM_LIVE,
+        title = "桌面小组件",
+        description = "松果SONG、时光藏馆与发现音乐",
+        glyph = SoftLiquidGlyph.HOME,
+    ),
+    SYSTEM_FLUID_CLOUD(
+        parent = SettingsCategory.SYSTEM_LIVE,
+        title = "流体云与系统歌词",
+        description = "系统歌词与实况胶囊",
+        glyph = SoftLiquidGlyph.IMMERSIVE,
+    ),
+    UPDATES_STATEMENT(
+        parent = SettingsCategory.UPDATES,
+        title = "使用声明与引导",
+        description = "免责说明、开源致谢与新手引导重置",
+        glyph = SoftLiquidGlyph.STATEMENT,
+    );
+
+    val testTag: String get() = "settings_subpage_$name"
 }
 
 /** The caller supplies the single parent glass surface; rows add no glass layers. */
@@ -96,7 +147,7 @@ internal fun SettingsCategoryMenu(
     Column(Modifier.fillMaxWidth()) {
         SettingsCategory.entries.forEach { category ->
             Row(
-                modifier = Modifier.fillMaxWidth().heightIn(min = 72.dp)
+                modifier = Modifier.fillMaxWidth().heightIn(min = 70.dp)
                     .onGloballyPositioned { onRowPositioned(category, it.boundsInWindow(clipBounds = false)) }
                     .surfaceReturnTarget(category.returnKey, cornerRadius = 22.dp)
                     .trackSurfaceSource(cornerRadius = 22.dp)
@@ -110,7 +161,7 @@ internal fun SettingsCategoryMenu(
                         }
                         onSelect(category)
                     }
-                    .padding(horizontal = 18.dp, vertical = 14.dp),
+                    .padding(horizontal = 18.dp, vertical = 13.dp),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
                 SoftLiquidIcon(
@@ -118,11 +169,11 @@ internal fun SettingsCategoryMenu(
                     glyph = when (category) {
                         SettingsCategory.APPEARANCE -> SoftLiquidGlyph.APPEARANCE
                         SettingsCategory.PLAYBACK -> SoftLiquidGlyph.PLAYBACK_SEARCH
+                        SettingsCategory.SYSTEM_LIVE -> SoftLiquidGlyph.IMMERSIVE
                         SettingsCategory.PLUGINS -> SoftLiquidGlyph.LIBRARY
                         SettingsCategory.LISTENING -> SoftLiquidGlyph.LISTENING_ARCHIVE
                         SettingsCategory.BACKUP -> SoftLiquidGlyph.BACKUP_RESTORE
                         SettingsCategory.UPDATES -> SoftLiquidGlyph.UPDATE_DOWNLOAD
-                        SettingsCategory.STATEMENT -> SoftLiquidGlyph.STATEMENT
                     },
                     contentDescription = null,
                     modifier = Modifier.size(28.dp),
@@ -130,7 +181,7 @@ internal fun SettingsCategoryMenu(
                 Spacer(Modifier.width(14.dp))
                 Column(
                     modifier = Modifier.weight(1f),
-                    verticalArrangement = Arrangement.spacedBy(4.dp),
+                    verticalArrangement = Arrangement.spacedBy(3.dp),
                 ) {
                     Text(category.title, style = MaterialTheme.typography.bodyLarge,
                         fontWeight = FontWeight.SemiBold)
@@ -146,5 +197,54 @@ internal fun SettingsCategoryMenu(
                 )
             }
         }
+    }
+}
+
+/** Crisp glass navigation card used inside a parent category to enter a focused child subpage. */
+@Composable
+internal fun SettingsSubpageEntryRow(
+    subpage: SettingsSubpage,
+    enabled: Boolean = true,
+    modifier: Modifier = Modifier,
+    onClick: () -> Unit,
+) {
+    Row(
+        modifier = modifier
+            .fillMaxWidth()
+            .heightIn(min = 66.dp)
+            .testTag(subpage.testTag)
+            .clickable(enabled = enabled, role = Role.Button, onClick = onClick)
+            .padding(horizontal = 18.dp, vertical = 13.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        SoftLiquidIcon(
+            tint = MaterialTheme.colorScheme.onSurface,
+            glyph = subpage.glyph,
+            contentDescription = null,
+            modifier = Modifier.size(24.dp),
+        )
+        Spacer(Modifier.width(13.dp))
+        Column(
+            modifier = Modifier.weight(1f),
+            verticalArrangement = Arrangement.spacedBy(3.dp),
+        ) {
+            Text(
+                text = subpage.title,
+                style = MaterialTheme.typography.bodyLarge,
+                fontWeight = FontWeight.SemiBold,
+            )
+            Text(
+                text = subpage.description,
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+        }
+        Spacer(Modifier.width(10.dp))
+        Icon(
+            imageVector = Icons.AutoMirrored.Filled.KeyboardArrowRight,
+            contentDescription = null,
+            modifier = Modifier.size(20.dp),
+            tint = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = .72f),
+        )
     }
 }

@@ -45,6 +45,20 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.flow.drop
 import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.withTimeoutOrNull
+import com.songguomusic.app.data.model.MusicSource
+import com.songguomusic.app.widget.ACTION_WIDGET_CYCLE_PLAY_MODE
+import com.songguomusic.app.widget.ACTION_WIDGET_NEXT
+import com.songguomusic.app.widget.ACTION_WIDGET_PLAY_HEARTBEAT
+import com.songguomusic.app.widget.ACTION_WIDGET_PLAY_PAUSE
+import com.songguomusic.app.widget.ACTION_WIDGET_PLAY_ROAM
+import com.songguomusic.app.widget.ACTION_WIDGET_PREV
+import com.songguomusic.app.widget.ACTION_WIDGET_TOGGLE_FAVORITE
+import com.songguomusic.app.widget.EXTRA_WIDGET_ACTION_SOURCE
+import com.songguomusic.app.widget.SongWidgetUpdater
+import com.songguomusic.app.widget.WidgetDiscoveryPlaybackRunner
+import com.songguomusic.app.widget.isWidgetPlaybackAction
 import javax.inject.Inject
 
 /**
@@ -68,6 +82,15 @@ class PlaybackService : MediaSessionService() {
     @Inject
     lateinit var liveLyricsBridge: SystemLiveLyricsBridge
 
+    @Inject
+    lateinit var fluidLiveUpdates: FluidLiveUpdateCoordinator
+
+    @Inject
+    lateinit var widgetUpdater: SongWidgetUpdater
+
+    @Inject
+    lateinit var widgetDiscoveryRunner: WidgetDiscoveryPlaybackRunner
+
     private var mediaSession: MediaSession? = null
     private var sessionPlayer: MediaSessionPlayer? = null
     private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
@@ -85,6 +108,12 @@ class PlaybackService : MediaSessionService() {
         "${if (liked) ADD_FAVORITE else REMOVE_FAVORITE}:$favoriteCommandToken", Bundle.EMPTY,
     )
     private data class FavoriteConnection(val playerCommands: Player.Commands, val history: SystemRatingHistory)
+    private data class WidgetPlaybackSnapshot(
+        val song: com.songguomusic.app.data.model.Song?,
+        val playing: Boolean,
+        val playMode: PlayMode,
+        val playlistKey: String?,
+    )
     private val favoriteConnections = mutableMapOf<MediaSession.ControllerInfo, FavoriteConnection>()
 
     override fun onCreate() {
@@ -184,6 +213,31 @@ class PlaybackService : MediaSessionService() {
                     session.setAvailableCommands(controller, commands, connection.playerCommands)
                 }
                 sessionPlayer?.updateFavoriteState(it)
+                widgetUpdater.onPlaybackStateChanged(
+                    song = playerController.currentSong.value,
+                    isPlaying = playerController.miniPlayPauseShowsPause.value,
+                    favoriteLiked = it.liked,
+                    playMode = playerController.playMode.value,
+                    queuePlaylistKey = playerController.queuePlaylistKey.value,
+                )
+            }
+        }
+        serviceScope.launch {
+            combine(
+                playerController.currentSong,
+                playerController.miniPlayPauseShowsPause,
+                playerController.playMode,
+                playerController.queuePlaylistKey,
+            ) { song, playing, playMode, playlistKey ->
+                WidgetPlaybackSnapshot(song, playing, playMode, playlistKey)
+            }.collect { snap ->
+                widgetUpdater.onPlaybackStateChanged(
+                    song = snap.song,
+                    isPlaying = snap.playing,
+                    favoriteLiked = favoriteState.liked,
+                    playMode = snap.playMode,
+                    queuePlaylistKey = snap.playlistKey,
+                )
             }
         }
         liveLyricsBridge.attach(serviceScope, playerController) { nextLive ->
@@ -199,6 +253,8 @@ class PlaybackService : MediaSessionService() {
             }
             sessionPlayer?.updateLiveMetadata(nextLive)
         }
+        fluidLiveUpdates.attachSleepTimer(playerController)
+        fluidLiveUpdates.ensureModelResourceObservers()
     }
 
     /**
@@ -255,6 +311,14 @@ class PlaybackService : MediaSessionService() {
         ) {
             startForeground(DefaultMediaNotificationProvider.DEFAULT_NOTIFICATION_ID, buildStartingNotification(session))
             startingForegroundPromoted = true
+        }
+        val widgetAction = intent?.action
+        if (isWidgetPlaybackAction(widgetAction)) {
+            handleWidgetPlaybackCommand(
+                action = widgetAction!!,
+                sourceName = intent?.getStringExtra(EXTRA_WIDGET_ACTION_SOURCE),
+            )
+            return@guardedPlaybackServiceStart START_NOT_STICKY
         }
         // Media3 also starts this service when it posts a foreground notification. Calling
         // onUpdateNotification here would start it again and form an unbounded notify/start
@@ -364,6 +428,7 @@ class PlaybackService : MediaSessionService() {
     override fun onDestroy() {
         startingForegroundPromoted = false
         liveLyricsBridge.detach()
+        fluidLiveUpdates.clearExperimentalLyric()
         pendingArtworkNotificationSession = null
         artworkNotificationHandler.removeCallbacksAndMessages(null)
         playerController.onPrimaryPlayerSwapped = null
@@ -374,6 +439,80 @@ class PlaybackService : MediaSessionService() {
         mediaSession = null
         playerController.releasePlayer()
         super.onDestroy()
+    }
+
+    private fun handleWidgetPlaybackCommand(action: String, sourceName: String?) {
+        serviceScope.launch {
+            when (action) {
+                ACTION_WIDGET_PLAY_PAUSE -> {
+                    ensureWidgetRestoredSong()
+                    playerController.togglePlay()
+                }
+                ACTION_WIDGET_PREV -> {
+                    ensureWidgetRestoredSong()
+                    playerController.previous()
+                }
+                ACTION_WIDGET_NEXT -> {
+                    ensureWidgetRestoredSong()
+                    playerController.next()
+                }
+                ACTION_WIDGET_TOGGLE_FAVORITE -> {
+                    ensureWidgetRestoredSong()
+                    toggleFavoriteFromWidget()
+                }
+                ACTION_WIDGET_CYCLE_PLAY_MODE -> {
+                    playerController.cyclePlayMode()
+                    if (startingForegroundPromoted && !playerController.isPlaying.value) {
+                        safeTriggerNotificationUpdate()
+                    }
+                }
+                ACTION_WIDGET_PLAY_ROAM -> {
+                    val source = sourceName?.let { n -> MusicSource.entries.firstOrNull { it.name == n } }
+                        ?: MusicSource.NETEASE
+                    widgetDiscoveryRunner.runRoam(source)
+                }
+                ACTION_WIDGET_PLAY_HEARTBEAT -> {
+                    val source = sourceName?.let { n -> MusicSource.entries.firstOrNull { it.name == n } }
+                        ?: MusicSource.NETEASE
+                    widgetDiscoveryRunner.runHeartbeat(source)
+                }
+            }
+        }
+    }
+
+    private suspend fun ensureWidgetRestoredSong() {
+        if (playerController.currentSong.value != null) return
+        playerController.restoreSession()
+        withTimeoutOrNull(2_500L) {
+            playerController.currentSong.first { it != null }
+        }
+    }
+
+    private suspend fun toggleFavoriteFromWidget() {
+        val song = playerController.currentSong.value ?: return
+        var displayed = favoriteState
+        if (displayed.liked == null || displayed.target == null) {
+            delay(450L)
+            displayed = favoriteState
+        }
+        val binding = displayed.target ?: return
+        val currentLiked = displayed.liked ?: return
+        if (favoriteChanging) return
+        favoriteChanging = true
+        try {
+            favorites.setLiked(song, binding, !currentLiked) {
+                playerController.currentSong.value?.stableKey == song.stableKey
+            }
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (_: Exception) {
+            // Leave state unchanged if account/network rejects favorite toggle.
+        } finally {
+            favoriteChanging = false
+            if (startingForegroundPromoted && !playerController.isPlaying.value) {
+                safeTriggerNotificationUpdate()
+            }
+        }
     }
 
     private fun buildStartingNotification(session: MediaSession): Notification {
@@ -575,6 +714,7 @@ internal fun shouldPromoteStartingForegroundOnIntent(
 ): Boolean {
     if (alreadyForeground || !hasIntent) return false
     if (action == null) return true
+    if (isWidgetPlaybackAction(action)) return true
     if (action != Intent.ACTION_MEDIA_BUTTON || isNotificationDismissed) return false
     return mediaKeyCode == android.view.KeyEvent.KEYCODE_MEDIA_PLAY ||
         mediaKeyCode == android.view.KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE ||

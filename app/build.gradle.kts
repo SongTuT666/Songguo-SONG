@@ -115,9 +115,9 @@ android {
 
         targetSdk = 34
 
-        versionCode = 45
+        versionCode = 46
 
-        versionName = "1.0.41"
+        versionName = "1.0.42"
 
         buildConfigField("boolean", "SONG_RENDER_OBSERVATION",
             providers.gradleProperty("song.renderTracing")
@@ -489,6 +489,7 @@ dependencies {
     implementation(libs.kotlinx.coroutines.android)
 
     implementation(libs.zxing.core)
+    implementation(libs.superlyric.api)
 
 
 

@@ -31,3 +31,6 @@
 
 # Names of the statically registered JNI entry points.
 -keep class com.songguomusic.app.ai.StemEngine { native <methods>; }
+
+# SuperLyricApi probes the optional SuperLyric Binder service via platform ServiceManager.
+-dontwarn android.os.ServiceManager

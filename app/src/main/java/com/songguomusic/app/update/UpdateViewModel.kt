@@ -3,6 +3,7 @@ package com.songguomusic.app.update
 import android.content.Intent
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
+import com.songguomusic.app.player.FluidLiveUpdateCoordinator
 import dagger.hilt.android.lifecycle.HiltViewModel
 import java.io.File
 import java.io.IOException
@@ -37,7 +38,10 @@ data class UpdateUiState(
 }
 
 @HiltViewModel
-class UpdateViewModel @Inject constructor(private val repository: AppUpdateRepository) : ViewModel() {
+class UpdateViewModel @Inject constructor(
+    private val repository: AppUpdateRepository,
+    private val fluidLiveUpdates: FluidLiveUpdateCoordinator,
+) : ViewModel() {
     private val mutableState = MutableStateFlow(UpdateUiState())
     val state = mutableState.asStateFlow()
     private var automaticAttempted = false
@@ -112,6 +116,7 @@ class UpdateViewModel @Inject constructor(private val repository: AppUpdateRepos
                 UpdateCheckResult.UpToDate -> {
                     downloaded = null
                     notesJob?.cancel()
+                    fluidLiveUpdates.clearUpdateDownload()
                     mutableState.update { cur ->
                         cur.copy(
                             checking = false,
@@ -219,12 +224,14 @@ class UpdateViewModel @Inject constructor(private val repository: AppUpdateRepos
             )
         }
         val generation = downloadGeneration.incrementAndGet()
+        fluidLiveUpdates.onUpdateDownloadProgress(release.versionName, 0)
         downloadJob = viewModelScope.launch {
             try {
                 previousJob?.join()
                 if (downloadGeneration.get() != generation) return@launch
-                downloaded = repository.download(release) { progress ->
+                val apkFile = repository.download(release) { progress ->
                     if (downloadGeneration.get() != generation) return@download
+                    fluidLiveUpdates.onUpdateDownloadProgress(release.versionName, progress)
                     mutableState.update {
                         it.copy(
                             progress = progress,
@@ -232,7 +239,10 @@ class UpdateViewModel @Inject constructor(private val repository: AppUpdateRepos
                         )
                     }
                 }
+                downloaded = apkFile
                 if (downloadGeneration.get() != generation) return@launch
+                val directIntent = runCatching { repository.installIntent(apkFile, release) }.getOrNull()
+                fluidLiveUpdates.onUpdateReadyToInstall(release.versionName, directIntent)
                 mutableState.update {
                     it.copy(
                         progress = null,
@@ -241,10 +251,23 @@ class UpdateViewModel @Inject constructor(private val repository: AppUpdateRepos
                     )
                 }
             } catch (cancel: CancellationException) {
+                fluidLiveUpdates.clearUpdateDownload()
                 throw cancel
             } catch (error: Exception) {
                 ensureActive()
                 if (downloadGeneration.get() != generation) return@launch
+                fluidLiveUpdates.clearUpdateDownload()
+                if (repository.wasLastDownloadCancelledByUser()) {
+                    mutableState.update {
+                        it.copy(
+                            progress = null,
+                            status = "已取消下载，可重新下载 v${release.versionName}",
+                            error = "下载已取消，可重新下载",
+                            backupReason = null,
+                        )
+                    }
+                    return@launch
+                }
                 val msg = error.userMessage()
                 mutableState.update {
                     it.copy(
@@ -267,6 +290,7 @@ class UpdateViewModel @Inject constructor(private val repository: AppUpdateRepos
         downloadGeneration.incrementAndGet()
         downloadJob?.cancel()
         repository.cancelDownload()
+        fluidLiveUpdates.clearUpdateDownload()
         val version = mutableState.value.release?.versionName
         mutableState.update {
             it.copy(
@@ -296,6 +320,7 @@ class UpdateViewModel @Inject constructor(private val repository: AppUpdateRepos
                     mutableState.update { it.copy(status = msg, error = msg, readyToInstall = false) }
                     return@launch
                 }
+                fluidLiveUpdates.clearUpdateDownload()
                 onIntent(intent)
             } catch (cancel: CancellationException) {
                 throw cancel

@@ -1,0 +1,252 @@
+<?xml version="1.0" encoding="utf-8"?>
+<FrameLayout xmlns:android="http://schemas.android.com/apk/res/android"
+    android:id="@android:id/background"
+    android:layout_width="match_parent"
+    android:layout_height="match_parent">
+
+    <ImageView
+        android:id="@+id/widget_backdrop"
+        android:layout_width="match_parent"
+        android:layout_height="match_parent"
+        android:contentDescription="@null"
+        android:scaleType="fitXY" />
+
+    <!-- 2×2 Full-Cover Square Card: Top Title / Artist / Dedicated Lyric | Open Artwork | Bottom 3 Harmonious Controls -->
+    <LinearLayout
+        android:id="@+id/widget_root_click"
+        android:layout_width="match_parent"
+        android:layout_height="match_parent"
+        android:orientation="vertical"
+        android:paddingStart="13dp"
+        android:paddingTop="13dp"
+        android:paddingEnd="13dp"
+        android:paddingBottom="11dp">
+
+        <!-- Row 1: Song Title + Platform Source Icon -->
+        <LinearLayout
+            android:layout_width="match_parent"
+            android:layout_height="21dp"
+            android:gravity="center_vertical"
+            android:orientation="horizontal">
+
+            <FrameLayout
+                android:layout_width="0dp"
+                android:layout_height="match_parent"
+                android:layout_weight="1">
+
+                <TextView
+                    android:id="@+id/widget_title"
+                    android:layout_width="match_parent"
+                    android:layout_height="match_parent"
+                    android:ellipsize="end"
+                    android:gravity="center_vertical|start"
+                    android:includeFontPadding="false"
+                    android:maxLines="1"
+                    android:shadowColor="#80000000"
+                    android:shadowDy="1"
+                    android:shadowRadius="2.5"
+                    android:text="@string/app_name"
+                    android:textColor="#FFFFFFFF"
+                    android:textSize="15sp"
+                    android:textStyle="bold" />
+
+                <ViewFlipper
+                    android:id="@+id/widget_title_flipper_s"
+                    android:layout_width="match_parent"
+                    android:layout_height="match_parent"
+                    android:autoStart="true"
+                    android:flipInterval="5800"
+                    android:inAnimation="@anim/widget_scroll_peek_short"
+                    android:outAnimation="@anim/widget_scroll_swap_out"
+                    android:visibility="gone">
+
+                    <TextView
+                        android:id="@+id/widget_title_s_0"
+                        android:layout_width="360dp"
+                        android:layout_height="match_parent"
+                        android:layout_gravity="start|center_vertical"
+                        android:ellipsize="end"
+                        android:gravity="center_vertical|start"
+                        android:includeFontPadding="false"
+                        android:maxLines="1"
+                        android:shadowColor="#80000000"
+                        android:shadowDy="1"
+                        android:shadowRadius="2.5"
+                        android:textColor="#FFFFFFFF"
+                        android:textSize="15sp"
+                        android:textStyle="bold" />
+
+                    <TextView
+                        android:id="@+id/widget_title_s_1"
+                        android:layout_width="360dp"
+                        android:layout_height="match_parent"
+                        android:layout_gravity="start|center_vertical"
+                        android:ellipsize="end"
+                        android:gravity="center_vertical|start"
+                        android:includeFontPadding="false"
+                        android:maxLines="1"
+                        android:shadowColor="#80000000"
+                        android:shadowDy="1"
+                        android:shadowRadius="2.5"
+                        android:textColor="#FFFFFFFF"
+                        android:textSize="15sp"
+                        android:textStyle="bold" />
+                </ViewFlipper>
+
+                <ViewFlipper
+                    android:id="@+id/widget_title_flipper_m"
+                    android:layout_width="match_parent"
+                    android:layout_height="match_parent"
+                    android:autoStart="true"
+                    android:flipInterval="6600"
+                    android:inAnimation="@anim/widget_scroll_peek_medium"
+                    android:outAnimation="@anim/widget_scroll_swap_out"
+                    android:visibility="gone">
+
+                    <TextView
+                        android:id="@+id/widget_title_m_0"
+                        android:layout_width="360dp"
+                        android:layout_height="match_parent"
+                        android:layout_gravity="start|center_vertical"
+                        android:ellipsize="end"
+                        android:gravity="center_vertical|start"
+                        android:includeFontPadding="false"
+                        android:maxLines="1"
+                        android:shadowColor="#80000000"
+                        android:shadowDy="1"
+                        android:shadowRadius="2.5"
+                        android:textColor="#FFFFFFFF"
+                        android:textSize="15sp"
+                        android:textStyle="bold" />
+
+                    <TextView
+                        android:id="@+id/widget_title_m_1"
+                        android:layout_width="360dp"
+                        android:layout_height="match_parent"
+                        android:layout_gravity="start|center_vertical"
+                        android:ellipsize="end"
+                        android:gravity="center_vertical|start"
+                        android:includeFontPadding="false"
+                        android:maxLines="1"
+                        android:shadowColor="#80000000"
+                        android:shadowDy="1"
+                        android:shadowRadius="2.5"
+                        android:textColor="#FFFFFFFF"
+                        android:textSize="15sp"
+                        android:textStyle="bold" />
+                </ViewFlipper>
+            </FrameLayout>
+
+            <ImageView
+                android:id="@+id/widget_source_icon"
+                android:layout_width="15dp"
+                android:layout_height="15dp"
+                android:layout_marginStart="6dp"
+                android:contentDescription="音乐来源"
+                android:scaleType="fitCenter"
+                android:src="@drawable/local_music_source_mark" />
+        </LinearLayout>
+
+        <!-- Row 2: Artist Name (permanently shown, fixed 16dp height) -->
+        <TextView
+            android:id="@+id/widget_subtitle"
+            android:layout_width="match_parent"
+            android:layout_height="16dp"
+            android:layout_marginTop="3dp"
+            android:ellipsize="end"
+            android:gravity="center_vertical|start"
+            android:includeFontPadding="false"
+            android:maxLines="1"
+            android:shadowColor="#70000000"
+            android:shadowDy="1"
+            android:shadowRadius="2"
+            android:text="轻触打开播放页"
+            android:textColor="#D8FFFFFF"
+            android:textSize="12sp" />
+
+        <!-- Row 3: Dedicated Live Single-Line Lyric (fixed 19dp height + INVISIBLE placeholder -> 0px layout jump) -->
+        <TextView
+            android:id="@+id/widget_lyric"
+            android:layout_width="match_parent"
+            android:layout_height="19dp"
+            android:layout_marginTop="6dp"
+            android:ellipsize="end"
+            android:fontFamily="sans-serif-medium"
+            android:gravity="center_vertical|start"
+            android:includeFontPadding="false"
+            android:maxLines="1"
+            android:shadowColor="#80000000"
+            android:shadowDy="1"
+            android:shadowRadius="2.5"
+            android:textColor="#F2E4F4FF"
+            android:textSize="13sp"
+            android:visibility="invisible" />
+
+        <!-- Open Center Band: Lets the full-bleed album cover breathe cleanly -->
+        <FrameLayout
+            android:layout_width="match_parent"
+            android:layout_height="0dp"
+            android:layout_weight="1" />
+
+        <!-- Bottom 3 Refined Harmonious SoftLiquid Controls: Previous / Play-Pause / Next -->
+        <LinearLayout
+            android:layout_width="match_parent"
+            android:layout_height="34dp"
+            android:gravity="center_vertical"
+            android:orientation="horizontal"
+            android:paddingStart="4dp"
+            android:paddingEnd="4dp">
+
+            <FrameLayout
+                android:layout_width="0dp"
+                android:layout_height="match_parent"
+                android:layout_weight="1">
+
+                <ImageButton
+                    android:id="@+id/widget_btn_prev"
+                    android:layout_width="34dp"
+                    android:layout_height="34dp"
+                    android:layout_gravity="center"
+                    android:background="@android:color/transparent"
+                    android:contentDescription="上一首"
+                    android:padding="6.5dp"
+                    android:scaleType="fitCenter"
+                    android:src="@drawable/soft_liquid_previous" />
+            </FrameLayout>
+
+            <FrameLayout
+                android:layout_width="0dp"
+                android:layout_height="match_parent"
+                android:layout_weight="1">
+
+                <ImageButton
+                    android:id="@+id/widget_btn_play_pause"
+                    android:layout_width="34dp"
+                    android:layout_height="34dp"
+                    android:layout_gravity="center"
+                    android:background="@android:color/transparent"
+                    android:contentDescription="播放或暂停"
+                    android:padding="6.5dp"
+                    android:scaleType="fitCenter"
+                    android:src="@drawable/soft_liquid_play" />
+            </FrameLayout>
+
+            <FrameLayout
+                android:layout_width="0dp"
+                android:layout_height="match_parent"
+                android:layout_weight="1">
+
+                <ImageButton
+                    android:id="@+id/widget_btn_next"
+                    android:layout_width="34dp"
+                    android:layout_height="34dp"
+                    android:layout_gravity="center"
+                    android:background="@android:color/transparent"
+                    android:contentDescription="下一首"
+                    android:padding="6.5dp"
+                    android:scaleType="fitCenter"
+                    android:src="@drawable/soft_liquid_next" />
+            </FrameLayout>
+        </LinearLayout>
+    </LinearLayout>
+</FrameLayout>

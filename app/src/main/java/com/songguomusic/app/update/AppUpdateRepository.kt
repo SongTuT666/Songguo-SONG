@@ -87,8 +87,12 @@ class AppUpdateRepository @Inject constructor(
 
     private val downloadMutex = Mutex()
     @Volatile private var activeDownloadFile: File? = null
+    @Volatile private var lastDownloadCancelledByUser: Boolean = false
+
+    fun wasLastDownloadCancelledByUser(): Boolean = lastDownloadCancelledByUser
 
     suspend fun download(release: UpdateManifest, onProgress: (Int) -> Unit): File = downloadMutex.withLock {
+        lastDownloadCancelledByUser = false
         withContext(Dispatchers.IO) {
         pruneStaleUpdates(keepVersionCode = release.versionCode)
         val folder = File(context.filesDir, "updates").apply { mkdirs() }
@@ -142,7 +146,10 @@ class AppUpdateRepository @Inject constructor(
         }
     }
 
-    fun cancelDownload() { downloadCall?.cancel() }
+    fun cancelDownload() {
+        lastDownloadCancelledByUser = true
+        downloadCall?.cancel()
+    }
 
     private fun pruneStaleUpdates(keepVersionCode: Long?) {
         val folder = File(context.filesDir, "updates")

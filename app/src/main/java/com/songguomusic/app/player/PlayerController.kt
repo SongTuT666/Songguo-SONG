@@ -206,6 +206,7 @@ class PlayerController @Inject constructor(
     private val musicPlugins: MusicPluginRepository,
     private val lyricsRepository: dagger.Lazy<LyricsRepository>,
     private val platformDiscovery: dagger.Lazy<com.songguomusic.app.data.remote.PlatformDiscoveryRepository>,
+    private val fluidLiveUpdates: dagger.Lazy<FluidLiveUpdateCoordinator>,
 ) {
 
     companion object {
@@ -4424,6 +4425,7 @@ class PlayerController @Inject constructor(
         }
         val durationMs = minutes * 60_000L
         val targetEpochMs = System.currentTimeMillis() + durationMs
+        fluidLiveUpdates.get().attachSleepTimer(this)
         _sleepTimerState.value = SleepTimerState(
             endEpochMs = targetEpochMs,
             durationMinutes = minutes,
@@ -4467,6 +4469,56 @@ class PlayerController @Inject constructor(
             return
         }
         _sleepTimerState.value = current.copy(finishCurrentTrack = enabled)
+    }
+
+    /** Extends an active sleep timer from the Fluid Cloud / Live Update action without clearing finish-track preference. */
+    fun extendSleepTimer(extraMinutes: Int) {
+        if (extraMinutes <= 0) return
+        val current = _sleepTimerState.value
+        val now = System.currentTimeMillis()
+        val remainingMs = if (current.waitingForTrackEnd) {
+            0L
+        } else {
+            ((current.endEpochMs ?: now) - now).coerceAtLeast(0L)
+        }
+        val extraMs = extraMinutes * 60_000L
+        val targetEpochMs = now + remainingMs + extraMs
+        val totalMinutes = ((remainingMs + extraMs + 59_999L) / 60_000L).toInt().coerceAtLeast(extraMinutes)
+        val generation = ++sleepTimerGeneration
+        sleepTimerJob?.cancel()
+        sleepTimerJob = null
+        playerInstance?.setPauseAtEndOfMediaItems(false)
+        fluidLiveUpdates.get().attachSleepTimer(this)
+        _sleepTimerState.value = SleepTimerState(
+            endEpochMs = targetEpochMs,
+            durationMinutes = totalMinutes,
+            finishCurrentTrack = current.finishCurrentTrack,
+            waitingForTrackEnd = false,
+        )
+        sleepTimerJob = scope.launch {
+            while (true) {
+                val left = targetEpochMs - System.currentTimeMillis()
+                if (left <= 0L) break
+                delay(minOf(left, 15_000L))
+                if (generation != sleepTimerGeneration) return@launch
+            }
+            if (generation != sleepTimerGeneration) return@launch
+            sleepTimerJob = null
+            val activePlayer = playerInstance
+            if (
+                _sleepTimerState.value.finishCurrentTrack &&
+                activePlayer?.playWhenReady == true &&
+                activePlayer.mediaItemCount > 0
+            ) {
+                activePlayer.setPauseAtEndOfMediaItems(true)
+                _sleepTimerState.value = _sleepTimerState.value.copy(
+                    endEpochMs = null,
+                    waitingForTrackEnd = true,
+                )
+            } else {
+                completeSleepTimerStop(activePlayer)
+            }
+        }
     }
 
     fun next() {

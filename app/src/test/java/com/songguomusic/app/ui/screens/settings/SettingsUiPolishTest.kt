@@ -152,4 +152,24 @@ class SettingsUiPolishTest {
         assertEquals(1f, settingsSwitchVisualAlpha(visuallyEnabled = true), 1e-5f)
         assertEquals(0.44f, settingsSwitchVisualAlpha(visuallyEnabled = false), 1e-5f)
     }
+
+    @Test
+    fun settingsHierarchySeparatesDesktopLiveAndGroupsChildSubpagesCleanly() {
+        // Root keeps 7 compact scannable categories, with Desktop & Live decoupled from Playback.
+        assertEquals(7, SettingsCategory.entries.size)
+        assertEquals(SettingsCategory.SYSTEM_LIVE, SettingsCategory.forSection("desktop-widgets"))
+        assertEquals(SettingsCategory.SYSTEM_LIVE, SettingsCategory.forSection("system-live-lyrics"))
+        assertEquals(SettingsCategory.SYSTEM_LIVE, SettingsCategory.forSection("fluid-live-updates"))
+        assertEquals(SettingsCategory.UPDATES, SettingsCategory.forSection("app-statement"))
+        assertEquals(SettingsCategory.PLAYBACK, SettingsCategory.forSection("audio-fade"))
+        assertEquals(SettingsCategory.APPEARANCE, SettingsCategory.forSection("home-background"))
+
+        // Child subpages map cleanly to their parent categories.
+        assertEquals(SettingsCategory.PLAYBACK, SettingsSubpage.PLAYBACK_AUDIO.parent)
+        assertEquals(SettingsCategory.PLAYBACK, SettingsSubpage.PLAYBACK_BEHAVIOR.parent)
+        assertEquals(SettingsCategory.APPEARANCE, SettingsSubpage.APPEARANCE_VISUAL.parent)
+        assertEquals(SettingsCategory.SYSTEM_LIVE, SettingsSubpage.SYSTEM_DESKTOP_WIDGETS.parent)
+        assertEquals(SettingsCategory.SYSTEM_LIVE, SettingsSubpage.SYSTEM_FLUID_CLOUD.parent)
+        assertEquals(SettingsCategory.UPDATES, SettingsSubpage.UPDATES_STATEMENT.parent)
+    }
 }

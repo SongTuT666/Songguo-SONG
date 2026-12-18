@@ -22,6 +22,7 @@ palette = "1.0.0"
 coroutines = "1.11.0"
 junit = "4.13.2"
 zxing = "3.5.3"
+superLyricApi = "4.0"
 profileInstaller = "1.4.1"
 androidxTestRunner = "1.6.2"
 androidxTestJunit = "1.2.1"
@@ -60,6 +61,7 @@ androidx-palette = { group = "androidx.palette", name = "palette-ktx", version.r
 kotlinx-coroutines-android = { group = "org.jetbrains.kotlinx", name = "kotlinx-coroutines-android", version.ref = "coroutines" }
 junit = { group = "junit", name = "junit", version.ref = "junit" }
 zxing-core = { group = "com.google.zxing", name = "core", version.ref = "zxing" }
+superlyric-api = { group = "com.github.HChenX", name = "SuperLyricApi", version.ref = "superLyricApi" }
 androidx-profileinstaller = { group = "androidx.profileinstaller", name = "profileinstaller", version.ref = "profileInstaller" }
 androidx-test-runner = { group = "androidx.test", name = "runner", version.ref = "androidxTestRunner" }
 androidx-test-ext-junit = { group = "androidx.test.ext", name = "junit", version.ref = "androidxTestJunit" }

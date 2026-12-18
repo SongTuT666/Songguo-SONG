@@ -6,6 +6,14 @@ import android.net.Uri
 import android.provider.Settings
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.PredictiveBackHandler
+import androidx.compose.animation.AnimatedContent
+import androidx.compose.animation.core.FastOutSlowInEasing
+import androidx.compose.animation.core.tween
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.slideInHorizontally
+import androidx.compose.animation.slideOutHorizontally
+import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.ScrollState
 import androidx.compose.foundation.verticalScroll
@@ -35,6 +43,7 @@ import androidx.compose.foundation.selection.selectable
 import androidx.compose.foundation.selection.selectableGroup
 import androidx.compose.foundation.selection.toggleable
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.LocalContentColor
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Icon
@@ -118,7 +127,9 @@ import com.songguomusic.app.data.listening.ListeningRecordRepository
 import com.songguomusic.app.data.model.MusicSource
 import com.songguomusic.app.data.plugins.MusicPluginRepository
 import com.songguomusic.app.data.prefs.EmilyVisualSettings
+import com.songguomusic.app.data.prefs.FluidLiveUpdatesFeatureConfig
 import com.songguomusic.app.data.prefs.SettingsRepository
+import com.songguomusic.app.data.prefs.SystemLiveLyricsChannelsConfig
 import com.songguomusic.app.data.prefs.AnimationSpeed
 import com.songguomusic.app.data.prefs.AudioDecoderPreference
 import com.songguomusic.app.data.prefs.AudioTransitionMode
@@ -129,6 +140,7 @@ import com.songguomusic.app.data.prefs.FUSION_CACHE_LIMITS_MB
 import com.songguomusic.app.data.prefs.MAX_CROSSFADE_DURATION_SECONDS
 import com.songguomusic.app.data.prefs.MIN_CROSSFADE_DURATION_SECONDS
 import com.songguomusic.app.displayMaxRefreshRateHz
+import com.songguomusic.app.player.FluidLiveUpdateCoordinator
 import com.songguomusic.app.player.PlayerController
 import com.songguomusic.app.player.formatAudioDecoderStatus
 import com.songguomusic.app.data.prefs.DEFAULT_NEIGHBOR_PREFETCH_COUNT
@@ -167,6 +179,7 @@ class SettingsViewModel @Inject constructor(
     private val settingsRepository: SettingsRepository,
     private val privateAccounts: PrivatePlaybackAccounts,
     private val playerController: PlayerController,
+    private val fluidLiveUpdates: FluidLiveUpdateCoordinator,
     records: ListeningRecordRepository,
     plugins: MusicPluginRepository,
 ) : ViewModel() {
@@ -278,11 +291,64 @@ class SettingsViewModel @Inject constructor(
         viewModelScope.launch { settingsRepository.setAutoSkipUnavailableSongs(enabled) }
     }
 
-    val systemLiveLyricsEnabled: StateFlow<Boolean> = settingsRepository.systemLiveLyricsEnabled
-        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000L), true)
+    val systemLiveLyricsChannels: StateFlow<SystemLiveLyricsChannelsConfig> =
+        settingsRepository.systemLiveLyricsChannelsConfig
+            .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000L), SystemLiveLyricsChannelsConfig())
+
+    val fluidLiveUpdatesFeatures: StateFlow<FluidLiveUpdatesFeatureConfig> =
+        settingsRepository.fluidLiveUpdatesFeatureConfig
+            .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000L), FluidLiveUpdatesFeatureConfig())
 
     fun setSystemLiveLyricsEnabled(enabled: Boolean) {
         viewModelScope.launch { settingsRepository.setSystemLiveLyricsEnabled(enabled) }
+    }
+
+    fun setLiveLyricsColorOsEnabled(enabled: Boolean) {
+        viewModelScope.launch { settingsRepository.setLiveLyricsColorOsEnabled(enabled) }
+    }
+
+    fun setLiveLyricsStandardEnabled(enabled: Boolean) {
+        viewModelScope.launch { settingsRepository.setLiveLyricsStandardEnabled(enabled) }
+    }
+
+    fun setLiveLyricsVivoEnabled(enabled: Boolean) {
+        viewModelScope.launch { settingsRepository.setLiveLyricsVivoEnabled(enabled) }
+    }
+
+    fun setLiveLyricsFlymeEnabled(enabled: Boolean) {
+        viewModelScope.launch { settingsRepository.setLiveLyricsFlymeEnabled(enabled) }
+    }
+
+    fun setLiveLyricsCarWithEnabled(enabled: Boolean) {
+        viewModelScope.launch { settingsRepository.setLiveLyricsCarWithEnabled(enabled) }
+    }
+
+    fun setFluidLiveUpdatesEnabled(enabled: Boolean) {
+        viewModelScope.launch { settingsRepository.setFluidLiveUpdatesEnabled(enabled) }
+    }
+
+    fun setFluidLiveUpdateSleepTimerEnabled(enabled: Boolean) {
+        viewModelScope.launch { settingsRepository.setFluidLiveUpdateSleepTimerEnabled(enabled) }
+    }
+
+    fun setFluidLiveUpdateModelDownloadEnabled(enabled: Boolean) {
+        viewModelScope.launch { settingsRepository.setFluidLiveUpdateModelDownloadEnabled(enabled) }
+    }
+
+    fun setFluidLiveUpdateUpdateDownloadEnabled(enabled: Boolean) {
+        viewModelScope.launch { settingsRepository.setFluidLiveUpdateUpdateDownloadEnabled(enabled) }
+    }
+
+    fun setSuperLyricEnabled(enabled: Boolean) {
+        viewModelScope.launch { settingsRepository.setSuperLyricEnabled(enabled) }
+    }
+
+    fun setExperimentalLiveLyricCapsuleEnabled(enabled: Boolean) {
+        viewModelScope.launch { settingsRepository.setExperimentalLiveLyricCapsuleEnabled(enabled) }
+    }
+
+    internal fun ensureFluidModelObservers() {
+        fluidLiveUpdates.ensureModelResourceObservers()
     }
 
     val onlyLoggedInSearchSources: StateFlow<Boolean> = settingsRepository.onlyLoggedInSearchSources
@@ -381,11 +447,18 @@ internal fun SettingsScreen(
 
     val expansion = rememberSettingsCategoryExpansion()
     val category = expansion.category
+    var activeSubpage by rememberSaveable { mutableStateOf<SettingsSubpage?>(null) }
     val pluginViewModel: PluginManagementViewModel = hiltViewModel(key = "settings-plugin-management")
     val pluginState by pluginViewModel.state.collectAsStateWithLifecycle()
     val pluginOwnsBack = category == SettingsCategory.PLUGINS && pluginState.canGoBack
+    val effectiveSubpage = activeSubpage?.takeIf { it.parent == category }
+    val innerOwnsBack = pluginOwnsBack || effectiveSubpage != null
     val navigateSettingsBack = {
-        if (pluginOwnsBack) pluginViewModel.back() else expansion.close()
+        when {
+            pluginOwnsBack -> pluginViewModel.back()
+            effectiveSubpage != null -> activeSubpage = null
+            else -> expansion.close()
+        }
     }
     val appearancePrepared = rememberSettingsCategoryVisited(category == SettingsCategory.APPEARANCE)
     val listeningPrepared = rememberSettingsCategoryVisited(category == SettingsCategory.LISTENING)
@@ -409,16 +482,22 @@ internal fun SettingsScreen(
             }
         }
     }
+    LaunchedEffect(category) {
+        if (activeSubpage != null && activeSubpage?.parent != category) {
+            activeSubpage = null
+        }
+    }
     LaunchedEffect(topLevelPage, pageRetained) {
         if (topLevelPage && !pageRetained) {
+            activeSubpage = null
             expansion.reset()
             pluginViewModel.resetNavigation()
             categoryListScroll.scrollTo(0)
             topLevelPageScroll.scrollTo(0)
         }
     }
-    LaunchedEffect(topLevelPage, category) {
-        if (topLevelPage && category != null && topLevelPageScroll.value > 0) {
+    LaunchedEffect(topLevelPage, category, effectiveSubpage) {
+        if (topLevelPage && (category != null || effectiveSubpage != null) && topLevelPageScroll.value > 0) {
             topLevelPageScroll.scrollTo(0)
         }
     }
@@ -433,9 +512,12 @@ internal fun SettingsScreen(
         // result registrations stay at page scope even when the detail returns to the menu.
         val appearanceDialogsAllowed = rootCardInteractive && expansion.isDetailInteractive &&
             category == SettingsCategory.APPEARANCE && readyCategory == category
+        val appearanceVisualDialogsAllowed = appearanceDialogsAllowed &&
+            effectiveSubpage == SettingsSubpage.APPEARANCE_VISUAL
+        val appearanceMotionDialogsAllowed = appearanceDialogsAllowed && effectiveSubpage == null
         val homeBackgroundContent: @Composable () -> Unit = if (appearancePrepared) rememberHomeBackgroundSectionContent(
             updateButtonContainerColor, updateButtonBorderColor,
-            showDialogs = appearanceDialogsAllowed)
+            showDialogs = appearanceVisualDialogsAllowed)
             else ({})
         val fontColorContent: @Composable () -> Unit = if (appearancePrepared) {
             val fontColor by viewModel.fontColor.collectAsStateWithLifecycle()
@@ -445,7 +527,7 @@ internal fun SettingsScreen(
                 glassColor = palette.accent,
                 buttonContainerColor = updateButtonContainerColor,
                 buttonBorderColor = updateButtonBorderColor,
-                showDialogs = appearanceDialogsAllowed,
+                showDialogs = appearanceVisualDialogsAllowed,
             )
         } else ({})
         val animationSpeedContent: @Composable () -> Unit = if (appearancePrepared) {
@@ -454,7 +536,7 @@ internal fun SettingsScreen(
                 it.multiplier == LocalSongMotion.current.normalizedAnimationSpeed
             }
             rememberAnimationSpeedSettingContent(
-                animationSpeed, viewModel::setAnimationSpeed, appearanceDialogsAllowed)
+                animationSpeed, viewModel::setAnimationSpeed, appearanceMotionDialogsAllowed)
         } else ({})
         val listeningRecordContent: @Composable () -> Unit = if (listeningPrepared) rememberListeningRecordSectionContent(
             palette, updateButtonContainerColor, updateButtonBorderColor)
@@ -494,7 +576,7 @@ internal fun SettingsScreen(
             }
             SettingsCategoryExpansion(expansion, if (topLevelPage) Modifier.fillMaxWidth()
                 else Modifier.fillMaxWidth().heightIn(min = 440.dp, max = dialogMaxHeight),
-                inputEnabled = categoryInputAllowed, returnDragEnabled = !pluginOwnsBack,
+                inputEnabled = categoryInputAllowed, returnDragEnabled = !innerOwnsBack,
                 wrapDetailHeight = topLevelPage, menuMaxBottomReservePx = if (topLevelPage) 0 else menuReservePx, menu = {
             Column(Modifier.fillMaxWidth()
                 .semantics { testTagsAsResourceId = true }
@@ -502,294 +584,415 @@ internal fun SettingsScreen(
                 .testTag("settings_card")
                 .padding(vertical = 8.dp)) {
                 SettingsCategoryMenu(onRowPositioned = expansion::recordRow) {
-                    if (liveCategoryInputAllowed()) expansion.open(it)
+                    if (liveCategoryInputAllowed()) {
+                        activeSubpage = null
+                        expansion.open(it)
+                    }
                 }
             }
             }, detail = { selectedCategory ->
             CompositionLocalProvider(LocalSettingsDetailStyle provides true) {
             key(selectedCategory) {
         val scroll = rememberScrollState()
+        val detailInteractive = rootCardInteractive && expansion.isDetailInteractive && readyCategory == category
+        val currentSubpage = activeSubpage?.takeIf { it.parent == selectedCategory }
+        LaunchedEffect(currentSubpage) {
+            if (!topLevelPage && scroll.value > 0) scroll.scrollTo(0)
+        }
         Box(Modifier.fillMaxWidth().semantics { testTagsAsResourceId = true }) {
         if (selectedCategory == SettingsCategory.PLUGINS) {
             PluginManagementSection(pluginViewModel, Modifier.fillMaxWidth(),
-                showDialogs = rootCardInteractive && expansion.isDetailInteractive && readyCategory == category,
+                showDialogs = detailInteractive,
                 nestedInScrollContainer = topLevelPage)
-        } else Column(
+        } else {
+            AnimatedContent(
+                targetState = currentSubpage,
+                transitionSpec = {
+                    val enteringChild = targetState != null && initialState == null
+                    val dir = if (enteringChild) 1 else -1
+                    (slideInHorizontally(tween(240, easing = FastOutSlowInEasing)) { dir * it / 4 } +
+                        fadeIn(tween(180))) togetherWith
+                        (slideOutHorizontally(tween(200, easing = FastOutSlowInEasing)) { -dir * it / 5 } +
+                            fadeOut(tween(140)))
+                },
+                label = "SettingsSubpageTransition",
+            ) { pageSub ->
+        Column(
             modifier = Modifier.fillMaxWidth()
                 .then(if (topLevelPage) Modifier else Modifier.heightIn(max = dialogMaxHeight).verticalScroll(scroll))
-                .testTag("settings_scroll_${selectedCategory.name}")
+                .testTag(if (pageSub == null) "settings_scroll_${selectedCategory.name}" else "settings_scroll_${pageSub.name}")
                 .padding(vertical = 8.dp),
         ) {
-            if (selectedCategory == SettingsCategory.APPEARANCE) {
-                SettingsSubgroupHeader("视觉外观", first = true)
-                settingsSection(selectedCategory, "home-background", 12.dp) {
-                    homeBackgroundContent()
-                }
-                settingsSection(selectedCategory, "font-color", 12.dp) {
-                    fontColorContent()
-                }
-                SettingsSubgroupHeader("流畅与动效")
-                settingsSection(selectedCategory, "refresh-rate", 12.dp) {
-                    val refreshMode by viewModel.displayRefreshRatePreference.collectAsStateWithLifecycle()
-                    val view = androidx.compose.ui.platform.LocalView.current
-                    val maxHz = remember(view) { displayMaxRefreshRateHz(view) }
-                    val effectiveMode = refreshMode ?: DisplayRefreshRatePreference.FOLLOW_DISPLAY
-                    val description = when (effectiveMode) {
-                        DisplayRefreshRatePreference.FOLLOW_DISPLAY -> "最高 ${maxHz} fps"
-                        DisplayRefreshRatePreference.LOCKED_HIGH -> "锁定 ${maxHz} fps"
-                        DisplayRefreshRatePreference.POWER_SAVING_60 -> "上限 60 fps"
-                    }
-                    PlaybackChoiceSetting(
-                        title = "画面帧率",
-                        tag = "settings_display_refresh_rate",
-                        value = effectiveMode,
-                        options = DisplayRefreshRatePreference.entries,
-                        label = { it.label },
-                        optionId = { it.storedValue },
-                        description = description,
-                        enabled = refreshMode != null && rootCardInteractive && expansion.isDetailInteractive && readyCategory == category,
-                        onSelect = viewModel::setDisplayRefreshRatePreference,
-                    )
-                }
-                settingsSection(selectedCategory, "animation-speed", 12.dp) {
-                    animationSpeedContent()
-                }
-                settingsSection(selectedCategory, "ai-stage", 12.dp) {
-                    val stage by viewModel.stageVisuals.collectAsStateWithLifecycle(initialValue = null)
-                    StageSettingSwitch(
-                        stage, palette, rootCardInteractive && expansion.isDetailInteractive && readyCategory == category,
-                        viewModel::updateStageVisuals,
-                    )
-                }
-            }
-            if (selectedCategory == SettingsCategory.PLAYBACK) {
-                val playbackSettings by viewModel.playbackInterruptionSettings.collectAsStateWithLifecycle()
-                val detailEnabled = rootCardInteractive && expansion.isDetailInteractive && readyCategory == category
-                SettingsSubgroupHeader("音频与过渡", first = true)
-                settingsSection(selectedCategory, "audio-fade", 12.dp) {
-                    val transitionMode by viewModel.audioTransitionMode.collectAsStateWithLifecycle()
-                    val selectedTransition = transitionMode ?: AudioTransitionMode.CROSSFADE
-                    PlaybackChoiceSetting(
-                        title = "音乐过渡",
-                        tag = "settings_audio_transition_mode",
-                        value = selectedTransition,
-                        options = AudioTransitionMode.entries,
-                        label = { it.label },
-                        optionId = { it.storedValue },
-                        enabled = transitionMode != null && detailEnabled,
-                        onSelect = viewModel::setAudioTransitionMode,
-                    )
-                }
-                val currentTransition by viewModel.audioTransitionMode.collectAsStateWithLifecycle()
-                if ((currentTransition ?: AudioTransitionMode.CROSSFADE) == AudioTransitionMode.CROSSFADE) {
-                    settingsSection(selectedCategory, "audio-crossfade-duration", 12.dp) {
-                        val crossfadeSec by viewModel.crossfadeDurationSeconds.collectAsStateWithLifecycle()
-                        PlaybackChoiceSetting(
-                            title = "交叉时长",
-                            tag = "settings_audio_crossfade_duration",
-                            value = crossfadeSec,
-                            options = (MIN_CROSSFADE_DURATION_SECONDS..MAX_CROSSFADE_DURATION_SECONDS).toList(),
-                            label = { "${it} 秒" },
-                            optionId = Int::toString,
-                            enabled = detailEnabled,
-                            onSelect = viewModel::setCrossfadeDurationSeconds,
-                        )
-                    }
-                } else if (currentTransition == AudioTransitionMode.SMART) {
-                    settingsSection(selectedCategory, "ai-stems", 12.dp) {
-                        StemSettings(palette, detailEnabled)
-                    }
-                    settingsSection(selectedCategory, "fusion-cache-limit", 12.dp) {
-                        val limitMb by viewModel.fusionCacheLimitMb.collectAsStateWithLifecycle()
-                        PlaybackChoiceSetting(
-                            title = "混音缓存上限",
-                            tag = "settings_fusion_cache_limit",
-                            value = limitMb,
-                            options = FUSION_CACHE_LIMITS_MB,
-                            label = { if (it == 0) "关闭" else "$it MB" },
-                            optionId = Int::toString,
-                            enabled = detailEnabled,
-                            menuWidthDp = 136.dp,
-                            onSelect = viewModel::setFusionCacheLimitMb,
-                        )
-                    }
-                    settingsSection(selectedCategory, "fusion-cache-clear", 12.dp) {
-                        ClearMixCacheRow(detailEnabled, viewModel::clearFusionCache)
+            when (selectedCategory) {
+                SettingsCategory.APPEARANCE -> {
+                    when (pageSub) {
+                        null -> {
+                            SettingsSubpageGroupCard(
+                                subpages = listOf(SettingsSubpage.APPEARANCE_VISUAL),
+                                glassShape = glassShape,
+                                enabled = detailInteractive,
+                                onOpen = { activeSubpage = it },
+                            )
+                            SettingsSubgroupHeader("流畅与动效")
+                            settingsSection(selectedCategory, "refresh-rate", 12.dp) {
+                                val refreshMode by viewModel.displayRefreshRatePreference.collectAsStateWithLifecycle()
+                                val view = androidx.compose.ui.platform.LocalView.current
+                                val maxHz = remember(view) { displayMaxRefreshRateHz(view) }
+                                val effectiveMode = refreshMode ?: DisplayRefreshRatePreference.FOLLOW_DISPLAY
+                                val description = when (effectiveMode) {
+                                    DisplayRefreshRatePreference.FOLLOW_DISPLAY -> "最高 ${maxHz} fps"
+                                    DisplayRefreshRatePreference.LOCKED_HIGH -> "锁定 ${maxHz} fps"
+                                    DisplayRefreshRatePreference.POWER_SAVING_60 -> "上限 60 fps"
+                                }
+                                PlaybackChoiceSetting(
+                                    title = "画面帧率",
+                                    tag = "settings_display_refresh_rate",
+                                    value = effectiveMode,
+                                    options = DisplayRefreshRatePreference.entries,
+                                    label = { it.label },
+                                    optionId = { it.storedValue },
+                                    description = description,
+                                    enabled = refreshMode != null && detailInteractive,
+                                    onSelect = viewModel::setDisplayRefreshRatePreference,
+                                )
+                            }
+                            settingsSection(selectedCategory, "animation-speed", 12.dp) {
+                                animationSpeedContent()
+                            }
+                            settingsSection(selectedCategory, "ai-stage", 0.dp) {
+                                val stage by viewModel.stageVisuals.collectAsStateWithLifecycle(initialValue = null)
+                                StageSettingSwitch(
+                                    stage, palette, detailInteractive,
+                                    viewModel::updateStageVisuals,
+                                )
+                            }
+                        }
+                        SettingsSubpage.APPEARANCE_VISUAL -> {
+                            SettingsSubgroupHeader("视觉外观", first = true)
+                            settingsSection(selectedCategory, "home-background", 12.dp) {
+                                homeBackgroundContent()
+                            }
+                            settingsSection(selectedCategory, "font-color", 0.dp) {
+                                fontColorContent()
+                            }
+                        }
+                        else -> Unit
                     }
                 }
-                settingsSection(selectedCategory, "audio-decoder", 12.dp) {
-                    val mode by viewModel.audioDecoderPreference.collectAsStateWithLifecycle()
-                    val decoder by viewModel.activeAudioDecoder.collectAsStateWithLifecycle()
-                    val playing by viewModel.isPlaying.collectAsStateWithLifecycle()
-                    val selectedMode = mode ?: AudioDecoderPreference.SYSTEM
-                    val decoderDescription = formatAudioDecoderStatus(selectedMode, decoder, playing)
-                    PlaybackChoiceSetting(
-                        title = "音频解码",
-                        tag = "settings_audio_decoder",
-                        value = selectedMode,
-                        options = AudioDecoderPreference.entries,
-                        label = { it.label },
-                        optionId = { it.storedValue },
-                        description = decoderDescription,
-                        enabled = mode != null && detailEnabled,
-                        onSelect = viewModel::setAudioDecoderPreference,
-                    )
-                }
-                settingsSection(selectedCategory, "auto-adapt-quality", 12.dp) {
-                    val autoAdaptQuality by viewModel.autoAdaptQualityByNetwork.collectAsStateWithLifecycle()
-                    PlaybackSettingSwitch(
-                        title = "根据网络自动调节音质",
-                        checked = autoAdaptQuality,
-                        tag = "settings_auto_adapt_quality_by_network",
-                        palette = palette,
-                        onChange = viewModel::setAutoAdaptQualityByNetwork,
-                    )
-                }
-                SettingsSubgroupHeader("焦点与后台")
-                settingsSection(selectedCategory, "resume-after-interruption", 12.dp) {
-                    PlaybackSettingSwitch(
-                        title = "打断后自动续播",
-                        checked = playbackSettings.resumeAfterInterruption,
-                        tag = "settings_resume_after_interruption",
-                        palette = palette,
-                        onChange = viewModel::setResumeAfterInterruption,
-                    )
-                }
-                settingsSection(selectedCategory, "concurrent-playback", 12.dp) {
-                    PlaybackSettingSwitch(
-                        title = "允许与其他应用同时播放",
-                        checked = playbackSettings.allowConcurrentPlayback,
-                        tag = "settings_concurrent_playback",
-                        palette = palette,
-                        onChange = viewModel::setAllowConcurrentPlayback,
-                    )
-                }
-                settingsSection(selectedCategory, "background-playback", 12.dp) {
-                    Box(
-                        Modifier.fillMaxWidth().settingsDetailSurface(glassShape)
-                            .testTag("settings_background_playback")
-                            .clickable(role = Role.Button) {
-                                try {
-                                    context.startActivity(Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
-                                        Uri.parse("package:${context.packageName}")))
-                                } catch (_: ActivityNotFoundException) {
-                                    com.songguomusic.app.ui.components.AppNoticeCenter.post("无法打开系统应用设置", failure = true)
+                SettingsCategory.PLAYBACK -> {
+                    val playbackSettings by viewModel.playbackInterruptionSettings.collectAsStateWithLifecycle()
+                    when (pageSub) {
+                        null -> {
+                            SettingsSubpageGroupCard(
+                                subpages = listOf(
+                                    SettingsSubpage.PLAYBACK_AUDIO,
+                                    SettingsSubpage.PLAYBACK_BEHAVIOR,
+                                ),
+                                glassShape = glassShape,
+                                enabled = detailInteractive,
+                                onOpen = { activeSubpage = it },
+                            )
+                            SettingsSubgroupHeader("搜索与扩展")
+                            settingsSection(
+                                selectedCategory,
+                                "logged-in-sources",
+                                if (viewModel.privatePlaybackSources.isNotEmpty()) 12.dp else 0.dp,
+                            ) {
+                                val onlyLoggedInSearchSources by viewModel.onlyLoggedInSearchSources.collectAsStateWithLifecycle()
+                                PlaybackSettingSwitch(
+                                    title = "仅显示已登录搜索源",
+                                    description = "本地音乐始终显示",
+                                    checked = onlyLoggedInSearchSources,
+                                    tag = "settings_only_logged_in_search_sources",
+                                    palette = palette,
+                                    onChange = viewModel::setOnlyLoggedInSearchSources,
+                                )
+                            }
+                            if (viewModel.privatePlaybackSources.isNotEmpty()) {
+                                settingsSection(selectedCategory, "private-playback", 0.dp) {
+                                    val privatePlaybackEnabled by viewModel.privatePlaybackEnabled.collectAsStateWithLifecycle()
+                                    PlaybackSettingSwitch(
+                                        title = "神奇的松果之力",
+                                        checked = privatePlaybackEnabled,
+                                        tag = "settings_private_playback_account",
+                                        palette = palette,
+                                        onChange = viewModel::setPrivatePlaybackEnabled,
+                                        enabled = true,
+                                    )
                                 }
                             }
-                            .padding(horizontal = 18.dp, vertical = 13.dp),
-                    ) {
-                        Text("后台运行设置 ›", style = MaterialTheme.typography.bodyLarge, fontWeight = FontWeight.Medium)
+                        }
+                        SettingsSubpage.PLAYBACK_AUDIO -> {
+                            SettingsSubgroupHeader("过渡与混音", first = true)
+                            settingsSection(selectedCategory, "audio-fade", 12.dp) {
+                                val transitionMode by viewModel.audioTransitionMode.collectAsStateWithLifecycle()
+                                val selectedTransition = transitionMode ?: AudioTransitionMode.CROSSFADE
+                                PlaybackChoiceSetting(
+                                    title = "音乐过渡",
+                                    tag = "settings_audio_transition_mode",
+                                    value = selectedTransition,
+                                    options = AudioTransitionMode.entries,
+                                    label = { it.label },
+                                    optionId = { it.storedValue },
+                                    enabled = transitionMode != null && detailInteractive,
+                                    onSelect = viewModel::setAudioTransitionMode,
+                                )
+                            }
+                            val currentTransition by viewModel.audioTransitionMode.collectAsStateWithLifecycle()
+                            if ((currentTransition ?: AudioTransitionMode.CROSSFADE) == AudioTransitionMode.CROSSFADE) {
+                                settingsSection(selectedCategory, "audio-crossfade-duration", 12.dp) {
+                                    val crossfadeSec by viewModel.crossfadeDurationSeconds.collectAsStateWithLifecycle()
+                                    PlaybackChoiceSetting(
+                                        title = "交叉时长",
+                                        tag = "settings_audio_crossfade_duration",
+                                        value = crossfadeSec,
+                                        options = (MIN_CROSSFADE_DURATION_SECONDS..MAX_CROSSFADE_DURATION_SECONDS).toList(),
+                                        label = { "${it} 秒" },
+                                        optionId = Int::toString,
+                                        enabled = detailInteractive,
+                                        onSelect = viewModel::setCrossfadeDurationSeconds,
+                                    )
+                                }
+                            } else if (currentTransition == AudioTransitionMode.SMART) {
+                                settingsSection(selectedCategory, "ai-stems", 12.dp) {
+                                    StemSettings(palette, detailInteractive)
+                                }
+                                settingsSection(selectedCategory, "fusion-cache-limit", 12.dp) {
+                                    val limitMb by viewModel.fusionCacheLimitMb.collectAsStateWithLifecycle()
+                                    PlaybackChoiceSetting(
+                                        title = "混音缓存上限",
+                                        tag = "settings_fusion_cache_limit",
+                                        value = limitMb,
+                                        options = FUSION_CACHE_LIMITS_MB,
+                                        label = { if (it == 0) "关闭" else "$it MB" },
+                                        optionId = Int::toString,
+                                        enabled = detailInteractive,
+                                        menuWidthDp = 136.dp,
+                                        onSelect = viewModel::setFusionCacheLimitMb,
+                                    )
+                                }
+                                settingsSection(selectedCategory, "fusion-cache-clear", 12.dp) {
+                                    ClearMixCacheRow(detailInteractive, viewModel::clearFusionCache)
+                                }
+                            }
+                            SettingsSubgroupHeader("解码与音质")
+                            settingsSection(selectedCategory, "audio-decoder", 12.dp) {
+                                val mode by viewModel.audioDecoderPreference.collectAsStateWithLifecycle()
+                                val decoder by viewModel.activeAudioDecoder.collectAsStateWithLifecycle()
+                                val playing by viewModel.isPlaying.collectAsStateWithLifecycle()
+                                val selectedMode = mode ?: AudioDecoderPreference.SYSTEM
+                                val decoderDescription = formatAudioDecoderStatus(selectedMode, decoder, playing)
+                                PlaybackChoiceSetting(
+                                    title = "音频解码",
+                                    tag = "settings_audio_decoder",
+                                    value = selectedMode,
+                                    options = AudioDecoderPreference.entries,
+                                    label = { it.label },
+                                    optionId = { it.storedValue },
+                                    description = decoderDescription,
+                                    enabled = mode != null && detailInteractive,
+                                    onSelect = viewModel::setAudioDecoderPreference,
+                                )
+                            }
+                            settingsSection(selectedCategory, "auto-adapt-quality", 0.dp) {
+                                val autoAdaptQuality by viewModel.autoAdaptQualityByNetwork.collectAsStateWithLifecycle()
+                                PlaybackSettingSwitch(
+                                    title = "根据网络自动调节音质",
+                                    checked = autoAdaptQuality,
+                                    tag = "settings_auto_adapt_quality_by_network",
+                                    palette = palette,
+                                    onChange = viewModel::setAutoAdaptQualityByNetwork,
+                                )
+                            }
+                        }
+                        SettingsSubpage.PLAYBACK_BEHAVIOR -> {
+                            SettingsSubgroupHeader("焦点与后台", first = true)
+                            settingsSection(selectedCategory, "resume-after-interruption", 12.dp) {
+                                PlaybackSettingSwitch(
+                                    title = "打断后自动续播",
+                                    checked = playbackSettings.resumeAfterInterruption,
+                                    tag = "settings_resume_after_interruption",
+                                    palette = palette,
+                                    onChange = viewModel::setResumeAfterInterruption,
+                                )
+                            }
+                            settingsSection(selectedCategory, "concurrent-playback", 12.dp) {
+                                PlaybackSettingSwitch(
+                                    title = "允许与其他应用同时播放",
+                                    checked = playbackSettings.allowConcurrentPlayback,
+                                    tag = "settings_concurrent_playback",
+                                    palette = palette,
+                                    onChange = viewModel::setAllowConcurrentPlayback,
+                                )
+                            }
+                            settingsSection(selectedCategory, "background-playback", 12.dp) {
+                                Box(
+                                    Modifier.fillMaxWidth().settingsDetailSurface(glassShape)
+                                        .testTag("settings_background_playback")
+                                        .clickable(role = Role.Button) {
+                                            try {
+                                                context.startActivity(Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
+                                                    Uri.parse("package:${context.packageName}")))
+                                            } catch (_: ActivityNotFoundException) {
+                                                com.songguomusic.app.ui.components.AppNoticeCenter.post("无法打开系统应用设置", failure = true)
+                                            }
+                                        }
+                                        .padding(horizontal = 18.dp, vertical = 13.dp),
+                                ) {
+                                    Text("后台运行设置 ›", style = MaterialTheme.typography.bodyLarge, fontWeight = FontWeight.Medium)
+                                }
+                            }
+                            SettingsSubgroupHeader("队列与预加载")
+                            settingsSection(selectedCategory, "neighbor-prefetch", 12.dp) {
+                                val count by viewModel.neighborPrefetchCount.collectAsStateWithLifecycle()
+                                PlaybackChoiceSetting(
+                                    title = "相邻歌曲预加载", tag = "settings_player_artwork_prefetch", value = count,
+                                    options = (0..MAX_NEIGHBOR_PREFETCH_COUNT).toList(), label = ::neighborPrefetchLabel,
+                                    optionId = Int::toString, stateLabel = if (count == 0) "关闭" else "前后各 ${neighborPrefetchLabel(count)}",
+                                    onSelect = viewModel::setNeighborPrefetchCount,
+                                    enabled = detailInteractive,
+                                )
+                            }
+                            settingsSection(selectedCategory, "auto-skip-unavailable-songs", 0.dp) {
+                                val autoSkipUnavailableSongs by viewModel.autoSkipUnavailableSongs.collectAsStateWithLifecycle()
+                                PlaybackSettingSwitch(
+                                    title = "自动跳过无法播放的歌曲",
+                                    checked = autoSkipUnavailableSongs,
+                                    tag = "settings_auto_skip_unavailable_songs",
+                                    palette = palette,
+                                    onChange = viewModel::setAutoSkipUnavailableSongs,
+                                )
+                            }
+                        }
+                        else -> Unit
                     }
                 }
-                SettingsSubgroupHeader("队列与搜索")
-                settingsSection(selectedCategory, "neighbor-prefetch", 12.dp) {
-                    val count by viewModel.neighborPrefetchCount.collectAsStateWithLifecycle()
-                    PlaybackChoiceSetting(
-                        title = "相邻歌曲预加载", tag = "settings_player_artwork_prefetch", value = count,
-                        options = (0..MAX_NEIGHBOR_PREFETCH_COUNT).toList(), label = ::neighborPrefetchLabel,
-                        optionId = Int::toString, stateLabel = if (count == 0) "关闭" else "前后各 ${neighborPrefetchLabel(count)}",
-                        onSelect = viewModel::setNeighborPrefetchCount,
-                        enabled = detailEnabled,
-                    )
+                SettingsCategory.SYSTEM_LIVE -> {
+                    when (pageSub) {
+                        null -> {
+                            SettingsSubpageGroupCard(
+                                subpages = listOf(
+                                    SettingsSubpage.SYSTEM_DESKTOP_WIDGETS,
+                                    SettingsSubpage.SYSTEM_FLUID_CLOUD,
+                                ),
+                                glassShape = glassShape,
+                                enabled = detailInteractive,
+                                onOpen = { activeSubpage = it },
+                            )
+                        }
+                        SettingsSubpage.SYSTEM_DESKTOP_WIDGETS -> {
+                            settingsSection(selectedCategory, "desktop-widgets", 0.dp) {
+                                DesktopWidgetsSettingsCard(palette = palette)
+                            }
+                        }
+                        SettingsSubpage.SYSTEM_FLUID_CLOUD -> {
+                            SettingsSubgroupHeader("系统歌词", first = true)
+                            settingsSection(selectedCategory, "system-live-lyrics", 14.dp) {
+                                val channels by viewModel.systemLiveLyricsChannels.collectAsStateWithLifecycle()
+                                SystemLiveLyricsHierarchyCard(
+                                    config = channels,
+                                    palette = palette,
+                                    onToggleMaster = viewModel::setSystemLiveLyricsEnabled,
+                                    onToggleColorOs = viewModel::setLiveLyricsColorOsEnabled,
+                                    onToggleStandard = viewModel::setLiveLyricsStandardEnabled,
+                                    onToggleVivo = viewModel::setLiveLyricsVivoEnabled,
+                                    onToggleFlyme = viewModel::setLiveLyricsFlymeEnabled,
+                                    onToggleCarWith = viewModel::setLiveLyricsCarWithEnabled,
+                                    onToggleSuperLyric = viewModel::setSuperLyricEnabled,
+                                )
+                            }
+                            SettingsSubgroupHeader("实况胶囊")
+                            settingsSection(selectedCategory, "fluid-live-updates", 0.dp) {
+                                val channels by viewModel.systemLiveLyricsChannels.collectAsStateWithLifecycle()
+                                val features by viewModel.fluidLiveUpdatesFeatures.collectAsStateWithLifecycle()
+                                LaunchedEffect(Unit) { viewModel.ensureFluidModelObservers() }
+                                FluidLiveUpdatesHierarchyCard(
+                                    config = features,
+                                    liveLyricsMasterEnabled = channels.masterEnabled,
+                                    palette = palette,
+                                    onToggleMaster = viewModel::setFluidLiveUpdatesEnabled,
+                                    onToggleSleepTimer = viewModel::setFluidLiveUpdateSleepTimerEnabled,
+                                    onToggleModelDownload = viewModel::setFluidLiveUpdateModelDownloadEnabled,
+                                    onToggleUpdateDownload = viewModel::setFluidLiveUpdateUpdateDownloadEnabled,
+                                    onToggleExperimentalLyric = viewModel::setExperimentalLiveLyricCapsuleEnabled,
+                                )
+                            }
+                        }
+                        else -> Unit
+                    }
                 }
-                settingsSection(selectedCategory, "auto-skip-unavailable-songs", 12.dp) {
-                    val autoSkipUnavailableSongs by viewModel.autoSkipUnavailableSongs.collectAsStateWithLifecycle()
-                    PlaybackSettingSwitch(
-                        title = "自动跳过无法播放的歌曲",
-                        checked = autoSkipUnavailableSongs,
-                        tag = "settings_auto_skip_unavailable_songs",
-                        palette = palette,
-                        onChange = viewModel::setAutoSkipUnavailableSongs,
-                    )
-                }
-                settingsSection(selectedCategory, "system-live-lyrics", 12.dp) {
-                    val systemLiveLyricsEnabled by viewModel.systemLiveLyricsEnabled.collectAsStateWithLifecycle()
-                    PlaybackSettingSwitch(
-                        title = "流体云与灵动岛歌词",
-                        description = "向 ColorOS 流体云、HyperOS、原子岛、Flyme 及车机同步实时歌词与控制",
-                        checked = systemLiveLyricsEnabled,
-                        tag = "settings_system_live_lyrics",
-                        palette = palette,
-                        onChange = viewModel::setSystemLiveLyricsEnabled,
-                    )
-                }
-                settingsSection(selectedCategory, "logged-in-sources", 12.dp) {
-                    val onlyLoggedInSearchSources by viewModel.onlyLoggedInSearchSources.collectAsStateWithLifecycle()
-                    PlaybackSettingSwitch(
-                        title = "仅显示已登录搜索源",
-                        description = "本地音乐始终显示",
-                        checked = onlyLoggedInSearchSources,
-                        tag = "settings_only_logged_in_search_sources",
-                        palette = palette,
-                        onChange = viewModel::setOnlyLoggedInSearchSources,
-                    )
-                }
-                if (viewModel.privatePlaybackSources.isNotEmpty()) {
-                    SettingsSubgroupHeader("扩展")
-                    settingsSection(selectedCategory, "private-playback", 12.dp) {
-                        val privatePlaybackEnabled by viewModel.privatePlaybackEnabled.collectAsStateWithLifecycle()
+                SettingsCategory.LISTENING -> {
+                    SettingsSubgroupHeader("记录规则", first = true)
+                    settingsSection(selectedCategory, "listening-record", 12.dp) {
+                        listeningRecordContent()
+                    }
+                    settingsSection(selectedCategory, "archive-short-previews", 12.dp) {
+                        val archiveIncludeShortPreviews by viewModel.archiveIncludeShortPreviews.collectAsStateWithLifecycle()
                         PlaybackSettingSwitch(
-                            title = "神奇的松果之力",
-                            checked = privatePlaybackEnabled,
-                            tag = "settings_private_playback_account",
+                            title = "藏馆计入短试听",
+                            description = "不足 45 秒",
+                            checked = archiveIncludeShortPreviews,
+                            tag = "settings_archive_include_short_previews",
                             palette = palette,
-                            onChange = viewModel::setPrivatePlaybackEnabled,
-                            enabled = true,
+                            onChange = viewModel::setArchiveIncludeShortPreviews,
                         )
                     }
+                    SettingsSubgroupHeader("统计音源")
+                    settingsSection(selectedCategory, "listening-calendar-sources", 0.dp) {
+                        val sources by viewModel.listeningCalendarSources.collectAsStateWithLifecycle(initialValue = null)
+                        ListeningCalendarSourceSection(sources, palette, viewModel::setListeningCalendarSourceIncluded)
+                    }
                 }
-            }
-            if (selectedCategory == SettingsCategory.LISTENING) {
-                SettingsSubgroupHeader("记录规则", first = true)
-                settingsSection(selectedCategory, "listening-record", 12.dp) {
-                    listeningRecordContent()
+                SettingsCategory.BACKUP -> {
+                    settingsSection(selectedCategory, "data-backup", 0.dp) {
+                        dataBackupContent()
+                    }
                 }
-                settingsSection(selectedCategory, "archive-short-previews", 12.dp) {
-                    val archiveIncludeShortPreviews by viewModel.archiveIncludeShortPreviews.collectAsStateWithLifecycle()
-                    PlaybackSettingSwitch(
-                        title = "藏馆计入短试听",
-                        description = "不足 45 秒",
-                        checked = archiveIncludeShortPreviews,
-                        tag = "settings_archive_include_short_previews",
-                        palette = palette,
-                        onChange = viewModel::setArchiveIncludeShortPreviews,
-                    )
+                SettingsCategory.UPDATES -> {
+                    when (pageSub) {
+                        null -> {
+                            settingsSection(selectedCategory, "version-update", 12.dp) {
+                                val updateState by updateViewModel.state.collectAsStateWithLifecycle()
+                                UpdateVersionCheckCard(
+                                    updateState = updateState,
+                                    glassShape = glassShape,
+                                    interactive = rootCardInteractive,
+                                    buttonContainerColor = updateButtonContainerColor,
+                                    buttonBorderColor = updateButtonBorderColor,
+                                    onRefreshCheck = { updateViewModel.check(manual = true, showDialog = false) },
+                                    onDownload = updateViewModel::download,
+                                    onCancelDownload = updateViewModel::cancelDownload,
+                                    onInstall = updateViewModel::install,
+                                    onPermissionNeeded = updateViewModel::installationPermissionNeeded,
+                                    onSettingsUnavailable = updateViewModel::installationSettingsUnavailable,
+                                    onOpenNotes = updateViewModel::openNotesDialog,
+                                )
+                            }
+                            settingsSection(selectedCategory, "backup-downloads", 12.dp) {
+                                // Keep the quieter card in the same artwork-derived color family as the primary card.
+                                backupDownloadsContent()
+                            }
+                            SettingsSubpageGroupCard(
+                                subpages = listOf(SettingsSubpage.UPDATES_STATEMENT),
+                                glassShape = glassShape,
+                                enabled = detailInteractive,
+                                onOpen = { activeSubpage = it },
+                            )
+                        }
+                        SettingsSubpage.UPDATES_STATEMENT -> {
+                            settingsSection(selectedCategory, "app-statement", 0.dp) {
+                                AppStatementSettingsContent(
+                                    glassShape = glassShape,
+                                    onResetOnboarding = viewModel::resetOnboardingGuides,
+                                )
+                            }
+                        }
+                        else -> Unit
+                    }
                 }
-                SettingsSubgroupHeader("统计音源")
-                settingsSection(selectedCategory, "listening-calendar-sources", 0.dp) {
-                    val sources by viewModel.listeningCalendarSources.collectAsStateWithLifecycle(initialValue = null)
-                    ListeningCalendarSourceSection(sources, palette, viewModel::setListeningCalendarSourceIncluded)
-                }
+                SettingsCategory.PLUGINS -> Unit
             }
-            settingsSection(selectedCategory, "data-backup", 0.dp) {
-                dataBackupContent()
-            }
-            settingsSection(selectedCategory, "version-update", 12.dp) {
-                val updateState by updateViewModel.state.collectAsStateWithLifecycle()
-                UpdateVersionCheckCard(
-                    updateState = updateState,
-                    glassShape = glassShape,
-                    interactive = rootCardInteractive,
-                    buttonContainerColor = updateButtonContainerColor,
-                    buttonBorderColor = updateButtonBorderColor,
-                    onRefreshCheck = { updateViewModel.check(manual = true, showDialog = false) },
-                    onDownload = updateViewModel::download,
-                    onCancelDownload = updateViewModel::cancelDownload,
-                    onInstall = updateViewModel::install,
-                    onPermissionNeeded = updateViewModel::installationPermissionNeeded,
-                    onSettingsUnavailable = updateViewModel::installationSettingsUnavailable,
-                    onOpenNotes = updateViewModel::openNotesDialog,
-                )
-            }
-            settingsSection(selectedCategory, "backup-downloads", 0.dp) {
-                // Keep the quieter card in the same artwork-derived color family as the primary card.
-                backupDownloadsContent()
-            }
-            settingsSection(selectedCategory, "app-statement", 0.dp) {
-                AppStatementSettingsContent(
-                    glassShape = glassShape,
-                    onResetOnboarding = viewModel::resetOnboardingGuides,
-                )
+        }
             }
         }
         }
@@ -799,11 +1002,11 @@ internal fun SettingsScreen(
             }
         }
         if (topLevelPage) {
-            SettingsTopLevelFrame(expansion, pluginOwnsBack, pageActive, topLevelPageScroll, contentBottomPadding,
+            SettingsTopLevelFrame(expansion, effectiveSubpage, innerOwnsBack, pageActive, topLevelPageScroll, contentBottomPadding,
                 collapsedBottomPadding, browseBottomPadding, navigateSettingsBack, onDismiss, windowOverlay, settingsContent)
         } else {
             LiquidGlassDialogFrame(
-                title = category?.title ?: "设置", song = null, glassColor = playbackGlassColor,
+                title = effectiveSubpage?.title ?: category?.title ?: "设置", song = null, glassColor = playbackGlassColor,
                 onDismiss = onDismiss,
                 dismissEnabled = true,
                 inputHandoff = inputHandoff,
@@ -817,12 +1020,19 @@ internal fun SettingsScreen(
                 motionSourceKey = SettingsCardSourceKey,
                 dimBackdrop = false,
                 onNavigateBack = navigateSettingsBack,
-                childOwnsNextBack = { expansion.ownsBack },
-                inPlaceBackGesture = if (pluginOwnsBack) null else GlassInPlaceBackGesture(
+                childOwnsNextBack = { expansion.ownsBack || effectiveSubpage != null },
+                inPlaceBackGesture = if (innerOwnsBack) null else GlassInPlaceBackGesture(
                     expansion::beginBackPreview, expansion::previewBack, expansion::cancelBackPreview,
                     onCommitted = expansion::commitBackPreview),
                 headerContent = { close, enabled ->
-                    SettingsNavigationHeader(category, { expansion.headingProgress }, close, enabled)
+                    SettingsNavigationHeader(
+                        category = category,
+                        progress = { expansion.headingProgress },
+                        onDismiss = close,
+                        enabled = enabled,
+                        subpage = effectiveSubpage,
+                        onNavigateBack = navigateSettingsBack,
+                    )
                 },
                 windowOverlay = windowOverlay,
             ) { settingsContent() }
@@ -833,7 +1043,8 @@ internal fun SettingsScreen(
 @Composable
 private fun SettingsTopLevelFrame(
     expansion: SettingsCategoryExpansionState,
-    pluginOwnsBack: Boolean,
+    subpage: SettingsSubpage?,
+    innerOwnsBack: Boolean,
     pageActive: Boolean,
     pageScroll: ScrollState,
     contentBottomPadding: Dp,
@@ -845,8 +1056,8 @@ private fun SettingsTopLevelFrame(
     content: @Composable () -> Unit,
 ) {
     BackHandler(enabled = pageActive && !expansion.ownsBack, onBack = onDismiss)
-    BackHandler(enabled = pageActive && expansion.ownsBack && pluginOwnsBack, onBack = onNavigateBack)
-    PredictiveBackHandler(enabled = pageActive && expansion.ownsBack && !pluginOwnsBack) { events ->
+    BackHandler(enabled = pageActive && expansion.ownsBack && innerOwnsBack, onBack = onNavigateBack)
+    PredictiveBackHandler(enabled = pageActive && expansion.ownsBack && !innerOwnsBack) { events ->
         expansion.beginBackPreview()
         try {
             events.collect { expansion.previewBack(it.progress) }
@@ -868,8 +1079,16 @@ private fun SettingsTopLevelFrame(
                         .statusBarsPadding()
                         .padding(horizontal = 12.dp),
                 ) {
-                    SettingsNavigationHeader(expansion.category, { expansion.headingProgress },
-                        onDismiss = {}, enabled = pageActive, showDismiss = false, pageHeader = true)
+                    SettingsNavigationHeader(
+                        category = expansion.category,
+                        progress = { expansion.headingProgress },
+                        onDismiss = {},
+                        enabled = pageActive,
+                        showDismiss = false,
+                        pageHeader = true,
+                        subpage = subpage,
+                        onNavigateBack = onNavigateBack,
+                    )
                     Box(Modifier.fillMaxWidth().testTag("settings_liquid_card")) {
                         val cardBackdropLayer = rememberGraphicsLayer()
                         val cardBackdrop = remember(cardBackdropLayer) {
@@ -886,6 +1105,7 @@ private fun SettingsTopLevelFrame(
                             SettingsCategory.BACKUP,
                             SettingsCategory.APPEARANCE,
                             SettingsCategory.PLAYBACK,
+                            SettingsCategory.SYSTEM_LIVE,
                             SettingsCategory.LISTENING,
                             SettingsCategory.PLUGINS,
                         )
@@ -939,6 +1159,35 @@ private fun rememberSettingsCategoryVisited(selected: Boolean): Boolean {
     var visited by rememberSaveable { mutableStateOf(false) }
     SideEffect { if (selected && !visited) visited = true }
     return selected || visited
+}
+
+@Composable
+private fun SettingsSubpageGroupCard(
+    subpages: List<SettingsSubpage>,
+    glassShape: RoundedCornerShape,
+    enabled: Boolean,
+    onOpen: (SettingsSubpage) -> Unit,
+) {
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .settingsDetailSurface(glassShape),
+    ) {
+        subpages.forEachIndexed { index, subpage ->
+            if (index > 0) {
+                HorizontalDivider(
+                    modifier = Modifier.padding(horizontal = 18.dp),
+                    thickness = 0.6.dp,
+                    color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.10f),
+                )
+            }
+            SettingsSubpageEntryRow(
+                subpage = subpage,
+                enabled = enabled,
+                onClick = { onOpen(subpage) },
+            )
+        }
+    }
 }
 
 @Composable

@@ -1,7 +1,13 @@
 package com.songguomusic.app.ui.screens.settings
 
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.slideInHorizontally
+import androidx.compose.animation.slideOutHorizontally
 import androidx.compose.foundation.layout.*
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.KeyboardArrowLeft
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
@@ -61,6 +67,8 @@ internal fun SettingsNavigationHeader(
     enabled: Boolean,
     showDismiss: Boolean = true,
     pageHeader: Boolean = false,
+    subpage: SettingsSubpage? = null,
+    onNavigateBack: (() -> Unit)? = null,
 ) {
     val latestProgress by rememberUpdatedState(progress)
     val detail by remember { derivedStateOf { latestProgress() >= HeadingHandoff } }
@@ -70,6 +78,12 @@ internal fun SettingsNavigationHeader(
             if (pageHeader) it.copy(fontSize = PageHeaderMetrics.PageTitleSize,
                 lineHeight = PageHeaderMetrics.PageTitleLineHeight) else it
         }
+    val activeTitle = if (detail) {
+        subpage?.title ?: category?.title ?: "设置"
+    } else {
+        "设置"
+    }
+    val showBackButton = detail && (category != null || subpage != null) && onNavigateBack != null
     Row(
         Modifier.fillMaxWidth()
             .padding(
@@ -80,9 +94,30 @@ internal fun SettingsNavigationHeader(
             ),
         verticalAlignment = Alignment.CenterVertically,
     ) {
+        AnimatedVisibility(
+            visible = showBackButton,
+            enter = fadeIn() + slideInHorizontally { -it / 2 },
+            exit = fadeOut() + slideOutHorizontally { -it / 2 },
+        ) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                GlassIconButton(
+                    onClick = { onNavigateBack?.invoke() },
+                    enabled = enabled,
+                    modifier = Modifier.size(36.dp).testTag("settings_header_back"),
+                ) {
+                    Icon(
+                        imageVector = Icons.AutoMirrored.Filled.KeyboardArrowLeft,
+                        contentDescription = "返回上一级",
+                        modifier = Modifier.size(22.dp),
+                        tint = ink.copy(alpha = 0.86f),
+                    )
+                }
+                Spacer(Modifier.width(6.dp))
+            }
+        }
         Box(Modifier.weight(1f).heightIn(min = 40.dp), contentAlignment = Alignment.CenterStart) {
             Text(
-                text = category?.title?.takeIf { detail } ?: "设置",
+                text = activeTitle,
                 modifier = Modifier.testTag("settings_header_title").graphicsLayer {
                     val pose = settingsHeadingPose(latestProgress())
                     transformOrigin = TransformOrigin(0f, .5f)

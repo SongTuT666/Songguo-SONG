@@ -343,8 +343,8 @@ class Update10FeatureTest {
     fun postUpdateReleaseNotesMatchesBuildConfigAndShowsOnceOnUpgrade() {
         assertEquals(BuildConfig.VERSION_CODE, com.songguomusic.app.update.CurrentVersionReleaseNotes.VERSION_CODE)
         assertEquals(BuildConfig.VERSION_NAME, com.songguomusic.app.update.CurrentVersionReleaseNotes.VERSION_NAME)
-        assertTrue(com.songguomusic.app.update.CurrentVersionReleaseNotes.MARKDOWN.contains("小情歌"))
-        assertTrue(com.songguomusic.app.update.CurrentVersionReleaseNotes.MARKDOWN.contains("粒子封面"))
+        assertTrue(com.songguomusic.app.update.CurrentVersionReleaseNotes.MARKDOWN.contains("桌面小组件"))
+        assertTrue(com.songguomusic.app.update.CurrentVersionReleaseNotes.MARKDOWN.contains("流体云"))
         assertTrue(
             com.songguomusic.app.update.shouldShowPostUpdateReleaseNotes(
                 statementAcknowledged = true,

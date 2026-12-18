@@ -240,14 +240,17 @@ open class SystemFavoritePlayer(player: Player) : ForwardingPlayer(player) {
         }
 
         if (matchesLiveSong && !live.wholeLrc.isNullOrBlank()) {
-            if (live.includeCarLine) {
-                nextExtras.putString(UCAR_LYRICS_WHOLE_KEY, live.wholeLrc)
-                nextExtras.putLong(UCAR_LYRICS_STATUS_KEY, 0L)
-            } else {
-                if (nextExtras.containsKey(UCAR_LYRICS_WHOLE_KEY)) nextExtras.remove(UCAR_LYRICS_WHOLE_KEY)
-                if (nextExtras.containsKey(UCAR_LYRICS_STATUS_KEY)) nextExtras.remove(UCAR_LYRICS_STATUS_KEY)
-            }
             nextExtras.putString(FRAMEWORK_LYRICS_KEY, live.wholeLrc)
+            extrasTouched = true
+        } else if (nextExtras.containsKey(FRAMEWORK_LYRICS_KEY)) {
+            nextExtras.remove(FRAMEWORK_LYRICS_KEY)
+            extrasTouched = true
+        }
+
+        val effectiveCarWhole = live.carWholeLrc ?: live.wholeLrc
+        if (matchesLiveSong && live.includeCarLine && !effectiveCarWhole.isNullOrBlank()) {
+            nextExtras.putString(UCAR_LYRICS_WHOLE_KEY, effectiveCarWhole)
+            nextExtras.putLong(UCAR_LYRICS_STATUS_KEY, 0L)
             extrasTouched = true
         } else {
             if (nextExtras.containsKey(UCAR_LYRICS_WHOLE_KEY)) {
@@ -256,10 +259,6 @@ open class SystemFavoritePlayer(player: Player) : ForwardingPlayer(player) {
             }
             if (nextExtras.containsKey(UCAR_LYRICS_STATUS_KEY)) {
                 nextExtras.remove(UCAR_LYRICS_STATUS_KEY)
-                extrasTouched = true
-            }
-            if (nextExtras.containsKey(FRAMEWORK_LYRICS_KEY)) {
-                nextExtras.remove(FRAMEWORK_LYRICS_KEY)
                 extrasTouched = true
             }
         }
@@ -284,6 +283,14 @@ open class SystemFavoritePlayer(player: Player) : ForwardingPlayer(player) {
             .setOverallRating(heartRating)
         if (extrasTouched || extras != null) {
             builder.setExtras(nextExtras)
+        }
+        // Brief invisible zero-width title token when ColorOS native media-card lyrics are turned off
+        // mid-song, causing ColorOS MediaSeedling to drop its cached `extra.lyric` before restoring clean title.
+        if (matchesLiveSong && live.titleResetPulse) {
+            val baseTitle = title?.toString().orEmpty()
+            if (baseTitle.isNotEmpty() && !baseTitle.endsWith('\u200B')) {
+                builder.setTitle("$baseTitle\u200B")
+            }
         }
         // Media3 1.11 MediaMetadata.equals() ignores Bundle extras contents, which would cause
         // MediaSessionLegacyStub.updateMetadataIfChanged() to swallow async lyricInfo updates.

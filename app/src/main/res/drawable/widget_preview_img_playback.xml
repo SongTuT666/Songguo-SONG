@@ -1,0 +1,74 @@
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:aapt="http://schemas.android.com/aapt"
+    android:width="320dp"
+    android:height="160dp"
+    android:viewportWidth="320"
+    android:viewportHeight="160">
+    <!-- Liquid Glass Aurora Card -->
+    <path android:pathData="M24,0 H296 A24,24 0 0 1 320,24 V136 A24,24 0 0 1 296,160 H24 A24,24 0 0 1 0,136 V24 A24,24 0 0 1 24,0 Z">
+        <aapt:attr name="android:fillColor">
+            <gradient
+                android:startX="0"
+                android:startY="0"
+                android:endX="320"
+                android:endY="160"
+                android:type="linear">
+                <item android:color="#FF2B4664" android:offset="0.0" />
+                <item android:color="#FF1E2B42" android:offset="0.52" />
+                <item android:color="#FF3D2948" android:offset="1.0" />
+            </gradient>
+        </aapt:attr>
+    </path>
+    <!-- Specular rim -->
+    <path
+        android:fillColor="@android:color/transparent"
+        android:strokeColor="#52FFFFFF"
+        android:strokeWidth="1.5"
+        android:pathData="M24,1 H296 A23,23 0 0 1 319,24 V136 A23,23 0 0 1 296,159 H24 A23,23 0 0 1 1,136 V24 A23,23 0 0 1 24,1 Z" />
+    <!-- Album artwork tile -->
+    <path android:pathData="M30,18 H80 A12,12 0 0 1 92,30 V80 A12,12 0 0 1 80,92 H30 A12,12 0 0 1 18,80 V30 A12,12 0 0 1 30,18 Z">
+        <aapt:attr name="android:fillColor">
+            <gradient
+                android:startX="18"
+                android:startY="18"
+                android:endX="92"
+                android:endY="92"
+                android:type="linear">
+                <item android:color="#FF78B9FF" android:offset="0.0" />
+                <item android:color="#FFA678F2" android:offset="1.0" />
+            </gradient>
+        </aapt:attr>
+    </path>
+    <path
+        android:fillColor="#E6FFFFFF"
+        android:pathData="M64,37 L47,41 V62 A6,5 0 1 0 51,67 V49 L60,47 V59 A6,5 0 1 0 64,64 Z" />
+    <!-- Title + Platform Source Mark on right / Artist / Lyric -->
+    <path android:fillColor="#F2FFFFFF" android:pathData="M110,27 H262 A5,5 0 0 1 262,37 H110 A5,5 0 0 1 110,27 Z" />
+    <path android:fillColor="#FFE83A3A" android:pathData="M291,24 A8,8 0 1 1 290.9,24 Z" />
+    <path android:fillColor="#99FFFFFF" android:pathData="M110,48 H206 A4,4 0 0 1 206,56 H110 A4,4 0 0 1 110,48 Z" />
+    <path android:fillColor="#B8BCE0FF" android:pathData="M110,69 H278 A3.5,3.5 0 0 1 278,76 H110 A3.5,3.5 0 0 1 110,69 Z" />
+    <!-- Bottom-left Hollow Iridescent Pinecone Emblem -->
+    <path
+        android:fillColor="@android:color/transparent"
+        android:strokeColor="#FFF7C873"
+        android:strokeWidth="1.6"
+        android:pathData="M34,113 C26,119 25,133 34,139 C43,133 42,119 34,113 Z M27,123 C31,128 37,128 41,123 M28,131 C31,135 37,135 40,131" />
+    <!-- 5 Uniform-Size Aligned Soft-Liquid Controls: Mode / Prev / Play / Next / Heart -->
+    <!-- Mode -->
+    <path
+        android:fillColor="@android:color/transparent"
+        android:strokeColor="#CCFFFFFF"
+        android:strokeWidth="2"
+        android:strokeLineCap="round"
+        android:pathData="M78,121 H94 M78,131 H94" />
+    <!-- Prev -->
+    <path android:fillColor="#F2FFFFFF" android:pathData="M127,118 H130 V134 H127 Z M142,118 L131,126 L142,134 Z" />
+    <!-- Play (uniform height with siblings) -->
+    <path android:fillColor="#FFFFFFFF" android:pathData="M179,118 L194,126 L179,134 Z" />
+    <!-- Next -->
+    <path android:fillColor="#F2FFFFFF" android:pathData="M227,118 L238,126 L227,134 Z M239,118 H242 V134 H239 Z" />
+    <!-- Heart -->
+    <path
+        android:fillColor="#FFFF7085"
+        android:pathData="M286,134 C281.5,129.8 278,126.7 278,123.3 C278,120.7 280.1,118.6 282.7,118.6 C284.2,118.6 285.5,119.4 286,120.6 C286.5,119.4 287.8,118.6 289.3,118.6 C291.9,118.6 294,120.7 294,123.3 C294,126.7 290.5,129.8 286,134 Z" />
+</vector>

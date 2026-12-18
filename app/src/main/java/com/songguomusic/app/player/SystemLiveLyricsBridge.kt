@@ -9,8 +9,11 @@ import androidx.media3.common.Player
 import androidx.media3.common.util.UnstableApi
 import com.songguomusic.app.data.model.LyricDocument
 import com.songguomusic.app.data.model.Song
+import com.songguomusic.app.data.prefs.FluidLiveUpdatesFeatureConfig
 import com.songguomusic.app.data.prefs.SettingsRepository
+import com.songguomusic.app.data.prefs.SystemLiveLyricsChannelsConfig
 import com.songguomusic.app.data.repository.LyricsRepository
+import com.songguomusic.app.widget.SongWidgetUpdater
 import dagger.hilt.android.qualifiers.ApplicationContext
 import java.util.concurrent.atomic.AtomicLong
 import javax.inject.Inject
@@ -39,12 +42,14 @@ internal data class SystemLiveMetadataState(
     val songKey: String? = null,
     val lyricInfoJson: String? = null,
     val wholeLrc: String? = null,
+    val carWholeLrc: String? = null,
     val currentLine: String? = null,
     val includeCarLine: Boolean = false,
     val hasAnyTranslation: Boolean = false,
     val translationEnabled: Boolean = true,
     val vivoDevice: Boolean = false,
     val vivoLoopMode: Long = 1L,
+    val titleResetPulse: Boolean = false,
     val revision: Long = 0L,
 ) {
     companion object {
@@ -52,9 +57,50 @@ internal data class SystemLiveMetadataState(
     }
 }
 
+internal data class SystemLiveLyricEmitPolicy(
+    val emitColorOsPayload: Boolean,
+    val emitAnyLyricInfo: Boolean,
+    val emitFrameworkLyrics: Boolean,
+    val emitCarWholeLrc: Boolean,
+)
+
+/**
+ * Resolves exact MediaMetadata lyric emission lanes without leaking `android.media.metadata.LYRICS`
+ * via the CarWith toggle when native ColorOS media-card lyrics are turned off.
+ */
+internal fun resolveSystemLiveLyricEmitPolicy(
+    isColorOs: Boolean,
+    channels: SystemLiveLyricsChannelsConfig,
+    carConnected: Boolean,
+): SystemLiveLyricEmitPolicy {
+    val emitColorOsPayload = channels.masterEnabled && channels.colorOs
+    val emitAnyLyricInfo = channels.masterEnabled &&
+        (if (isColorOs) channels.colorOs else (channels.colorOs || channels.standard))
+    val emitFrameworkLyrics = channels.masterEnabled &&
+        (if (isColorOs) channels.colorOs else channels.standard)
+    val emitCarWholeLrc = channels.masterEnabled && channels.carWith && carConnected
+    return SystemLiveLyricEmitPolicy(
+        emitColorOsPayload = emitColorOsPayload,
+        emitAnyLyricInfo = emitAnyLyricInfo,
+        emitFrameworkLyrics = emitFrameworkLyrics,
+        emitCarWholeLrc = emitCarWholeLrc,
+    )
+}
+
+internal enum class SystemLyricChannelKind {
+    COLOROS,
+    STANDARD,
+    VIVO,
+    FLYME,
+    CARWITH,
+    SUPER_LYRIC,
+}
+
 internal object SystemIslandCapabilities {
     private val colorOsManufacturers = setOf("oppo", "oneplus", "realme")
     private val vivoManufacturers = setOf("vivo", "iqoo")
+    private val xiaomiManufacturers = setOf("xiaomi", "redmi", "poco")
+    private val meizuManufacturers = setOf("meizu")
 
     fun isColorOsDevice(): Boolean {
         val mfr = Build.MANUFACTURER.orEmpty().lowercase()
@@ -68,6 +114,52 @@ internal object SystemIslandCapabilities {
         val mfr = Build.MANUFACTURER.orEmpty().lowercase()
         val brand = Build.BRAND.orEmpty().lowercase()
         return mfr in vivoManufacturers || brand in vivoManufacturers
+    }
+
+    fun isXiaomiDevice(): Boolean {
+        val mfr = Build.MANUFACTURER.orEmpty().lowercase()
+        val brand = Build.BRAND.orEmpty().lowercase()
+        if (mfr in xiaomiManufacturers || brand in xiaomiManufacturers) return true
+        return readSystemProperty("ro.mi.os.version.name").isNotBlank() ||
+            readSystemProperty("ro.miui.ui.version.name").isNotBlank()
+    }
+
+    fun isMeizuDevice(): Boolean {
+        val mfr = Build.MANUFACTURER.orEmpty().lowercase()
+        val brand = Build.BRAND.orEmpty().lowercase()
+        if (mfr in meizuManufacturers || brand in meizuManufacturers) return true
+        return Build.DISPLAY.orEmpty().contains("flyme", ignoreCase = true)
+    }
+
+    fun detectedPrimaryChannel(): SystemLyricChannelKind = when {
+        isColorOsDevice() -> SystemLyricChannelKind.COLOROS
+        isVivoDevice() -> SystemLyricChannelKind.VIVO
+        isMeizuDevice() -> SystemLyricChannelKind.FLYME
+        else -> SystemLyricChannelKind.STANDARD
+    }
+
+    fun detectedRomDisplayLabel(): String {
+        if (isColorOsDevice()) {
+            val raw = readSystemProperty("ro.build.version.oplusrom")
+                .ifBlank { readSystemProperty("ro.build.version.opporom") }
+            val major = Regex("""\d+""").find(raw)?.value
+            return if (major != null) "ColorOS $major" else "ColorOS"
+        }
+        if (isXiaomiDevice()) {
+            val hyper = readSystemProperty("ro.mi.os.version.name")
+            if (hyper.isNotBlank()) return "HyperOS ${Regex("""\d+""").find(hyper)?.value.orEmpty()}".trim()
+            return "HyperOS / MIUI"
+        }
+        if (isVivoDevice()) {
+            val origin = readSystemProperty("ro.vivo.os.build.display.id")
+            return if (origin.contains("OriginOS", ignoreCase = true)) {
+                "OriginOS ${Regex("""\d+""").find(origin)?.value.orEmpty()}".trim()
+            } else {
+                "OriginOS / vivo"
+            }
+        }
+        if (isMeizuDevice()) return "Flyme"
+        return "Android ${Build.VERSION.RELEASE ?: Build.VERSION.SDK_INT}"
     }
 
     fun hasProjectedCarDisplay(context: Context): Boolean = runCatching {
@@ -100,6 +192,8 @@ class SystemLiveLyricsBridge @Inject constructor(
     @ApplicationContext private val context: Context,
     private val lyricsRepository: LyricsRepository,
     private val settingsRepository: SettingsRepository,
+    private val fluidLiveUpdates: FluidLiveUpdateCoordinator,
+    private val widgetUpdater: SongWidgetUpdater,
 ) {
     companion object {
         private const val TAG = "SystemLiveLyrics"
@@ -113,10 +207,13 @@ class SystemLiveLyricsBridge @Inject constructor(
     internal val state: StateFlow<SystemLiveMetadataState> = _state.asStateFlow()
 
     @Volatile private var activeDocument: LyricDocument? = null
+    @Volatile private var activeSong: Song? = null
     @Volatile private var activeSongKey: String? = null
+    @Volatile private var lastColorOsLyricSongKey: String? = null
     @Volatile private var activeOffsetMs: Long = 0L
     @Volatile private var activeTranslationEnabled: Boolean = true
-    @Volatile private var activeEnabled: Boolean = true
+    @Volatile private var activeChannels: SystemLiveLyricsChannelsConfig = SystemLiveLyricsChannelsConfig()
+    @Volatile private var activeFluidFeatures: FluidLiveUpdatesFeatureConfig = FluidLiveUpdatesFeatureConfig()
 
     private var lineTickerJob: Job? = null
     private var attachedPlayer: Player? = null
@@ -154,19 +251,26 @@ class SystemLiveLyricsBridge @Inject constructor(
                 .flatMapLatest { key ->
                     if (key.isBlank()) flowOf(0L) else settingsRepository.trackLyricOffset(key)
                 }
-            val lyricConfigFlow = combine(
-                settingsRepository.systemLiveLyricsEnabled,
+            val baseConfigFlow = combine(
+                settingsRepository.systemLiveLyricsChannelsConfig,
                 settingsRepository.showLyricsTranslation,
                 settingsRepository.lyricsOffsetMs,
                 trackOffsetFlow,
                 playerController.playMode,
-            ) { enabled, showTrans, globalOffset, trackOffset, playMode ->
+            ) { channels, showTrans, globalOffset, trackOffset, playMode ->
                 LiveLyricsConfig(
-                    enabled = enabled,
+                    channels = channels,
+                    fluidFeatures = FluidLiveUpdatesFeatureConfig(),
                     showTranslation = showTrans,
                     offsetMs = globalOffset + trackOffset,
                     playMode = playMode,
                 )
+            }
+            val lyricConfigFlow = combine(
+                baseConfigFlow,
+                settingsRepository.fluidLiveUpdatesFeatureConfig,
+            ) { base, fluidFeatures ->
+                base.copy(fluidFeatures = fluidFeatures)
             }.distinctUntilChanged()
 
             combine(
@@ -176,27 +280,54 @@ class SystemLiveLyricsBridge @Inject constructor(
                 lyricConfigFlow,
             ) { song, config -> song to config }
                 .collectLatest { (song, config) ->
-                    activeEnabled = config.enabled
+                    val channels = config.channels
+                    val fluidFeatures = config.fluidFeatures
+                    activeChannels = channels
+                    activeFluidFeatures = fluidFeatures
                     activeTranslationEnabled = config.showTranslation
                     activeOffsetMs = config.offsetMs
-                    FlymeLyricBridge.setEnabled(context, config.enabled)
+                    activeSong = song
 
-                    if (song == null || !config.enabled) {
+                    val flymeAllowed = channels.masterEnabled && channels.flyme
+                    val vivoAllowed = isVivo && channels.masterEnabled && channels.vivo
+                    val carAllowed = channels.masterEnabled && channels.carWith
+                    val superLyricAllowed = channels.masterEnabled && channels.superLyric
+                    // Independent from system media card lyric toggle so both lyric cards can be toggled individually.
+                    val expCapsuleAllowed = fluidFeatures.masterEnabled &&
+                        fluidFeatures.experimentalLyric &&
+                        FluidLiveUpdatePublisher.isPlatformSupported()
+                    val widgetLyricsActive = widgetUpdater.hasAnyPlaybackWidget()
+
+                    FlymeLyricBridge.setEnabled(context, flymeAllowed)
+
+                    if (song == null || (!channels.masterEnabled && !expCapsuleAllowed && !widgetLyricsActive)) {
                         activeDocument = null
-                        activeSongKey = song?.stableKey
+                        val songKeyOrNull = song?.stableKey
+                        val needMidSongColorOsFlush = isColorOs && songKeyOrNull != null && lastColorOsLyricSongKey == songKeyOrNull
+                        lastColorOsLyricSongKey = null
+                        activeSongKey = songKeyOrNull
                         FlymeLyricBridge.clear()
+                        SuperLyricBridge.clear()
+                        fluidLiveUpdates.clearExperimentalLyric()
+                        widgetUpdater.onLiveLyricLine(songKeyOrNull, null)
                         lineTickerJob?.cancel()
-                        publishState(
-                            SystemLiveMetadataState(
-                                songKey = song?.stableKey,
-                                hasAnyTranslation = false,
-                                translationEnabled = config.showTranslation,
-                                vivoDevice = isVivo,
-                                vivoLoopMode = playModeToVivoLoopMode(config.playMode),
-                                revision = revisionCounter.incrementAndGet(),
-                            ),
-                            onStateChanged,
+                        val clearedState = SystemLiveMetadataState(
+                            songKey = songKeyOrNull,
+                            hasAnyTranslation = false,
+                            translationEnabled = config.showTranslation,
+                            vivoDevice = vivoAllowed,
+                            vivoLoopMode = playModeToVivoLoopMode(config.playMode),
+                            revision = revisionCounter.incrementAndGet(),
                         )
+                        if (needMidSongColorOsFlush) {
+                            // Pulse an invisible zero-width title token briefly so ColorOS MediaSeedling
+                            // drops its per-song cached `extra.lyric` immediately without waiting for next track.
+                            publishState(clearedState.copy(titleResetPulse = true), onStateChanged)
+                            delay(120L)
+                            publishState(clearedState.copy(titleResetPulse = false, revision = revisionCounter.incrementAndGet()), onStateChanged)
+                        } else {
+                            publishState(clearedState, onStateChanged)
+                        }
                         return@collectLatest
                     }
 
@@ -219,14 +350,16 @@ class SystemLiveLyricsBridge @Inject constructor(
                         lineTickerJob = null
                         activeDocument = null
                         FlymeLyricBridge.clear()
+                        fluidLiveUpdates.clearExperimentalLyric()
                         if (prefetchedDoc == null) {
+                            SuperLyricBridge.clear()
                             // Clear previous track's lyricInfo immediately while new lyrics load
                             publishState(
                                 SystemLiveMetadataState(
                                     songKey = songKey,
                                     hasAnyTranslation = false,
                                     translationEnabled = config.showTranslation,
-                                    vivoDevice = isVivo,
+                                    vivoDevice = vivoAllowed,
                                     vivoLoopMode = playModeToVivoLoopMode(config.playMode),
                                     revision = revisionCounter.incrementAndGet(),
                                 ),
@@ -251,51 +384,112 @@ class SystemLiveLyricsBridge @Inject constructor(
                     }
                     activeDocument = document
 
-                    val rev = revisionCounter.incrementAndGet()
-                    val (lyricInfo, wholeLrc) = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Default) {
-                        val plainLrc = document?.let {
-                            buildPlainLrc(it.lines, offsetMs = config.offsetMs, includeInlineTranslation = false)
-                        }?.takeIf(String::isNotBlank)
-                        val infoJson = buildLyricInfoJson(
-                            songName = song.title,
-                            artist = song.displayArtist,
-                            songId = song.remoteId ?: song.stableKey,
+                    if (superLyricAllowed) {
+                        SuperLyricBridge.publish(
+                            song = song,
                             document = document,
                             includeTranslation = config.showTranslation,
                             includeRoma = true,
                             offsetMs = config.offsetMs,
-                            colorOsMode = isColorOs,
-                            album = song.album,
-                            trackKey = songKey,
-                            sessionGeneration = rev,
-                            precomputedPlainLrc = plainLrc,
                         )
-                        infoJson to plainLrc
+                    } else {
+                        SuperLyricBridge.clear()
                     }
-                    val carConnected = SystemIslandCapabilities.hasProjectedCarDisplay(context)
-                    val posMs = attachedPlayer?.currentPosition?.coerceAtLeast(0L) ?: 0L
-                    val currentLine = if (carConnected || FlymeLyricBridge.isSupported()) {
-                        findActiveLyricLineText(document, posMs, config.offsetMs, includeTranslation = false)
-                    } else null
-                    val playerPlaying = attachedPlayer?.isPlaying == true
-                    if (FlymeLyricBridge.isSupported()) {
-                        if (playerPlaying) FlymeLyricBridge.updateLyric(currentLine) else FlymeLyricBridge.clear()
-                    }
-                    publishState(
-                        SystemLiveMetadataState(
-                            songKey = songKey,
-                            lyricInfoJson = lyricInfo,
-                            wholeLrc = wholeLrc,
-                            currentLine = currentLine?.takeIf { carConnected },
-                            includeCarLine = carConnected,
-                            hasAnyTranslation = hasAnyTranslation(document),
-                            translationEnabled = config.showTranslation,
-                            vivoDevice = isVivo,
-                            vivoLoopMode = playModeToVivoLoopMode(config.playMode),
-                            revision = rev,
-                        ),
-                        onStateChanged,
+
+                    val carConnected = carAllowed && SystemIslandCapabilities.hasProjectedCarDisplay(context)
+                    val emitPolicy = resolveSystemLiveLyricEmitPolicy(
+                        isColorOs = isColorOs,
+                        channels = channels,
+                        carConnected = carConnected,
                     )
+
+                    val rev = revisionCounter.incrementAndGet()
+                    val (lyricInfo, frameworkLrc, carWholeLrc) = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Default) {
+                        val plainLrc = if (emitPolicy.emitFrameworkLyrics || emitPolicy.emitCarWholeLrc || emitPolicy.emitAnyLyricInfo) {
+                            document?.let {
+                                buildPlainLrc(it.lines, offsetMs = config.offsetMs, includeInlineTranslation = false)
+                            }?.takeIf(String::isNotBlank)
+                        } else null
+                        val infoJson = if (emitPolicy.emitAnyLyricInfo) {
+                            buildLyricInfoJson(
+                                songName = song.title,
+                                artist = song.displayArtist,
+                                songId = song.remoteId ?: song.stableKey,
+                                document = document,
+                                includeTranslation = config.showTranslation,
+                                includeRoma = true,
+                                offsetMs = config.offsetMs,
+                                colorOsMode = emitPolicy.emitColorOsPayload,
+                                album = song.album,
+                                trackKey = songKey,
+                                sessionGeneration = rev,
+                                precomputedPlainLrc = plainLrc,
+                            )
+                        } else null
+                        Triple(
+                            infoJson,
+                            plainLrc.takeIf { emitPolicy.emitFrameworkLyrics },
+                            plainLrc.takeIf { emitPolicy.emitCarWholeLrc },
+                        )
+                    }
+                    val needMidSongColorOsFlush = isColorOs &&
+                        !emitPolicy.emitColorOsPayload &&
+                        lastColorOsLyricSongKey == songKey
+                    lastColorOsLyricSongKey = if (isColorOs && emitPolicy.emitColorOsPayload && !lyricInfo.isNullOrBlank()) {
+                        songKey
+                    } else if (!isColorOs || !emitPolicy.emitColorOsPayload || songChanged) {
+                        null
+                    } else {
+                        lastColorOsLyricSongKey
+                    }
+                    val posMs = attachedPlayer?.currentPosition?.coerceAtLeast(0L) ?: 0L
+                    val widgetWantsLyrics = widgetUpdater.shouldPublishLiveLyricToWidgets()
+                    val activeSnapshot = if (carConnected || (flymeAllowed && FlymeLyricBridge.isSupported()) || expCapsuleAllowed || widgetWantsLyrics) {
+                        findActiveSystemLyricSnapshot(document, posMs, config.offsetMs)
+                    } else null
+                    val currentLine = activeSnapshot?.text
+                    val playerPlaying = attachedPlayer?.isPlaying == true
+                    if (widgetWantsLyrics) {
+                        widgetUpdater.onLiveLyricLine(songKey, currentLine)
+                    }
+                    if (flymeAllowed && FlymeLyricBridge.isSupported()) {
+                        if (playerPlaying) FlymeLyricBridge.updateLyric(currentLine) else FlymeLyricBridge.clear()
+                    } else {
+                        FlymeLyricBridge.clear()
+                    }
+                    if (expCapsuleAllowed && activeSnapshot != null) {
+                        fluidLiveUpdates.onExperimentalLyricLine(
+                            song = song,
+                            lineText = activeSnapshot.text,
+                            translation = activeSnapshot.translation.takeIf { config.showTranslation },
+                            playing = playerPlaying,
+                        )
+                    } else {
+                        fluidLiveUpdates.clearExperimentalLyric()
+                    }
+                    val nextLiveState = SystemLiveMetadataState(
+                        songKey = songKey,
+                        lyricInfoJson = lyricInfo,
+                        wholeLrc = frameworkLrc,
+                        carWholeLrc = carWholeLrc,
+                        currentLine = currentLine?.takeIf { carConnected },
+                        includeCarLine = carConnected,
+                        hasAnyTranslation = emitPolicy.emitAnyLyricInfo && hasAnyTranslation(document),
+                        translationEnabled = config.showTranslation,
+                        vivoDevice = vivoAllowed,
+                        vivoLoopMode = playModeToVivoLoopMode(config.playMode),
+                        revision = rev,
+                    )
+                    if (needMidSongColorOsFlush) {
+                        publishState(nextLiveState.copy(titleResetPulse = true), onStateChanged)
+                        delay(120L)
+                        publishState(
+                            nextLiveState.copy(titleResetPulse = false, revision = revisionCounter.incrementAndGet()),
+                            onStateChanged,
+                        )
+                    } else {
+                        publishState(nextLiveState, onStateChanged)
+                    }
                     rescheduleLineTicker(onStateChanged)
                 }
         }
@@ -322,8 +516,13 @@ class SystemLiveLyricsBridge @Inject constructor(
         attachedScope = null
         lastStateCallback = null
         activeDocument = null
+        activeSong = null
         activeSongKey = null
+        lastColorOsLyricSongKey = null
         FlymeLyricBridge.detach()
+        SuperLyricBridge.clear()
+        fluidLiveUpdates.clearExperimentalLyric()
+        widgetUpdater.onLiveLyricLine(null, null)
     }
 
     private var lastStateCallback: ((SystemLiveMetadataState) -> Unit)? = null
@@ -343,18 +542,43 @@ class SystemLiveLyricsBridge @Inject constructor(
         val scope = attachedScope ?: return
         val player = attachedPlayer ?: return
         val doc = activeDocument ?: return
-        if (!activeEnabled) return
-        val needFlyme = FlymeLyricBridge.isSupported()
-        val needCar = SystemIslandCapabilities.hasProjectedCarDisplay(context)
-        if (!needFlyme && !needCar) return
+        val channels = activeChannels
+        val fluidFeatures = activeFluidFeatures
+        val needFlyme = channels.masterEnabled && channels.flyme && FlymeLyricBridge.isSupported()
+        val needCar = channels.masterEnabled && channels.carWith && SystemIslandCapabilities.hasProjectedCarDisplay(context)
+        val needExpCapsule = fluidFeatures.masterEnabled &&
+            fluidFeatures.experimentalLyric &&
+            FluidLiveUpdatePublisher.isPlatformSupported()
+        val needWidget = widgetUpdater.hasAnyPlaybackWidget()
+        if (!needFlyme && !needCar && !needExpCapsule && !needWidget) {
+            fluidLiveUpdates.clearExperimentalLyric()
+            return
+        }
 
         lineTickerJob = scope.launch {
             while (true) {
                 val posMs = player.currentPosition.coerceAtLeast(0L)
                 val playing = player.isPlaying
-                val line = findActiveLyricLineText(doc, posMs, activeOffsetMs, includeTranslation = false)
+                val snapshot = findActiveSystemLyricSnapshot(doc, posMs, activeOffsetMs)
+                val line = snapshot?.text.orEmpty()
                 if (needFlyme) {
                     if (playing) FlymeLyricBridge.updateLyric(line) else FlymeLyricBridge.clear()
+                }
+                if (needWidget && widgetUpdater.shouldPublishLiveLyricToWidgets()) {
+                    widgetUpdater.onLiveLyricLine(activeSongKey, snapshot?.text)
+                }
+                if (needExpCapsule) {
+                    val song = activeSong
+                    if (playing && song != null && snapshot != null) {
+                        fluidLiveUpdates.onExperimentalLyricLine(
+                            song = song,
+                            lineText = snapshot.text,
+                            translation = snapshot.translation.takeIf { activeTranslationEnabled },
+                            playing = true,
+                        )
+                    } else {
+                        fluidLiveUpdates.clearExperimentalLyric()
+                    }
                 }
                 if (needCar && callback != null) {
                     val cur = _state.value
@@ -377,7 +601,8 @@ class SystemLiveLyricsBridge @Inject constructor(
     }
 
     private data class LiveLyricsConfig(
-        val enabled: Boolean,
+        val channels: SystemLiveLyricsChannelsConfig,
+        val fluidFeatures: FluidLiveUpdatesFeatureConfig,
         val showTranslation: Boolean,
         val offsetMs: Long,
         val playMode: PlayMode,

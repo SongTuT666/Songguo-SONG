@@ -9,6 +9,7 @@
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MEDIA_PLAYBACK" />
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+    <uses-permission android:name="android.permission.POST_PROMOTED_NOTIFICATIONS" />
     <uses-permission
         android:name="android.permission.READ_MEDIA_AUDIO" />
     <uses-permission
@@ -59,6 +60,100 @@
             android:configChanges="orientation|screenSize|keyboardHidden"
             android:excludeFromRecents="true" />
 
+        <activity
+            android:name=".widget.WidgetConfigureActivity"
+            android:exported="true"
+            android:label="@string/widget_configure_title"
+            android:theme="@style/Theme.SongguoMusic">
+            <intent-filter>
+                <action android:name="android.appwidget.action.APPWIDGET_CONFIGURE" />
+            </intent-filter>
+        </activity>
+
+        <receiver
+            android:name=".widget.SongPlaybackWidgetProvider"
+            android:exported="true"
+            android:label="@string/widget_playback_label">
+            <intent-filter>
+                <action android:name="android.appwidget.action.APPWIDGET_UPDATE" />
+            </intent-filter>
+            <meta-data
+                android:name="android.appwidget.provider"
+                android:resource="@xml/widget_playback_info" />
+        </receiver>
+
+        <receiver
+            android:name=".widget.SongPlaybackBarWidgetProvider"
+            android:exported="true"
+            android:label="@string/widget_playback_bar_label">
+            <intent-filter>
+                <action android:name="android.appwidget.action.APPWIDGET_UPDATE" />
+            </intent-filter>
+            <meta-data
+                android:name="android.appwidget.provider"
+                android:resource="@xml/widget_playback_bar_info" />
+        </receiver>
+
+        <receiver
+            android:name=".widget.SongPlaybackSquareWidgetProvider"
+            android:exported="true"
+            android:label="@string/widget_playback_square_label">
+            <intent-filter>
+                <action android:name="android.appwidget.action.APPWIDGET_UPDATE" />
+            </intent-filter>
+            <meta-data
+                android:name="android.appwidget.provider"
+                android:resource="@xml/widget_playback_square_info" />
+        </receiver>
+
+        <receiver
+            android:name=".widget.SongListeningWallWidgetProvider"
+            android:exported="true"
+            android:label="@string/widget_listening_wall_label">
+            <intent-filter>
+                <action android:name="android.appwidget.action.APPWIDGET_UPDATE" />
+            </intent-filter>
+            <meta-data
+                android:name="android.appwidget.provider"
+                android:resource="@xml/widget_listening_wall_info" />
+        </receiver>
+
+        <receiver
+            android:name=".widget.SongListeningWallLargeWidgetProvider"
+            android:exported="true"
+            android:label="@string/widget_listening_wall_label">
+            <intent-filter>
+                <action android:name="android.appwidget.action.APPWIDGET_UPDATE" />
+            </intent-filter>
+            <meta-data
+                android:name="android.appwidget.provider"
+                android:resource="@xml/widget_listening_wall_large_info" />
+        </receiver>
+
+        <receiver
+            android:name=".widget.SongDiscoveryWidgetProvider"
+            android:exported="true"
+            android:label="@string/widget_discovery_label">
+            <intent-filter>
+                <action android:name="android.appwidget.action.APPWIDGET_UPDATE" />
+            </intent-filter>
+            <meta-data
+                android:name="android.appwidget.provider"
+                android:resource="@xml/widget_discovery_info" />
+        </receiver>
+
+        <receiver
+            android:name=".widget.SongDiscoveryCompactWidgetProvider"
+            android:exported="true"
+            android:label="@string/widget_discovery_label">
+            <intent-filter>
+                <action android:name="android.appwidget.action.APPWIDGET_UPDATE" />
+            </intent-filter>
+            <meta-data
+                android:name="android.appwidget.provider"
+                android:resource="@xml/widget_discovery_compact_info" />
+        </receiver>
+
         <provider
             android:name=".update.UpdateFileProvider"
             android:authorities="${applicationId}.updates"
@@ -68,6 +163,10 @@
                 android:name="android.support.FILE_PROVIDER_PATHS"
                 android:resource="@xml/update_file_paths" />
         </provider>
+
+        <receiver
+            android:name=".player.FluidLiveUpdateActionReceiver"
+            android:exported="false" />
 
         <service
             android:name=".player.fusion.StemService"

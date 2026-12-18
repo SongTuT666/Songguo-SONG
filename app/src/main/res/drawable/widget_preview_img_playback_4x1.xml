@@ -1,0 +1,55 @@
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:aapt="http://schemas.android.com/aapt"
+    android:width="320dp"
+    android:height="72dp"
+    android:viewportWidth="320"
+    android:viewportHeight="72">
+    <!-- Full-Capsule MiniPlayer Pill Bar -->
+    <path android:pathData="M35,0 H285 A36,36 0 0 1 285,72 H35 A36,36 0 0 1 35,0 Z">
+        <aapt:attr name="android:fillColor">
+            <gradient
+                android:startX="0"
+                android:startY="0"
+                android:endX="320"
+                android:endY="72"
+                android:type="linear">
+                <item android:color="#FF2B4664" android:offset="0.0" />
+                <item android:color="#FF1E2B42" android:offset="0.52" />
+                <item android:color="#FF3D2948" android:offset="1.0" />
+            </gradient>
+        </aapt:attr>
+    </path>
+    <!-- Specular Capsule Rim -->
+    <path
+        android:fillColor="@android:color/transparent"
+        android:strokeColor="#56FFFFFF"
+        android:strokeWidth="1.4"
+        android:pathData="M35,1 H285 A35,35 0 0 1 285,71 H35 A35,35 0 0 1 35,1 Z" />
+    <!-- Left Rounded Album Cover -->
+    <path android:pathData="M24,13 H52 A9,9 0 0 1 61,22 V50 A9,9 0 0 1 52,59 H24 A9,9 0 0 1 15,50 V22 A9,9 0 0 1 24,13 Z">
+        <aapt:attr name="android:fillColor">
+            <gradient
+                android:startX="15"
+                android:startY="13"
+                android:endX="61"
+                android:endY="59"
+                android:type="linear">
+                <item android:color="#FF78B9FF" android:offset="0.0" />
+                <item android:color="#FFA678F2" android:offset="1.0" />
+            </gradient>
+        </aapt:attr>
+    </path>
+    <path
+        android:fillColor="#E6FFFFFF"
+        android:pathData="M44,24 L33,27 V41 A4,3.5 0 1 0 36,44.5 V32 L41.5,30.5 V39 A4,3.5 0 1 0 44,42 Z" />
+    <!-- Title + Source Badge + Subtitle/Lyric -->
+    <path android:fillColor="#F5FFFFFF" android:pathData="M73,21 H178 A4.5,4.5 0 0 1 178,30 H73 A4.5,4.5 0 0 1 73,21 Z" />
+    <path android:fillColor="#FFE83A3A" android:pathData="M192,20 A5.5,5.5 0 1 1 191.9,20 Z" />
+    <path android:fillColor="#B8D8EEFF" android:pathData="M73,41 H166 A3.5,3.5 0 0 1 166,48 H73 A3.5,3.5 0 0 1 73,41 Z" />
+    <!-- 3 MiniPlayer Soft-Liquid Controls: Heart / Play / Next -->
+    <path
+        android:fillColor="#FFFF7085"
+        android:pathData="M226,44 C221.5,39.8 218,36.7 218,33.3 C218,30.7 220.1,28.6 222.7,28.6 C224.2,28.6 225.5,29.4 226,30.6 C226.5,29.4 227.8,28.6 229.3,28.6 C231.9,28.6 234,30.7 234,33.3 C234,36.7 230.5,39.8 226,44 Z" />
+    <path android:fillColor="#FFFFFFFF" android:pathData="M254,28 L269,36 L254,44 Z" />
+    <path android:fillColor="#F2FFFFFF" android:pathData="M284,29 L295,36 L284,43 Z M296,29 H299 V43 H296 Z" />
+</vector>

@@ -55,4 +55,17 @@
     <!-- 播放页 -->
     <string name="queue_title">播放列表</string>
     <string name="playing_from">播放自</string>
+
+    <!-- 桌面小组件 -->
+    <string name="widget_playback_label">松果SONG</string>
+    <string name="widget_playback_desc">液态玻璃播放控制与实时歌词</string>
+    <string name="widget_playback_bar_label">松果SONG</string>
+    <string name="widget_playback_bar_desc">胶囊迷你播放条与实时歌词</string>
+    <string name="widget_playback_square_label">松果SONG</string>
+    <string name="widget_playback_square_desc">纯享专辑封面方卡与实时歌词</string>
+    <string name="widget_listening_wall_label">时光藏馆</string>
+    <string name="widget_listening_wall_desc">真实专辑封面聆听墙与今日统计</string>
+    <string name="widget_discovery_label">发现音乐</string>
+    <string name="widget_discovery_desc">每日推荐、漫游刷歌与心动模式</string>
+    <string name="widget_configure_title">自定义小组件</string>
 </resources>

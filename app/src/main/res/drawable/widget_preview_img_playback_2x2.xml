@@ -1,0 +1,52 @@
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:aapt="http://schemas.android.com/aapt"
+    android:width="160dp"
+    android:height="160dp"
+    android:viewportWidth="160"
+    android:viewportHeight="160">
+    <!-- Full-Cover Artwork Card -->
+    <path android:pathData="M24,0 H136 A24,24 0 0 1 160,24 V136 A24,24 0 0 1 136,160 H24 A24,24 0 0 1 0,136 V24 A24,24 0 0 1 24,0 Z">
+        <aapt:attr name="android:fillColor">
+            <gradient
+                android:startX="0"
+                android:startY="0"
+                android:endX="160"
+                android:endY="160"
+                android:type="linear">
+                <item android:color="#FF7DB8F5" android:offset="0.0" />
+                <item android:color="#FF7C6AE6" android:offset="0.48" />
+                <item android:color="#FF281F3A" android:offset="1.0" />
+            </gradient>
+        </aapt:attr>
+    </path>
+    <!-- Balanced Dual-End Scrim (protects top Title/Artist/Lyric & bottom 3 controls) -->
+    <path android:pathData="M24,0 H136 A24,24 0 0 1 160,24 V136 A24,24 0 0 1 136,160 H24 A24,24 0 0 1 0,136 V24 A24,24 0 0 1 24,0 Z">
+        <aapt:attr name="android:fillColor">
+            <gradient
+                android:startX="0"
+                android:startY="0"
+                android:endX="0"
+                android:endY="160"
+                android:type="linear">
+                <item android:color="#88090D16" android:offset="0.0" />
+                <item android:color="#40090D16" android:offset="0.58" />
+                <item android:color="#BA090D16" android:offset="1.0" />
+            </gradient>
+        </aapt:attr>
+    </path>
+    <!-- Specular Glass Rim -->
+    <path
+        android:fillColor="@android:color/transparent"
+        android:strokeColor="#58FFFFFF"
+        android:strokeWidth="1.5"
+        android:pathData="M24,1 H136 A23,23 0 0 1 159,24 V136 A23,23 0 0 1 136,159 H24 A23,23 0 0 1 1,136 V24 A23,23 0 0 1 24,1 Z" />
+    <!-- Top Stack: Title + Source Badge / Artist / Lyric -->
+    <path android:fillColor="#F5FFFFFF" android:pathData="M14,16 H118 A4.5,4.5 0 0 1 118,25 H14 A4.5,4.5 0 0 1 14,16 Z" />
+    <path android:fillColor="#FFE83A3A" android:pathData="M140,14.5 A6,6 0 1 1 139.9,14.5 Z" />
+    <path android:fillColor="#C0FFFFFF" android:pathData="M14,33 H84 A3.5,3.5 0 0 1 84,40 H14 A3.5,3.5 0 0 1 14,33 Z" />
+    <path android:fillColor="#E2DDEEFF" android:pathData="M14,49 H132 A3.5,3.5 0 0 1 132,56 H14 A3.5,3.5 0 0 1 14,49 Z" />
+    <!-- Bottom 3 Refined Soft-Liquid Controls: Prev / Play / Next -->
+    <path android:fillColor="#F2FFFFFF" android:pathData="M34,126 H36.5 V139 H34 Z M46.5,126 L37.5,132.5 L46.5,139 Z" />
+    <path android:fillColor="#FFFFFFFF" android:pathData="M75,125.5 L88,132.5 L75,139.5 Z" />
+    <path android:fillColor="#F2FFFFFF" android:pathData="M113.5,126 L122.5,132.5 L113.5,139 Z M123.5,126 H126 V139 H123.5 Z" />
+</vector>
