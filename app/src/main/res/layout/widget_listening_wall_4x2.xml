@@ -2,7 +2,9 @@
 <FrameLayout xmlns:android="http://schemas.android.com/apk/res/android"
     android:id="@android:id/background"
     android:layout_width="match_parent"
-    android:layout_height="match_parent">
+    android:layout_height="match_parent"
+    android:background="@drawable/widget_system_surface_clip"
+    android:clipToOutline="true">
 
     <ImageView
         android:id="@+id/widget_wall_canvas"
@@ -11,57 +13,53 @@
         android:contentDescription="@string/widget_listening_wall_label"
         android:scaleType="fitXY" />
 
+    <ImageView
+        android:id="@+id/widget_rim_overlay"
+        android:layout_width="match_parent"
+        android:layout_height="match_parent"
+        android:contentDescription="@null"
+        android:scaleType="fitXY"
+        android:visibility="gone" />
+
     <LinearLayout
         android:id="@+id/widget_wall_click"
         android:layout_width="match_parent"
         android:layout_height="match_parent"
         android:orientation="horizontal"
-        android:paddingStart="15dp"
-        android:paddingTop="13dp"
+        android:paddingStart="16dp"
+        android:paddingTop="14dp"
         android:paddingEnd="14dp"
-        android:paddingBottom="13dp">
+        android:paddingBottom="14dp">
 
         <LinearLayout
             android:layout_width="0dp"
             android:layout_height="match_parent"
-            android:layout_weight="44"
+            android:layout_weight="43"
             android:gravity="center_vertical"
             android:orientation="vertical"
-            android:paddingEnd="6dp">
-
-            <TextView
-                android:id="@+id/widget_wall_title"
-                android:layout_width="match_parent"
-                android:layout_height="wrap_content"
-                android:ellipsize="end"
-                android:includeFontPadding="false"
-                android:maxLines="1"
-                android:text="时光藏馆"
-                android:textColor="#FFFFFFFF"
-                android:textSize="15sp"
-                android:textStyle="bold" />
+            android:paddingEnd="8dp">
 
             <TextView
                 android:id="@+id/widget_wall_date"
                 android:layout_width="match_parent"
                 android:layout_height="wrap_content"
-                android:layout_marginTop="3dp"
                 android:ellipsize="end"
                 android:includeFontPadding="false"
                 android:maxLines="1"
-                android:text="今日"
-                android:textColor="#B8FFFFFF"
-                android:textSize="11sp" />
+                android:text="12月19日"
+                android:textColor="#FFFFFFFF"
+                android:textSize="18sp"
+                android:textStyle="bold" />
 
             <TextView
                 android:id="@+id/widget_wall_primary_stat"
                 android:layout_width="match_parent"
                 android:layout_height="wrap_content"
-                android:layout_marginTop="12dp"
+                android:layout_marginTop="14dp"
                 android:ellipsize="end"
                 android:includeFontPadding="false"
                 android:maxLines="1"
-                android:text="今日 0 首"
+                android:text="0 首"
                 android:textColor="#FFFFFFFF"
                 android:textSize="17sp"
                 android:textStyle="bold" />
@@ -76,12 +74,12 @@
                 android:maxLines="1"
                 android:text="0 分钟"
                 android:textColor="#CCFFFFFF"
-                android:textSize="11.5sp" />
+                android:textSize="12.5sp" />
         </LinearLayout>
 
         <FrameLayout
             android:layout_width="0dp"
             android:layout_height="match_parent"
-            android:layout_weight="56" />
+            android:layout_weight="57" />
     </LinearLayout>
 </FrameLayout>

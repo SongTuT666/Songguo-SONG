@@ -121,6 +121,7 @@ import com.songguomusic.app.util.SuspendingLruCache
 import com.songguomusic.app.util.ArtworkRequest
 import com.songguomusic.app.util.ArtworkDisplaySourceUriKey
 import com.songguomusic.app.util.artworkDisplayIdentity
+import com.songguomusic.app.util.artworkMemoryMatchIdentity
 import com.songguomusic.app.util.artworkDiffusionImageRequest
 import com.songguomusic.app.util.artworkRequestPlan
 import kotlin.math.abs
@@ -583,6 +584,38 @@ private fun cachedPlayerArtworkBitmap(loader: ImageLoader, uri: Uri): Bitmap? {
         .maxByOrNull { it.width.toLong() * it.height } ?: return null
     return if (bitmap.config == Bitmap.Config.HARDWARE)
         bitmap.copy(Bitmap.Config.ARGB_8888, false) else bitmap
+}
+
+/**
+ * Synchronous Coil RAM cache lookup for tiny UI marks (e.g. dock account avatar) so recreating an
+ * Activity or refreshing a CDN shard paints the already-decoded bitmap on frame 1 with zero flash.
+ */
+@Composable
+internal fun rememberCachedArtworkPainter(uri: Uri?): Painter? {
+    val context = LocalContext.current
+    val identity = remember(uri) { uri?.toString()?.let(::artworkDisplayIdentity) }
+    return remember(context, identity) {
+        if (uri == null || identity == null) return@remember null
+        val raw = uri.toString()
+        val matchId = artworkMemoryMatchIdentity(raw)
+        val candidateUrls = buildSet {
+            add(raw)
+            add(identity)
+            for (side in listOf(120, 160, 240, 300)) add(artworkRequestPlan(raw, side).download)
+        }
+        val memory = runCatching { context.imageLoader.memoryCache }.getOrNull()
+            ?: return@remember null
+        val bitmap = memory.keys.asSequence()
+            .filter { key ->
+                key.key in candidateUrls ||
+                    artworkDisplayIdentity(key.key) == identity ||
+                    artworkMemoryMatchIdentity(key.key) == matchId
+            }
+            .mapNotNull { (memory[it]?.image as? BitmapImage)?.bitmap }
+            .firstOrNull { !it.isRecycled && it.width > 0 && it.height > 0 }
+            ?: return@remember null
+        BitmapPainter(bitmap.asImageBitmap())
+    }
 }
 
 private suspend fun cachedPlayerArtworkPreview(context: Context, loader: ImageLoader, uri: Uri): Bitmap? {

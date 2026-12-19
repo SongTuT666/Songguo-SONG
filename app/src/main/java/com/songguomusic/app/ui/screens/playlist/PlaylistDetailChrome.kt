@@ -43,7 +43,9 @@ import androidx.compose.material3.MaterialTheme
 import com.songguomusic.app.ui.theme.SongText as Text
 import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.draw.drawWithContent
+import androidx.compose.ui.geometry.Rect
 import androidx.compose.ui.graphics.drawscope.clipRect
+import androidx.compose.ui.layout.boundsInWindow
 import androidx.compose.ui.layout.layout
 import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.layout.positionInRoot
@@ -102,7 +104,6 @@ import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalHapticFeedback
 import com.songguomusic.app.ui.components.AppNoticeCenter
-import com.songguomusic.app.ui.components.LiquidGlassConfirmDialog
 import com.songguomusic.app.util.CoverSaveCategory
 import com.songguomusic.app.util.saveCoverImageToAppFolder
 import kotlinx.coroutines.launch
@@ -397,6 +398,7 @@ internal fun PlaylistDetailTopBar(
                         glassColor = menuGlassColor,
                         returnTargetKey = moreKey,
                         ownerInline = true,
+                        minWidth = 88.dp,
                     ) {
                         overflowActions.forEach { action ->
                             DropdownMenuItem(
@@ -408,9 +410,14 @@ internal fun PlaylistDetailTopBar(
                                             action.enabled -> Color(0xFFC94135)
                                             else -> Color(0xFFC94135).copy(alpha = 0.38f)
                                         },
+                                        maxLines = 1,
+                                        softWrap = false,
+                                        overflow = TextOverflow.Ellipsis,
                                     )
                                 },
                                 enabled = action.enabled,
+                                compactWidth = true,
+                                contentPadding = PaddingValues(horizontal = 17.dp),
                                 onClick = {
                                     overflowExpanded = false
                                     action.onClick()
@@ -426,7 +433,7 @@ internal fun PlaylistDetailTopBar(
 }
 
 internal class CoverSaveController(
-    val requestConfirm: () -> Unit,
+    val openPreview: (Rect?) -> Unit,
     val saveDirectly: () -> Unit,
     val overflowAction: PlaylistOverflowAction,
 )
@@ -440,8 +447,11 @@ internal fun rememberCoverSaveController(
 ): CoverSaveController {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
-    var confirmVisible by remember { mutableStateOf(false) }
+    val header = LocalPlaylistHeaderCollapse.current
+    var previewVisible by remember { mutableStateOf(false) }
+    var previewSourceBounds by remember { mutableStateOf<Rect?>(null) }
     var saving by remember { mutableStateOf(false) }
+    var previewSaveState by remember(coverUri) { mutableStateOf(CoverPreviewSaveState.IDLE) }
     val latestUri by androidx.compose.runtime.rememberUpdatedState(coverUri)
     val latestTitle by androidx.compose.runtime.rememberUpdatedState(title)
 
@@ -449,12 +459,15 @@ internal fun rememberCoverSaveController(
         val targetUri = latestUri ?: return
         if (saving) return
         saving = true
+        previewSaveState = CoverPreviewSaveState.SAVING
         scope.launch {
             try {
                 val result = saveCoverImageToAppFolder(context, targetUri, latestTitle, category)
                 result.onSuccess { saved ->
+                    previewSaveState = CoverPreviewSaveState.SAVED
                     AppNoticeCenter.post("封面已保存至 ${saved.displayFolder}")
                 }.onFailure {
+                    previewSaveState = CoverPreviewSaveState.FAILED
                     AppNoticeCenter.post("封面保存失败，请稍后重试", failure = true)
                 }
             } finally {
@@ -463,24 +476,30 @@ internal fun rememberCoverSaveController(
         }
     }
 
-    if (confirmVisible && coverUri != null) {
-        LiquidGlassConfirmDialog(
-            title = "保存封面",
-            message = "将当前${category.displayLabel}封面原图保存到 松果SONG/${category.folderName}？",
-            confirmLabel = "保存",
-            dismissLabel = "取消",
-            confirmEnabled = !saving,
-            glassColor = palette.accent,
-            onConfirm = {
-                confirmVisible = false
-                saveNow()
-            },
-            onDismiss = { confirmVisible = false },
+    if (previewVisible && coverUri != null) {
+        PlaylistCoverPreviewDialog(
+            coverUri = coverUri,
+            title = title,
+            category = category,
+            palette = palette,
+            sourceBounds = previewSourceBounds,
+            saveState = previewSaveState,
+            onLiftedChanged = { lifted -> header?.coverPreviewLifted = lifted },
+            onSave = ::saveNow,
+            onDismiss = { previewVisible = false },
         )
     }
 
     return CoverSaveController(
-        requestConfirm = { if (latestUri != null && !saving) confirmVisible = true },
+        openPreview = { bounds ->
+            if (latestUri != null) {
+                previewSourceBounds = bounds ?: header?.liveFrontCoverBounds()
+                if (!saving) {
+                    previewSaveState = CoverPreviewSaveState.IDLE
+                }
+                previewVisible = true
+            }
+        },
         saveDirectly = ::saveNow,
         overflowAction = PlaylistOverflowAction(
             label = "保存封面",
@@ -497,7 +516,7 @@ internal fun PlaylistDetailHero(
     canPlay: Boolean, onPlayAll: () -> Unit, onShuffle: () -> Unit,
     modifier: Modifier = Modifier, songs: List<Song> = emptyList(), accountAvatarUri: Uri? = null,
     sourceSelection: String = musicSourceMarkSelection(source), sourceLabel: String = source.displayName,
-    onLongPressCover: (() -> Unit)? = null,
+    onLongPressCover: ((Rect?) -> Unit)? = null,
     heroDetails: (@Composable () -> Unit)? = null,
 ) {
     PlaylistDetailHero(title, modifier, onLongPressCover) {
@@ -537,13 +556,14 @@ internal fun PlaylistDetailHero(
 internal fun PlaylistDetailHero(
     title: String,
     modifier: Modifier = Modifier,
-    onLongPressCover: (() -> Unit)? = null,
+    onLongPressCover: ((Rect?) -> Unit)? = null,
     details: @Composable () -> Unit,
 ) {
     val header = LocalPlaylistHeaderCollapse.current
     val density = LocalDensity.current
     val haptics by androidx.compose.runtime.rememberUpdatedState(LocalHapticFeedback.current)
     val latestLongPress by androidx.compose.runtime.rememberUpdatedState(onLongPressCover)
+    var heroAreaBounds by remember { mutableStateOf<Rect?>(null) }
     SideEffect { if (header != null) header.title = title }
     val travelingTitle = LocalPlaylistTravelingTitle.current
     val titleDrawnInToolbar = travelingTitle && header?.title == title
@@ -559,6 +579,11 @@ internal fun PlaylistDetailHero(
         horizontalAlignment = Alignment.CenterHorizontally) {
         Box(
             Modifier.fillMaxWidth().playlistWallHeaderCollapseSpace(header)
+                .onGloballyPositioned { coords ->
+                    if (coords.isAttached && coords.size.width > 0 && coords.size.height > 0) {
+                        heroAreaBounds = coords.boundsInWindow()
+                    }
+                }
                 .then(
                     if (coverLongPressActive) {
                         Modifier.pointerInput(Unit) {
@@ -566,7 +591,9 @@ internal fun PlaylistDetailHero(
                                 onLongPress = {
                                     latestLongPress?.let { action ->
                                         haptics.performHapticFeedback(HapticFeedbackType.LongPress)
-                                        action()
+                                        val liveBounds = header?.liveFrontCoverBounds()
+                                            ?: estimateHeroCoverSourceBounds(heroAreaBounds)
+                                        action(liveBounds)
                                     }
                                 },
                             )
@@ -840,6 +867,7 @@ internal fun PlaylistDetailScaffold(
     refresh: SongCollectionRefresh,
     selectionActive: Boolean = false,
     backdropOwner: String? = null,
+    featuredArtworkUri: Uri? = null,
     localArtworkOnly: Boolean = false,
     onLocalArtworkChange: (Uri?) -> Unit = {},
     searching: Boolean = false,
@@ -854,6 +882,8 @@ internal fun PlaylistDetailScaffold(
         PlaylistDetailScene(
             songs = songs,
             palette = palette,
+            featuredArtworkUri = featuredArtworkUri,
+            featuredArtworkOnTop = featuredArtworkUri != null,
             playlistArrival = true,
             selectionActive = selectionActive,
             artworkDataReady = artworkDataReady,
@@ -931,6 +961,9 @@ internal fun RemotePlaylistDetailScaffold(
             )
         }
     }
+    val cleanFavoriteCoverUri = if (hero?.favorite == true && hero.source == MusicSource.NETEASE) {
+        songs.firstOrNull { !it.remoteArtworkUrl.isNullOrBlank() }?.albumArtUri
+    } else null
     PlaylistDetailScaffold(
         songs = songs,
         palette = palette,
@@ -939,8 +972,12 @@ internal fun RemotePlaylistDetailScaffold(
         artworkDataReady = !loading || refreshing,
         refresh = SongCollectionRefresh(refreshing, refreshEnabled, onRefresh),
         backdropOwner = backdropOwner,
+        featuredArtworkUri = cleanFavoriteCoverUri,
     ) {
-        val heroCoverUri = hero?.artworkUri ?: songs.firstOrNull()?.albumArtUri
+        val heroCoverUri = cleanFavoriteCoverUri
+            ?: hero?.artworkUri
+            ?: songs.firstOrNull { !it.remoteArtworkUrl.isNullOrBlank() }?.albumArtUri
+            ?: songs.firstOrNull()?.albumArtUri
         val coverSave = rememberCoverSaveController(
             coverUri = heroCoverUri,
             title = hero?.title.orEmpty(),
@@ -999,7 +1036,7 @@ internal fun RemotePlaylistDetailScaffold(
                     onPlayAll = onPlayAll,
                     onShuffle = onShuffle,
                     songs = songs,
-                    onLongPressCover = if (heroCoverUri != null && !selection.active) coverSave.requestConfirm else null,
+                    onLongPressCover = if (heroCoverUri != null && !selection.active) coverSave.openPreview else null,
                 )
                 PlaylistBatchBar(
                     selection = selection,

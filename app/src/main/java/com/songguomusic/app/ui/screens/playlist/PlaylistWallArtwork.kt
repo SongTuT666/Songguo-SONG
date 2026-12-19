@@ -17,6 +17,7 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.wrapContentHeight
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.getValue
@@ -173,6 +174,8 @@ internal fun PlaylistWallArtwork(
     backdropModifier: Modifier = Modifier,
     localArtworkOnly: Boolean = false,
     onLocalArtworkChange: (Uri?) -> Unit = {},
+    hideFrontCover: () -> Boolean = { false },
+    onFrontCoverBoundsProvider: ((() -> Rect?)?) -> Unit = {},
 ) {
     val candidates = if (localArtworkOnly) emptyList() else remember(songs, artworkFallbackUri, artworkFallbackSeed,
         featuredArtworkUri, featuredArtworkSeed, playlistCoverEntry, artworkDataReady) {
@@ -203,13 +206,40 @@ internal fun PlaylistWallArtwork(
         }
     }
     val drawing = rememberPlaylistWallDrawingState()
-    BoxWithConstraints(modifier.testTag("playlist_cover_wall_scene")) {
+    var wallOriginInScreen by remember { mutableStateOf<Offset?>(null) }
+    val currentHideFrontCover by rememberUpdatedState(hideFrontCover)
+    val currentCollapseForBounds by rememberUpdatedState(collapsedPx)
+    BoxWithConstraints(
+        modifier
+            .testTag("playlist_cover_wall_scene")
+            .onGloballyPositioned { coords ->
+                if (coords.isAttached) {
+                    wallOriginInScreen = coords.localToScreen(Offset.Zero)
+                }
+            },
+    ) {
         val viewportWidth = maxWidth
         val density = LocalDensity.current
+        val frontSidePx = with(density) { (viewportWidth * PlaylistFrontCoverPose.width).toPx() }
+        val frontRelLeftPx = with(density) { (viewportWidth * PlaylistFrontCoverPose.x).toPx() }
+        val frontRelTopPx = with(density) { (wallHeight * PlaylistFrontCoverPose.y).toPx() }
+        val frontBoundsReader = remember(frontSidePx, frontRelLeftPx, frontRelTopPx) {
+            {
+                wallOriginInScreen?.let { origin ->
+                    val left = origin.x + frontRelLeftPx
+                    val top = origin.y + frontRelTopPx - currentCollapseForBounds()
+                    Rect(left, top, left + frontSidePx, top + frontSidePx)
+                }
+            }
+        }
+        DisposableEffect(frontBoundsReader) {
+            onFrontCoverBoundsProvider(frontBoundsReader)
+            onDispose { onFrontCoverBoundsProvider(null) }
+        }
         val frontAboveOtherTiles = featuredArtworkOnTop || playlistCoverEntry != null
         val imageSidePx = playlistWallImageSidePx(viewportWidth, density)
-        val sourcePreview = remember(playlistCoverEntry) {
-            playlistCoverEntry?.let { entry ->
+        val sourcePreview = remember(playlistCoverEntry, featuredArtworkUri) {
+            playlistCoverEntry?.takeIf { featuredArtworkUri == null || featuredArtworkUri == it.uri }?.let { entry ->
                 entry.preview?.takeUnless { it.isRecycled }?.let { pixels ->
                     BitmapPainter(pixels.asImageBitmap())
                 }
@@ -218,7 +248,7 @@ internal fun PlaylistWallArtwork(
         val prepared = rememberPreparedPlaylistWall(
             uris = candidates.map { it.uri },
             sizePx = imageSidePx,
-            foregroundUri = playlistCoverEntry?.uri ?: featuredArtworkUri ?: candidates.firstOrNull()?.uri,
+            foregroundUri = featuredArtworkUri ?: playlistCoverEntry?.uri ?: candidates.firstOrNull()?.uri,
             sourcePreview = sourcePreview,
             artworkDataReady = artworkDataReady,
             entranceDelayMs = entranceDelayMs,
@@ -245,6 +275,7 @@ internal fun PlaylistWallArtwork(
             hasArtwork = slotIdentities.isNotEmpty() || artworkEntry != null || playlistCoverEntry != null,
             collapsedPx = collapsedPx,
             onWallReplayRecovery = onWallReplayRecovery,
+            frontCoverHidden = { currentHideFrontCover() },
         )
         val worldHeight = maxHeight * 1.32f
         val lowerStart = (wallHeight - viewportWidth * .10f).coerceAtLeast(0.dp)
@@ -334,8 +365,9 @@ internal fun PlaylistWallArtwork(
                                                 scaleX = scale
                                                 scaleY = scale
                                                 translationY = (1f - eased) * 4.dp.toPx()
-                                                shadowElevation = 10.dp.toPx() * (prepared.covers[identity]?.opacity?.value ?: 0f) * eased
-                                                alpha = baseAlpha * eased
+                                                val hidden = currentHideFrontCover()
+                                                shadowElevation = if (hidden) 0f else 10.dp.toPx() * (prepared.covers[identity]?.opacity?.value ?: 0f) * eased
+                                                alpha = if (hidden) 0f else baseAlpha * eased
                                             },
                                     )
                                 }
@@ -399,8 +431,9 @@ internal fun PlaylistWallArtwork(
                                             scaleX = scale
                                             scaleY = scale
                                             translationY = (1f - eased) * 4.dp.toPx()
-                                            shadowElevation = 10.dp.toPx() * (prepared.covers[identity]?.opacity?.value ?: 0f) * eased
-                                            alpha = baseAlpha * eased
+                                            val hidden = currentHideFrontCover()
+                                            shadowElevation = if (hidden) 0f else 10.dp.toPx() * (prepared.covers[identity]?.opacity?.value ?: 0f) * eased
+                                            alpha = if (hidden) 0f else baseAlpha * eased
                                         },
                                 )
                             }
@@ -409,7 +442,7 @@ internal fun PlaylistWallArtwork(
                     if (featuredArtworkOnTop && artworkEntry != null) candidates.firstOrNull()?.let { song ->
                         // The travelling album cover keeps its original landing handoff and ordering.
                         Box(Modifier.fillMaxWidth().height(wallHeight)) {
-                            PlaylistWallFrontCover(song, viewportWidth, wallHeight, artworkEntry)
+                            PlaylistWallFrontCover(song, viewportWidth, wallHeight, artworkEntry, hideFrontCover = { currentHideFrontCover() })
                         }
                     }
                 }
@@ -430,11 +463,12 @@ internal fun PlaylistWallArtwork(
             drawWall(wallFadeModifier)
         }
         if (playlistCoverEntry != null) {
-            val frontIdentity = remember(playlistCoverEntry) {
-                artworkDisplayIdentity(playlistCoverEntry.uri.toString())
+            val frontIdentity = remember(featuredArtworkUri, playlistCoverEntry) {
+                artworkDisplayIdentity((featuredArtworkUri ?: playlistCoverEntry.uri).toString())
             }
             val front = prepared.covers[frontIdentity]
-            val allowRecordedSource = !localArtworkOnly || (!artworkDataReady && songs.isEmpty()) || prepared.awaitingLocalSource
+            val allowRecordedSource = (featuredArtworkUri == null || featuredArtworkUri == playlistCoverEntry.uri) &&
+                (!localArtworkOnly || (!artworkDataReady && songs.isEmpty()) || prepared.awaitingLocalSource)
             if (localArtworkOnly && front == null && !allowRecordedSource) {
                 // The first batch has checked the entry album. Return navigation to the row if its pixels are gone.
                 SideEffect { playlistCoverEntry.playlistSourceRetired = true }
@@ -450,6 +484,8 @@ internal fun PlaylistWallArtwork(
                     localArtworkOnly = localArtworkOnly,
                     otherLocalCover = prepared.localFrontIdentity?.let(prepared.covers::get),
                     allowRecordedSource = allowRecordedSource,
+                    fallbackUri = featuredArtworkUri ?: playlistCoverEntry.uri,
+                    hideFrontCover = { currentHideFrontCover() },
                 )
             }
         }
@@ -467,6 +503,8 @@ private fun PlaylistLandingCover(
     localArtworkOnly: Boolean,
     otherLocalCover: PreparedPlaylistWallCover?,
     allowRecordedSource: Boolean,
+    fallbackUri: Uri = entry.uri,
+    hideFrontCover: () -> Boolean = { false },
 ) {
     val currentCollapse by rememberUpdatedState(collapsedPx)
     var targetBounds by remember(entry) { mutableStateOf<Rect?>(null) }
@@ -489,10 +527,11 @@ private fun PlaylistLandingCover(
         }
         .graphicsLayer {
             rotationZ = pose.rotation
+            val hidden = hideFrontCover()
             val hasPixels = front != null || otherLocalCover != null ||
                 (allowRecordedSource && (preview != null || entry.source.visual?.available == true))
-            shadowElevation = if (!localArtworkOnly || hasPixels) 10.dp.toPx() else 0f
-            alpha = if (entry.progress() >= .995f) 1f else 0f
+            shadowElevation = if (!hidden && (!localArtworkOnly || hasPixels)) 10.dp.toPx() else 0f
+            alpha = if (!hidden && entry.progress() >= .995f) 1f else 0f
         }
         .clip(RoundedCornerShape(PlaylistCoverLandingCorner))
         .drawWithContent {
@@ -516,7 +555,7 @@ private fun PlaylistLandingCover(
         else if (localArtworkOnly) otherLocalCover?.let {
             Image(it.painter, null, Modifier.fillMaxSize(), contentScale = ContentScale.Crop)
         }
-        else ArtworkImage(entry.uri, Modifier.fillMaxSize(), cornerRadius = 0.dp, fallbackSeed = entry.uri.toString())
+        else ArtworkImage(fallbackUri, Modifier.fillMaxSize(), cornerRadius = 0.dp, fallbackSeed = fallbackUri.toString())
     }
 }
 
@@ -601,6 +640,7 @@ private fun PlaylistWallFrontCover(
     width: Dp,
     wallHeight: Dp,
     entry: AlbumCoverEntry?,
+    hideFrontCover: () -> Boolean = { false },
 ) {
     var settled by remember(song.uri) { mutableStateOf(false) }
     val preview = entry?.preview?.takeIf { entry.uri == song.uri }
@@ -616,7 +656,12 @@ private fun PlaylistWallFrontCover(
                 entry.targetBounds = Rect(center - half, center + half)
             }
         }
-        .graphicsLayer { rotationZ = -6f; shadowElevation = if (entry == null || entry.progress() >= .995f) 10.dp.toPx() else 0f }
+        .graphicsLayer {
+            rotationZ = -6f
+            val hidden = hideFrontCover()
+            shadowElevation = if (!hidden && (entry == null || entry.progress() >= .995f)) 10.dp.toPx() else 0f
+            alpha = if (hidden) 0f else 1f
+        }
         .then(if (entry == null || entryLayer == null) Modifier else Modifier.drawWithContent {
             entryLayer.record { this@drawWithContent.drawContent() }
             if (entry.progress() >= .995f) {

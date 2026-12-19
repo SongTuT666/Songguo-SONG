@@ -40,6 +40,7 @@ class MainActivity : ComponentActivity() {
     @Inject lateinit var widgetUpdater: Lazy<SongWidgetUpdater>
     private val refreshRateController by lazy { WindowRefreshRateController(window) }
     private var returnedFromStop = false
+    private var autoPlayTriggeredForActivity = false
 
     override fun dump(prefix: String, fd: java.io.FileDescriptor?, writer: java.io.PrintWriter, args: Array<out String>?) {
         super.dump(prefix, fd, writer, args)
@@ -53,6 +54,7 @@ class MainActivity : ComponentActivity() {
         androidx.activity.ActivityFlags.isOnBackPressedLifecycleOrderMaintained = false
         enableEdgeToEdge()
         super.onCreate(savedInstanceState)
+        autoPlayTriggeredForActivity = savedInstanceState != null
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
             // Edge-to-edge 底部由 Compose 自己绘制，禁止系统补一层导航栏对比色矩形。
             window.isNavigationBarContrastEnforced = false
@@ -113,6 +115,9 @@ class MainActivity : ComponentActivity() {
         mainActivityStartState.setStarted(true)
         if (returnedFromStop) {
             playerController.get().onAppReturnedToForeground()
+        } else if (!autoPlayTriggeredForActivity) {
+            autoPlayTriggeredForActivity = true
+            playerController.get().triggerAutoPlayOnAppLaunch { mainActivityStartState.started.value }
         }
     }
 

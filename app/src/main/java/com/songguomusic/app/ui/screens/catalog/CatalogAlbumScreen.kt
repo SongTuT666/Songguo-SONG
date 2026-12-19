@@ -176,7 +176,7 @@ fun CatalogAlbumScreen(
                     fallbackSeed = album.stableKey,
                     title = album.name,
                     source = album.source,
-                    onLongPressCover = if (wallArtwork != null) coverSave.requestConfirm else null,
+                    onLongPressCover = if (wallArtwork != null) coverSave.openPreview else null,
                     creatorLabel = album.artistName,
                     metadataLabel = album.releaseDate.orEmpty(),
                     canPlay = canPlay,

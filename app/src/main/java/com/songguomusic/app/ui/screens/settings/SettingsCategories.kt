@@ -43,7 +43,7 @@ internal enum class SettingsCategory(
         sectionKeys = setOf(
             "audio-fade", "audio-crossfade-duration", "ai-stems", "fusion-cache-limit", "fusion-cache-clear",
             "audio-decoder", "auto-adapt-quality",
-            "resume-after-interruption", "concurrent-playback", "background-playback",
+            "auto-play-on-launch", "resume-after-interruption", "concurrent-playback", "background-playback",
             "neighbor-prefetch", "auto-skip-unavailable-songs",
             "logged-in-sources", "private-playback",
         ),
@@ -106,7 +106,7 @@ internal enum class SettingsSubpage(
     PLAYBACK_BEHAVIOR(
         parent = SettingsCategory.PLAYBACK,
         title = "播放行为与后台",
-        description = "打断续播、同时播放、后台保活与相邻预加载",
+        description = "打开自动播放、打断续播、后台保活与相邻预加载",
         glyph = SoftLiquidGlyph.QUEUE,
     ),
     APPEARANCE_VISUAL(

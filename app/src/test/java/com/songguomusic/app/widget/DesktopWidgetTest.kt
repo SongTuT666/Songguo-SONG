@@ -57,6 +57,19 @@ class DesktopWidgetTest {
         assertEquals(ListeningWallLayoutMode.LARGE_4X4, resolveListeningWallLayoutMode(minWidthDp = 250, minHeightDp = 240))
         assertEquals(DiscoveryLayoutMode.COMPACT_2X2, resolveDiscoveryLayoutMode(minWidthDp = 140, minHeightDp = 140))
         assertEquals(DiscoveryLayoutMode.WIDE_4X2, resolveDiscoveryLayoutMode(minWidthDp = 260, minHeightDp = 120))
+
+        // QHD+ density renders full crisp canvases; xhdpi API 26 scales down safely below Binder caps
+        val (w4x2Hi, h4x2Hi) = computeListeningWallCanvasSize(compact4x2 = true, density = 4.0f)
+        val (w4x4Hi, h4x4Hi) = computeListeningWallCanvasSize(compact4x2 = false, density = 4.0f)
+        assertEquals(960, w4x2Hi)
+        assertEquals(480, h4x2Hi)
+        assertEquals(920, w4x4Hi)
+        assertEquals(920, h4x4Hi)
+
+        val (w4x2Lo, h4x2Lo) = computeListeningWallCanvasSize(compact4x2 = true, density = 2.0f)
+        val (w4x4Lo, h4x4Lo) = computeListeningWallCanvasSize(compact4x2 = false, density = 2.0f)
+        assertTrue(w4x2Lo in 620..700 && h4x2Lo in 310..350)
+        assertTrue(w4x4Lo == h4x4Lo && w4x4Lo in 600..660)
     }
 
     @Test
@@ -72,9 +85,16 @@ class DesktopWidgetTest {
         assertEquals(PlaybackWidgetStyle.FULL_COVER, PlaybackWidgetStyle.fromId("full_cover"))
         assertEquals(PlaybackWidgetStyle.AMBIENT_GLASS, PlaybackWidgetStyle.fromId("unknown"))
 
-        assertEquals(MIN_WIDGET_OPACITY, clampWidgetOpacity(10))
+        assertEquals(MIN_WIDGET_OPACITY, clampWidgetOpacity(-10))
+        assertEquals(0, clampWidgetOpacity(0))
         assertEquals(MAX_WIDGET_OPACITY, clampWidgetOpacity(130))
         assertEquals(75, clampWidgetOpacity(75))
+        assertEquals(12, widgetOpacityToTransparencyPercent(88))
+        assertEquals(100, widgetOpacityToTransparencyPercent(0))
+        assertEquals(0, widgetOpacityToTransparencyPercent(100))
+        assertEquals(100, widgetTransparencyToOpacityPercent(0))
+        assertEquals(0, widgetTransparencyToOpacityPercent(100))
+        assertEquals(88, widgetTransparencyToOpacityPercent(12))
     }
 
     @Test

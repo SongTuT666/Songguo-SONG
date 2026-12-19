@@ -294,6 +294,10 @@ fun AccountPlaylistSongRow(
                     },
                 )
                 CatalogSongMenuItems(song = song, onDismiss = { menuOpen = false })
+                SaveSongCoverMenuItem(
+                    song = song,
+                    onDismiss = { menuOpen = false },
+                )
                 OfficialTrackMenuItems(song, onDismiss = { menuOpen = false })
                 if (canRemoveFromCurrent) {
                     DropdownMenuItem(

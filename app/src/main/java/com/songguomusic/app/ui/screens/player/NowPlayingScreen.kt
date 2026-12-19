@@ -2092,6 +2092,10 @@ internal fun PlayerMoreAction(
                         leadingIcon = { Icon(Icons.Filled.Add, contentDescription = null) },
                         onClick = { openChild(playlistKey, onAddToPlaylist) },
                     )
+                    com.songguomusic.app.ui.components.SaveSongCoverMenuItem(
+                        song = song,
+                        onDismiss = { onMenuChange(false) },
+                    )
                     OfficialTrackMenuItems(song, onDismiss = { onMenuChange(false) })
                 }
                 if (openPlayerAction) {

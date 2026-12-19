@@ -17,11 +17,11 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.KeyboardArrowRight
-import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.remember
@@ -38,6 +38,7 @@ import androidx.lifecycle.compose.LocalLifecycleOwner
 import com.songguomusic.app.ui.components.SoftLiquidGlyph
 import com.songguomusic.app.ui.components.SoftLiquidIcon
 import com.songguomusic.app.ui.components.settingsDetailSurface
+import com.songguomusic.app.ui.motion.surfaceReturnTarget
 import com.songguomusic.app.ui.screens.home.ListeningCardPalette
 import com.songguomusic.app.ui.theme.SongText as Text
 import com.songguomusic.app.widget.EXTRA_WIDGET_CONFIGURE_KIND
@@ -51,14 +52,22 @@ import com.songguomusic.app.widget.SongPlaybackWidgetProvider
 import com.songguomusic.app.widget.WidgetConfigureActivity
 import com.songguomusic.app.widget.WidgetConfigureKind
 
+internal fun widgetStudioCardSourceKey(kind: WidgetConfigureKind): String = "card-page:widget-studio:${kind.id}"
+
 @Composable
 internal fun DesktopWidgetsSettingsCard(
     palette: ListeningCardPalette,
     modifier: Modifier = Modifier,
+    refreshActive: Boolean = true,
+    onOpenWidgetStudio: ((WidgetConfigureKind) -> Unit)? = null,
 ) {
     val context = LocalContext.current
     val lifecycleOwner = LocalLifecycleOwner.current
     var refreshTick by remember { mutableIntStateOf(0) }
+
+    LaunchedEffect(refreshActive) {
+        if (refreshActive) refreshTick++
+    }
 
     DisposableEffect(lifecycleOwner) {
         val observer = LifecycleEventObserver { _, event ->
@@ -85,37 +94,32 @@ internal fun DesktopWidgetsSettingsCard(
     }
 
     Column(
-        modifier = modifier
-            .fillMaxWidth()
-            .settingsDetailSurface(RoundedCornerShape(22.dp)),
+        modifier = modifier.fillMaxWidth(),
+        verticalArrangement = Arrangement.spacedBy(10.dp),
     ) {
+        val openStudio: (WidgetConfigureKind) -> Unit = { kind ->
+            onOpenWidgetStudio?.invoke(kind) ?: openWidgetStudio(context, kind)
+        }
         WidgetCatalogRow(
             title = "松果SONG",
-            subtitle = if (playbackCount > 0) "已添加 $playbackCount 个 · 2×2 / 4×1 / 4×2" else "2×2 / 4×1 / 4×2",
+            subtitle = "已添加 $playbackCount 个",
             glyph = SoftLiquidGlyph.PLAYBACK_SEARCH,
-            onClick = { openWidgetStudio(context, WidgetConfigureKind.PLAYBACK) },
-        )
-        HorizontalDivider(
-            modifier = Modifier.padding(horizontal = 18.dp),
-            thickness = 0.6.dp,
-            color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.10f),
+            sourceKey = widgetStudioCardSourceKey(WidgetConfigureKind.PLAYBACK),
+            onClick = { openStudio(WidgetConfigureKind.PLAYBACK) },
         )
         WidgetCatalogRow(
             title = "时光藏馆",
-            subtitle = if (wallCount > 0) "已添加 $wallCount 个 · 4×2 / 4×4" else "4×2 / 4×4",
+            subtitle = "已添加 $wallCount 个",
             glyph = SoftLiquidGlyph.LISTENING_ARCHIVE,
-            onClick = { openWidgetStudio(context, WidgetConfigureKind.LISTENING_WALL) },
-        )
-        HorizontalDivider(
-            modifier = Modifier.padding(horizontal = 18.dp),
-            thickness = 0.6.dp,
-            color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.10f),
+            sourceKey = widgetStudioCardSourceKey(WidgetConfigureKind.LISTENING_WALL),
+            onClick = { openStudio(WidgetConfigureKind.LISTENING_WALL) },
         )
         WidgetCatalogRow(
             title = "发现音乐",
-            subtitle = if (discoveryCount > 0) "已添加 $discoveryCount 个 · 2×2 / 4×2" else "2×2 / 4×2",
+            subtitle = "已添加 $discoveryCount 个",
             glyph = SoftLiquidGlyph.NETEASE_ROAM,
-            onClick = { openWidgetStudio(context, WidgetConfigureKind.DISCOVERY) },
+            sourceKey = widgetStudioCardSourceKey(WidgetConfigureKind.DISCOVERY),
+            onClick = { openStudio(WidgetConfigureKind.DISCOVERY) },
         )
     }
 }
@@ -125,14 +129,17 @@ private fun WidgetCatalogRow(
     title: String,
     subtitle: String,
     glyph: SoftLiquidGlyph,
+    sourceKey: String,
     onClick: () -> Unit,
 ) {
     Row(
         modifier = Modifier
             .fillMaxWidth()
-            .heightIn(min = 68.dp)
+            .surfaceReturnTarget(sourceKey, cornerRadius = 22.dp)
+            .settingsDetailSurface(RoundedCornerShape(22.dp))
+            .heightIn(min = 72.dp)
             .clickable(role = Role.Button, onClick = onClick)
-            .padding(horizontal = 18.dp, vertical = 13.dp),
+            .padding(horizontal = 18.dp, vertical = 14.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
         SoftLiquidIcon(

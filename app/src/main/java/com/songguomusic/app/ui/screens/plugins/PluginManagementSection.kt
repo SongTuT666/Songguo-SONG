@@ -506,6 +506,12 @@ private fun PluginTrackRow(
                     expanded = false
                     viewModel.open("${row.title} · 评论", "comments", buildJsonObject { put("trackId", id); put("offset", 0) })
                 })
+                com.songguomusic.app.ui.components.SaveSongCoverMenuItem(
+                    coverUri = row.image.takeIf(String::isNotBlank)?.let(android.net.Uri::parse),
+                    title = row.title,
+                    onDismiss = { expanded = false },
+                    showLeadingIcon = false,
+                )
                 val album = track["album"] as? JsonObject
                 if (album != null && album.pluginText("id").isNotBlank() && "album" in state.capabilities) GlassDropdownMenuItem(text = { Text("查看专辑") }, onClick = {
                     expanded = false

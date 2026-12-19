@@ -1,5 +1,12 @@
 package com.songguomusic.app.ui.screens.home
 
+import androidx.compose.animation.core.Animatable
+import androidx.compose.animation.core.LinearEasing
+import androidx.compose.animation.core.RepeatMode
+import androidx.compose.animation.core.animateFloat
+import androidx.compose.animation.core.infiniteRepeatable
+import androidx.compose.animation.core.rememberInfiniteTransition
+import androidx.compose.animation.core.tween
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.detectTapGestures
@@ -27,6 +34,7 @@ import androidx.compose.ui.geometry.Rect
 import androidx.compose.ui.graphics.BlendMode
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.CompositingStrategy
 import androidx.compose.ui.graphics.Paint
 import androidx.compose.ui.graphics.drawscope.scale
 import androidx.compose.ui.graphics.graphicsLayer
@@ -48,8 +56,9 @@ import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import com.songguomusic.app.data.model.Song
-import com.songguomusic.app.ui.motion.contentArrival
+import com.songguomusic.app.ui.motion.LocalSongMotion
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
 import org.json.JSONArray
 import org.json.JSONObject
 import kotlin.math.abs
@@ -76,8 +85,10 @@ internal fun DailyCdShelfScene(
     touchSourceKey: String,
     artworkFocusIndex: Int,
     onSelect: (Int) -> Unit,
+    interruptEntrance: Boolean = false,
 ) {
     val context = LocalContext.current
+    val motion = LocalSongMotion.current
     val retainedHost = LocalRetainedDailyCdScene.current
     var attempt by remember(rendererOwnerKey) { mutableIntStateOf(0) }
     val lease = remember(context, rendererOwnerKey, attempt) {
@@ -85,6 +96,8 @@ internal fun DailyCdShelfScene(
     }
     val density = LocalDensity.current
     val cardPx = with(density) { cardSize.toPx() }
+    val entranceLiftPx = with(density) { 8.dp.toPx() }
+    val entranceTrailStepPx = with(density) { 18.dp.toPx() }
     val contactIntensity = if (touchIntensity.isFinite()) touchIntensity.coerceIn(0f, 1f) else 0f
     val contactRadius = with(density) { 72.dp.toPx() }
     val contactLayerPaint = remember { Paint() }
@@ -133,8 +146,59 @@ internal fun DailyCdShelfScene(
     var sceneView by remember(lease) { mutableStateOf<DailyCdSceneView?>(null) }
     var presented by remember(lease) { mutableStateOf(false) }
     var failure by remember(lease) { mutableStateOf<String?>(null) }
+    val skipSpatialEntrance = !motion.animationsEnabled || !motion.spatialMotionEnabled ||
+        compact > 0.01f || extractions.values.any { it > 0.01f }
+    val entranceAlpha = remember(lease) { Animatable(if (!motion.animationsEnabled) 1f else 0f) }
+    val entranceProgress = remember(lease) { Animatable(if (skipSpatialEntrance) 1f else 0f) }
+    LaunchedEffect(lease, presented, failure, motion.animationsEnabled, motion.spatialMotionEnabled) {
+        val ready = presented || failure != null
+        if (!ready) return@LaunchedEffect
+        if (!motion.animationsEnabled) {
+            entranceAlpha.snapTo(1f)
+            entranceProgress.snapTo(1f)
+            return@LaunchedEffect
+        }
+        launch {
+            if (entranceAlpha.value < 0.999f) {
+                entranceAlpha.animateTo(1f, motion.optical(durationMillis = 180))
+            }
+        }
+        launch {
+            if (!motion.spatialMotionEnabled || interruptEntrance || compact > 0.01f ||
+                extractions.values.any { it > 0.01f }
+            ) {
+                if (entranceProgress.value < 0.999f) {
+                    entranceProgress.animateTo(1f, motion.response(110))
+                }
+            } else if (entranceProgress.value < 0.999f) {
+                entranceProgress.animateTo(
+                    1f,
+                    motion.spatialSpring(
+                        dampingRatio = 0.86f,
+                        stiffness = 190f,
+                        visibilityThreshold = 0.001f,
+                    ),
+                )
+            }
+        }
+    }
+    LaunchedEffect(lease, interruptEntrance) {
+        if (interruptEntrance && (presented || failure != null)) {
+            launch { if (entranceAlpha.value < 0.999f) entranceAlpha.animateTo(1f, motion.response(80)) }
+            launch { if (entranceProgress.value < 0.999f) entranceProgress.animateTo(1f, motion.response(110)) }
+        }
+    }
+    val leadIndex = indices.first.coerceAtLeast(0)
+    val heroSlotX = dailyCdRackSlotOffset(selected, position, rackCenter, spacingPx, previewGap)
+    val heroSlideDistance = dailyCdRackRightSlideDistance(rackWidth, viewport.width * .5f + heroSlotX)
+    val heroOrder = (selected - leadIndex).coerceAtLeast(0)
+    val heroEase = dailyCdRackEntranceProgress(entranceProgress.value, heroOrder)
+    val heroSlideOffset = (heroSlideDistance + minOf(heroOrder, 10) * entranceTrailStepPx) * (1f - heroEase)
     val lifecycle = LocalLifecycleOwner.current.lifecycle
-    var active by remember(lifecycle) { mutableStateOf(lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED)) }
+    // Start the WebGL scene as soon as the destination enters STARTED (during card expansion)
+    // instead of waiting ~300ms for NavHost's enter transition to reach RESUMED, while still
+    // pausing cleanly whenever the destination or Activity moves to CREATED (covered/background).
+    var active by remember(lifecycle) { mutableStateOf(lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED)) }
     val currentSelect by rememberUpdatedState<(String) -> Unit> { key ->
         val index = songs.indexOfFirst { it.stableKey == key }
         if (index >= 0) onSelect(index)
@@ -157,11 +221,11 @@ internal fun DailyCdShelfScene(
             else -> "transition"
         })
         put("selectionLight", JSONObject().apply {
-            put("xPx", selectedLightX)
+            put("xPx", selectedLightX + heroSlideOffset)
             put("topPx", rackY - caseHeight * .5f - with(density) { 2.dp.toPx() })
             put("bottomPx", rackBottom + beamHeight + with(density) { 8.dp.toPx() })
             put("widthPx", spacingPx * 3f)
-            put("intensity", 1f)
+            put("intensity", lerp(0.28f, 1f, heroEase.coerceIn(0f, 1f)))
         })
         put("touchLight", if (contactActive) JSONObject().apply {
             put("xPx", contactPoint.x)
@@ -191,22 +255,29 @@ internal fun DailyCdShelfScene(
                 val turn = dailyCdRackPreviewTurn(itemExtraction, peek)
                 val slotX = dailyCdRackSlotOffset(index, position, rackCenter, spacingPx, previewGap)
                 val itemOpening = dailyCdRackItemOpening(openings[songs[index].stableKey] ?: 0f, itemExtraction)
-                val closedYaw = 90f * (1f - turn)
+                val itemOrder = (index - leadIndex).coerceAtLeast(0)
+                val itemEase = dailyCdRackEntranceProgress(entranceProgress.value, itemOrder)
+                val itemSettle = (1f - itemEase) * (1f - fullPull)
+                val xOffset = (heroSlideDistance + minOf(itemOrder, 10) * entranceTrailStepPx) * itemSettle
+                val yOffset = entranceLiftPx * itemSettle
+                val yawOffset = (if (index == selected) 14f else 6f) * itemSettle
+                val pitchOffset = -2f * itemSettle
+                val closedYaw = (90f * (1f - turn) + yawOffset).coerceIn(0f, 89.5f)
                 put(JSONObject().apply {
                     put("index", index)
                     put("key", songs[index].stableKey)
-                    put("rackSlotXPx", viewport.width * .5f + slotX)
-                    put("x", viewport.width * .5f + slotX * (1f - fullPull))
-                    put("y", lerp(rackY, (displayTop + displayBottom) * .5f, pull))
+                    put("rackSlotXPx", viewport.width * .5f + slotX + xOffset)
+                    put("x", viewport.width * .5f + (slotX + xOffset) * (1f - fullPull))
+                    put("y", lerp(rackY + yOffset, (displayTop + displayBottom) * .5f, pull))
                     put("width", lerp(rowWidth, cardPx, pull))
                     put("fitBounds", displayBounds)
                     put("fitWeight", fullPull)
                     put("viewerRelativeYaw", true)
                     put("closedYaw", closedYaw)
-                    put("closedPitch", 0f)
+                    put("closedPitch", pitchOffset)
                     put("closedRoll", 0f)
                     put("yaw", closedYaw)
-                    put("pitch", -12f * itemOpening)
+                    put("pitch", -12f * itemOpening + pitchOffset)
                     put("roll", 0f)
                     put("extraction", itemExtraction)
                     put("pull", pull)
@@ -233,7 +304,7 @@ internal fun DailyCdShelfScene(
     DisposableEffect(lifecycle, sceneView, lease) {
         val view = sceneView
         val observer = LifecycleEventObserver { _, _ ->
-            active = lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED)
+            active = lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED)
             if (lease.isCurrent) view?.setActive(active)
         }
         lifecycle.addObserver(observer)
@@ -254,7 +325,15 @@ internal fun DailyCdShelfScene(
         if (failure == null) {
             key(lease) {
                 val projectionModifier = Modifier.fillMaxSize()
-                    .contentArrival(lease, hasContent = presented, loading = !presented)
+                    .graphicsLayer {
+                        val a = entranceAlpha.value.coerceIn(0f, 1f)
+                        alpha = a
+                        compositingStrategy = if (a in 0.001f..0.999f) {
+                            CompositingStrategy.Offscreen
+                        } else {
+                            CompositingStrategy.Auto
+                        }
+                    }
                     .clearAndSetSemantics { }
                 if (retainedHost != null) {
                     RetainedDailyCdSceneProjection(
@@ -295,20 +374,31 @@ internal fun DailyCdShelfScene(
                     }
                 }
             })
-            if (!presented) {
-                val reflection = MaterialTheme.colorScheme.onSurface.copy(alpha = .18f)
-                // Use the rack's own light position while the first real frame is prepared.
+            val showPlaceholderGlow = !presented || entranceAlpha.value < 0.999f
+            if (showPlaceholderGlow) {
+                val glowTransition = rememberInfiniteTransition(label = "dailyCdWaitingGlow")
+                val glowBreath by glowTransition.animateFloat(
+                    initialValue = 0.11f,
+                    targetValue = 0.25f,
+                    animationSpec = infiniteRepeatable(
+                        animation = tween(durationMillis = 1200, easing = LinearEasing),
+                        repeatMode = RepeatMode.Reverse,
+                    ),
+                    label = "dailyCdWaitingGlowAlpha",
+                )
+                val glowFade = (1f - entranceAlpha.value).coerceIn(0f, 1f)
+                val reflection = MaterialTheme.colorScheme.onSurface.copy(alpha = glowBreath * glowFade)
+                // Use the rack's own light position while the WebGL rack fades in over the stand-in.
                 Canvas(Modifier.matchParentSize().clearAndSetSemantics { }) {
-                    val radius = minOf(spacingPx * 3f, size.width * .16f)
+                    val radius = minOf(spacingPx * 3f, size.width * .18f)
                     if (viewport.width > 0 && viewport.height > 0 && radius > 0f) {
                         val center = Offset(selectedLightX, rackBottom + beamHeight / 2f)
-                        scale(1f, (beamHeight * 1.4f / radius).coerceAtMost(1f), pivot = center) {
+                        scale(1f, (beamHeight * 1.5f / radius).coerceAtMost(1f), pivot = center) {
                             drawCircle(Brush.radialGradient(listOf(reflection, Color.Transparent), center, radius),
                                 radius = radius, center = center)
                         }
                     }
                 }
-                DailyCdPreparationLabel("正在准备唱片", Modifier.align(Alignment.Center))
             }
         } else {
             // Keep the existing minSdk-compatible drawing available if GL cannot be restored.
@@ -321,8 +411,12 @@ internal fun DailyCdShelfScene(
                 val turn = dailyCdRackPreviewTurn(itemExtraction, peek)
                 val itemOpening = (openings[songs[index].stableKey] ?: 0f).coerceIn(0f, 1f) *
                     dailyCdRackTurn(itemExtraction)
-                val yaw = 90f * (1f - turn)
-                val pitch = -12f * itemOpening
+                val itemOrder = (index - leadIndex).coerceAtLeast(0)
+                val itemEase = dailyCdRackEntranceProgress(entranceProgress.value, itemOrder)
+                val itemSettle = (1f - itemEase) * (1f - fullPull)
+                val xOffset = (heroSlideDistance + minOf(itemOrder, 10) * entranceTrailStepPx) * itemSettle
+                val yaw = (90f * (1f - turn) + (if (index == selected) 14f else 6f) * itemSettle).coerceIn(0f, 89.5f)
+                val pitch = -12f * itemOpening - 2f * itemSettle
                 val localBounds = remember(cardPx, yaw, pitch, itemOpening) {
                     val projection = DailyCdProjection(cardPx, cardPx * (125f / 142f),
                         yaw, pitch, 0f, itemOpening)
@@ -370,10 +464,11 @@ internal fun DailyCdShelfScene(
                     modifier = Modifier.align(Alignment.Center)
                         .size(cardSize, cardSize * (125f / 142f)).zIndex(pull)
                         .graphicsLayer {
-                            translationX = centerX - viewport.width * .5f + shiftX * fullPull
-                            translationY = centerY - viewport.height * .5f + shiftY * fullPull
+                            translationX = centerX - viewport.width * .5f + shiftX * fullPull + xOffset
+                            translationY = centerY - viewport.height * .5f + shiftY * fullPull + entranceLiftPx * itemSettle
                             scaleX = drawingScale
                             scaleY = drawingScale
+                            alpha = entranceAlpha.value.coerceIn(0f, 1f)
                         }.drawWithContent {
                             if (drawContact && contactInAlbum != null) {
                                 val localRadius = contactRadius / drawingScale
@@ -413,13 +508,19 @@ internal fun DailyCdShelfScene(
 @Composable
 internal fun DailyCdPreparationLabel(text: String, modifier: Modifier = Modifier) {
     var showLabel by remember(text) { mutableStateOf(false) }
+    val alpha = remember(text) { Animatable(0f) }
+    val motion = LocalSongMotion.current
     LaunchedEffect(text) {
         delay(750)
         showLabel = true
+        if (motion.animationsEnabled) alpha.animateTo(1f, motion.optical(240))
+        else alpha.snapTo(1f)
     }
     if (showLabel) Text(
         text = text,
-        modifier = modifier.clearAndSetSemantics { },
+        modifier = modifier
+            .graphicsLayer { this.alpha = alpha.value }
+            .clearAndSetSemantics { },
         style = MaterialTheme.typography.labelMedium,
         color = MaterialTheme.colorScheme.onSurface.copy(alpha = .72f),
     )

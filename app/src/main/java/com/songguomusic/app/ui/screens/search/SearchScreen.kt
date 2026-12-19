@@ -1357,11 +1357,12 @@ internal data class PluginSearchAction(
         displayed?.source == MusicSource.PLUGIN && displayed.owner == owner
 }
 
-internal fun Song.hasSearchRowMenu(canAddToPlaylist: Boolean): Boolean = canAddToPlaylist || when (source) {
-    MusicSource.QQ, MusicSource.QISHUI, MusicSource.BODIAN -> catalogSongLinks().any || supportsSongComments()
-    MusicSource.KUGOU -> true
-    else -> shouldShowOfficialTrackMenuItems(this)
-}
+internal fun Song.hasSearchRowMenu(canAddToPlaylist: Boolean): Boolean =
+    canAddToPlaylist || !remoteArtworkUrl.isNullOrBlank() || when (source) {
+        MusicSource.QQ, MusicSource.QISHUI, MusicSource.BODIAN -> catalogSongLinks().any || supportsSongComments()
+        MusicSource.KUGOU -> true
+        else -> shouldShowOfficialTrackMenuItems(this)
+    }
 
 internal fun Song.canPlayFromSearch(grouped: Boolean = false): Boolean = when (source) {
     MusicSource.QQ -> true
@@ -2851,6 +2852,10 @@ private fun SearchSongRow(
                                 onClick = { menuExpanded = false; onAddToPlaylist() },
                             )
                         }
+                        com.songguomusic.app.ui.components.SaveSongCoverMenuItem(
+                            song = song,
+                            onDismiss = { menuExpanded = false },
+                        )
                         if (song.source != MusicSource.QISHUI && song.source != MusicSource.BODIAN) {
                             OfficialTrackMenuItems(song = song, onDismiss = { menuExpanded = false })
                         }

@@ -16,6 +16,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.draw.drawWithContent
 import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Rect
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.lerp
 import androidx.compose.ui.graphics.rememberGraphicsLayer
@@ -79,6 +80,9 @@ internal class PlaylistHeaderCollapseState {
     var heroRangePx by mutableFloatStateOf(0f)
         private set
     var title by mutableStateOf("")
+    var frontCoverBoundsProvider: (() -> Rect?)? = null
+    var coverPreviewLifted by mutableStateOf(false)
+    fun liveFrontCoverBounds(): Rect? = frontCoverBoundsProvider?.invoke()
     val totalRangePx: Float get() = wallRangePx + heroRangePx
     val wallProgress: Float get() = if (wallRangePx > 0f) (offsetPx / wallRangePx).coerceIn(0f, 1f) else 1f
     val titleProgress: Float get() = when {
@@ -299,6 +303,8 @@ internal fun PlaylistDetailScene(
                     artworkDataReady = artworkDataReady,
                     localArtworkOnly = localArtworkOnly,
                     onLocalArtworkChange = onLocalArtworkChange,
+                    hideFrontCover = { state.coverPreviewLifted },
+                    onFrontCoverBoundsProvider = { state.frontCoverBoundsProvider = it },
                     entranceDelayMs = wallEntranceDelayMs,
                     catalogUnderlay = catalogUnderlay,
                     immediateUnderlay = immediateUnderlay,

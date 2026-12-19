@@ -372,26 +372,36 @@ internal fun FluidLiveUpdatesHierarchyCard(
         onToggleMaster = onToggleMaster,
     ) {
         val permTitle = if (status.isColorOsOrOplus) "流体云实况权限" else "系统实况通知权限"
+        val hasPermission = status.notificationsEnabled && status.canPostPromoted
         val permDetail = when {
             !status.notificationsEnabled -> "需开启应用通知权限"
             status.canPostPromoted -> "已开启"
             else -> "前往开启实时活动权限"
         }
-        val actionLabel = if (status.canPostPromoted && status.notificationsEnabled) "设置" else "前往开启"
+        val permInteraction = remember { MutableInteractionSource() }
+        val permHaptic = LocalHapticFeedback.current
+        val openPermissionSettings: (Boolean) -> Unit = {
+            permHaptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+            try {
+                context.startActivity(FluidLiveUpdatePublisher.openPromotionSettingsIntent(context))
+            } catch (_: ActivityNotFoundException) {
+                // Safe no-op on stripped custom ROMs without settings activity
+            }
+        }
 
         Row(
             modifier = Modifier
                 .fillMaxWidth()
                 .testTag("settings_fluid_live_updates_permission")
-                .clickable(role = Role.Button) {
-                    try {
-                        context.startActivity(FluidLiveUpdatePublisher.openPromotionSettingsIntent(context))
-                    } catch (_: ActivityNotFoundException) {
-                        // Safe no-op on stripped custom ROMs without settings activity
-                    }
-                }
+                .toggleable(
+                    value = hasPermission,
+                    interactionSource = permInteraction,
+                    indication = null,
+                    role = Role.Switch,
+                    onValueChange = openPermissionSettings,
+                )
                 .heightIn(min = 52.dp)
-                .padding(start = 22.dp, end = 18.dp, top = 10.dp, bottom = 10.dp),
+                .padding(start = 22.dp, end = 18.dp, top = 11.dp, bottom = 11.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
             Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
@@ -407,20 +417,16 @@ internal fun FluidLiveUpdatesHierarchyCard(
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
             }
-            Spacer(Modifier.width(12.dp))
-            Box(
-                modifier = Modifier
-                    .clip(RoundedCornerShape(14.dp))
-                    .background(MaterialTheme.colorScheme.onSurface.copy(alpha = 0.10f))
-                    .padding(horizontal = 12.dp, vertical = 6.dp),
-            ) {
-                Text(
-                    text = actionLabel,
-                    style = MaterialTheme.typography.labelMedium,
-                    fontWeight = FontWeight.SemiBold,
-                    color = MaterialTheme.colorScheme.onSurface,
-                )
-            }
+            Spacer(Modifier.width(10.dp))
+            Switch(
+                checked = hasPermission,
+                enabled = true,
+                visuallyEnabled = true,
+                onCheckedChange = null,
+                interactionSource = permInteraction,
+                settingsStyle = true,
+                onDragToggle = openPermissionSettings,
+            )
         }
 
         SettingsInnerDivider(startIndent = 22.dp)

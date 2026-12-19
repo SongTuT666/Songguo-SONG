@@ -96,7 +96,14 @@ internal fun elasticCapsuleMenuBounds(
 ): Rect {
     val opensUp = anchor.center.y >= destination.center.y
     val attachedRight = anchor.center.x >= destination.center.x
-    val base = ReferenceCardMorphGeometry(anchor, destination, opensUp, attachedRight).surfaceAt(progress)
+    val centeredBottomBar = bottomDocked && opensUp &&
+        kotlin.math.abs(anchor.center.x - destination.center.x) <= 2f * density
+    val rawBase = ReferenceCardMorphGeometry(anchor, destination, opensUp, attachedRight).surfaceAt(progress)
+    val base = if (centeredBottomBar) {
+        val p = referenceCardProgress(progress)
+        val cx = referenceCardMix(anchor.center.x, destination.center.x, p)
+        Rect(cx - rawBase.width / 2f, rawBase.top, cx + rawBase.width / 2f, rawBase.bottom)
+    } else rawBase
     val travel = capsuleOvertravel(progress)
     val widthChange = (travel * maxOf(base.width, 128f * density)).coerceIn(-6f * density, 10f * density)
     // Even a single-row strip needs a readable shoulder. Tall cards use their
@@ -105,7 +112,17 @@ internal fun elasticCapsuleMenuBounds(
     val heightChange = (travel * heightRate).coerceIn(-6f * density, 13f * density)
     // A full-width sheet has room for the rebound above its upper edge.
     if (bottomDocked && travel > 0f) {
-        return Rect(base.left, base.top - heightChange, base.right, base.bottom)
+        val limit = 11f * density
+        val rawLift = travel * heightRate
+        val ratio = if (limit > 0f) rawLift / limit else 0f
+        val smoothLift = if (limit > 0f) rawLift / sqrt(1f + ratio * ratio) else 0f
+        return Rect(base.left, base.top - smoothLift, base.right, base.bottom)
+    }
+    // A centered bottom-docked bar catches softly along its upper edge without horizontal skew.
+    if (centeredBottomBar && travel < 0f) {
+        val cushion = heightChange.coerceIn(-4f * density, 0f)
+        val height = (base.height + cushion).coerceAtLeast(1f)
+        return Rect(base.left, base.bottom - height, base.right, base.bottom)
     }
     val width = (base.width + widthChange).coerceAtLeast(1f)
     val height = (base.height + heightChange).coerceAtLeast(1f)

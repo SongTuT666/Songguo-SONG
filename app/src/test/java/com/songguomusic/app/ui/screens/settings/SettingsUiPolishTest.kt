@@ -7,6 +7,7 @@ import com.songguomusic.app.data.prefs.DEFAULT_NEIGHBOR_PREFETCH_COUNT
 import com.songguomusic.app.data.prefs.DisplayRefreshRatePreference
 import com.songguomusic.app.data.prefs.SettingsRepository
 import com.songguomusic.app.lyrics.computeLyricsSettingsFluidPose
+import com.songguomusic.app.player.shouldAutoPlayOnAppLaunch
 import com.songguomusic.app.ui.components.SoftLiquidGlyph
 import com.songguomusic.app.ui.components.computeSettingsSwitchThumbPose
 import com.songguomusic.app.ui.components.rubberBandSwitchDrag
@@ -19,6 +20,7 @@ import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Rule
 import org.junit.Test
@@ -171,5 +173,123 @@ class SettingsUiPolishTest {
         assertEquals(SettingsCategory.SYSTEM_LIVE, SettingsSubpage.SYSTEM_DESKTOP_WIDGETS.parent)
         assertEquals(SettingsCategory.SYSTEM_LIVE, SettingsSubpage.SYSTEM_FLUID_CLOUD.parent)
         assertEquals(SettingsCategory.UPDATES, SettingsSubpage.UPDATES_STATEMENT.parent)
+        assertEquals(SettingsCategory.PLAYBACK, SettingsCategory.forSection("auto-play-on-launch"))
+    }
+
+    @Test
+    fun autoPlayOnLaunchDefaultsToFalseAndPersists() = runBlocking {
+        val job = SupervisorJob()
+        val store = PreferenceDataStoreFactory.create(scope = CoroutineScope(Dispatchers.IO + job)) {
+            File(folder.root, "autoplay_launch.preferences_pb")
+        }
+        try {
+            val settings = SettingsRepository(store)
+            assertFalse(settings.autoPlayOnLaunch.first())
+            settings.setAutoPlayOnLaunch(true)
+            assertTrue(settings.autoPlayOnLaunch.first())
+            settings.setAutoPlayOnLaunch(false)
+            assertFalse(settings.autoPlayOnLaunch.first())
+        } finally {
+            job.cancelAndJoin()
+        }
+    }
+
+    @Test
+    fun autoPlayOnLaunchPolicyGuardsForegroundPauseAndEmptyQueue() {
+        // Ready with restored queue in foreground -> auto-play allowed.
+        assertTrue(
+            shouldAutoPlayOnAppLaunch(
+                enabled = true,
+                isForegroundActivity = true,
+                pausedDuringLaunch = false,
+                alreadyPlaying = false,
+                hasPendingPlayback = false,
+                sessionMetadataReady = true,
+                hasRestorableQueue = true,
+            ),
+        )
+        // Still restoring session metadata -> allowed to defer onto StartupPlaybackActions.
+        assertTrue(
+            shouldAutoPlayOnAppLaunch(
+                enabled = true,
+                isForegroundActivity = true,
+                pausedDuringLaunch = false,
+                alreadyPlaying = false,
+                hasPendingPlayback = false,
+                sessionMetadataReady = false,
+                hasRestorableQueue = false,
+            ),
+        )
+        // Disabled -> blocked.
+        assertFalse(
+            shouldAutoPlayOnAppLaunch(
+                enabled = false,
+                isForegroundActivity = true,
+                pausedDuringLaunch = false,
+                alreadyPlaying = false,
+                hasPendingPlayback = false,
+                sessionMetadataReady = true,
+                hasRestorableQueue = true,
+            ),
+        )
+        // Activity already backgrounded -> blocked (never blast audio in pocket).
+        assertFalse(
+            shouldAutoPlayOnAppLaunch(
+                enabled = true,
+                isForegroundActivity = false,
+                pausedDuringLaunch = false,
+                alreadyPlaying = false,
+                hasPendingPlayback = false,
+                sessionMetadataReady = true,
+                hasRestorableQueue = true,
+            ),
+        )
+        // User explicitly paused during launch -> blocked.
+        assertFalse(
+            shouldAutoPlayOnAppLaunch(
+                enabled = true,
+                isForegroundActivity = true,
+                pausedDuringLaunch = true,
+                alreadyPlaying = false,
+                hasPendingPlayback = false,
+                sessionMetadataReady = true,
+                hasRestorableQueue = true,
+            ),
+        )
+        // Already playing or pending user playback -> blocked.
+        assertFalse(
+            shouldAutoPlayOnAppLaunch(
+                enabled = true,
+                isForegroundActivity = true,
+                pausedDuringLaunch = false,
+                alreadyPlaying = true,
+                hasPendingPlayback = false,
+                sessionMetadataReady = true,
+                hasRestorableQueue = true,
+            ),
+        )
+        assertFalse(
+            shouldAutoPlayOnAppLaunch(
+                enabled = true,
+                isForegroundActivity = true,
+                pausedDuringLaunch = false,
+                alreadyPlaying = false,
+                hasPendingPlayback = true,
+                sessionMetadataReady = true,
+                hasRestorableQueue = true,
+            ),
+        )
+        // Session restored with empty queue -> blocked (no spurious error toast).
+        assertFalse(
+            shouldAutoPlayOnAppLaunch(
+                enabled = true,
+                isForegroundActivity = true,
+                pausedDuringLaunch = false,
+                alreadyPlaying = false,
+                hasPendingPlayback = false,
+                sessionMetadataReady = true,
+                hasRestorableQueue = false,
+            ),
+        )
     }
 }

@@ -637,13 +637,28 @@ class NeteaseAccountRepository @Inject constructor(
                 playlistCacheLoadedAt.value > 0L) return@withLock
             val owner = MetadataOwner(accountId, playlistAccountEpoch.get())
             val disk = playlistCatalogDiskCache.readNeteaseSnapshot(accountId.toString())
+            val cleanedCatalog = disk?.value?.map { playlist ->
+                if (!playlist.favorite) playlist else {
+                    val songSnapshot = playlistDiskCache.readSnapshot(
+                        MusicSource.NETEASE, accountId.toString(), playlist.id.toString(),
+                    )
+                    val firstTrackCover = songSnapshot?.value?.songs
+                        ?.firstOrNull { !it.remoteArtworkUrl.isNullOrBlank() }?.remoteArtworkUrl
+                    val cleanCover = com.songguomusic.app.util.cleanNeteaseFavoriteCoverUrl(
+                        favorite = true,
+                        fallbackCoverUrl = playlist.coverUrl,
+                        firstTrackArtworkUrl = firstTrackCover,
+                    )
+                    if (cleanCover != playlist.coverUrl) playlist.copy(coverUrl = cleanCover) else playlist
+                }
+            }
             requireMetadataOwner(owner)
             synchronized(playlistAccountGuard) {
                 if (playlistCacheAccountId == accountId && playlistAccountEpoch.get() == owner.epoch &&
                     playlistCacheLoadedAt.value == 0L) {
                     playlistDiskRestoredAccountId = accountId
-                    if (disk != null) {
-                        playlistCache.value = disk.value
+                    if (disk != null && cleanedCatalog != null) {
+                        playlistCache.value = cleanedCatalog
                         playlistCacheLoadedAt.value = disk.updatedAtMs
                         catalogRefresh.value = ScopedRefresh(owner, MetadataRefreshState(
                             updatedAtMs = disk.updatedAtMs, isCached = true))
@@ -761,10 +776,26 @@ class NeteaseAccountRepository @Inject constructor(
                         }
                         val loaded = rawPlaylists.mapIndexed { index, playlist ->
                             val owned = playlist.creator?.userId == current.profile.userId
+                            val isFavorite = index == 0 && owned
+                            val rawCover = httpsUrl(playlist.coverImgUrl)
+                            val firstTrackCover = if (isFavorite) {
+                                playlistSongsCache.value[playlist.id]?.value?.second
+                                    ?.firstOrNull { !it.remoteArtworkUrl.isNullOrBlank() }?.remoteArtworkUrl
+                                    ?: playlistDiskCache.readSnapshot(
+                                        MusicSource.NETEASE, owner.accountId.toString(), playlist.id.toString(),
+                                    )?.value?.songs?.firstOrNull { !it.remoteArtworkUrl.isNullOrBlank() }?.remoteArtworkUrl
+                                    ?: previous?.value?.firstOrNull { it.id == playlist.id && it.favorite }?.coverUrl
+                                        ?.takeIf { it.isNotBlank() && it != rawCover }
+                            } else null
+                            val resolvedCover = com.songguomusic.app.util.cleanNeteaseFavoriteCoverUrl(
+                                favorite = isFavorite,
+                                fallbackCoverUrl = rawCover,
+                                firstTrackArtworkUrl = firstTrackCover,
+                            )
                             RemotePlaylist(id = playlist.id, name = playlist.name,
-                                coverUrl = httpsUrl(playlist.coverImgUrl), trackCount = playlist.trackCount,
+                                coverUrl = resolvedCover, trackCount = playlist.trackCount,
                                 playCount = playlist.playCount, creatorName = playlist.creator?.nickname.orEmpty(),
-                                owned = owned, favorite = index == 0 && owned)
+                                owned = owned, favorite = isFavorite)
                         }
                         requireMetadataOwner(owner)
                         val updatedAt = System.currentTimeMillis()
@@ -1252,10 +1283,24 @@ class NeteaseAccountRepository @Inject constructor(
                             MusicSource.NETEASE, owner.accountId.toString(), playlistId.toString(),
                         ) ?: return@withLock null
                         requireMetadataOwner(owner)
-                        val cachedMeta = disk.value.neteaseMeta ?: cachedPlaylist(playlistId)
+                        val rawMeta = disk.value.neteaseMeta ?: cachedPlaylist(playlistId)
+                        val cachedMeta = if (rawMeta?.favorite == true) {
+                            val cleanCover = com.songguomusic.app.util.cleanNeteaseFavoriteCoverUrl(
+                                favorite = true,
+                                fallbackCoverUrl = rawMeta.coverUrl,
+                                firstTrackArtworkUrl = disk.value.songs
+                                    .firstOrNull { !it.remoteArtworkUrl.isNullOrBlank() }?.remoteArtworkUrl,
+                            )
+                            if (cleanCover != rawMeta.coverUrl) rawMeta.copy(coverUrl = cleanCover) else rawMeta
+                        } else rawMeta
                         val restored = CachedNeteaseSongs(disk.updatedAtMs, cachedMeta to disk.value.songs, owner.accountId)
                         val committed = commitMetadata(owner, {
                             playlistSongsCache.update { it + (playlistId to restored) }
+                            if (cachedMeta?.favorite == true && cachedMeta.coverUrl.isNotBlank()) {
+                                playlistCache.update { all ->
+                                    all.map { if (it.id == playlistId && it.coverUrl != cachedMeta.coverUrl) it.copy(coverUrl = cachedMeta.coverUrl) else it }
+                                }
+                            }
                             publishSongRefresh(owner, playlistId, MetadataRefreshState(updatedAtMs = disk.updatedAtMs, isCached = true))
                         }) { lane.revision.get() == revision }
                         if (!committed) throw CancellationException("Playlist changed")
@@ -1336,15 +1381,24 @@ class NeteaseAccountRepository @Inject constructor(
                             if (!favoriteIndex.isCurrent(favoriteAccount) || loadRevision.get() != requestedRevision) {
                                 throw CancellationException("Playlist changed")
                             }
+                            val isFavoritePlaylist = cachedPlaylist(playlistId)?.favorite == true
+                            val firstCleanCover = if (isFavoritePlaylist) {
+                                orderedTracks.firstOrNull { !it.al?.picUrl.isNullOrBlank() }?.al?.picUrl
+                                    ?.let(::httpsUrl)
+                            } else null
                             val meta = RemotePlaylist(
                                 id = playlist.id,
                                 name = playlist.name,
-                                coverUrl = httpsUrl(playlist.coverImgUrl),
+                                coverUrl = com.songguomusic.app.util.cleanNeteaseFavoriteCoverUrl(
+                                    favorite = isFavoritePlaylist,
+                                    fallbackCoverUrl = httpsUrl(playlist.coverImgUrl),
+                                    firstTrackArtworkUrl = firstCleanCover,
+                                ),
                                 trackCount = orderedTracks.size,
                                 playCount = playlist.playCount,
                                 creatorName = playlist.creator?.nickname.orEmpty(),
                                 owned = playlist.creator?.userId == current.profile.userId,
-                                favorite = cachedPlaylist(playlistId)?.favorite == true,
+                                favorite = isFavoritePlaylist,
                             )
                             val result = meta to orderedTracks.map { it.toSong(privilegesById[it.id]) }
                             if (meta.favorite && favoriteRead != null &&

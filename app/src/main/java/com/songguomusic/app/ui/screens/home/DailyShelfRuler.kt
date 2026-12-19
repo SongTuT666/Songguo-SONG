@@ -52,6 +52,7 @@ internal fun DailyShelfRuler(
     position: Float,
     count: Int,
     title: String,
+    modifier: Modifier = Modifier,
     onBegin: () -> Unit,
     onDrag: (Float) -> Unit,
     onFinish: (Int?, Float) -> Unit,
@@ -64,7 +65,7 @@ internal fun DailyShelfRuler(
     val currentPosition by rememberUpdatedState(position)
     val haptics by rememberUpdatedState(LocalHapticFeedback.current)
     val density = LocalDensity.current
-    BoxWithConstraints(Modifier.fillMaxWidth()
+    BoxWithConstraints(modifier.fillMaxWidth()
         .padding(horizontal = RecommendationHorizontalPadding - 8.dp).height(56.dp)
         .testTag("daily_shelf_ruler")
         .semantics {

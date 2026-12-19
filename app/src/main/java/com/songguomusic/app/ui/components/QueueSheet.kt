@@ -233,11 +233,10 @@ internal fun AnchoredQueueCard(
             .fillMaxWidth()
             .then(if (referenceExpansion == null) Modifier.unifiedPlaybackGlassShadow(shape).clip(shape)
                 else Modifier)
-            .onGloballyPositioned { sharedTrack?.reportCard(it) }
             .drawWithContent {
                 drawContent()
                 // Like a button card's source glyph, the travelling real song
-                // stays native outside the newly arriving body's magnification.
+                // stays native outside the newly arriving body's reveal plane.
                 sharedTrack?.drawSharedTrack(this)
             }
             .clickable(
@@ -268,14 +267,25 @@ internal fun AnchoredQueueCard(
         CompositionLocalProvider(
             LocalQueueTextColor provides playbackGlassForegroundColor(Color(0xFFF6F1E6)),
         ) {
-        // Glass stays in its own sibling. Incoming rows use the button card's
-        // foreground plane; the source identity is replayed after this layer.
-        Column(Modifier.fillMaxWidth().then(if (referenceExpansion != null)
-            referenceExpansion.contentModifier(revealContent = false) else
-            Modifier.glassForegroundReveal().then(
-            if (foregroundAlpha == null) Modifier else Modifier.graphicsLayer {
-                alpha = foregroundAlpha().coerceIn(0f, 1f)
-            }))) {
+        // Glass stays in its own sibling. Keep queue rows crisp at their settled origin
+        // without transient foreground magnification while the elastic glass shell unfolds,
+        // and report card coordinates inside the same layer so shared-song alignment stays exact.
+        Column(
+            Modifier
+                .fillMaxWidth()
+                .then(if (referenceExpansion != null)
+                    referenceExpansion.contentModifier(
+                        revealContent = false,
+                        preserveContentOrigin = true,
+                        refractContent = false,
+                    ) else
+                    Modifier.glassForegroundReveal().then(
+                        if (foregroundAlpha == null) Modifier else Modifier.graphicsLayer {
+                            alpha = foregroundAlpha().coerceIn(0f, 1f)
+                        },
+                    ))
+                .onGloballyPositioned { sharedTrack?.reportCard(it) },
+        ) {
             QueueHeader(
                 queueSize = queue.size,
                 modifier = Modifier.fillMaxWidth().queueTrackReveal(sharedTrack),

@@ -134,7 +134,7 @@ fun PlaylistScreen(
 
         PlaylistDetailHero(
             title = title,
-            onLongPressCover = if (heroCoverUri != null && !selection.active) coverSave.requestConfirm else null,
+            onLongPressCover = if (heroCoverUri != null && !selection.active) coverSave.openPreview else null,
         ) {
             CatalogSourceMetadata(
                 source = MusicSource.LOCAL,

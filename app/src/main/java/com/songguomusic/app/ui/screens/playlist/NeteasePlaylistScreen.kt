@@ -713,8 +713,13 @@ fun NeteasePlaylistScreen(
     }
 
     val hero = playlist?.let { current ->
+        val cleanCoverUrl = com.songguomusic.app.util.cleanNeteaseFavoriteCoverUrl(
+            favorite = current.favorite,
+            fallbackCoverUrl = current.coverUrl,
+            firstTrackArtworkUrl = songs.firstOrNull { !it.remoteArtworkUrl.isNullOrBlank() }?.remoteArtworkUrl,
+        )
         RemotePlaylistHeroSpec(
-            artworkUri = current.coverUrl.takeIf(String::isNotBlank)?.let(Uri::parse),
+            artworkUri = cleanCoverUrl.takeIf(String::isNotBlank)?.let(Uri::parse),
             fallbackSeed = "netease:${current.id}",
             title = current.name,
             source = MusicSource.NETEASE,

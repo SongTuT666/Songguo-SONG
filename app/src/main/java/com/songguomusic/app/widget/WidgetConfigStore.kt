@@ -80,7 +80,7 @@ data class DiscoveryWidgetConfig(
 )
 
 internal const val DEFAULT_WIDGET_OPACITY = 88
-internal const val MIN_WIDGET_OPACITY = 45
+internal const val MIN_WIDGET_OPACITY = 0
 internal const val MAX_WIDGET_OPACITY = 100
 
 internal data class PlaybackBackdropMetrics(
@@ -142,12 +142,35 @@ internal fun computePlaybackBackdropMetrics(
 internal fun resolveListeningWallLayoutMode(minWidthDp: Int, minHeightDp: Int): ListeningWallLayoutMode =
     if (minHeightDp >= 210) ListeningWallLayoutMode.LARGE_4X4 else ListeningWallLayoutMode.COMPACT_4X2
 
+/**
+ * Computes high-DPI Listening Wall canvas dimensions scaled safely by display density so QHD+
+ * screens render crisp cover mosaics & calendar cells while low-DPI API 26 devices stay well
+ * below RemoteViews Binder bitmap limits.
+ */
+internal fun computeListeningWallCanvasSize(compact4x2: Boolean, density: Float): Pair<Int, Int> {
+    val scale = (density / 3.5f).coerceIn(0.65f, 1.0f)
+    return if (compact4x2) {
+        (960f * scale).toInt().coerceAtLeast(620) to (480f * scale).toInt().coerceAtLeast(310)
+    } else {
+        val side = (920f * scale).toInt().coerceAtLeast(600)
+        side to side
+    }
+}
+
 /** Resolves 2x2 vs 4x2 layout for the Discovery quick-launch widget. */
 internal fun resolveDiscoveryLayoutMode(minWidthDp: Int, minHeightDp: Int): DiscoveryLayoutMode =
     if (minWidthDp < 210) DiscoveryLayoutMode.COMPACT_2X2 else DiscoveryLayoutMode.WIDE_4X2
 
 internal fun clampWidgetOpacity(percent: Int): Int =
     percent.coerceIn(MIN_WIDGET_OPACITY, MAX_WIDGET_OPACITY)
+
+/** Maps stored glass opacity (0..100, 100=solid) to user-facing glass transparency (0..100, 100=fully clear). */
+internal fun widgetOpacityToTransparencyPercent(opacityPercent: Int): Int =
+    (100 - clampWidgetOpacity(opacityPercent)).coerceIn(0, 100)
+
+/** Maps user-facing glass transparency (0..100, 100=fully clear) to stored glass opacity (0..100, 100=solid). */
+internal fun widgetTransparencyToOpacityPercent(transparencyPercent: Int): Int =
+    clampWidgetOpacity(100 - transparencyPercent.coerceIn(0, 100))
 
 /** Device-local per-widget appearance preferences (isolated from portable cloud/backup archives). */
 internal object WidgetConfigStore {

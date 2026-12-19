@@ -1,0 +1,52 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:aapt="http://schemas.android.com/aapt"
+    android:width="24dp"
+    android:height="24dp"
+    android:viewportWidth="24"
+    android:viewportHeight="24">
+    <!-- Authored Soft Liquid pearl sun matching soft_liquid_immersive warmth and rounded geometry. -->
+    <path android:pathData="M12,6.9A5.1,5.1 0,1 0,12 17.1A5.1,5.1 0,1 0,12 6.9Z">
+        <aapt:attr name="android:fillColor">
+            <gradient
+                android:centerColor="#FFF6F1E6"
+                android:endColor="#FFB9A99B"
+                android:endX="16.5"
+                android:endY="17.5"
+                android:startColor="#FFFFFFFF"
+                android:startX="7.5"
+                android:startY="7" />
+        </aapt:attr>
+    </path>
+    <path
+        android:fillColor="#00000000"
+        android:pathData="M12,2.4V4.5M12,19.5V21.6M2.4,12H4.5M19.5,12H21.6M5.2,5.2L6.7,6.7M17.3,17.3L18.8,18.8M18.8,5.2L17.3,6.7M6.7,17.3L5.2,18.8"
+        android:strokeLineCap="round"
+        android:strokeWidth="2.1">
+        <aapt:attr name="android:strokeColor">
+            <gradient
+                android:centerColor="#FFF6F1E6"
+                android:endColor="#FFB9A99B"
+                android:endX="20"
+                android:endY="21"
+                android:startColor="#FFFFFFFF"
+                android:startX="4"
+                android:startY="3" />
+        </aapt:attr>
+    </path>
+    <path
+        android:fillColor="#00000000"
+        android:pathData="M8.6,10.5C9.1,9.0 10.3,8.1 11.7,7.9"
+        android:strokeLineCap="round"
+        android:strokeWidth="0.6">
+        <aapt:attr name="android:strokeColor">
+            <gradient
+                android:endColor="#00FFFFFF"
+                android:endX="11.7"
+                android:endY="10.2"
+                android:startColor="#D9FFFFFF"
+                android:startX="8.6"
+                android:startY="7.9" />
+        </aapt:attr>
+    </path>
+</vector>

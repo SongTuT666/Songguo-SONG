@@ -62,8 +62,10 @@ internal fun playlistWallDrawing(
     hasArtwork: Boolean,
     collapsedPx: () -> Float,
     onWallReplayRecovery: () -> Unit,
+    frontCoverHidden: () -> Boolean = { false },
 ): Modifier {
     val currentCollapse by rememberUpdatedState(collapsedPx)
+    val currentFrontCoverHidden by rememberUpdatedState(frontCoverHidden)
     SideEffect { state.updateRecovery(onWallReplayRecovery) }
     // Remember the producer node itself: caller recomposition may replace progress lambdas,
     // but that must not replace this static draw block or subscribe it to those lambdas.
@@ -76,6 +78,8 @@ internal fun playlistWallDrawing(
             onDrawWithContent {
                 @Suppress("UNUSED_VARIABLE")
                 val recovery = state.source.recaptureSignal
+                @Suppress("UNUSED_VARIABLE")
+                val lifted = currentFrontCoverHidden()
                 // Compose restores this producer's draw node on a retained replay.
                 state.wall.record(size = worldSize) {
                     this@onDrawWithContent.drawContent()

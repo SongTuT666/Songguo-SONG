@@ -92,6 +92,36 @@ internal fun dailyCdRackPreviewTurn(extraction: Float, preview: Float): Float {
     return 1f - (1f - fullTurn) * rackYaw / 90f
 }
 
+/** Staggered per-case arrival progress sweeping sequentially across the visible rack. */
+internal fun dailyCdRackEntranceProgress(entrance: Float, orderFromLead: Int): Float {
+    val global = if (entrance.isFinite()) entrance else 1f
+    if (global >= 1f) return 1f
+    val order = orderFromLead.coerceIn(0, 10)
+    val delay = order * 0.024f
+    val window = 0.76f
+    if (global <= delay) return 0f
+    val normalized = ((global - delay) / window).coerceIn(0f, 1f)
+    return dailyCdRackSmoothStep(normalized)
+}
+
+/** Right-side entrance travel for the lead CD, capped inside the viewport so GL never culls it. */
+internal fun dailyCdRackRightSlideDistance(viewportWidth: Float, heroRestX: Float): Float {
+    if (!viewportWidth.isFinite() || viewportWidth <= 0f || !heroRestX.isFinite()) return 0f
+    val maxSafeRight = (viewportWidth * 0.84f - heroRestX).coerceAtLeast(0f)
+    return minOf(viewportWidth * 0.44f, maxSafeRight)
+}
+
+/** Staggered entrance progress for shelf metadata (0), ruler (1), and glass controls (2). */
+internal fun dailyShelfChromeStageProgress(entrance: Float, stage: Int): Float {
+    val global = if (entrance.isFinite()) entrance else 1f
+    if (global >= 1f) return 1f
+    val clampedStage = stage.coerceIn(0, 3)
+    val delay = clampedStage * 0.08f
+    val window = 0.76f
+    if (global <= delay) return 0f
+    return dailyCdRackSmoothStep(((global - delay) / window).coerceIn(0f, 1f))
+}
+
 /** A missing collection has no selected item, while its resting drawing position remains zero. */
 internal fun clampDailyCoverShelfPosition(position: Float, itemCount: Int): Float {
     val lastIndex = (itemCount.toLong() - 1L).coerceAtLeast(0L).toFloat()

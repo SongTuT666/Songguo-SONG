@@ -20,6 +20,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.graphics.painter.Painter
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.semantics.contentDescription
@@ -28,6 +29,7 @@ import androidx.compose.ui.unit.dp
 import com.songguomusic.app.R
 import com.songguomusic.app.data.model.MusicSource
 import com.songguomusic.app.data.model.Song
+import com.songguomusic.app.util.artworkDisplayIdentity
 
 private fun builtinSource(selection: String?): MusicSource? {
     val name = selection?.takeIf { it.startsWith("builtin:") }?.substringAfter(':') ?: return null
@@ -106,8 +108,18 @@ internal fun MusicSourceAccountMark(
     fillsDock: Boolean = false,
 ) {
     val avatar = remember(avatarUrl) { avatarUrl?.takeIf(String::isNotBlank)?.let(Uri::parse) }
+    val avatarIdentity = remember(avatarUrl) {
+        avatarUrl?.takeIf(String::isNotBlank)?.let(::artworkDisplayIdentity)
+    }
     val local = selection == "builtin:LOCAL"
-    var avatarLoaded by remember(selection, avatar) { mutableStateOf(false) }
+    val cachedPainter = if (!local && avatar != null) rememberCachedArtworkPainter(avatar) else null
+    // Hold the last displayed avatar painter across CDN shard flips / foreground session refreshes
+    // for the same source so returning from background never flashes back to the 34dp platform mark.
+    var retainedPainter by remember(selection) { mutableStateOf<Painter?>(null) }
+    var avatarLoadedIdentity by remember(selection) { mutableStateOf<String?>(null) }
+    val activeRetainedPainter = (retainedPainter ?: cachedPainter).takeIf { avatar != null }
+    val showAvatar = local || activeRetainedPainter != null ||
+        (avatarIdentity != null && avatarLoadedIdentity == avatarIdentity)
     Box(
         modifier.then(if (fillsDock) Modifier.fillMaxSize() else Modifier.size(44.dp)).then(
             if (contentDescription == null) Modifier
@@ -120,17 +132,22 @@ internal fun MusicSourceAccountMark(
         if (local) {
             Image(painterResource(R.drawable.song_local_account_avatar), contentDescription = null,
                 modifier = avatarSize.clip(CircleShape).testTag("${testTagPrefix}_avatar"))
-        } else if (avatar != null) key(selection, avatar) {
+        } else if (avatar != null && avatarIdentity != null) key(selection, avatarIdentity) {
             ArtworkImage(
-                avatar,
-                avatarSize.clip(CircleShape)
-                    .graphicsLayer { alpha = if (avatarLoaded) 1f else 0f }
-                    .then(if (avatarLoaded) Modifier.testTag("${testTagPrefix}_avatar") else Modifier),
+                uri = avatar,
+                modifier = avatarSize.clip(CircleShape)
+                    .graphicsLayer { alpha = if (showAvatar) 1f else 0f }
+                    .then(if (showAvatar) Modifier.testTag("${testTagPrefix}_avatar") else Modifier),
                 cornerRadius = 20.dp,
-                onLoadSuccess = { avatarLoaded = true },
+                openingArtworkPainter = activeRetainedPainter,
+                onSuccessfulPainter = { _, painter ->
+                    retainedPainter = painter
+                    avatarLoadedIdentity = avatarIdentity
+                },
+                onLoadSuccess = { avatarLoadedIdentity = avatarIdentity },
             )
         }
-        if (local || avatarLoaded) {
+        if (showAvatar) {
             val badgeSize = if (fillsDock) Modifier.padding(end = 7.dp, bottom = 7.dp).size(15.dp)
                 else Modifier.size(19.dp)
             MusicSourceMark(

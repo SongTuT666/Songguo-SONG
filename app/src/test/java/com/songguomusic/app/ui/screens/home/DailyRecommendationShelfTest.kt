@@ -77,4 +77,26 @@ class DailyRecommendationShelfTest {
         assertEquals(0f, dailyCdRackItemOpening(opening = 1f, extraction = 0.9f), 1e-4f)
         assertEquals(0f, dailyCdRackItemOpening(opening = 1f, extraction = 0f), 1e-4f)
     }
+
+    @Test fun cdRackEntranceStaggersMonotonicallyOutwardAndSettlesCleanly() {
+        assertEquals(0f, dailyCdRackEntranceProgress(0f, 0), 1e-4f)
+        assertEquals(0f, dailyCdRackEntranceProgress(0f, 5), 1e-4f)
+        assertEquals(1f, dailyCdRackEntranceProgress(1f, 0), 1e-4f)
+        assertEquals(1f, dailyCdRackEntranceProgress(1f, 10), 1e-4f)
+        assertEquals(1f, dailyCdRackEntranceProgress(1.03f, 2), 1e-4f)
+        val heroMid = dailyCdRackEntranceProgress(0.32f, 0)
+        val nearMid = dailyCdRackEntranceProgress(0.32f, 2)
+        val farMid = dailyCdRackEntranceProgress(0.32f, 6)
+        assertTrue("hero should lead near neighbor: $heroMid vs $nearMid", heroMid > nearMid)
+        assertTrue("near neighbor should lead far neighbor: $nearMid vs $farMid", nearMid > farMid)
+        // Right-slide distance keeps the hero safely inside the viewport (< 84% width) so GL never culls it.
+        val slide = dailyCdRackRightSlideDistance(viewportWidth = 1312f, heroRestX = 396f)
+        assertTrue("hero slide should be substantial: $slide", slide in 500f..600f)
+        assertTrue("hero start stays inside 84% width", 396f + slide <= 1312f * 0.84f + 0.5f)
+        val rightEdgeSlide = dailyCdRackRightSlideDistance(viewportWidth = 1312f, heroRestX = 1120f)
+        assertEquals(0f, rightEdgeSlide, 1e-4f)
+        assertEquals(0f, dailyShelfChromeStageProgress(0f, 0), 1e-4f)
+        assertEquals(1f, dailyShelfChromeStageProgress(1f, 2), 1e-4f)
+        assertTrue(dailyShelfChromeStageProgress(0.35f, 0) > dailyShelfChromeStageProgress(0.35f, 2))
+    }
 }

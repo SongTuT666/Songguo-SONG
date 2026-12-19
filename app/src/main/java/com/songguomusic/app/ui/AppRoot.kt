@@ -17,7 +17,7 @@ import com.songguomusic.app.ui.components.chrome.*
 import com.songguomusic.app.ui.screens.mine.HomeAccountsPopup
 import com.songguomusic.app.ui.screens.mine.HomeAccountsSourceKey
 import androidx.compose.ui.input.nestedscroll.nestedScroll
-import com.songguomusic.app.ui.motion.rememberQueueReturnTransition
+import com.songguomusic.app.ui.motion.rememberQueueReturnMotion
 import com.songguomusic.app.ui.motion.*
 import androidx.compose.animation.core.animateFloat
 import androidx.compose.animation.core.tween
@@ -176,6 +176,9 @@ import com.songguomusic.app.ui.screens.catalog.CatalogAlbumScreen
 import com.songguomusic.app.ui.screens.settings.AppStatementViewModel
 import com.songguomusic.app.ui.screens.settings.FirstLaunchStatementDialog
 import com.songguomusic.app.ui.screens.settings.SettingsScreen
+import com.songguomusic.app.ui.screens.settings.widgetStudioCardSourceKey
+import com.songguomusic.app.widget.InAppWidgetStudioRoute
+import com.songguomusic.app.widget.WidgetConfigureKind
 import com.songguomusic.app.update.AppUpdateHost
 import com.songguomusic.app.update.CurrentVersionReleaseNotes
 import com.songguomusic.app.update.POST_UPDATE_NOTES_SETTLE_DELAY_MS
@@ -202,6 +205,7 @@ object Routes {
     const val LIBRARY = "library"
     const val LOCAL_LIBRARY_DETAIL = "library/detail/{$LOCAL_CATALOG_KEY}"
     const val SETTINGS = "settings"
+    const val WIDGET_STUDIO_PATTERN = "widget_studio/{kind}"
     const val SEARCH = "search"
     const val PLAYER = "player"
     const val IMMERSIVE = "immersive"
@@ -216,6 +220,7 @@ object Routes {
         "&qqTitle={qqTitle}&qqCreator={qqCreator}&qqCover={qqCover}&qqCount={qqCount}"
 
     fun localLibraryDetail(stableKey: String) = "library/detail/${Uri.encode(stableKey)}"
+    fun widgetStudio(kindId: String) = "widget_studio/${Uri.encode(kindId)}"
     fun playlist(id: Long) = "playlist/$id"
     fun neteasePlaylist(id: Long) = "netease_playlist/$id"
     fun platformPlaylist(source: String, id: String) = "platform_playlist/$source/${Uri.encode(id)}"
@@ -247,7 +252,7 @@ object Routes {
 private val DailyRecommendationPageRoutes = setOf(Routes.DAILY_PATTERN, Routes.DAILY_COLLECTION_PATTERN)
 
 private val SourceCardPageRoutes = setOf(
-    Routes.LIBRARY, Routes.LOCAL_LIBRARY_DETAIL, Routes.SETTINGS, Routes.DAILY_PATTERN, Routes.DAILY_COLLECTION_PATTERN,
+    Routes.LIBRARY, Routes.LOCAL_LIBRARY_DETAIL, Routes.SETTINGS, Routes.WIDGET_STUDIO_PATTERN, Routes.DAILY_PATTERN, Routes.DAILY_COLLECTION_PATTERN,
     Routes.RECOMMENDED_PLAYLISTS_PATTERN, Routes.LISTENING_HISTORY,
     Routes.PLAYLIST_PATTERN, Routes.NETEASE_PLAYLIST_PATTERN, Routes.PLATFORM_PLAYLIST_PATTERN, Routes.SEARCH_PLAYLIST_PATTERN,
 )
@@ -255,7 +260,7 @@ private val SourceExpandedPageRoutes = SourceCardPageRoutes + setOf(
     CatalogRoutes.SONG_PATTERN, CatalogRoutes.ARTIST_PATTERN, CatalogRoutes.ALBUM_PATTERN, Routes.IMMERSIVE,
 )
 private val SharedCoverBackgroundRoutes = setOf(
-    Routes.LIBRARY, Routes.LOCAL_LIBRARY_DETAIL, Routes.SETTINGS, Routes.SEARCH, Routes.LISTENING_HISTORY,
+    Routes.LIBRARY, Routes.LOCAL_LIBRARY_DETAIL, Routes.SETTINGS, Routes.WIDGET_STUDIO_PATTERN, Routes.SEARCH, Routes.LISTENING_HISTORY,
     Routes.PLAYLIST_PATTERN, Routes.NETEASE_PLAYLIST_PATTERN, Routes.PLATFORM_PLAYLIST_PATTERN, Routes.SEARCH_PLAYLIST_PATTERN,
     CatalogRoutes.SONG_PATTERN, CatalogRoutes.ARTIST_PATTERN, CatalogRoutes.ALBUM_PATTERN,
 )
@@ -267,7 +272,7 @@ private val CustomBackgroundPageRoutes = setOf(
 )
 
 internal fun usesCoverAmbientRoute(route: String?): Boolean = route in setOf(
-    Routes.ROOT, Routes.LIBRARY, Routes.LOCAL_LIBRARY_DETAIL, Routes.SETTINGS, Routes.SEARCH, Routes.PLAYER, Routes.IMMERSIVE,
+    Routes.ROOT, Routes.LIBRARY, Routes.LOCAL_LIBRARY_DETAIL, Routes.SETTINGS, Routes.WIDGET_STUDIO_PATTERN, Routes.SEARCH, Routes.PLAYER, Routes.IMMERSIVE,
     Routes.DAILY_PATTERN, Routes.DAILY_COLLECTION_PATTERN, Routes.RECOMMENDED_PLAYLISTS_PATTERN, Routes.LISTENING_HISTORY,
     Routes.PLAYLIST_PATTERN, Routes.NETEASE_PLAYLIST_PATTERN, Routes.PLATFORM_PLAYLIST_PATTERN, Routes.SEARCH_PLAYLIST_PATTERN,
     CatalogRoutes.ARTIST_PATTERN, CatalogRoutes.ALBUM_PATTERN, CatalogRoutes.SONG_PATTERN,
@@ -825,6 +830,8 @@ private fun AppRootContent(measureHomeStartup: Boolean, motionSettingsReady: Boo
         visibleRoutes = visibleEntries.map { it.destination.route },
         playerRoute = Routes.PLAYER,
     )
+    val widgetStudioCurrent = currentRoute == Routes.WIDGET_STUDIO_PATTERN
+    val widgetStudioVisible = widgetStudioCurrent || visibleEntries.any { it.destination.route == Routes.WIDGET_STUDIO_PATTERN }
     val catalogOwnsPlaybackBar = currentRoute in listOf(
         CatalogRoutes.SONG_PATTERN, CatalogRoutes.ARTIST_PATTERN, CatalogRoutes.ALBUM_PATTERN)
     val immersivePlayerVisible = currentRoute == Routes.IMMERSIVE
@@ -1433,7 +1440,7 @@ private fun AppRootContent(measureHomeStartup: Boolean, motionSettingsReady: Boo
                     miniQueueBarSourceRef[0]?.takeIf { (owner, anchor) ->
                         owner == miniOwner && isCurrentOwner(owner) && anchor.visual?.available == true
                     }?.second
-                }) else null)
+                }) else null, preserveSourceCorners = true)
             },
             onPrevious = playerViewModel::previous,
             onNext = playerViewModel::next,
@@ -1532,9 +1539,11 @@ private fun AppRootContent(measureHomeStartup: Boolean, motionSettingsReady: Boo
             currentArtworkHidden.value(owner, key, uri, token)
         }
     }
+    val coverPreviewOverlayHost = remember { com.songguomusic.app.ui.screens.playlist.CoverPreviewOverlayHost() }
     // Keep the ambient stable for outgoing destinations and retained pager pages.
     CompositionLocalProvider(
         LocalSurfaceSource provides surfaceSource,
+        com.songguomusic.app.ui.screens.playlist.LocalCoverPreviewOverlayHost provides coverPreviewOverlayHost,
         com.songguomusic.app.ui.components.chrome.LocalChromeSceneRevision provides chromeSceneRevision,
         LocalCustomPageBackground provides customPageBackground,
         LocalCustomPageBackgroundFrameAspectRatio provides customPageViewport.takeIf {
@@ -2553,8 +2562,8 @@ private fun AppRootContent(measureHomeStartup: Boolean, motionSettingsReady: Boo
                                     topLevelPage = true,
                                     pageActive = isTopLevelRoute && !accountOwnsInput && !playerOwnsInput &&
                                         topLevelPagerState.currentPage == SongChromeDestination.Settings.ordinal,
-                                    pageRetained = isTopLevelRoute &&
-                                        topLevelPagerState.settledPage == SongChromeDestination.Settings.ordinal,
+                                    pageRetained = topLevelPagerState.settledPage == SongChromeDestination.Settings.ordinal &&
+                                        (isTopLevelRoute || widgetStudioVisible),
                                     contentBottomPadding = remember(homeMiniHeight) {
                                         songChromeMiniBottomPadding(0f) + homeMiniHeight + 10.dp
                                     },
@@ -2564,6 +2573,13 @@ private fun AppRootContent(measureHomeStartup: Boolean, motionSettingsReady: Boo
                                     browseBottomPadding = homeBrowseBottomPadding,
                                     onScrollAtTopChanged = { rootScrollAtTop[3] = it },
                                     topLevelOverviewIdle = rootSettingsOverviewIdle,
+                                    onOpenWidgetStudio = { kind ->
+                                        openCardPage(
+                                            route = Routes.widgetStudio(kind.id),
+                                            sourceKey = widgetStudioCardSourceKey(kind),
+                                            expectedOwner = rootEntry?.id,
+                                        )
+                                    },
                                     onDismiss = { showTopLevelPage(SongChromeDestination.Home.ordinal) },
                                 )
 
@@ -2595,6 +2611,7 @@ private fun AppRootContent(measureHomeStartup: Boolean, motionSettingsReady: Boo
             val buttonCardBackdrop = rootButtonCardBackdrop.takeIf {
                 rootCardState.present || rootAccountsVisible || showQueue || queueSourceReturnPending ||
                     queueSurfacePresent || foregroundMenuVisible || actionNoticePresent ||
+                    coverPreviewOverlayHost.content != null ||
                     surfaceSource.inlineMenus.hasStandaloneBackdropConsumers
             }
             if (rootImmersiveEntryOverlay != null) {
@@ -3209,6 +3226,45 @@ private fun AppRootContent(measureHomeStartup: Boolean, motionSettingsReady: Boo
                         )
                     }
                 }
+                composable(
+                    route = Routes.WIDGET_STUDIO_PATTERN,
+                    arguments = listOf(navArgument("kind") { type = NavType.StringType }),
+                    enterTransition = { slideInVertically(sourceSurfaceSpec(motion, true)) { 0 } },
+                    popExitTransition = { roundedPagePopExit(motion) },
+                ) { entry ->
+                    val widgetKind = remember(entry) {
+                        WidgetConfigureKind.fromId(entry.arguments?.getString("kind")) ?: WidgetConfigureKind.PLAYBACK
+                    }
+                    val opener = cardPageOpeners[entry.id] ?: CardPageOpener(widgetStudioCardSourceKey(widgetKind), null)
+                    val committedReturn = allEntries.none { it.id == entry.id }
+                    val widgetBackGesture = LocalPageBackGesture.current
+                    NavigationDestinationSurface(
+                        ambientContent = false,
+                        drawBackground = false,
+                        modifier = Modifier
+                            .paintOnlyRetiringScene { committedReturn && !widgetBackGesture.dragging }
+                            .then(
+                                cardPageMotion(
+                                    opener = opener,
+                                    returning = committedReturn || transition.targetState == androidx.compose.animation.EnterExitState.PostExit &&
+                                        widgetBackGesture.dragging,
+                                    liquidCardGeometry = true,
+                                    returnPagerShift = { pagerShiftForOrigin(opener.originPage) },
+                                    onProgressProviderChanged = rememberChromeRouteProgressReporter(
+                                        routeChromeMotion,
+                                        entry.id,
+                                        currentChromeBoundary == entry.id,
+                                    ),
+                                ) { surfaceSource.returnAnchor(opener.sourceKey) ?: opener.entryAnchor },
+                            ),
+                    ) {
+                        InAppWidgetStudioRoute(
+                            kind = widgetKind,
+                            initialSong = song,
+                            onClose = { navigateBack(entry.id) },
+                        )
+                    }
+                }
                 // Keep the old destination pattern/identity for saved back stacks and old links.
                 for (dailyPattern in DailyRecommendationPageRoutes) {
                 composable(
@@ -3643,7 +3699,13 @@ private fun AppRootContent(measureHomeStartup: Boolean, motionSettingsReady: Boo
                         .navigationBarsPadding()
                         .songChromeMiniPlacement(chromeScrollMotion, isTopLevelRoute || linkedHomeImmersiveBar,
                             PlaybackDockHorizontalPadding, miniPlayerBottomPadding,
-                            rootDockProgress = { if (immersiveCatalogBar != null) 0f else routeChromeMotion.value() })
+                            rootDockProgress = {
+                                when {
+                                    immersiveCatalogBar != null -> 0f
+                                    widgetStudioVisible -> 1f
+                                    else -> routeChromeMotion.value()
+                                }
+                            })
                         .then(if (isTopLevelRoute) Modifier.songChromeInteractionHold(chromeScrollMotion) else Modifier)
                         .onGloballyPositioned { miniSourceCardBounds = it.boundsInRoot() }
                         .graphicsLayer {
@@ -3652,7 +3714,10 @@ private fun AppRootContent(measureHomeStartup: Boolean, motionSettingsReady: Boo
                             val t = (immersiveScenePresence.value / MiniPlayerImmersiveFadeEnd).coerceIn(0f, 1f)
                             val covered = if (linkedHomeImmersiveBar || immersiveCatalogBar != null) 0f else t * t * (3f - 2f * t)
                             // The shared shell owns source pixels through its return handoff.
-                            val trayChrome = homeTrayChrome.value.coerceIn(0f, 1f)
+                            val widgetStudioFade = if (widgetStudioVisible) {
+                                chromeSmoothPhase(routeChromeMotion.value().coerceIn(0f, 1f), .04f, .82f)
+                            } else 1f
+                            val trayChrome = homeTrayChrome.value.coerceIn(0f, 1f) * widgetStudioFade
                             alpha = if (immersiveOwnsBottom) 0f else trayChrome * (1f - covered) * (if (awaitingMiniCover) 1f else
                                 1f - playerControlsReveal(playerSession?.progress ?: 0f))
                             translationY = (covered + 1f - trayChrome) * 12.dp.toPx()
@@ -3665,14 +3730,17 @@ private fun AppRootContent(measureHomeStartup: Boolean, motionSettingsReady: Boo
                             val linkedSettled = linkedHomeImmersiveBar && immersiveCatalogBar == null &&
                                 immersivePlaybackBarLink.progress() >= 0.999f &&
                                 immersiveScenePresence.value >= 0.999f && !playerTransitionVisible
-                            val trayChrome = homeTrayChrome.value.coerceIn(0f, 1f)
+                            val widgetStudioFade = if (widgetStudioVisible) {
+                                chromeSmoothPhase(routeChromeMotion.value().coerceIn(0f, 1f), .04f, .82f)
+                            } else 1f
+                            val trayChrome = homeTrayChrome.value.coerceIn(0f, 1f) * widgetStudioFade
                             val visibleAlpha = if (immersiveOwnsBottom || linkedSettled) 0f else trayChrome * (1f - covered) * (if (awaitingMiniCover) 1f else
                                 1f - playerControlsReveal(playerSession?.progress ?: 0f))
                             if (visibleAlpha > 0.001f) drawContent()
                         }
-                        .sourceInputEnabled(!homeModuleTrayVisible && !homeSearchActive && !librarySearchActive && (!playerOwnsInput || holdingMiniGesture) && homeMiniInputAvailable)
-                        .then(if (homeModuleTrayVisible || homeSearchActive || librarySearchActive || playerOwnsInput || !homeMiniInputAvailable) Modifier.clearAndSetSemantics { } else Modifier),
-                    false, { !homeModuleTrayVisible && !immersiveOwnsBottom && !playerOwnsInput && immersiveScenePresence.value < MiniPlayerImmersiveFadeEnd }, true,
+                        .sourceInputEnabled(!homeModuleTrayVisible && !widgetStudioCurrent && !homeSearchActive && !librarySearchActive && (!playerOwnsInput || holdingMiniGesture) && homeMiniInputAvailable)
+                        .then(if (homeModuleTrayVisible || widgetStudioCurrent || homeSearchActive || librarySearchActive || playerOwnsInput || !homeMiniInputAvailable) Modifier.clearAndSetSemantics { } else Modifier),
+                    false, { !homeModuleTrayVisible && !widgetStudioCurrent && !immersiveOwnsBottom && !playerOwnsInput && immersiveScenePresence.value < MiniPlayerImmersiveFadeEnd }, true,
                 )
                 }
                 if (rootEntry != null && paintHomeTrayChrome) {
@@ -3722,7 +3790,7 @@ private fun AppRootContent(measureHomeStartup: Boolean, motionSettingsReady: Boo
                                 !homeSearchActive && !librarySearchActive && !homeModuleTrayVisible &&
                                 buttonCardBackdrop == null && dockAccountHaloOpacity() == 1f &&
                                 motion.spatialMotionEnabled && motion.animationsEnabled &&
-                                homeTrayChrome.value == 1f && routeChromeMotion.value() == 1f &&
+                                homeTrayChrome.value == 1f && !widgetStudioVisible && routeChromeMotion.value() == 1f &&
                                 chromeScrollMotion.horizontalProgress == dockEndpoint &&
                                 chromeScrollMotion.verticalProgress == dockEndpoint
                         },
@@ -3837,21 +3905,15 @@ private fun AppRootContent(measureHomeStartup: Boolean, motionSettingsReady: Boo
                     }
                 }
             }
-            val queueTransition = rememberQueueReturnTransition(
-                targetState = queueBarAnimationTarget(showQueue, showMiniPlayer, queueDrawStart?.hasDrawn?.let {
+            val queueMotion = rememberQueueReturnMotion(
+                targetVisible = queueBarAnimationTarget(showQueue, showMiniPlayer, queueDrawStart?.hasDrawn?.let {
                     it && queueTrackMorph.sharedTransitionDecided()
                 }),
                 backEnabled = queueOwnsInput && showMiniPlayer,
-                backTarget = false,
                 onBackCommitted = { showQueue = false },
-                label = "anchoredQueueReturn",
                 referenceCard = queueBarMorphActive,
             )
-            val queueRevealState = queueTransition.animateFloat(
-                transitionSpec = { com.songguomusic.app.ui.motion.sourceSurfaceSeekSpec(motion) }, label = "anchoredQueueReveal",
-            ) { if (it) 1f else 0f }
-            val queueReveal by queueRevealState
-            val readQueueProgress = remember(queueRevealState) { { queueRevealState.value } }
+            val readQueueProgress = remember(queueMotion) { { queueMotion.value } }
             val queueDensity = androidx.compose.ui.platform.LocalDensity.current
             val queueReferenceExpansion = if (queueBarMorphActive && motion.spatialMotionEnabled) {
                 remember(queueDensity.density, queuePreserveSourceCorners) {
@@ -3864,16 +3926,17 @@ private fun AppRootContent(measureHomeStartup: Boolean, motionSettingsReady: Boo
                         profile = ButtonGlassExpansionProfile.PLAYBACK_BAR,
                         expandedElevationDp = 12f,
                         preserveSourceCorners = queuePreserveSourceCorners,
+                        elasticCapsule = true,
+                        elasticBottomDocked = true,
+                        alignCarrierToOutline = true,
                     )
                 }
             } else null
-            val queueMounted = showQueue || queueSourceReturnPending || queueTransition.currentState ||
-                queueTransition.targetState || queueTransition.isRunning
-            LaunchedEffect(showQueue, queueTransition.currentState, queueTransition.targetState,
-                queueTransition.isRunning, queueReferenceExpansion) {
+            val queueMounted = showQueue || queueSourceReturnPending || queueMotion.present
+            LaunchedEffect(showQueue, queueMotion.settledClosed, queueReferenceExpansion) {
                 if (showQueue) {
                     queueReferenceExpansion?.reclaimSource()
-                } else if (!queueTransition.currentState && !queueTransition.targetState && !queueTransition.isRunning) {
+                } else if (queueMotion.settledClosed) {
                     queueReferenceExpansion?.finishSourceReturn()
                     queueSourceReturnPending = false
                 }
@@ -3912,7 +3975,7 @@ private fun AppRootContent(measureHomeStartup: Boolean, motionSettingsReady: Boo
                         queueReferenceExpansion?.updateDestination(destination)
                         queueTrackMorph.destination = destination
                     }
-                    .then(queueReferenceExpansion?.motionModifier(trackSource = false) ?: Modifier.sourceSurfaceMotion({ queueReveal }, source = queueSourcePoint,
+                    .then(queueReferenceExpansion?.motionModifier(trackSource = false) ?: Modifier.sourceSurfaceMotion({ queueMotion.clampedValue }, source = queueSourcePoint,
                         anchor = if (showQueue) queueSourceAnchor else queueAnchorTarget?.invoke(), cornerRadius = 26.dp,
                         exitToBottom = !showQueue && queueSourceAnchor != null && queueAnchorTarget?.invoke() == null,
                         fallbackOrigin = TransformOrigin(.94f, 1.08f),
@@ -3925,7 +3988,7 @@ private fun AppRootContent(measureHomeStartup: Boolean, motionSettingsReady: Boo
             ) {
                 val queueBackdrop = buttonCardBackdrop ?: immersiveStageBackdrops[queueInputOwner] ?: rootBodyBackdrop
                 CompositionLocalProvider(
-                    com.songguomusic.app.ui.components.LocalGlassReveal provides { queueReveal },
+                    com.songguomusic.app.ui.components.LocalGlassReveal provides { queueMotion.clampedValue },
                     LocalGlassBackgroundBackdrop provides queueBackdrop,
                     LocalCoverBackdrop provides queueBackdrop,
                     LocalPopupCoverBackdrop provides queueBackdrop,
@@ -4075,13 +4138,31 @@ private fun AppRootContent(measureHomeStartup: Boolean, motionSettingsReady: Boo
                 }
             }
             OwnerInlineMenuHost(foregroundMenuOwner, foreground = true, foregroundBackdrop = buttonCardBackdrop)
-            val noticeBackdrop = if (playerOwnsInput) {
+            coverPreviewOverlayHost.content?.let { coverPreview ->
+                CompositionLocalProvider(
+                    LocalGlassBackgroundBackdrop provides (buttonCardBackdrop ?: rootBodyBackdrop),
+                ) {
+                    Box(Modifier.fillMaxSize().zIndex(15f)) {
+                        coverPreview()
+                    }
+                }
+            }
+            val coverPreviewBackdrop = coverPreviewOverlayHost.backdrop
+            val noticeBackdrop = if (coverPreviewBackdrop != null) {
+                coverPreviewBackdrop
+            } else if (playerOwnsInput) {
                 playerOwner?.let { surfaceSource.inlineMenus.bodyBackdrop(it to "player") }
             } else if (currentRoute == Routes.IMMERSIVE) {
                 playerOwner?.let(immersiveStageBackdrops::get)
             } else null
-            CompositionLocalProvider(LocalGlassBackgroundBackdrop provides
-                (noticeBackdrop ?: buttonCardBackdrop ?: rootBodyBackdrop)) {
+            CompositionLocalProvider(
+                LocalGlassBackgroundBackdrop provides (noticeBackdrop ?: buttonCardBackdrop ?: rootBodyBackdrop),
+                LocalGlassDarkInk provides if (coverPreviewBackdrop != null && coverPreviewOverlayHost.preferLightNoticeInk) {
+                    false
+                } else {
+                    LocalGlassDarkInk.current
+                },
+            ) {
                 TopActionNoticeHost(
                     modifier = Modifier.align(Alignment.TopCenter).statusBarsPadding().padding(top = 8.dp).zIndex(16f),
                     onPresentationChanged = { actionNoticePresent = it },

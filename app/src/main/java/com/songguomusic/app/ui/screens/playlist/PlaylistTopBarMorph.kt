@@ -361,6 +361,11 @@ internal fun PlaylistTopBarMorph(
                                         .semantics { contentDescription = "更多" }) { }
                             }
                             // This owner remains mounted while search opens and while its menu retires.
+                            val overflowMenuMinWidth = if (showSearch) {
+                                PageHeaderMetrics.TouchSize * 2 - PageHeaderMetrics.ButtonSurfaceInset * 2
+                            } else {
+                                88.dp
+                            }
                             CompositionLocalProvider(LocalPopupCoverBackdrop provides capsuleBackdrop,
                                 LocalCoverBackdrop provides capsuleBackdrop) {
                                 LiquidGlassDropdownMenu(expanded = moreExpanded,
@@ -369,24 +374,29 @@ internal fun PlaylistTopBarMorph(
                                     anchorOpensDown = true, referenceSourceMaxSize = referenceSourceLimit,
                                     liveReferenceAnchor = true, sourceCapsuleMorph = showSearch,
                                     alignToAnchorEnd = true, sourceShadowElevationDp = 0f,
+                                    minWidth = overflowMenuMinWidth,
                                     onImmediateSelectionSettled = menuPlayback::menuSettled) {
                                     overflowActions.forEach { action ->
                                         GlassDropdownMenuItem(text = {
                                             Text(action.label, color = if (!action.destructive) Color.Unspecified
-                                                else Color(0xFFC94135).copy(alpha = if (action.enabled) 1f else .38f))
-                                        }, enabled = action.enabled, executeImmediately = action.executeImmediately, onClick = {
-                                            val playback = action.playback
-                                            if (playback != null) {
-                                                playback.start(menuPlayback.begin {
-                                                    if (lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED)) {
-                                                        playback.openPlayer()
-                                                    }
-                                                })
-                                            } else {
-                                                moreExpanded = false
-                                                action.onClick()
-                                            }
-                                        })
+                                                else Color(0xFFC94135).copy(alpha = if (action.enabled) 1f else .38f),
+                                                maxLines = 1, softWrap = false, overflow = TextOverflow.Ellipsis)
+                                        }, enabled = action.enabled, executeImmediately = action.executeImmediately,
+                                            compactWidth = true,
+                                            contentPadding = PaddingValues(horizontal = 17.dp),
+                                            onClick = {
+                                                val playback = action.playback
+                                                if (playback != null) {
+                                                    playback.start(menuPlayback.begin {
+                                                        if (lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED)) {
+                                                            playback.openPlayer()
+                                                        }
+                                                    })
+                                                } else {
+                                                    moreExpanded = false
+                                                    action.onClick()
+                                                }
+                                            })
                                     }
                                 }
                             }

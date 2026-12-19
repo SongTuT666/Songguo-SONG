@@ -250,6 +250,10 @@ internal fun DailyShelfControls(
                         onAddToPlaylist()
                     },
                 )
+                com.songguomusic.app.ui.components.SaveSongCoverMenuItem(
+                    song = song,
+                    onDismiss = { onMoreExpandedChange(false) },
+                )
             }
         }
     }

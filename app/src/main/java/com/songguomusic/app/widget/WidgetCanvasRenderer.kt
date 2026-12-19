@@ -83,9 +83,24 @@ internal object WidgetCanvasRenderer {
         accent = 0xFF2C6CB0.toInt(),
     )
 
+    @Volatile private var cachedPaletteKey: Long = 0L
+    @Volatile private var cachedPaletteDark: Boolean = false
+    @Volatile private var cachedPaletteColors: WidgetExtractedColors? = null
+    @Volatile private var cachedWashKey: Long = 0L
+    @Volatile private var cachedWashBitmap: Bitmap? = null
+
+    private fun coverCacheKey(cover: Bitmap): Long =
+        (System.identityHashCode(cover).toLong() shl 32) xor
+            ((cover.width.toLong() and 0xFFFFL) shl 16) xor
+            (cover.height.toLong() and 0xFFFFL)
+
     fun extractColors(cover: Bitmap?, effectiveDark: Boolean): WidgetExtractedColors {
         if (cover == null || cover.isRecycled || cover.width <= 0 || cover.height <= 0) {
             return if (effectiveDark) defaultDarkColors else defaultLightColors
+        }
+        val key = coverCacheKey(cover)
+        cachedPaletteColors?.takeIf { cachedPaletteKey == key && cachedPaletteDark == effectiveDark }?.let {
+            return it
         }
         return runCatching {
             val palette = Palette.from(cover).maximumColorCount(12).generate()
@@ -117,7 +132,11 @@ internal object WidgetCanvasRenderer {
                     palette.getDominantColor(fallback.accent),
                 ),
             )
-            WidgetExtractedColors(primary = primary, secondary = secondary, accent = accent)
+            WidgetExtractedColors(primary = primary, secondary = secondary, accent = accent).also {
+                cachedPaletteKey = key
+                cachedPaletteDark = effectiveDark
+                cachedPaletteColors = it
+            }
         }.getOrElse {
             if (effectiveDark) defaultDarkColors else defaultLightColors
         }
@@ -134,6 +153,7 @@ internal object WidgetCanvasRenderer {
         isSystemDark: Boolean,
         tone: WidgetToneMode,
         bottomAnchoredOverlay: Boolean = false,
+        clipAndDrawRim: Boolean = true,
     ): RenderedWidgetSurface {
         val w = widthPx.coerceAtLeast(64)
         val h = heightPx.coerceAtLeast(64)
@@ -146,10 +166,12 @@ internal object WidgetCanvasRenderer {
         val out = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
         val canvas = Canvas(out)
         val rect = RectF(0f, 0f, w.toFloat(), h.toFloat())
-        val clipPath = Path().apply { addRoundRect(rect, cornerRadiusPx, cornerRadiusPx, Path.Direction.CW) }
 
         canvas.save()
-        canvas.clipPath(clipPath)
+        if (clipAndDrawRim && cornerRadiusPx > 0.5f) {
+            val clipPath = Path().apply { addRoundRect(rect, cornerRadiusPx, cornerRadiusPx, Path.Direction.CW) }
+            canvas.clipPath(clipPath)
+        }
 
         when (style) {
             PlaybackWidgetStyle.AMBIENT_GLASS -> {
@@ -163,8 +185,10 @@ internal object WidgetCanvasRenderer {
             }
         }
 
-        // Signature Liquid Glass specular rim & top inner sheen
-        drawLiquidGlassRim(canvas, rect, cornerRadiusPx, useLightInk, style == PlaybackWidgetStyle.FULL_COVER)
+        // Signature Liquid Glass specular rim & top inner sheen (when not handled by system outline overlay)
+        if (clipAndDrawRim) {
+            drawLiquidGlassRim(canvas, rect, cornerRadiusPx, useLightInk, style == PlaybackWidgetStyle.FULL_COVER, opacityFrac)
+        }
         canvas.restore()
 
         val primaryText = if (useLightInk) 0xFFFFFFFF.toInt() else 0xFF151922.toInt()
@@ -194,6 +218,7 @@ internal object WidgetCanvasRenderer {
         opacityFrac: Float,
         useLightInk: Boolean,
     ) {
+        if (opacityFrac <= 0.001f) return
         val w = rect.width()
         val h = rect.height()
         val baseStart = if (useLightInk) {
@@ -211,8 +236,8 @@ internal object WidgetCanvasRenderer {
             shader = LinearGradient(
                 0f, 0f, w, h,
                 intArrayOf(
-                    applyAlpha(baseStart, (opacityFrac * 0.94f).coerceIn(0.42f, 0.98f)),
-                    applyAlpha(baseEnd, (opacityFrac * 0.98f).coerceIn(0.46f, 1.0f)),
+                    applyAlpha(baseStart, (opacityFrac * 0.94f).coerceIn(0f, 0.98f)),
+                    applyAlpha(baseEnd, (opacityFrac * 0.98f).coerceIn(0f, 1.0f)),
                 ),
                 null,
                 Shader.TileMode.CLAMP,
@@ -220,14 +245,13 @@ internal object WidgetCanvasRenderer {
         }
         canvas.drawRect(rect, gradPaint)
 
-        // Blurred cover wash for real color diffusion
-        val blurred = coverBitmap?.let { createBlurredWash(it, 42, 4) }
-        if (blurred != null) {
+        // Cached blurred cover wash for smooth 120Hz transparency scrubbing
+        val blurred = coverBitmap?.let { obtainCachedBlurredWash(it, 42, 4) }
+        if (blurred != null && !blurred.isRecycled) {
             val washPaint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG).apply {
-                alpha = ((if (useLightInk) 0.54f else 0.30f) * opacityFrac * 255f).roundToInt().coerceIn(40, 175)
+                alpha = ((if (useLightInk) 0.54f else 0.30f) * opacityFrac * 255f).roundToInt().coerceIn(0, 175)
             }
             drawCenterCrop(canvas, blurred, rect, washPaint)
-            blurred.recycle()
         }
 
         // Dual soft aurora glow lobes (vibrant cover-driven diffusion even on light albums)
@@ -237,7 +261,7 @@ internal object WidgetCanvasRenderer {
                 intArrayOf(
                     applyAlpha(
                         if (useLightInk) brightenColor(colors.accent, 0.25f) else colors.accent,
-                        ((if (useLightInk) 0.42f else 0.34f) * opacityFrac).coerceIn(0.14f, 0.46f),
+                        ((if (useLightInk) 0.42f else 0.34f) * opacityFrac).coerceIn(0f, 0.46f),
                     ),
                     Color.TRANSPARENT,
                 ),
@@ -253,7 +277,7 @@ internal object WidgetCanvasRenderer {
                 intArrayOf(
                     applyAlpha(
                         if (useLightInk) colors.primary else ColorUtils.blendARGB(colors.accent, colors.primary, 0.45f),
-                        ((if (useLightInk) 0.34f else 0.24f) * opacityFrac).coerceIn(0.10f, 0.38f),
+                        ((if (useLightInk) 0.34f else 0.24f) * opacityFrac).coerceIn(0f, 0.38f),
                     ),
                     Color.TRANSPARENT,
                 ),
@@ -273,7 +297,7 @@ internal object WidgetCanvasRenderer {
             shader = LinearGradient(
                 0f, 0f, 0f, h * 0.55f,
                 intArrayOf(
-                    applyAlpha(0xFFFFFFFF.toInt(), if (useLightInk) 0.14f else 0.36f),
+                    applyAlpha(0xFFFFFFFF.toInt(), (if (useLightInk) 0.14f else 0.36f) * opacityFrac),
                     Color.TRANSPARENT,
                 ),
                 null,
@@ -290,12 +314,13 @@ internal object WidgetCanvasRenderer {
         opacityFrac: Float,
         useLightInk: Boolean,
     ) {
+        if (opacityFrac <= 0.001f) return
         val w = rect.width()
         val h = rect.height()
         val topBase = if (useLightInk) 0xFF1F242E.toInt() else 0xFFFDFEFF.toInt()
         val bottomBase = if (useLightInk) 0xFF131720.toInt() else 0xFFEFF3FA.toInt()
-        val alphaTop = ((if (useLightInk) 0.78f else 0.86f) * opacityFrac).coerceIn(0.36f, 0.94f)
-        val alphaBottom = ((if (useLightInk) 0.84f else 0.90f) * opacityFrac).coerceIn(0.40f, 0.96f)
+        val alphaTop = ((if (useLightInk) 0.78f else 0.86f) * opacityFrac).coerceIn(0f, 0.94f)
+        val alphaBottom = ((if (useLightInk) 0.84f else 0.90f) * opacityFrac).coerceIn(0f, 0.96f)
 
         val basePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
             shader = LinearGradient(
@@ -326,7 +351,7 @@ internal object WidgetCanvasRenderer {
             shader = LinearGradient(
                 0f, 0f, 0f, h * 0.48f,
                 intArrayOf(
-                    applyAlpha(0xFFFFFFFF.toInt(), if (useLightInk) 0.12f else 0.34f),
+                    applyAlpha(0xFFFFFFFF.toInt(), (if (useLightInk) 0.12f else 0.34f) * opacityFrac),
                     Color.TRANSPARENT,
                 ),
                 null,
@@ -344,10 +369,11 @@ internal object WidgetCanvasRenderer {
         opacityFrac: Float,
         bottomAnchoredOverlay: Boolean = false,
     ) {
+        if (opacityFrac <= 0.001f) return
         val h = rect.height()
         if (coverBitmap != null && !coverBitmap.isRecycled) {
             val coverPaint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG).apply {
-                alpha = (opacityFrac.coerceIn(0.65f, 1.0f) * 255f).roundToInt()
+                alpha = (opacityFrac.coerceIn(0f, 1.0f) * 255f).roundToInt()
             }
             drawCenterCrop(canvas, coverBitmap, rect, coverPaint)
         } else {
@@ -370,10 +396,10 @@ internal object WidgetCanvasRenderer {
         val scrimPaint = if (bottomAnchoredOverlay) {
             // 2×2 Full-Cover square card: dual-end adaptive scrim protects top Title/Artist/Lyric even on bright
             // white covers, opens up across the center to showcase album artwork, and cradles bottom 3 controls.
-            val topAlpha = (0.38f + ((topLuminance - 0.30).coerceIn(0.0, 0.70).toFloat() * 0.42f))
-                .coerceIn(0.38f, 0.68f)
-            val upperMidAlpha = (topAlpha * 0.82f).coerceIn(0.30f, 0.56f)
-            val centerAlpha = (topAlpha * 0.52f).coerceIn(0.20f, 0.38f)
+            val topAlpha = ((0.38f + ((topLuminance - 0.30).coerceIn(0.0, 0.70).toFloat() * 0.42f))
+                .coerceIn(0.38f, 0.68f)) * opacityFrac
+            val upperMidAlpha = (topAlpha * 0.82f)
+            val centerAlpha = (topAlpha * 0.52f)
             Paint(Paint.ANTI_ALIAS_FLAG).apply {
                 shader = LinearGradient(
                     0f, 0f, 0f, h,
@@ -381,7 +407,7 @@ internal object WidgetCanvasRenderer {
                         applyAlpha(scrimDeep, topAlpha),
                         applyAlpha(scrimDeep, upperMidAlpha),
                         applyAlpha(scrimDeep, centerAlpha),
-                        applyAlpha(scrimDeep, 0.74f),
+                        applyAlpha(scrimDeep, 0.74f * opacityFrac),
                     ),
                     floatArrayOf(0f, 0.42f, 0.68f, 1f),
                     Shader.TileMode.CLAMP,
@@ -389,17 +415,17 @@ internal object WidgetCanvasRenderer {
             }
         } else {
             // 4×2 Full-Cover card: adaptive top + bottom scrim protects white top typography on bright covers.
-            val topScrimAlpha = (0.22f + ((topLuminance - 0.35).coerceIn(0.0, 0.65).toFloat() * 0.48f))
-                .coerceIn(0.22f, 0.54f)
-            val midScrimAlpha = (topScrimAlpha + 0.12f).coerceIn(0.32f, 0.62f)
+            val topScrimAlpha = ((0.22f + ((topLuminance - 0.35).coerceIn(0.0, 0.65).toFloat() * 0.48f))
+                .coerceIn(0.22f, 0.54f)) * opacityFrac
+            val midScrimAlpha = (topScrimAlpha + 0.12f * opacityFrac).coerceIn(0f, 0.62f * opacityFrac)
             Paint(Paint.ANTI_ALIAS_FLAG).apply {
                 shader = LinearGradient(
                     0f, 0f, 0f, h,
                     intArrayOf(
                         applyAlpha(scrimDeep, topScrimAlpha),
                         applyAlpha(scrimDeep, midScrimAlpha),
-                        applyAlpha(scrimDeep, 0.76f),
-                        applyAlpha(scrimDeep, 0.92f),
+                        applyAlpha(scrimDeep, 0.76f * opacityFrac),
+                        applyAlpha(scrimDeep, 0.92f * opacityFrac),
                     ),
                     floatArrayOf(0f, 0.36f, 0.72f, 1f),
                     Shader.TileMode.CLAMP,
@@ -436,25 +462,28 @@ internal object WidgetCanvasRenderer {
         cornerRadiusPx: Float,
         useLightInk: Boolean,
         isFullCover: Boolean,
+        opacityFrac: Float = 1f,
     ) {
+        val rimFade = (opacityFrac / 0.18f).coerceIn(0f, 1f)
+        if (rimFade <= 0.001f) return
         val strokeWidth = max(1.25f, min(rect.width(), rect.height()) * 0.009f)
         val inset = strokeWidth * 0.5f
         val borderRect = RectF(rect.left + inset, rect.top + inset, rect.right - inset, rect.bottom - inset)
-        val topAlpha = when {
+        val topAlpha = (when {
             isFullCover -> 0.34f
             useLightInk -> 0.38f
             else -> 0.72f
-        }
-        val midAlpha = when {
+        }) * rimFade
+        val midAlpha = (when {
             isFullCover -> 0.12f
             useLightInk -> 0.14f
             else -> 0.26f
-        }
-        val bottomAlpha = when {
+        }) * rimFade
+        val bottomAlpha = (when {
             isFullCover -> 0.20f
             useLightInk -> 0.22f
             else -> 0.16f
-        }
+        }) * rimFade
         val rimColor = if (useLightInk || isFullCover) 0xFFFFFFFF.toInt() else 0xFFFFFFFF.toInt()
         val borderPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
             style = Paint.Style.STROKE
@@ -555,6 +584,7 @@ internal object WidgetCanvasRenderer {
         opacityPercent: Int,
         isSystemDark: Boolean,
         tone: WidgetToneMode,
+        clipAndDrawRim: Boolean = true,
     ): RenderedWidgetSurface {
         val w = widthPx.coerceAtLeast(120)
         val h = heightPx.coerceAtLeast(100)
@@ -566,10 +596,12 @@ internal object WidgetCanvasRenderer {
         val out = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
         val canvas = Canvas(out)
         val rect = RectF(0f, 0f, w.toFloat(), h.toFloat())
-        val clipPath = Path().apply { addRoundRect(rect, cornerRadiusPx, cornerRadiusPx, Path.Direction.CW) }
 
         canvas.save()
-        canvas.clipPath(clipPath)
+        if (clipAndDrawRim && cornerRadiusPx > 0.5f) {
+            val clipPath = Path().apply { addRoundRect(rect, cornerRadiusPx, cornerRadiusPx, Path.Direction.CW) }
+            canvas.clipPath(clipPath)
+        }
         drawFrostedGlassBackdrop(canvas, rect, colors, opacityFrac, effectiveDark)
 
         // Subtle second aurora tint from the latest listening cover
@@ -594,7 +626,9 @@ internal object WidgetCanvasRenderer {
             drawCalendarListeningGrid(canvas, w, h, today, dayCovers, effectiveDark, colors.accent)
         }
 
-        drawLiquidGlassRim(canvas, rect, cornerRadiusPx, effectiveDark, isFullCover = false)
+        if (clipAndDrawRim) {
+            drawLiquidGlassRim(canvas, rect, cornerRadiusPx, effectiveDark, isFullCover = false, opacityFrac = opacityFrac)
+        }
         canvas.restore()
 
         val primaryText = if (effectiveDark) 0xFFFFFFFF.toInt() else 0xFF151922.toInt()
@@ -623,11 +657,11 @@ internal object WidgetCanvasRenderer {
     ) {
         val cols = 5
         val rows = 3
-        val gridLeft = w * 0.445f
-        val gridRight = w * 0.945f
-        val gridTop = h * 0.115f
-        val gridBottom = h * 0.885f
-        val gap = max(4f, w * 0.013f)
+        val gridLeft = w * 0.435f
+        val gridRight = w * 0.948f
+        val gridTop = h * 0.11f
+        val gridBottom = h * 0.89f
+        val gap = max(6f, w * 0.013f)
         val cellW = (gridRight - gridLeft - gap * (cols - 1)) / cols
         val cellH = (gridBottom - gridTop - gap * (rows - 1)) / rows
         val cellSize = min(cellW, cellH)
@@ -635,17 +669,17 @@ internal object WidgetCanvasRenderer {
         val totalGridH = cellSize * rows + gap * (rows - 1)
         val startX = gridLeft + ((gridRight - gridLeft) - totalGridW) * 0.5f
         val startY = gridTop + ((gridBottom - gridTop) - totalGridH) * 0.5f
-        val cellRadius = cellSize * 0.22f
+        val cellRadius = cellSize * 0.21f
 
         val emptyFill = Paint(Paint.ANTI_ALIAS_FLAG).apply {
             color = if (isDark) 0x22FFFFFF.toInt() else 0x1A151922.toInt()
         }
         val emptyBorder = Paint(Paint.ANTI_ALIAS_FLAG).apply {
             style = Paint.Style.STROKE
-            strokeWidth = 0.8f
-            color = if (isDark) 0x26FFFFFF.toInt() else 0x22151922.toInt()
+            strokeWidth = max(1.2f, cellSize * 0.015f)
+            color = if (isDark) 0x2AFFFFFF.toInt() else 0x24151922.toInt()
         }
-        val imgPaint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG)
+        val imgPaint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG or Paint.DITHER_FLAG)
         val totalCells = cols * rows
         val startDate = today.minusDays((totalCells - 1).toLong())
 
@@ -671,7 +705,7 @@ internal object WidgetCanvasRenderer {
             if (date == today) {
                 val todayRing = Paint(Paint.ANTI_ALIAS_FLAG).apply {
                     style = Paint.Style.STROKE
-                    strokeWidth = max(1.6f, cellSize * 0.055f)
+                    strokeWidth = max(2.2f, cellSize * 0.044f)
                     color = if (isDark) 0xE6FFFFFF.toInt() else 0xD91A2433.toInt()
                 }
                 canvas.drawRoundRect(cellRect, cellRadius, cellRadius, todayRing)
@@ -691,24 +725,27 @@ internal object WidgetCanvasRenderer {
     ) {
         val cols = 7
         val rows = 5
-        val horizontalPad = w * 0.055f
-        val weekdayY = h * 0.245f
-        val gridTop = h * 0.275f
-        val gridBottom = h * 0.94f
-        val gap = max(4.5f, w * 0.015f)
+        val horizontalPad = w * 0.046f
+        val gap = max(6f, w * 0.0135f)
         val availW = w - horizontalPad * 2f
-        val availH = gridBottom - gridTop
+        val gridAreaTop = h * 0.215f
+        val gridBottom = h * 0.946f
+        val availH = gridBottom - gridAreaTop
         val cellSize = min((availW - gap * (cols - 1)) / cols, (availH - gap * (rows - 1)) / rows)
         val totalGridW = cellSize * cols + gap * (cols - 1)
+        val totalGridH = cellSize * rows + gap * (rows - 1)
         val startX = (w - totalGridW) * 0.5f
-        val cellRadius = cellSize * 0.22f
+        val startY = gridAreaTop + (availH - totalGridH) * 0.42f
+        val weekdayY = startY - max(14f, cellSize * 0.24f)
+        val cellRadius = cellSize * 0.20f
 
-        // Weekday labels
+        // Weekday labels positioned cleanly above row 0
         val labels = arrayOf("一", "二", "三", "四", "五", "六", "日")
-        val labelPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            color = if (isDark) 0x99FFFFFF.toInt() else 0x8F151922.toInt()
-            textSize = max(9f, cellSize * 0.26f)
+        val labelPaint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.SUBPIXEL_TEXT_FLAG).apply {
+            color = if (isDark) 0xA6FFFFFF.toInt() else 0x99151922.toInt()
+            textSize = max(14f, cellSize * 0.255f)
             textAlign = Paint.Align.CENTER
+            typeface = Typeface.create(Typeface.DEFAULT, Typeface.NORMAL)
         }
         for (c in 0 until cols) {
             val cx = startX + c * (cellSize + gap) + cellSize * 0.5f
@@ -727,14 +764,14 @@ internal object WidgetCanvasRenderer {
         }
         val tileStroke = Paint(Paint.ANTI_ALIAS_FLAG).apply {
             style = Paint.Style.STROKE
-            strokeWidth = 0.8f
-            color = if (isDark) 0x29FFFFFF.toInt() else 0x22151922.toInt()
+            strokeWidth = max(1.1f, cellSize * 0.013f)
+            color = if (isDark) 0x2DFFFFFF.toInt() else 0x24151922.toInt()
         }
-        val imgPaint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG)
-        val dayNumPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            textSize = max(9f, cellSize * 0.27f)
-            textAlign = Paint.Align.CENTER
-            isFakeBoldText = true
+        val imgPaint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG or Paint.DITHER_FLAG)
+        val dayNumPaint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.SUBPIXEL_TEXT_FLAG).apply {
+            textSize = max(14f, cellSize * 0.255f)
+            textAlign = Paint.Align.RIGHT
+            typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
         }
         val scrimPaint = Paint(Paint.ANTI_ALIAS_FLAG)
 
@@ -742,7 +779,7 @@ internal object WidgetCanvasRenderer {
             for (c in 0 until cols) {
                 val date = firstCellDate.plusDays((r * cols + c).toLong())
                 val left = startX + c * (cellSize + gap)
-                val top = gridTop + r * (cellSize + gap)
+                val top = startY + r * (cellSize + gap)
                 val cellRect = RectF(left, top, left + cellSize, top + cellSize)
                 val isFuture = date.isAfter(today)
                 val bmp = if (isFuture) null else dayCovers[date]
@@ -752,32 +789,34 @@ internal object WidgetCanvasRenderer {
                     val p = Path().apply { addRoundRect(cellRect, cellRadius, cellRadius, Path.Direction.CW) }
                     canvas.clipPath(p)
                     drawCenterCrop(canvas, bmp, cellRect, imgPaint)
-                    // Local soft bottom scrim only for the tiny date badge
-                    scrimPaint.shader = LinearGradient(
-                        cellRect.left, cellRect.bottom - cellSize * 0.45f,
-                        cellRect.left, cellRect.bottom,
-                        Color.TRANSPARENT,
-                        0x80000000.toInt(),
+                    // Soft localized bottom-right corner scrim ONLY for real cover tiles
+                    scrimPaint.shader = RadialGradient(
+                        cellRect.right - cellSize * 0.05f,
+                        cellRect.bottom - cellSize * 0.05f,
+                        cellSize * 0.62f,
+                        intArrayOf(0xAA000000.toInt(), 0x45000000.toInt(), Color.TRANSPARENT),
+                        floatArrayOf(0f, 0.56f, 1f),
                         Shader.TileMode.CLAMP,
                     )
                     canvas.drawRect(cellRect, scrimPaint)
                     canvas.restore()
                     canvas.drawRoundRect(cellRect, cellRadius, cellRadius, tileStroke)
-                    dayNumPaint.color = 0xE6FFFFFF.toInt()
+                    dayNumPaint.color = 0xF5FFFFFF.toInt()
                 } else {
                     canvas.drawRoundRect(cellRect, cellRadius, cellRadius, if (isFuture) futureFill else emptyFill)
                     dayNumPaint.color = when {
-                        isFuture -> if (isDark) 0x40FFFFFF.toInt() else 0x38151922.toInt()
-                        else -> if (isDark) 0x7AFFFFFF.toInt() else 0x6E151922.toInt()
+                        isFuture -> if (isDark) 0x45FFFFFF.toInt() else 0x3D151922.toInt()
+                        else -> if (isDark) 0x8CFFFFFF.toInt() else 0x7A151922.toInt()
                     }
                 }
-                val textY = cellRect.bottom - cellSize * 0.14f
-                canvas.drawText(date.dayOfMonth.toString(), cellRect.centerX(), textY, dayNumPaint)
+                val textX = cellRect.right - cellSize * 0.11f
+                val textY = cellRect.bottom - cellSize * 0.11f
+                canvas.drawText(date.dayOfMonth.toString(), textX, textY, dayNumPaint)
 
                 if (date == today) {
                     val todayRing = Paint(Paint.ANTI_ALIAS_FLAG).apply {
                         style = Paint.Style.STROKE
-                        strokeWidth = max(1.8f, cellSize * 0.055f)
+                        strokeWidth = max(2.4f, cellSize * 0.040f)
                         color = if (isDark) brightenColor(accentColor, 0.48f) else darkenColor(accentColor, 0.15f)
                     }
                     canvas.drawRoundRect(cellRect, cellRadius, cellRadius, todayRing)
@@ -873,6 +912,16 @@ internal object WidgetCanvasRenderer {
             postTranslate(dx, dy)
         }
         canvas.drawBitmap(bitmap, matrix, paint)
+    }
+
+    private fun obtainCachedBlurredWash(source: Bitmap, maxSide: Int, radius: Int): Bitmap? {
+        if (source.isRecycled || source.width <= 0 || source.height <= 0) return null
+        val key = coverCacheKey(source) xor (maxSide.toLong() shl 4) xor radius.toLong()
+        cachedWashBitmap?.takeIf { !it.isRecycled && cachedWashKey == key }?.let { return it }
+        val built = createBlurredWash(source, maxSide, radius) ?: return null
+        cachedWashKey = key
+        cachedWashBitmap = built
+        return built
     }
 
     /** Fast pure-Kotlin 2-pass separable box blur on a tiny downsampled bitmap (API 26+, <2ms). */

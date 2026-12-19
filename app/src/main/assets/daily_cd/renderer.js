@@ -1090,7 +1090,7 @@
           // Keep the first visible rack together while cached textures reach the GPU.
           // On a cache miss, let slow or unavailable artwork fill in after the short deadline.
           if (!initialRackDeadline) {
-            const waitMs = 350;
+            const waitMs = 120;
             initialRackDeadline = performance.now() + waitMs;
             initialRackTimer = setTimeout(requestDraw, waitMs);
           }

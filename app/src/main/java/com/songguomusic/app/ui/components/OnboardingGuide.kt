@@ -383,8 +383,8 @@ internal enum class OnboardingScene(
             ),
             OnboardingStep(
                 id = "playlist_hero_cover",
-                title = "长按封面保存高清原图",
-                detail = "长按顶部歌单封面图，即可将高清原图直接保存到本地相册。",
+                title = "长按封面大图预览与保存",
+                detail = "长按顶部封面图即可弹出高清大图预览，并在旁边一键保存原图到本地相册。",
                 anchorKey = "playlist_cover",
                 cornerRadiusDp = 26f,
                 paddingDp = 4f,

@@ -501,10 +501,12 @@ private fun CatalogAlbumToolbar(
             LiquidGlassDropdownMenu(expanded = sortMenu, onDismissRequest = { sortMenu = false },
                 glassColor = palette.accent, ownerInline = true, returnTargetKey = menuKey,
                 songRowFluidMorph = true, alignToAnchorEnd = true, anchorToReturnTarget = true,
-                anchorOpensDown = true, sourceShadowElevationDp = 0f, paneTitle = "排列方式") {
+                anchorOpensDown = true, sourceShadowElevationDp = 0f, minWidth = 88.dp, paneTitle = "排列方式") {
                 CatalogAlbumSort.entries.forEach { option ->
-                    DropdownMenuItem(text = { Text(option.label) },
+                    DropdownMenuItem(text = { Text(option.label, maxLines = 1, softWrap = false) },
                         trailingIcon = { if (option == sort) Icon(Icons.Filled.Check, "已选中", tint = palette.accent) },
+                        compactWidth = true,
+                        contentPadding = PaddingValues(horizontal = 14.dp),
                         modifier = Modifier.semantics { selected = option == sort },
                         onClick = { sortMenu = false; onSort(option) })
                 }

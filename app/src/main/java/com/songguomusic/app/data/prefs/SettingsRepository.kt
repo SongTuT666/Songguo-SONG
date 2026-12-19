@@ -142,6 +142,7 @@ class SettingsRepository internal constructor(
 
     private object Keys {
         val PRIVATE_PLAYBACK_ACCOUNT = booleanPreferencesKey("private_playback_account_enabled")
+        val AUTO_PLAY_ON_LAUNCH = booleanPreferencesKey("auto_play_on_launch_v1")
         val RESUME_AFTER_INTERRUPTION = booleanPreferencesKey("resume_after_interruption")
         val ALLOW_CONCURRENT_PLAYBACK = booleanPreferencesKey("allow_concurrent_playback")
         val AUTO_ADAPT_QUALITY_BY_NETWORK = booleanPreferencesKey("auto_adapt_quality_by_network_v1")
@@ -192,6 +193,16 @@ class SettingsRepository internal constructor(
         val APP_STATEMENT_ACKNOWLEDGED = booleanPreferencesKey("app_statement_acknowledged_v1")
         val LAST_SEEN_RELEASE_NOTES_VERSION_CODE = intPreferencesKey("last_seen_release_notes_version_code_v1")
         val SEEN_ONBOARDING_SCENES = stringPreferencesKey("seen_onboarding_scenes_v1")
+    }
+
+    val autoPlayOnLaunch: Flow<Boolean> = store.data.map { preferences ->
+        preferences.asMap()[Keys.AUTO_PLAY_ON_LAUNCH] as? Boolean ?: false
+    }.catch { error ->
+        if (error is java.io.IOException) emit(false) else throw error
+    }.distinctUntilChanged()
+
+    suspend fun setAutoPlayOnLaunch(enabled: Boolean) {
+        store.edit { it[Keys.AUTO_PLAY_ON_LAUNCH] = enabled }
     }
 
     val playbackInterruptionSettings: Flow<PlaybackInterruptionSettings> = store.data.map { preferences ->

@@ -3,6 +3,7 @@ package com.songguomusic.app.ui.screens.home
 import android.os.SystemClock
 import androidx.compose.animation.Crossfade
 import androidx.compose.animation.animateColorAsState
+import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.animate
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.foundation.Image
@@ -307,6 +308,17 @@ internal fun DailyCoverShelf(
     }
     val renderedPosition = if (inputMoving && directBrowse && !viewing && switchPhase == DailyCdSwitchPhase.MOVING &&
         rackCompact == 0f && extractions.values.all { it <= .001f }) position else scenePosition
+    val chromeEntrance = remember(rendererOwnerKey) { Animatable(if (!motion.animationsEnabled) 1f else 0f) }
+    LaunchedEffect(rendererOwnerKey, motion.animationsEnabled, motion.spatialMotionEnabled) {
+        if (!motion.animationsEnabled || !motion.spatialMotionEnabled) {
+            chromeEntrance.snapTo(1f)
+        } else if (chromeEntrance.value < 0.999f) {
+            chromeEntrance.animateTo(
+                1f,
+                motion.spatialSpring(dampingRatio = 0.88f, stiffness = 270f, visibilityThreshold = 0.001f),
+            )
+        }
+    }
     val openings = songs.associate { item ->
         key(item.stableKey) {
             val itemExtraction = extractions[item.stableKey] ?: 0f
@@ -431,12 +443,20 @@ internal fun DailyCoverShelf(
                                 if (inspectedSongKey == songs[index].stableKey ||
                                     (extractions[songs[index].stableKey] ?: 0f) > .001f) onInspect(null)
                                 else inspect(index)
-                            })
+                            },
+                            interruptEntrance = dragging || settling?.isActive == true || inspectedSongKey != null)
                     }
                 }
             }
             val metadata = badgeSongs.getOrNull(selected)?.takeIf { it.stableKey == song.stableKey } ?: song
+            val metaEntrance = dailyShelfChromeStageProgress(chromeEntrance.value, 0)
+            val rulerEntrance = dailyShelfChromeStageProgress(chromeEntrance.value, 1)
+            val controlsEntrance = dailyShelfChromeStageProgress(chromeEntrance.value, 2)
             Crossfade(metadata, animationSpec = motion.optical(if (dragging || settling?.isActive == true) 0 else 140),
+                modifier = Modifier.graphicsLayer {
+                    alpha = metaEntrance
+                    translationY = 14.dp.toPx() * (1f - metaEntrance)
+                },
                 label = "dailyShelfMetadata") { displayedSong ->
                 DailyShelfMetadata(displayedSong)
             }
@@ -444,6 +464,10 @@ internal fun DailyCoverShelf(
                 position = position,
                 count = songs.size,
                 title = song.title,
+                modifier = Modifier.graphicsLayer {
+                    alpha = rulerEntrance
+                    translationY = 16.dp.toPx() * (1f - rulerEntrance)
+                },
                 onBegin = {
                     settling?.cancel()
                     onInspect(null)
@@ -482,6 +506,10 @@ internal fun DailyCoverShelf(
                 onAddToPlaylist = { onAddToPlaylist(song) },
                 moreExpanded = moreExpanded,
                 onMoreExpandedChange = onMoreExpandedChange,
+                modifier = Modifier.graphicsLayer {
+                    alpha = controlsEntrance
+                    translationY = 20.dp.toPx() * (1f - controlsEntrance)
+                },
             )
         }
         DailyShelfListHint(onShowList, swipeProgress,

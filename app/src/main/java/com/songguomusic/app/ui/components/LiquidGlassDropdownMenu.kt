@@ -146,6 +146,7 @@ fun LiquidGlassDropdownMenu(
     retainChildReturnKeys: Set<String> = emptySet(),
     onImmediateSelectionSettled: (() -> Unit)? = null,
     verticalContentPadding: Dp = 8.dp,
+    minWidth: Dp = 112.dp,
     content: @Composable ColumnScope.() -> Unit,
 ) {
     // A host can retain one new child without changing the existing actions' return policy.
@@ -776,7 +777,7 @@ fun LiquidGlassDropdownMenu(
                         if (elasticOutline) referenceExpansion?.updateDestination(placed)
                     }
                     .recordSurfaceVisual(menuVisual)
-                    .widthIn(min = 112.dp, max = 280.dp).width(IntrinsicSize.Max)
+                    .widthIn(min = minWidth, max = 280.dp).width(IntrinsicSize.Max)
                     .heightIn(max = maxHeight)
                     .pointerInput(expanded, actionClosing, retainedChildReturning) {
                         if ((!expanded || actionClosing) && !retainedChildReturning) awaitPointerEventScope {

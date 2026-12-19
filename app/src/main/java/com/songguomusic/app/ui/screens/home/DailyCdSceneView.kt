@@ -96,6 +96,7 @@ internal class DailyCdSceneView(context: Context, private val ownerKey: String) 
     @Volatile private var artworkEpoch = 0L
     private var catalog: String? = null
     private var revision = 0L
+    private var leaseStartRevision = 0L
     private var textureSerial = 0L
     private var lastSentRevision = 0L
     private var lastPresentedRevision = 0L
@@ -122,6 +123,7 @@ internal class DailyCdSceneView(context: Context, private val ownerKey: String) 
         if (disposed) return
         uiEpoch++
         revision++
+        leaseStartRevision = revision
         clearSubmissionTimeout()
         web?.alpha = 0f
     }
@@ -132,6 +134,7 @@ internal class DailyCdSceneView(context: Context, private val ownerKey: String) 
         requestedActive = false
         uiEpoch++
         revision++
+        leaseStartRevision = revision
         onPresented = {}
         onError = {}
         pauseScene()
@@ -644,6 +647,7 @@ internal class DailyCdSceneView(context: Context, private val ownerKey: String) 
         presentedUiEpoch = -1L
         uiEpoch++
         revision++
+        leaseStartRevision = revision
         web?.alpha = 0f
     }
 
@@ -696,6 +700,7 @@ internal class DailyCdSceneView(context: Context, private val ownerKey: String) 
         clearSubmissionTimeout()
         lastSentRevision = 0L
         lastPresentedRevision = 0L
+        leaseStartRevision = revision
         presentedUiEpoch = -1L
         view.alpha = 0f
         view.setBackgroundColor(Color.TRANSPARENT)
@@ -768,7 +773,7 @@ internal class DailyCdSceneView(context: Context, private val ownerKey: String) 
             main.post {
                 if (disposed || !running || !isAttachedToWindow || windowVisibility != View.VISIBLE || !isShown ||
                     generation != expectedGeneration || uiEpoch != expectedUiEpoch ||
-                    paintedRevision != revision || paintedRevision != lastSentRevision ||
+                    paintedRevision <= leaseStartRevision ||
                     paintedRevision <= lastPresentedRevision) return@post
                 val target = web ?: return@post
                 if (presentedUiEpoch == expectedUiEpoch && target.alpha == 1f) {
@@ -784,10 +789,12 @@ internal class DailyCdSceneView(context: Context, private val ownerKey: String) 
                     override fun onComplete(requestId: Long) {
                         if (!disposed && running && isAttachedToWindow && windowVisibility == View.VISIBLE && isShown &&
                             web === target && generation == expectedGeneration && uiEpoch == expectedUiEpoch &&
-                            paintedRevision == revision && paintedRevision == lastSentRevision &&
+                            paintedRevision > leaseStartRevision &&
                             paintedRevision > lastPresentedRevision) {
                             lastPresentedRevision = paintedRevision
-                            rememberPresentedScene(paintedRevision)
+                            if (paintedRevision == revision && paintedRevision == lastSentRevision) {
+                                rememberPresentedScene(paintedRevision)
+                            }
                             presentedUiEpoch = expectedUiEpoch
                             target.alpha = 1f
                             this@DailyCdSceneView.onPresented.invoke(paintedRevision)

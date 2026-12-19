@@ -10,6 +10,7 @@ import androidx.compose.animation.core.AnimationVector4D
 import androidx.compose.animation.core.TwoWayConverter
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.focusGroup
 import androidx.compose.foundation.focusable
 import androidx.compose.foundation.indication
@@ -19,12 +20,14 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.IntrinsicSize
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.defaultMinSize
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.sizeIn
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -42,8 +45,10 @@ import androidx.compose.material3.LocalRippleConfiguration
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.MenuDefaults
 import androidx.compose.material3.MenuItemColors
+import androidx.compose.material3.ProvideTextStyle
 import androidx.compose.material3.RippleConfiguration
 import androidx.compose.material3.Surface
+import androidx.compose.material3.ripple
 import androidx.compose.runtime.*
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
@@ -820,8 +825,12 @@ internal enum class ButtonGlassExpansionProfile(
         if (hasAnchor) 1f else bounded(value)
 
     /** Content arrives during the reference's opening shoulder for either profile. */
-    fun contentAlpha(value: Float): Float = if (panelGeometry)
-        referenceCardSmoothPhase(value, .40f, .88f) else referenceCardContentAlpha(value)
+    fun contentAlpha(value: Float): Float = when {
+        panelGeometry -> referenceCardSmoothPhase(value, .40f, .88f)
+        // Let the travelling current song clear the lower rows before sibling rows bloom in.
+        this == PLAYBACK_BAR -> referenceCardSmoothPhase(value, .38f, .82f)
+        else -> referenceCardContentAlpha(value)
+    }
 
     /** The Mini has no outside shadow; the replacement must begin at the same endpoint. */
     fun shadowElevationDp(value: Float, expandedElevationDp: Float): Float =
@@ -1368,6 +1377,7 @@ internal fun GlassDropdownMenuItem(
     opensCatalogSurface: Boolean = false,
     executeImmediately: Boolean = false,
     childSurfaceKey: String? = null,
+    compactWidth: Boolean = false,
 ) {
     val exit: ((() -> Unit) -> Unit)? = when {
         opensCatalogSurface -> LocalGlassMenuCatalog.current
@@ -1389,23 +1399,72 @@ internal fun GlassDropdownMenuItem(
     val current by rememberUpdatedState(onClick)
     val source = interactionSource ?: remember { MutableInteractionSource() }
     val indication = rememberGlassIconIndication(GlassPressKind.Row, recordSourceAnchor = false)
+    val invokeAction = {
+        val selectedAction = current
+        if (rowSourceKey != null) {
+            // Native and semantic clicks use this row's live painted layer, never the last DOWN.
+            val key = checkNotNull(rowSourceKey)
+            surfaceSource.returnAnchor(key)?.let { anchor ->
+                surfaceSource.recordAnchor(anchor) { surfaceSource.returnAnchor(key) }
+            }
+        }
+        if (exit == null) selectedAction() else exit(selectedAction)
+    }
+    val rowModifier = modifier.then(
+        if (rowSourceKey != null) Modifier.surfaceReturnTarget(rowSourceKey, cornerRadius = 12.dp)
+        else Modifier.trackSurfaceSource(captureBounds = true, cornerRadius = 12.dp),
+    ).indication(source, indication)
     // Keep the existing source observer and M3 hover layer; the row owns press/focus drawing.
     CompositionLocalProvider(LocalRippleConfiguration provides RippleConfiguration(
         color = Color.White,
         rippleAlpha = RippleAlpha(draggedAlpha = .04f, focusedAlpha = 0f, hoveredAlpha = .04f, pressedAlpha = 0f),
     )) {
-        DropdownMenuItem(text, { val selectedAction = current
-            if (rowSourceKey != null) {
-                // Native and semantic clicks use this row's live painted layer, never the last DOWN.
-                val key = checkNotNull(rowSourceKey)
-                surfaceSource.returnAnchor(key)?.let { anchor ->
-                    surfaceSource.recordAnchor(anchor) { surfaceSource.returnAnchor(key) }
+        if (compactWidth) {
+            val textColor = if (enabled) colors.textColor else colors.disabledTextColor
+            val leadingColor = if (enabled) colors.leadingIconColor else colors.disabledLeadingIconColor
+            val trailingColor = if (enabled) colors.trailingIconColor else colors.disabledTrailingIconColor
+            Row(
+                modifier = rowModifier
+                    .clickable(
+                        enabled = enabled,
+                        interactionSource = source,
+                        indication = ripple(bounded = true),
+                        onClick = invokeAction,
+                    )
+                    .fillMaxWidth()
+                    .sizeIn(minHeight = 48.dp)
+                    .padding(contentPadding),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                ProvideTextStyle(MaterialTheme.typography.labelLarge) {
+                    if (leadingIcon != null) {
+                        CompositionLocalProvider(LocalContentColor provides leadingColor) {
+                            Box(Modifier.defaultMinSize(minWidth = 24.dp)) { leadingIcon() }
+                        }
+                    }
+                    CompositionLocalProvider(LocalContentColor provides textColor) {
+                        Box(
+                            Modifier
+                                .weight(1f)
+                                .padding(
+                                    start = if (leadingIcon != null) 12.dp else 0.dp,
+                                    end = if (trailingIcon != null) 12.dp else 0.dp,
+                                ),
+                        ) {
+                            text()
+                        }
+                    }
+                    if (trailingIcon != null) {
+                        CompositionLocalProvider(LocalContentColor provides trailingColor) {
+                            Box(Modifier.defaultMinSize(minWidth = 24.dp)) { trailingIcon() }
+                        }
+                    }
                 }
             }
-            if (exit == null) selectedAction() else exit(selectedAction) },
-            modifier.then(if (rowSourceKey != null) Modifier.surfaceReturnTarget(rowSourceKey, cornerRadius = 12.dp)
-                else Modifier.trackSurfaceSource(captureBounds = true, cornerRadius = 12.dp)).indication(source, indication),
-            leadingIcon, trailingIcon, enabled, colors, contentPadding, source)
+        } else {
+            DropdownMenuItem(text, invokeAction, rowModifier,
+                leadingIcon, trailingIcon, enabled, colors, contentPadding, source)
+        }
     }
 }
 

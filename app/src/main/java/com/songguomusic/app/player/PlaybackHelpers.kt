@@ -343,6 +343,23 @@ internal class StartupPlaybackActions {
     }
 }
 
+/** Evaluates whether opening MainActivity should automatically resume the restored playback session. */
+internal fun shouldAutoPlayOnAppLaunch(
+    enabled: Boolean,
+    isForegroundActivity: Boolean,
+    pausedDuringLaunch: Boolean,
+    alreadyPlaying: Boolean,
+    hasPendingPlayback: Boolean,
+    sessionMetadataReady: Boolean,
+    hasRestorableQueue: Boolean,
+): Boolean =
+    enabled &&
+        isForegroundActivity &&
+        !pausedDuringLaunch &&
+        !alreadyPlaying &&
+        !hasPendingPlayback &&
+        (!sessionMetadataReady || hasRestorableQueue)
+
 /**
  * Armed only by focus loss; adapts quiet-settle thresholds for transient vs permanent
  * interruptions so short-video swipes do not falsely cut in while phone/VoIP calls and

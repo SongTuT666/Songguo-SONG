@@ -7,6 +7,8 @@ import android.provider.Settings
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.PredictiveBackHandler
 import androidx.compose.animation.AnimatedContent
+import androidx.compose.animation.core.Animatable
+import androidx.compose.animation.core.AnimationVector1D
 import androidx.compose.animation.core.FastOutSlowInEasing
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
@@ -75,6 +77,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.zIndex
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.rememberGraphicsLayer
 import androidx.compose.ui.layout.layout
 import androidx.compose.ui.platform.testTag
@@ -123,6 +126,7 @@ import com.songguomusic.app.ui.motion.surfaceReturnTarget
 import com.songguomusic.app.update.rememberUpdateBackupActionsContent
 import com.songguomusic.app.update.UpdateVersionCheckCard
 import com.songguomusic.app.update.UpdateViewModel
+import com.songguomusic.app.widget.WidgetConfigureKind
 import com.songguomusic.app.data.listening.ListeningRecordRepository
 import com.songguomusic.app.data.model.MusicSource
 import com.songguomusic.app.data.plugins.MusicPluginRepository
@@ -185,13 +189,15 @@ class SettingsViewModel @Inject constructor(
 ) : ViewModel() {
     val animationSpeed: StateFlow<AnimationSpeed?> = settingsRepository.animationSpeed
         .map<AnimationSpeed, AnimationSpeed?> { it }
-        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000L), null)
+        .stateIn(viewModelScope, SharingStarted.Eagerly, null)
 
     fun setAnimationSpeed(speed: AnimationSpeed) {
         viewModelScope.launch { settingsRepository.setAnimationSpeed(speed) }
     }
 
-    internal val stageVisuals = settingsRepository.emilyVisualSettings
+    internal val stageVisuals: StateFlow<EmilyVisualSettings?> = settingsRepository.emilyVisualSettings
+        .map<EmilyVisualSettings, EmilyVisualSettings?> { it }
+        .stateIn(viewModelScope, SharingStarted.Eagerly, null)
 
     internal fun updateStageVisuals(value: EmilyVisualSettings) {
         settingsRepository.emilyEditor.edit(viewModelScope, value)
@@ -200,7 +206,7 @@ class SettingsViewModel @Inject constructor(
     internal val displayRefreshRatePreference: StateFlow<DisplayRefreshRatePreference?> =
         settingsRepository.displayRefreshRatePreference
             .map<DisplayRefreshRatePreference, DisplayRefreshRatePreference?> { it }
-            .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000L), null)
+            .stateIn(viewModelScope, SharingStarted.Eagerly, null)
 
     internal fun setDisplayRefreshRatePreference(value: DisplayRefreshRatePreference) {
         viewModelScope.launch { settingsRepository.setDisplayRefreshRatePreference(value) }
@@ -220,6 +226,13 @@ class SettingsViewModel @Inject constructor(
     fun setPrivatePlaybackEnabled(enabled: Boolean) {
         viewModelScope.launch { settingsRepository.setPrivatePlaybackAccountEnabled(enabled && privatePlaybackSources.isNotEmpty()) }
     }
+    val autoPlayOnLaunch: StateFlow<Boolean> = settingsRepository.autoPlayOnLaunch
+        .stateIn(viewModelScope, SharingStarted.Eagerly, false)
+
+    fun setAutoPlayOnLaunch(enabled: Boolean) {
+        viewModelScope.launch { settingsRepository.setAutoPlayOnLaunch(enabled) }
+    }
+
     val playbackInterruptionSettings = settingsRepository.playbackInterruptionSettings
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000L), PlaybackInterruptionSettings())
 
@@ -421,6 +434,7 @@ internal fun SettingsScreen(
     browseBottomPadding: (() -> Dp)? = null,
     onScrollAtTopChanged: (Boolean) -> Unit = {},
     topLevelOverviewIdle: MutableState<State<Boolean>?>? = null,
+    onOpenWidgetStudio: ((WidgetConfigureKind) -> Unit)? = null,
 ) {
     val context = LocalContext.current
     val rootCardSlot = LocalRootCardSlotBridge.current.takeUnless { topLevelPage }
@@ -448,11 +462,15 @@ internal fun SettingsScreen(
     val expansion = rememberSettingsCategoryExpansion()
     val category = expansion.category
     var activeSubpage by rememberSaveable { mutableStateOf<SettingsSubpage?>(null) }
+    val subpageBackPreview = remember { Animatable(0f) }
     val pluginViewModel: PluginManagementViewModel = hiltViewModel(key = "settings-plugin-management")
     val pluginState by pluginViewModel.state.collectAsStateWithLifecycle()
     val pluginOwnsBack = category == SettingsCategory.PLUGINS && pluginState.canGoBack
     val effectiveSubpage = activeSubpage?.takeIf { it.parent == category }
     val innerOwnsBack = pluginOwnsBack || effectiveSubpage != null
+    LaunchedEffect(effectiveSubpage) {
+        if (subpageBackPreview.value != 0f) subpageBackPreview.snapTo(0f)
+    }
     val navigateSettingsBack = {
         when {
             pluginOwnsBack -> pluginViewModel.back()
@@ -607,6 +625,15 @@ internal fun SettingsScreen(
         } else {
             AnimatedContent(
                 targetState = currentSubpage,
+                modifier = Modifier.graphicsLayer {
+                    val p = subpageBackPreview.value.coerceIn(0f, 1f)
+                    if (p > 0.0005f) {
+                        val scale = 1f - 0.12f * p
+                        scaleX = scale
+                        scaleY = scale
+                        translationX = size.width * 0.14f * p
+                    }
+                },
                 transitionSpec = {
                     val enteringChild = targetState != null && initialState == null
                     val dir = if (enteringChild) 1 else -1
@@ -660,7 +687,7 @@ internal fun SettingsScreen(
                                 animationSpeedContent()
                             }
                             settingsSection(selectedCategory, "ai-stage", 0.dp) {
-                                val stage by viewModel.stageVisuals.collectAsStateWithLifecycle(initialValue = null)
+                                val stage by viewModel.stageVisuals.collectAsStateWithLifecycle()
                                 StageSettingSwitch(
                                     stage, palette, detailInteractive,
                                     viewModel::updateStageVisuals,
@@ -806,7 +833,18 @@ internal fun SettingsScreen(
                             }
                         }
                         SettingsSubpage.PLAYBACK_BEHAVIOR -> {
-                            SettingsSubgroupHeader("焦点与后台", first = true)
+                            SettingsSubgroupHeader("启动与焦点", first = true)
+                            settingsSection(selectedCategory, "auto-play-on-launch", 12.dp) {
+                                val autoPlayOnLaunch by viewModel.autoPlayOnLaunch.collectAsStateWithLifecycle()
+                                PlaybackSettingSwitch(
+                                    title = "打开应用自动播放",
+                                    description = "启动时自动续播上次歌曲",
+                                    checked = autoPlayOnLaunch,
+                                    tag = "settings_auto_play_on_launch",
+                                    palette = palette,
+                                    onChange = viewModel::setAutoPlayOnLaunch,
+                                )
+                            }
                             settingsSection(selectedCategory, "resume-after-interruption", 12.dp) {
                                 PlaybackSettingSwitch(
                                     title = "打断后自动续播",
@@ -882,7 +920,11 @@ internal fun SettingsScreen(
                         }
                         SettingsSubpage.SYSTEM_DESKTOP_WIDGETS -> {
                             settingsSection(selectedCategory, "desktop-widgets", 0.dp) {
-                                DesktopWidgetsSettingsCard(palette = palette)
+                                DesktopWidgetsSettingsCard(
+                                    palette = palette,
+                                    refreshActive = pageActive,
+                                    onOpenWidgetStudio = onOpenWidgetStudio,
+                                )
                             }
                         }
                         SettingsSubpage.SYSTEM_FLUID_CLOUD -> {
@@ -1002,7 +1044,7 @@ internal fun SettingsScreen(
             }
         }
         if (topLevelPage) {
-            SettingsTopLevelFrame(expansion, effectiveSubpage, innerOwnsBack, pageActive, topLevelPageScroll, contentBottomPadding,
+            SettingsTopLevelFrame(expansion, effectiveSubpage, pluginOwnsBack, subpageBackPreview, pageActive, topLevelPageScroll, contentBottomPadding,
                 collapsedBottomPadding, browseBottomPadding, navigateSettingsBack, onDismiss, windowOverlay, settingsContent)
         } else {
             LiquidGlassDialogFrame(
@@ -1031,7 +1073,6 @@ internal fun SettingsScreen(
                         onDismiss = close,
                         enabled = enabled,
                         subpage = effectiveSubpage,
-                        onNavigateBack = navigateSettingsBack,
                     )
                 },
                 windowOverlay = windowOverlay,
@@ -1044,7 +1085,8 @@ internal fun SettingsScreen(
 private fun SettingsTopLevelFrame(
     expansion: SettingsCategoryExpansionState,
     subpage: SettingsSubpage?,
-    innerOwnsBack: Boolean,
+    pluginOwnsBack: Boolean,
+    subpageBackPreview: Animatable<Float, AnimationVector1D>,
     pageActive: Boolean,
     pageScroll: ScrollState,
     contentBottomPadding: Dp,
@@ -1055,8 +1097,22 @@ private fun SettingsTopLevelFrame(
     windowOverlay: @Composable BoxScope.() -> Unit,
     content: @Composable () -> Unit,
 ) {
+    val motion = LocalSongMotion.current
+    val currentMotion by rememberUpdatedState(motion)
+    val innerOwnsBack = pluginOwnsBack || subpage != null
     BackHandler(enabled = pageActive && !expansion.ownsBack, onBack = onDismiss)
-    BackHandler(enabled = pageActive && expansion.ownsBack && innerOwnsBack, onBack = onNavigateBack)
+    BackHandler(enabled = pageActive && expansion.ownsBack && pluginOwnsBack, onBack = onNavigateBack)
+    PredictiveBackHandler(enabled = pageActive && expansion.ownsBack && !pluginOwnsBack && subpage != null) { events ->
+        try {
+            events.collect { event ->
+                val p = if (currentMotion.spatialMotionEnabled) event.progress.coerceIn(0f, 1f) else 0f
+                subpageBackPreview.snapTo(p)
+            }
+            onNavigateBack()
+        } catch (_: CancellationException) {
+            subpageBackPreview.animateTo(0f, currentMotion.settle())
+        }
+    }
     PredictiveBackHandler(enabled = pageActive && expansion.ownsBack && !innerOwnsBack) { events ->
         expansion.beginBackPreview()
         try {
@@ -1087,7 +1143,6 @@ private fun SettingsTopLevelFrame(
                         showDismiss = false,
                         pageHeader = true,
                         subpage = subpage,
-                        onNavigateBack = onNavigateBack,
                     )
                     Box(Modifier.fillMaxWidth().testTag("settings_liquid_card")) {
                         val cardBackdropLayer = rememberGraphicsLayer()
@@ -1312,13 +1367,6 @@ private fun ListeningCalendarSourceSection(
     palette: ListeningCardPalette,
     onChange: (String, Boolean) -> Unit,
 ) {
-    Column(Modifier.fillMaxWidth().padding(horizontal = 18.dp, vertical = 8.dp),
-        verticalArrangement = Arrangement.spacedBy(4.dp)) {
-        Text("聆听日历计入音源", Modifier.semantics { heading() },
-            style = MaterialTheme.typography.bodyLarge, fontWeight = FontWeight.Medium)
-        Text("仅统计已选音源",
-            style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-    }
     if (settings == null) return
     settings.names.forEach { (source, name) ->
         key(source) {
@@ -1338,7 +1386,7 @@ private fun ListeningCalendarSourceSection(
 internal fun StageSettingSwitch(
     value: EmilyVisualSettings?, palette: ListeningCardPalette, enabled: Boolean,
     onChange: (EmilyVisualSettings) -> Unit,
-    visuallyEnabled: Boolean = value != null,
+    visuallyEnabled: Boolean = true,
 ) {
     PlaybackSettingSwitch(
         title = "AI 舞台", checked = value?.stageEnabled == true, tag = "settings_ai_stage",
@@ -1349,7 +1397,7 @@ internal fun StageSettingSwitch(
             else -> "可在沉浸页选择跟随方式"
         },
         enabled = enabled && value != null,
-        visuallyEnabled = visuallyEnabled && value != null,
+        visuallyEnabled = visuallyEnabled,
         palette = palette,
         onChange = { enabledNow -> value?.let { onChange(it.withStageEnabled(enabledNow)) } },
     )

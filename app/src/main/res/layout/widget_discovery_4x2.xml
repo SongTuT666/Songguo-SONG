@@ -2,7 +2,9 @@
 <FrameLayout xmlns:android="http://schemas.android.com/apk/res/android"
     android:id="@android:id/background"
     android:layout_width="match_parent"
-    android:layout_height="match_parent">
+    android:layout_height="match_parent"
+    android:background="@drawable/widget_system_surface_clip"
+    android:clipToOutline="true">
 
     <ImageView
         android:id="@+id/widget_backdrop"
@@ -10,6 +12,14 @@
         android:layout_height="match_parent"
         android:contentDescription="@null"
         android:scaleType="fitXY" />
+
+    <ImageView
+        android:id="@+id/widget_rim_overlay"
+        android:layout_width="match_parent"
+        android:layout_height="match_parent"
+        android:contentDescription="@null"
+        android:scaleType="fitXY"
+        android:visibility="gone" />
 
     <LinearLayout
         android:layout_width="match_parent"
