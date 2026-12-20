@@ -6,6 +6,7 @@ import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.animate
 import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.tween
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.gestures.Orientation
@@ -20,9 +21,13 @@ import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.draw.drawWithCache
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.ColorFilter
+import androidx.compose.ui.graphics.ColorMatrix
 import androidx.compose.ui.graphics.BlendMode
 import androidx.compose.ui.graphics.CompositingStrategy
+import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.graphics.drawscope.DrawScope
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.lerp
 import androidx.compose.ui.graphics.rememberGraphicsLayer
@@ -33,9 +38,10 @@ import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.*
+import androidx.compose.ui.unit.IntOffset
+import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
 import com.songguomusic.app.data.model.Song
-import com.songguomusic.app.data.model.platformRowKey
 import com.songguomusic.app.ui.components.*
 import com.songguomusic.app.ui.miniPlayerBottomPaddingTargetDp
 import com.songguomusic.app.ui.components.chrome.ProvideSongChromePlaybackMaterial
@@ -43,18 +49,22 @@ import com.songguomusic.app.ui.motion.LocalSongMotion
 import com.songguomusic.app.ui.motion.LocalSongPlayerListScope
 import com.songguomusic.app.ui.motion.rememberPlayerLaunchWithoutSongOrigin
 import com.songguomusic.app.util.loadArtworkStageTint
+import com.songguomusic.app.util.withReadOnlyArtworkBitmap
+import com.songguomusic.app.visual.immersive.stageArtworkTint
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.job
 import kotlinx.coroutines.launch
-import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.withContext
 import kotlin.math.abs
 import kotlin.math.roundToInt
 
 private enum class DailyCdSwitchPhase(val description: String) {
-    RETURNING("收回"), EXPANDING("恢复高排"), MOVING("移动"),
+    RETURNING("收回"), MOVING("移动"),
     COMPACTING("准备抽出"), IDLE("停稳"),
 }
 
@@ -64,6 +74,7 @@ internal fun DailyCoverShelfAtmosphereLayer(
     tint: () -> Color,
     diffuse: android.graphics.Bitmap?,
     modifier: Modifier = Modifier,
+    paper: (DrawScope.() -> Unit)? = null,
 ) {
     val motion = LocalSongMotion.current
     Box(modifier.drawWithCache {
@@ -84,30 +95,155 @@ internal fun DailyCoverShelfAtmosphereLayer(
                     cachedGlow = it
                 }
             drawRect(glow)
+            paper?.invoke(this)
         }
     }) {
-        Crossfade(diffuse, animationSpec = motion.color(), label = "dailyShelfArtworkAtmosphere") { bitmap ->
-            if (bitmap != null) Image(
-                bitmap.asImageBitmap(), null,
-                Modifier.fillMaxSize().graphicsLayer { alpha = .78f },
-                contentScale = ContentScale.Crop,
-            )
+        if (paper != null) {
+            // Keep the sides in the artwork's hue. Shade only as much as the white chrome needs.
+            Box(Modifier.fillMaxSize().drawWithCache {
+                val foot = Brush.verticalGradient(
+                    0f to Color(0x74090D13), .14f to Color(0x53090D13), .35f to Color(0x10090D13),
+                    .59f to Color(0x48090D13), .755f to Color(0xAB090D13), 1f to Color(0xDE090D13))
+                val softbox = Brush.radialGradient(listOf(Color(0x2AFFF9EC), Color.Transparent),
+                    androidx.compose.ui.geometry.Offset(size.width * .03f, size.height * .22f), size.width * .87f)
+                onDrawBehind { drawRect(softbox); drawRect(foot) }
+            })
+        } else {
+            Crossfade(diffuse, animationSpec = motion.color(), label = "dailyShelfArtworkAtmosphere") { bitmap ->
+                if (bitmap != null) Image(
+                    bitmap.asImageBitmap(), null,
+                    Modifier.fillMaxSize().graphicsLayer { alpha = .78f },
+                    contentScale = ContentScale.Crop,
+                )
+            }
+            Box(Modifier.fillMaxSize().background(Brush.verticalGradient(listOf(
+                Color.Black.copy(alpha = .36f), Color.Black.copy(alpha = .16f),
+                Color.Black.copy(alpha = .54f),
+            ))))
         }
-        Box(Modifier.fillMaxSize().background(Brush.verticalGradient(listOf(
-            Color.Black.copy(alpha = .36f), Color.Black.copy(alpha = .16f),
-            Color.Black.copy(alpha = .54f),
-        ))))
     }
 }
 
-/** Only the selected real artwork produces the backdrop sampled by the sibling controls. */
+private data class PaperAtmosphere(val ground: Color, val diffuse: ImageBitmap)
+
+private data class PaperBlend(val a: PaperAtmosphere, val b: PaperAtmosphere, val fraction: Float) {
+    val tint = if (a === b || fraction == 0f) a.ground else lerp(a.ground, b.ground, fraction)
+}
+
+private fun DrawScope.drawPaperImage(bitmap: ImageBitmap, opacity: Float, filter: ColorFilter) {
+    if (opacity <= 0f) return
+    // Match the centred crop of the static background, including non-square covers.
+    val scale = maxOf(size.width / bitmap.width, size.height / bitmap.height)
+    val width = (scale * bitmap.width).roundToInt()
+    val height = (scale * bitmap.height).roundToInt()
+    drawImage(bitmap, dstSize = IntSize(width, height),
+        dstOffset = IntOffset((size.width.roundToInt() - width) / 2, (size.height.roundToInt() - height) / 2),
+        alpha = opacity, colorFilter = filter)
+}
+
+private fun paperGround(source: Color): Color {
+    val ink = deriveBarColor(listOf(source))
+    val grey = .213f * ink.red + .715f * ink.green + .072f * ink.blue
+    fun channel(c: Float) = (grey * 1.12f + (c - grey) * 1.62f).coerceIn(.035f, .92f)
+    return Color(channel(ink.red), channel(ink.green), channel(ink.blue))
+}
+
+/** A warm pair follows the same fractional position as the paper, including spring reversals. */
 @Composable
-internal fun DailyCoverShelfScene(song: Song, playerListScope: String, fallbackColor: Color, content: @Composable () -> Unit) {
+internal fun DailyCoverShelfScene(
+    songs: List<Song>, position: FloatState, focus: Int,
+    playerListScope: String, fallbackColor: Color, content: @Composable () -> Unit,
+) {
     val motion = LocalSongMotion.current
-    val tint = animateColorAsState(
-        rememberArtworkGlassColor(song.albumArtUri, song.albumId), motion.color(), label = "dailyShelfTint",
+    val context = LocalContext.current
+    val samples = remember(context, songs) { mutableStateMapOf<Int, PaperAtmosphere>() }
+    val printColor = remember { ColorFilter.colorMatrix(ColorMatrix().apply { setToSaturation(1.42f) }) }
+    // Key by slot so a change of focus does not cancel overlapping image requests.
+    // Only a late sample needs a short reveal. Warm samples have no animation clock.
+    val arrivals = remember(samples) { mutableStateMapOf<Int, PaperBlend>() }
+    var lastFocus by remember(samples) { mutableStateOf<PaperAtmosphere?>(null) }
+    LaunchedEffect(samples, focus) {
+        samples[focus]?.let { lastFocus = it }
+    }
+    for (offset in intArrayOf(0, -1, 1, -2, 2, -3, 3)) {
+        val index = focus + offset
+        val uri = songs.getOrNull(index)?.albumArtUri ?: continue
+        key(index) {
+            LaunchedEffect(samples, index, uri) {
+                if (index in samples) return@LaunchedEffect
+                val sample = try {
+                    withContext(Dispatchers.Default) {
+                        withReadOnlyArtworkBitmap(context.applicationContext, uri) { bitmap ->
+                            val diffuse = createPlayerBackgroundPreview(bitmap).also { it.prepareToDraw() }
+                            PaperAtmosphere(paperGround(Color(stageArtworkTint(bitmap))), diffuse.asImageBitmap())
+                        }
+                    }
+                } catch (cancelled: CancellationException) {
+                    throw cancelled
+                } catch (_: Exception) {
+                    null
+                } ?: return@LaunchedEffect
+                val current = position.floatValue
+                val near = current.roundToInt()
+                val previous = samples[if (index > current) index - 1 else index + 1] ?: lastFocus
+                samples[index] = sample
+                if (near == index) lastFocus = sample
+                if (samples.size > 12) samples.remove(samples.keys.maxBy { abs(it - current) })
+                if (abs(current - index) < 1f && previous != null) try {
+                    arrivals[index] = PaperBlend(previous, sample, 0f)
+                    animate(0f, 1f, animationSpec = motion.optical(105)) { alpha, _ ->
+                        arrivals[index] = PaperBlend(previous, sample, alpha)
+                    }
+                } finally {
+                    arrivals.remove(index)
+                }
+            }
+        }
+    }
+    val blend by remember(samples, position) {
+        derivedStateOf {
+            val p = position.floatValue
+            val span = dailyPaperSpan(p, songs.size)
+            val left = samples[span.left]
+            val right = samples[span.right]
+            if (span.fraction == 0f) {
+                arrivals[span.left] ?: (left ?: lastFocus)?.let { PaperBlend(it, it, 0f) }
+            } else if (left != null && right != null) {
+                val t = span.fraction
+                val weight = t * (arrivals[span.right]?.fraction ?: 1f) +
+                    (1f - t) * (1f - (arrivals[span.left]?.fraction ?: 1f))
+                PaperBlend(left, right, weight)
+            } else {
+                arrivals[span.left] ?: arrivals[span.right] ?:
+                    (left ?: right ?: lastFocus)?.let { PaperBlend(it, it, 0f) }
+            }
+        }
+    }
+    DailyShelfBackdrop(
+        playerListScope = playerListScope,
+        fallbackColor = fallbackColor,
+        tint = { blend?.tint ?: fallbackColor },
+        diffuse = null,
+        paper = {
+            blend?.let { frame ->
+                drawPaperImage(frame.a.diffuse, dailyPaperFirstAlpha(frame.fraction), printColor)
+                drawPaperImage(frame.b.diffuse, DailyPaperInk * frame.fraction, printColor)
+            }
+        },
+        content = content,
     )
-    val diffuse = rememberArtworkDiffusion(song.albumArtUri)
+}
+
+@Composable
+internal fun DailyShelfBackdrop(
+    playerListScope: String,
+    fallbackColor: Color,
+    tint: () -> Color,
+    diffuse: android.graphics.Bitmap?,
+    paper: (DrawScope.() -> Unit)? = null,
+    content: @Composable () -> Unit,
+) {
+    val motion = LocalSongMotion.current
     val layer = rememberGraphicsLayer()
     val backdrop = remember(layer) { CoverBackdrop(layer).also { it.backgroundOnly = true } }
     val floor = remember(fallbackColor) { lerp(Color.Black, fallbackColor, .28f) }
@@ -123,8 +259,9 @@ internal fun DailyCoverShelfScene(song: Song, playerListScope: String, fallbackC
         Box(Modifier.fillMaxSize().clipToBounds()) {
             CompositionLocalProvider(LocalGlassBackgroundBackdrop provides null, LocalCoverBackdrop provides null) {
                 DailyCoverShelfAtmosphereLayer(
-                    tint = { tint.value },
+                    tint = tint,
                     diffuse = diffuse,
+                    paper = paper,
                     modifier = Modifier.fillMaxSize().captureGlassBackdrop(backdrop),
                 )
             }
@@ -146,6 +283,93 @@ internal fun DailyCoverShelfScene(song: Song, playerListScope: String, fallbackC
     }
 }
 
+internal data class DailyShelfTouchLight(
+    val color: Color,
+    val intensity: Float,
+    val colorReady: Boolean,
+)
+
+@Composable
+internal fun rememberDailyShelfTouchLight(
+    albumArtUri: android.net.Uri,
+    active: Boolean,
+    resetOnUriChange: Boolean,
+): DailyShelfTouchLight {
+    val context = LocalContext.current
+    val motion = LocalSongMotion.current
+    var touchArtworkColor by if (resetOnUriChange) {
+        remember(albumArtUri) { mutableStateOf<Color?>(null) }
+    } else {
+        remember { mutableStateOf<Color?>(null) }
+    }
+    LaunchedEffect(context, albumArtUri) {
+        touchArtworkColor = try {
+            loadArtworkStageTint(context, albumArtUri)?.let { Color(it) }
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (_: Exception) {
+            null
+        }
+    }
+    val touchColor by animateColorAsState(
+        touchArtworkColor?.let { lerp(it, Color.White, .22f) } ?: Color.White,
+        animationSpec = motion.optical(120),
+        label = "dailyCdTouchColor",
+    )
+    val touchIntensity by animateFloatAsState(
+        if (active) 1f else 0f,
+        animationSpec = motion.response(if (active) 80 else 160),
+        label = "dailyCdTouchLight",
+    )
+    return DailyShelfTouchLight(touchColor, touchIntensity, touchArtworkColor != null)
+}
+
+internal class DailyShelfGalleryTicker(
+    initialIndex: Int,
+    private val hapticsProvider: () -> androidx.compose.ui.hapticfeedback.HapticFeedback,
+    private val countProvider: () -> Int,
+) {
+    private var feedbackIndex = initialIndex
+    private var lastTickAt = 0L
+
+    fun onDragStarted(position: Float) {
+        feedbackIndex = clampDailyCoverShelfPosition(position, countProvider()).roundToInt()
+        lastTickAt = SystemClock.uptimeMillis() - 55L
+        tick()
+    }
+
+    fun onPositionChanged(target: Float) {
+        val next = dailyRulerHapticIndex(target, feedbackIndex, countProvider())
+        if (next != feedbackIndex) {
+            feedbackIndex = next
+            tick()
+        }
+    }
+
+    private fun tick() {
+        val now = SystemClock.uptimeMillis()
+        if (countProvider() > 1 && now - lastTickAt >= 55L) {
+            hapticsProvider().performHapticFeedback(HapticFeedbackType.TextHandleMove)
+            lastTickAt = now
+        }
+    }
+}
+
+@Composable
+internal fun rememberDailyGalleryTicker(
+    ownerKey: String,
+    initialIndex: Int,
+    count: Int,
+): DailyShelfGalleryTicker {
+    val haptics by rememberUpdatedState(LocalHapticFeedback.current)
+    val latestCount by rememberUpdatedState(count)
+    return remember(ownerKey) { DailyShelfGalleryTicker(initialIndex, { haptics }, { latestCount }) }
+}
+
+internal fun dailyPaperCommentEntering(
+    position: Float, selected: Int, landing: Int, dragging: Boolean, settling: Boolean,
+): Boolean = !dragging && (!settling || (selected == landing && abs(position - selected) < .38f))
+
 /** Browsing owns only this route's fractional cover position. Playback is an explicit action. */
 @Composable
 internal fun DailyCoverShelf(
@@ -157,19 +381,16 @@ internal fun DailyCoverShelf(
     inspectedSongKey: String?,
     playingSongKey: String? = null,
     onInspect: (String?) -> Unit,
-    busy: Boolean,
-    playBusy: Boolean,
-    favoritePendingKeys: Set<String>,
-    canStartPlayback: () -> Boolean,
     favoriteFor: (Song) -> Boolean?,
+    onHeart: (Song) -> Boolean,
+    busy: Boolean,
+    playbackRequestKey: String?,
+    canStartPlayback: () -> Boolean,
+    warmComment: (Song) -> Unit,
+    lyrics: @Composable (Song, Boolean, Boolean, Modifier) -> Unit,
     onPlay: (Int) -> Unit,
-    onTogglePlaying: () -> Unit = {},
-    onToggleFavorite: (Song) -> Unit,
     onShowList: () -> Unit,
-    onPlayNext: (Song) -> Unit,
-    onAddToPlaylist: (Song) -> Unit,
-    moreExpanded: Boolean,
-    onMoreExpandedChange: (Boolean) -> Unit,
+    onboardingActive: Boolean = true,
     modifier: Modifier = Modifier,
     swipeProgress: () -> Float = { 0f },
 ) {
@@ -177,68 +398,73 @@ internal fun DailyCoverShelf(
     val position = positionState.floatValue
     val selected = clampDailyCoverShelfPosition(position, songs.size).roundToInt()
     val song = songs[selected]
-    val viewing = song.stableKey == inspectedSongKey
+    val viewing = inspectedSongKey != null
     val latestInspected by rememberUpdatedState(inspectedSongKey)
-    val playSelected = rememberPlayerLaunchWithoutSongOrigin { onPlay(selected) }
+    val playBusy = playbackRequestKey != null
+    val playSelected = rememberPlayerLaunchWithoutSongOrigin {
+        if (!busy && !playBusy && canStartPlayback()) onPlay(selected)
+    }
     val motion = LocalSongMotion.current
     val context = LocalContext.current
     val haptics by rememberUpdatedState(LocalHapticFeedback.current)
     val scope = rememberCoroutineScope()
     val latestCount by rememberUpdatedState(songs.size)
     var settling by remember { mutableStateOf<Job?>(null) }
+    var landingIndex by remember(rendererOwnerKey, songs) { mutableIntStateOf(selected) }
+    var landingSpeed by remember { mutableFloatStateOf(0f) }
     var dragging by remember { mutableStateOf(false) }
-    var directBrowse by remember(rendererOwnerKey) { mutableStateOf(false) }
-    var galleryFeedbackIndex by remember(rendererOwnerKey) { mutableIntStateOf(selected) }
-    var galleryLastTickAt by remember(rendererOwnerKey) { mutableLongStateOf(0L) }
-    var touchArtworkColor by remember(song.albumArtUri) { mutableStateOf<Color?>(null) }
-    LaunchedEffect(context, song.albumArtUri) {
-        touchArtworkColor = try {
-            loadArtworkStageTint(context, song.albumArtUri)?.let { Color(it) }
-        } catch (cancelled: CancellationException) {
-            throw cancelled
-        } catch (_: Exception) {
-            null
-        }
-    }
-    val touchColor by animateColorAsState(
-        touchArtworkColor?.let { lerp(it, Color.White, .22f) } ?: Color.White,
-        animationSpec = motion.optical(120), label = "dailyCdTouchColor",
-    )
-    val touchActive = dragging
-    val touchIntensity by animateFloatAsState(if (touchActive) 1f else 0f,
-        animationSpec = motion.response(if (touchActive) 80 else 160), label = "dailyCdTouchLight")
-    fun galleryTick() {
-        val now = SystemClock.uptimeMillis()
-        if (latestCount > 1 && now - galleryLastTickAt >= 55L) {
-            haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-            galleryLastTickAt = now
-        }
-    }
-    var scenePosition by remember(rendererOwnerKey) { mutableFloatStateOf(position) }
-    var sceneVelocity by remember(rendererOwnerKey) { mutableFloatStateOf(0f) }
-    var switchPhase by remember(rendererOwnerKey) { mutableStateOf(DailyCdSwitchPhase.IDLE) }
-    var rackCompactTarget by remember(rendererOwnerKey) { mutableFloatStateOf(if (viewing) 1f else 0f) }
+    val galleryTicker = rememberDailyGalleryTicker(rendererOwnerKey, selected, songs.size)
+    val touchLight = rememberDailyShelfTouchLight(song.albumArtUri, active = dragging, resetOnUriChange = false)
+    val touchColor = touchLight.color
+    val touchIntensity = touchLight.intensity
+    // One fractional position drives the whole stack, even while it is pulled forward.
+    // A swipe can take over a landing without waiting for a second rack animation.
     val rackCompact by animateFloatAsState(
-        rackCompactTarget,
-        animationSpec = motion.spatialSpring(stiffness = 2000f, visibilityThreshold = .001f),
-        label = "dailyCdRackCompact",
+        targetValue = if (viewing) 1f else 0f,
+        animationSpec = motion.spatialSpring(dampingRatio = .818f, stiffness = 148f, visibilityThreshold = .001f),
+        label = "dailyPhotoLift",
     )
-    val latestRackCompact by rememberUpdatedState(rackCompact)
     val inputMoving = dragging || settling?.isActive == true
-    val sceneAligned = abs(scenePosition - position) <= .001f
-    val canExtract = !inputMoving && sceneAligned &&
-        (switchPhase == DailyCdSwitchPhase.COMPACTING || switchPhase == DailyCdSwitchPhase.IDLE) &&
-        rackCompactTarget == 1f && rackCompact >= .85f
+    // Start the incoming quote while its existing positional fade is still in progress.
+    // Never advance the random draw for intermediate cards on a long ruler jump.
+    val entering = dailyPaperCommentEntering(position, selected, landingIndex, dragging, settling?.isActive == true)
+    val latestWarm by rememberUpdatedState(warmComment)
+    LaunchedEffect(rendererOwnerKey, songs, selected, entering) {
+        if (!entering) return@LaunchedEffect
+        delay(90)
+        songs.getOrNull(selected + 1)?.let(latestWarm)
+        songs.getOrNull(selected - 1)?.let(latestWarm)
+    }
+    val switchPhase = when {
+        inputMoving -> DailyCdSwitchPhase.MOVING
+        viewing && rackCompact < .999f -> DailyCdSwitchPhase.COMPACTING
+        !viewing && rackCompact > .001f -> DailyCdSwitchPhase.RETURNING
+        else -> DailyCdSwitchPhase.IDLE
+    }
     fun focus(index: Int, velocity: Float = 0f, followInput: Boolean = false) {
-        directBrowse = followInput
         val target = index.coerceIn(0, (latestCount - 1).coerceAtLeast(0)).toFloat()
+        landingIndex = target.toInt()
+        songs.getOrNull(landingIndex)?.let(latestWarm)
+        if (latestInspected != null) onInspect(songs[target.toInt()].stableKey)
         if (abs(positionState.floatValue - target) < .001f && settling?.isActive != true) return
+        val retarget = viewing && settling?.isActive == true && !followInput
+        val initialSpeed = if (retarget) landingSpeed else velocity
         settling?.cancel()
         settling = scope.launch {
             try {
-                animate(positionState.floatValue, target, initialVelocity = velocity,
-                    animationSpec = motion.spatialSpring(stiffness = 340f, visibilityThreshold = .001f)) { value, _ ->
+                val distance = abs(positionState.floatValue - target)
+                val spec = when {
+                    !motion.spatialMotionEnabled -> motion.direct<Float>()
+                    viewing && (followInput || retarget) -> motion.spatialSpring(
+                        dampingRatio = .88f, stiffness = 185f, visibilityThreshold = .001f)
+                    followInput || distance <= .19f -> motion.spatialSpring(
+                        dampingRatio = .846f, stiffness = 215f, visibilityThreshold = .001f)
+                    else -> tween<Float>(motion.durationMillis(625 + (165f * (distance - 1f)).toInt().coerceIn(0, 375)),
+                        easing = { t -> t * t * t * (10f + t * (6f * t - 15f)) })
+                }
+                animate(positionState.floatValue, target, initialVelocity = initialSpeed, animationSpec = spec) { value, speed ->
                     positionState.floatValue = clampDailyCoverShelfPosition(value, latestCount)
+                    landingSpeed = speed
                 }
             } finally {
                 if (settling == currentCoroutineContext().job) settling = null
@@ -257,261 +483,221 @@ internal fun DailyCoverShelf(
         val target = restoredDailyShelfPosition(songs, positionState.floatValue, latestInspected).roundToInt()
         if (!dragging && abs(positionState.floatValue - target) > .001f) focus(target)
     }
-    val extractions = songs.associate { item ->
-        key(item.stableKey) {
-            val extracting = inspectedSongKey == item.stableKey && song.stableKey == item.stableKey && canExtract
-            val extractionDuration = if (extracting) 320 else 260
-            val extraction by animateFloatAsState(
-                if (extracting) 1f else 0f,
-                animationSpec = motion.response(durationMillis = extractionDuration,
-                    responseSeconds = extractionDuration / 1000f),
-                label = "dailyCdRackExtraction",
-            )
-            item.stableKey to extraction
+    LaunchedEffect(dragging, selected, viewing) {
+        if (viewing && dragging && latestInspected != song.stableKey) onInspect(song.stableKey)
+    }
+    val lift = rackCompact.coerceIn(0f, 1f)
+    val extractions = if (lift > 0f) mapOf(song.stableKey to lift) else emptyMap()
+    var paperPresented by remember(rendererOwnerKey) { mutableStateOf(false) }
+    val onboardingAnchors = LocalOnboardingAnchors.current
+    DisposableEffect(onboardingAnchors, onboardingActive, paperPresented) {
+        if (onboardingActive && paperPresented) {
+            onboardingAnchors.dailyShelfMode.value = DailyShelfOnboardingMode.PAPER
+        }
+        onDispose {
+            if (onboardingAnchors.dailyShelfMode.value == DailyShelfOnboardingMode.PAPER) {
+                onboardingAnchors.dailyShelfMode.value = DailyShelfOnboardingMode.NONE
+            }
         }
     }
-    val latestExtractions by rememberUpdatedState(extractions)
-    LaunchedEffect(position, inputMoving, directBrowse, inspectedSongKey, rendererOwnerKey, songs, motion) {
-        val restingRackTarget = if (viewing) 1f else 0f
-        if (!inputMoving && sceneAligned && switchPhase == DailyCdSwitchPhase.IDLE &&
-            rackCompactTarget == restingRackTarget && rackCompact == restingRackTarget) return@LaunchedEffect
-        // Retargeting cancels this coroutine without unlocking the returning CD.
-        // Even A -> B -> A completes the return before any fresh extraction begins.
-        switchPhase = DailyCdSwitchPhase.RETURNING
-        snapshotFlow { latestExtractions.values.all { it <= .001f } }.first { it }
-        // Keep the outgoing face clear until it is fully returned, then restore the
-        // complete tall row before allowing any horizontal shelf movement.
-        switchPhase = DailyCdSwitchPhase.EXPANDING
-        rackCompactTarget = 0f
-        snapshotFlow { latestRackCompact == 0f }.first { it }
-        switchPhase = DailyCdSwitchPhase.MOVING
-        if (inputMoving && directBrowse && !viewing) {
-            // Dragging and its landing spring already supply continuous positions.
-            // A second spring restarted by every input would lag behind that clock.
-            scenePosition = clampDailyCoverShelfPosition(position, latestCount)
-            sceneVelocity = 0f
-            return@LaunchedEffect
-        }
-        animate(scenePosition, clampDailyCoverShelfPosition(position, latestCount),
-            initialVelocity = sceneVelocity,
-            animationSpec = motion.spatialSpring(stiffness = 340f, visibilityThreshold = .001f)) { value, velocity ->
-            scenePosition = clampDailyCoverShelfPosition(value, latestCount)
-            sceneVelocity = velocity
-        }
-        sceneVelocity = 0f
-        if (!inputMoving) {
-            switchPhase = DailyCdSwitchPhase.COMPACTING
-            rackCompactTarget = restingRackTarget
-            snapshotFlow { latestRackCompact == restingRackTarget }.first { it }
-            switchPhase = DailyCdSwitchPhase.IDLE
-        }
-    }
-    val renderedPosition = if (inputMoving && directBrowse && !viewing && switchPhase == DailyCdSwitchPhase.MOVING &&
-        rackCompact == 0f && extractions.values.all { it <= .001f }) position else scenePosition
     val chromeEntrance = remember(rendererOwnerKey) { Animatable(if (!motion.animationsEnabled) 1f else 0f) }
-    LaunchedEffect(rendererOwnerKey, motion.animationsEnabled, motion.spatialMotionEnabled) {
+    LaunchedEffect(rendererOwnerKey, paperPresented, motion.animationsEnabled, motion.spatialMotionEnabled) {
         if (!motion.animationsEnabled || !motion.spatialMotionEnabled) {
             chromeEntrance.snapTo(1f)
-        } else if (chromeEntrance.value < 0.999f) {
+        } else if (paperPresented && chromeEntrance.value < 0.999f) {
+            // Follow the first real frame, even when creating the GL surface took longer.
+            delay(motion.durationMillis(75).toLong())
             chromeEntrance.animateTo(
                 1f,
                 motion.spatialSpring(dampingRatio = 0.88f, stiffness = 270f, visibilityThreshold = 0.001f),
             )
         }
     }
-    val openings = songs.associate { item ->
-        key(item.stableKey) {
-            val itemExtraction = extractions[item.stableKey] ?: 0f
-            val itemOpening by animateFloatAsState(
-                if (openedSongKey == item.stableKey && itemExtraction >= .999f && canExtract) 1f else 0f,
-                animationSpec = motion.spatialSpring(stiffness = 160f, visibilityThreshold = .001f),
-                label = "dailyCdCaseOpening",
-            )
-            item.stableKey to itemOpening
-        }
-    }
-    val opening = openings[song.stableKey] ?: 0f
+    val opening by animateFloatAsState(
+        if (openedSongKey == song.stableKey && viewing) 1f else 0f,
+        motion.spatialSpring(stiffness = 160f, visibilityThreshold = .001f), label = "dailyPhotoPlay",
+    )
+    val openings = mapOf(song.stableKey to opening)
     val hintBottomClearance = WindowInsets.navigationBars.asPaddingValues().calculateBottomPadding() +
         miniPlayerChromeGeometry(true, 0f).heightDp.dp + miniPlayerBottomPaddingTargetDp().dp + 6.dp
-    Box(modifier.fillMaxSize()) {
+    BoxWithConstraints(modifier.fillMaxSize()) {
+        // Keep the GL viewport fixed during the lift. Only the caption and ruler move.
+        val available = (maxHeight - hintBottomClearance - DailyShelfListHintHeight).coerceAtLeast(0.dp)
+        val captionBand = minOf(122.dp, (available * .28f).coerceAtLeast(72.dp))
+        val stageHeight = (available - captionBand).coerceAtLeast(0.dp)
+        val sheetWidth = minOf(maxWidth * (300f / 390f), stageHeight * (300f / 474f), 326.dp * (300f / 293f))
+        val spread = dailyCdRackSmoothStep((rackCompact + .015f) / .96f)
+        val actualWidth = sheetWidth * (.806f + .194f * spread)
+        val rulerWidth = (actualWidth + 24.dp).coerceIn(minOf(maxWidth, 160.dp), maxWidth)
+        val tuck = (sheetWidth - actualWidth) * .42f
+        val captionHeight = (captionBand - 56.dp).coerceAtLeast(0.dp)
         Column(Modifier.fillMaxSize().padding(bottom = hintBottomClearance + DailyShelfListHintHeight)
             .testTag("daily_cd_switch_state").semantics {
             stateDescription = switchPhase.description
         }) {
             Column(Modifier.weight(1f).fillMaxWidth().testTag("daily_cd_case_state").semantics {
                 stateDescription = when {
-                    opening >= .999f -> "CD盒已开启68度"
-                    opening <= .001f -> "CD盒已合上"
-                    else -> "CD盒正在开合"
+                    song.stableKey == playbackRequestKey -> "正在连接"
+                    song.stableKey == playingSongKey -> "歌片播放中"
+                    viewing -> "已抽出歌片"
+                    else -> "歌片在架"
                 }
                 progressBarRangeInfo = ProgressBarRangeInfo(opening, 0f..1f)
             }) {
                 BoxWithConstraints(Modifier.weight(1f).fillMaxWidth()
-                    .padding(horizontal = RecommendationHorizontalPadding)
                     .graphicsLayer {
                         compositingStrategy = CompositingStrategy.Offscreen
                         clip = true
                     }
                     .drawWithCache {
-                        var cachedFadeBucket = -1
-                        var cachedFadeBrush: Brush? = null
+                        val fadeBrush = Brush.verticalGradient(colorStops = arrayOf(
+                            0f to Color.Transparent, .025f to Color.White,
+                            .965f to Color.White, 1f to Color.Transparent,
+                        ))
                         onDrawWithContent {
                             drawContent()
-                            val bottomFadeStart = .90f + .09f *
-                                dailyCdRackPull(extractions.values.maxOrNull() ?: 0f)
-                            val bucket = kotlin.math.round(bottomFadeStart * 1000f).toInt()
-                            val fadeBrush = cachedFadeBrush?.takeIf { cachedFadeBucket == bucket }
-                                ?: Brush.verticalGradient(colorStops = arrayOf(
-                                    0f to Color.Transparent, .10f to Color.White,
-                                    bottomFadeStart to Color.White, 1f to Color.Transparent,
-                                )).also {
-                                    cachedFadeBucket = bucket
-                                    cachedFadeBrush = it
-                                }
                             drawRect(fadeBrush, blendMode = BlendMode.DstIn)
                         }
                     }.onboardingAnchor("daily_cd_shelf").testTag("daily_cover_shelf")) {
                     val density = LocalDensity.current
-                    val cardSize = minOf((maxWidth + RecommendationHorizontalPadding * 2f) * .76f,
-                        maxHeight * .72f, 276.dp)
-                    val spacing = androidx.compose.ui.unit.lerp(
-                        maxOf(cardSize * .084f, 19.dp),
-                        maxOf(cardSize * .070f, 16.dp) * .84f,
-                        rackCompact.coerceIn(0f, 1f),
-                    )
+                    val cardSize = minOf(maxWidth * .76f, maxHeight * .72f, 326.dp)
+                    val spacing = androidx.compose.ui.unit.lerp(maxWidth * (164f / 390f),
+                        maxWidth * (177f / 390f), lift)
                     val spacingPx = with(density) { spacing.toPx() }.coerceAtLeast(1f)
                     val drag = rememberDraggableState { delta ->
-                        settling?.cancel()
                         dragging = true
                         val target = clampDailyCoverShelfPosition(positionState.floatValue - delta / spacingPx, latestCount)
                         positionState.floatValue = target
-                        val nextFeedback = dailyRulerHapticIndex(target, galleryFeedbackIndex, latestCount)
-                        if (nextFeedback != galleryFeedbackIndex) {
-                            galleryFeedbackIndex = nextFeedback
-                            galleryTick()
-                        }
+                        galleryTicker.onPositionChanged(target)
                     }
                     Box(Modifier.fillMaxSize().draggable(
                         state = drag, orientation = Orientation.Horizontal,
-                        startDragImmediately = settling?.isActive == true || switchPhase != DailyCdSwitchPhase.IDLE || !sceneAligned,
+                        startDragImmediately = settling?.isActive == true,
                         onDragStarted = {
-                            onInspect(null)
-                            directBrowse = true
-                            galleryFeedbackIndex = clampDailyCoverShelfPosition(positionState.floatValue, latestCount).roundToInt()
-                            galleryLastTickAt = SystemClock.uptimeMillis() - 55L
-                            galleryTick()
+                            galleryTicker.onDragStarted(positionState.floatValue)
                             dragging = true
-                            settling?.cancelAndJoin()
+                            settling?.cancel()
                         },
                         onDragStopped = { velocity ->
                             dragging = false
-                            val indexVelocity = -velocity / spacingPx
-                            val target = dailyCoverShelfSettledIndex(positionState.floatValue, indexVelocity, latestCount) ?: 0
-                            focus(target, indexVelocity.coerceIn(-18f, 18f), followInput = true)
+                            if (latestInspected != null) {
+                                val speed = dailyPhotoReleaseVelocity(velocity, spacingPx)
+                                focus(dailyPhotoReleaseTarget(positionState.floatValue, speed), speed, followInput = true)
+                            } else {
+                                val speed = (-velocity / 1000f).coerceIn(-1.6f, 1.6f)
+                                val target = (positionState.floatValue + speed * .235f).roundToInt()
+                                focus(target, speed * 4.2f, followInput = true)
+                            }
                         },
                     ).semantics {
-                        contentDescription = "每日推荐唱片"
-                        stateDescription = "${selected + 1} / ${songs.size}，${song.title}，${song.displayArtist}"
+                        contentDescription = "每日推荐歌片"
+                        stateDescription = listOfNotNull(
+                            "${selected + 1} / ${songs.size}，${song.title}，${song.displayArtist}",
+                                "已收藏".takeIf { favoriteFor(song) == true },
+                            (badgeSongs.getOrNull(selected)?.takeIf { it.stableKey == song.stableKey } ?: song)
+                                .dailyUnavailableReason(),
+                        ).joinToString("，")
                         progressBarRangeInfo = ProgressBarRangeInfo(position, 0f..songs.lastIndex.toFloat(),
                             (songs.size - 2).coerceAtLeast(0))
                         setProgress { value ->
-                            onInspect(null)
                             focus(value.roundToInt())
                             true
                         }
                         customActions = buildList {
+                            val action = if (favoriteFor(song) == true) "取消收藏这张歌片" else "收藏这张歌片"
+                            add(CustomAccessibilityAction(action) { onHeart(song) })
                             add(CustomAccessibilityAction("上一首推荐") {
-                                onInspect(null)
                                 focus(selected - 1)
                                 true
                             })
                             add(CustomAccessibilityAction("下一首推荐") {
-                                onInspect(null)
                                 focus(selected + 1)
                                 true
                             })
                             if (viewing) {
-                                add(CustomAccessibilityAction("放回唱片") { onInspect(null); true })
+                                add(CustomAccessibilityAction("放回歌片") { onInspect(null); true })
                             } else {
-                                add(CustomAccessibilityAction("取出唱片") { inspect(selected); true })
+                                add(CustomAccessibilityAction("取出歌片") { inspect(selected); true })
                             }
                         }
                     }, contentAlignment = Alignment.Center) {
-                        DailyCdShelfScene(songs, rendererOwnerKey, renderedPosition, openings, extractions, rackCompact,
+                        DailyCdShelfScene(songs, badgeSongs, rendererOwnerKey, position, openings, extractions, rackCompact,
                             cardSize, spacingPx, touchIntensity, touchColor,
-                            touchArtworkColor != null, song.stableKey, artworkFocusIndex = selected, onSelect = { index ->
+                            artworkFocusIndex = selected, onSelect = { index ->
                                 if (inspectedSongKey == songs[index].stableKey ||
                                     (extractions[songs[index].stableKey] ?: 0f) > .001f) onInspect(null)
                                 else inspect(index)
                             },
+                            playingSongKey = playingSongKey,
+                            playbackRequestKey = playbackRequestKey,
+                            settled = !inputMoving && abs(position - selected) < .001f &&
+                                abs(rackCompact - if (viewing) 1f else 0f) < .001f,
+                            playEnabled = !busy && !playBusy && !inputMoving && canStartPlayback(),
+                            onPlay = playSelected,
+                            favoriteFor = favoriteFor, onHeart = onHeart, inputMoving = inputMoving,
+                            onFirstPaper = { paperPresented = true },
                             interruptEntrance = dragging || settling?.isActive == true || inspectedSongKey != null)
                     }
                 }
             }
-            val metadata = badgeSongs.getOrNull(selected)?.takeIf { it.stableKey == song.stableKey } ?: song
-            val metaEntrance = dailyShelfChromeStageProgress(chromeEntrance.value, 0)
+            // The comment has its own fade and can be ready before the first GL frame.
+            val metaEntrance = if (song.stableKey == playingSongKey)
+                dailyShelfChromeStageProgress(chromeEntrance.value, 0) else 1f
             val rulerEntrance = dailyShelfChromeStageProgress(chromeEntrance.value, 1)
-            val controlsEntrance = dailyShelfChromeStageProgress(chromeEntrance.value, 2)
-            Crossfade(metadata, animationSpec = motion.optical(if (dragging || settling?.isActive == true) 0 else 140),
-                modifier = Modifier.graphicsLayer {
-                    alpha = metaEntrance
-                    translationY = 14.dp.toPx() * (1f - metaEntrance)
-                },
-                label = "dailyShelfMetadata") { displayedSong ->
-                DailyShelfMetadata(displayedSong)
+            key(rendererOwnerKey, song.stableKey) {
+                Box(
+                    Modifier.fillMaxWidth().height(captionHeight).graphicsLayer {
+                        val leave = dailyCdRackSmoothStep(abs(position - selected) * 2f)
+                        alpha = metaEntrance * (1f - leave)
+                        translationX = (selected - position) * 36.dp.toPx()
+                        translationY = 12.dp.toPx() * (1f - metaEntrance) - tuck.toPx()
+                    },
+                ) {
+                    Box(
+                        Modifier
+                            .matchParentSize()
+                            .padding(horizontal = 20.dp)
+                            .onboardingAnchor("daily_paper_caption", enabled = onboardingActive && paperPresented),
+                    )
+                    lyrics(song, !inputMoving && abs(position - selected) < .001f, entering, Modifier.fillMaxSize())
+                }
             }
-            DailyShelfRuler(
-                position = position,
-                count = songs.size,
-                title = song.title,
-                modifier = Modifier.graphicsLayer {
-                    alpha = rulerEntrance
-                    translationY = 16.dp.toPx() * (1f - rulerEntrance)
-                },
-                onBegin = {
-                    settling?.cancel()
-                    onInspect(null)
-                    directBrowse = true
-                    dragging = true
-                },
-                onDrag = {
-                    val target = clampDailyCoverShelfPosition(it, latestCount)
-                    positionState.floatValue = target
-                },
-                onFinish = { tappedIndex, velocity ->
-                    dragging = false
-                    val landingVelocity = dailyRulerReleaseVelocity(positionState.floatValue, velocity,
-                        latestCount, motion.springStiffness(340f))
-                    val target = tappedIndex ?: positionState.floatValue.roundToInt()
-                    if (tappedIndex != null) inspect(target, landingVelocity)
-                    else focus(target, landingVelocity, followInput = true)
-                },
-                onSelect = {
-                    onInspect(null)
-                    focus(it)
-                },
-            )
-            DailyShelfControls(
-                song = song,
-                isFavorite = favoriteFor(song),
-                isPlayingSelected = playingSongKey != null && song.stableKey == playingSongKey,
-                busy = busy,
-                playBusy = playBusy,
-                favoriteBusy = song.platformRowKey() in favoritePendingKeys,
-                canStartPlayback = canStartPlayback,
-                onPlay = playSelected,
-                onTogglePlaying = onTogglePlaying,
-                onToggleFavorite = { onToggleFavorite(song) },
-                onPlayNext = { onPlayNext(song) },
-                onAddToPlaylist = { onAddToPlaylist(song) },
-                moreExpanded = moreExpanded,
-                onMoreExpandedChange = onMoreExpandedChange,
-                modifier = Modifier.graphicsLayer {
-                    alpha = controlsEntrance
-                    translationY = 20.dp.toPx() * (1f - controlsEntrance)
-                },
-            )
+            Box(Modifier.align(Alignment.CenterHorizontally).width(rulerWidth)) {
+                DailyShelfRuler(
+                    position = position,
+                    count = songs.size,
+                    title = song.title,
+                    modifier = Modifier.graphicsLayer {
+                        alpha = rulerEntrance
+                        translationY = 16.dp.toPx() * (1f - rulerEntrance) - tuck.toPx()
+                    },
+                    onBegin = {
+                        settling?.cancel()
+                        dragging = true
+                    },
+                    onDrag = {
+                        val target = clampDailyCoverShelfPosition(it, latestCount)
+                        positionState.floatValue = target
+                    },
+                    onFinish = { tappedIndex, velocity ->
+                        dragging = false
+                        val landingVelocity = dailyRulerReleaseVelocity(positionState.floatValue, velocity,
+                            latestCount, motion.springStiffness(215f))
+                        val target = tappedIndex ?: positionState.floatValue.roundToInt()
+                        focus(target, landingVelocity, followInput = tappedIndex == null)
+                    },
+                    onSelect = { focus(it) },
+                )
+            }
         }
+        Box(
+            Modifier
+                .align(Alignment.BottomCenter)
+                .padding(bottom = hintBottomClearance)
+                .width(rulerWidth)
+                .height(DailyShelfListHintHeight + 52.dp + tuck)
+                .onboardingAnchor("daily_paper_bottom_nav", enabled = onboardingActive && paperPresented),
+        )
         DailyShelfListHint(onShowList, swipeProgress,
             Modifier.align(Alignment.BottomCenter).padding(bottom = hintBottomClearance)
                 .onboardingAnchor("daily_cd_list"))

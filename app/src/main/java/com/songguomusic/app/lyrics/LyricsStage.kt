@@ -95,10 +95,15 @@ import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.selected
 import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.text.TextMeasurer
+import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.rememberTextMeasurer
 import androidx.compose.ui.text.style.LineBreak
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Constraints
+import com.songguomusic.app.data.model.LyricLine
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import android.widget.Toast
@@ -133,14 +138,24 @@ import kotlin.math.abs
 
 private val LyricsActionSlotSize = 42.dp
 private val LyricsActionGlyphSize = 25.dp
-// A lyric is a short phrase. Balance multi-line CJK without changing the text or its UTF-16 offsets.
-internal val lyricBreaks = LineBreak.Heading.copy(strictness = LineBreak.Strictness.Strict)
+// Use HighQuality + ICU Phrase word breaking (never Strategy.Balanced) so CJK words
+// like "女孩" or "心动" are never chopped in half to force equal-width rows.
+internal val lyricBreaks = LineBreak(
+    strategy = LineBreak.Strategy.HighQuality,
+    strictness = LineBreak.Strictness.Normal,
+    wordBreak = LineBreak.WordBreak.Phrase,
+)
 
 internal val LyricsStageTopPadding = 12.dp
 internal val LyricsStageHeaderHeight = 58.dp
 
 internal data class PlayerTimingControls(
-    val globalMs: Long, val canAlign: Boolean, val adjust: (global: Boolean, delta: Long?) -> Unit,
+    val globalMs: Long,
+    val canAlign: Boolean,
+    val acousticRefinementEnabled: Boolean = true,
+    val acousticSummaryBadge: String? = null,
+    val onAcousticRefinementChange: ((Boolean) -> Unit)? = null,
+    val adjust: (global: Boolean, delta: Long?) -> Unit,
 )
 internal data class PronunciationControls(
     val available: Boolean, val hasTranslation: Boolean, val selected: Boolean, val select: (Boolean) -> Unit,
@@ -597,6 +612,7 @@ private fun LyricsFlow(
             displayMaxRefreshRateHz(hostView).toFloat().takeIf { it > 60f } ?: 0f
         } else 0f
     }
+    val textMeasurer = rememberTextMeasurer(cacheSize = 64)
     BoxWithConstraints(
         modifier
             .testTag("lyrics_scroll")
@@ -607,6 +623,7 @@ private fun LyricsFlow(
                 onClick = onRequestArtwork,
             ),
     ) {
+        val rowWidthPx = constraints.maxWidth
         LazyColumn(
             state = listState,
             modifier = Modifier
@@ -630,7 +647,7 @@ private fun LyricsFlow(
                     )
                     val edgePaint = androidx.compose.ui.graphics.Paint()
                     val travelRangePx = 72.dp.toPx()
-                    val liftPadPx = 6.dp.toPx()
+                    val liftPadPx = 10.dp.toPx()
                     onDrawWithContent {
                         if (edge <= 0.5f || bottomTop <= edge) {
                             drawContent()
@@ -764,23 +781,23 @@ private fun LyricsFlow(
                 }
                 val lyricAlpha = animateFloatAsState(
                     when {
-                        selectionMode -> if (index in selectedIndices) 1f else .34f
-                        manualBrowse -> lyricLineAlpha(focusDistance)
-                        credit -> .34f
-                        singing -> if (line.isBackground) .85f else 1f
+                        selectionMode -> if (index in selectedIndices) 1f else .30f
+                        manualBrowse -> if (focusDistance == 0) 1f else lyricLineAlpha(focusDistance).coerceAtLeast(.34f)
+                        credit -> .28f
+                        singing -> if (line.isBackground) .86f else 1f
                         dim -> if (focusDistance == 0) {
                             // Gently warm upcoming row right before vocal entry so eyes lock onto the first word.
-                            if (preEntry) .74f else .55f
-                        } else .39f
-                        focusDistance == 0 -> .74f
+                            if (preEntry) .62f else .44f
+                        } else lyricLineAlpha(focusDistance)
+                        focusDistance == 0 -> .64f
                         else -> lyricLineAlpha(focusDistance)
-                    }, motion.optical(180), label = "currentLyricLight",
+                    }, motion.optical(220), label = "currentLyricLight",
                 )
                 val lyricLift = animateFloatAsState(
                     when {
                         !focused || manualBrowse || selectionMode || !motion.spatialMotionEnabled -> 0f
-                        followIsLive -> -4f
-                        else -> -2.5f
+                        followIsLive -> -3f
+                        else -> -2f
                     }, typeMotion, visibilityThreshold = .002f, label = "currentLyricLift",
                 )
                 val rowSelected = index in selectedIndices
@@ -802,7 +819,6 @@ private fun LyricsFlow(
                         }
                         .testTag(if (seekPosition == null) "lyrics_line_$index" else "lyrics_browse_seek_row_$index")
                         .semantics { selected = playingLine || rowSelected }
-                        .clip(LyricLineClipShape)
                         .combinedClickable(
                             interactionSource = remember { MutableInteractionSource() },
                             indication = null,
@@ -844,14 +860,25 @@ private fun LyricsFlow(
                             },
                         )
                         // Keep exact 0 dp horizontal padding at all times so selection never indents or shifts lyrics.
-                        .padding(vertical = 12.dp),
+                        // Generous vertical breathing room keeps 4.4 dp buoyant lift + 5.4 dp soft halo unclipped.
+                        .padding(vertical = 14.dp),
                 ) {
                     Column(
                         modifier = Modifier.fillMaxWidth(),
                         horizontalAlignment = Alignment.Start,
                     ) {
+                    val effectiveLineStyle = remember(lineStyle, align, line.isBackground, fontSizeSp) {
+                        lineStyle.copy(
+                            textAlign = align,
+                            fontSize = if (line.isBackground) (fontSizeSp * .84f).sp else lineStyle.fontSize,
+                            lineHeight = if (line.isBackground) (fontSizeSp * 1.06f).sp else lineStyle.lineHeight,
+                        )
+                    }
+                    val displayLine = remember(line, rowWidthPx, effectiveLineStyle) {
+                        formatLyricDisplayLine(line, rowWidthPx, textMeasurer, effectiveLineStyle)
+                    }
                     WordTimedLyricText(
-                        line = line,
+                        line = displayLine,
                         active = playingLine,
                         singStartMs = window?.start ?: line.timeMs,
                         singEndMs = window?.end,
@@ -860,11 +887,7 @@ private fun LyricsFlow(
                         preparation = if (followIsLive) section.preparation else null,
                         lyricPositionMs = lyricPositionMs,
                         lyricPositionExactMs = lyricPositionExactMs,
-                        style = lineStyle.copy(
-                            textAlign = align,
-                            fontSize = if (line.isBackground) (fontSizeSp * .86f).sp else lineStyle.fontSize,
-                            lineHeight = if (line.isBackground) (fontSizeSp * 1.08f).sp else lineStyle.lineHeight,
-                        ),
+                        style = effectiveLineStyle,
                         modifier = Modifier
                             .fillMaxWidth()
                             .then(
@@ -892,12 +915,22 @@ private fun LyricsFlow(
                     )
                     if (showTranslation) {
                         line.playerSubtitle(roman)?.let { translation ->
+                            val subtitleAlpha = animateFloatAsState(
+                                targetValue = when {
+                                    selectionMode -> if (index in selectedIndices) 0.80f else 0.24f
+                                    singing && !manualBrowse -> if (line.isBackground) 0.66f else 0.82f
+                                    focused -> 0.66f
+                                    else -> (lyricAlpha.value * 0.72f).coerceIn(0.16f, 0.34f)
+                                },
+                                animationSpec = motion.optical(220),
+                                label = "lyricSubtitleAlpha",
+                            )
                             Text(
                                 text = translation,
                                 style = LocalTextStyle.current.copy(lineBreak = lyricBreaks),
                                 color = Color.White,
                                 fontSize = (fontSizeSp * 0.62f).coerceAtLeast(14f).sp,
-                                fontWeight = FontWeight.Normal,
+                                fontWeight = if (singing || focused) FontWeight.Medium else FontWeight.Normal,
                                 lineHeight = (fontSizeSp * 0.82f).sp,
                                 textAlign = align,
                                 softWrap = true,
@@ -905,7 +938,7 @@ private fun LyricsFlow(
                                     .fillMaxWidth()
                                     .padding(top = 5.dp)
                                     .graphicsLayer {
-                                        alpha = (lyricAlpha.value * .72f).coerceIn(.2f, .7f)
+                                        alpha = subtitleAlpha.value
                                         translationY = lyricLift.value.dp.toPx()
                                         compositingStrategy = CompositingStrategy.ModulateAlpha
                                     },
@@ -1148,8 +1181,140 @@ private fun LyricsFlow(
     }
 }
 
-private val LyricLineClipShape = RoundedCornerShape(10.dp)
 private const val MAX_SHARE_LYRIC_LINES = 8
+
+private fun isCjkOrClauseChar(ch: Char): Boolean {
+    val code = ch.code
+    return code in 0x4E00..0x9FFF ||
+        code in 0x3400..0x4DBF ||
+        code in 0x3040..0x30FF ||
+        code in 0xAC00..0xD7AF ||
+        ch == '，' || ch == '、' || ch == '；' || ch == '。' || ch == '！' || ch == '？'
+}
+
+/**
+ * Finds natural CJK inter-clause space break indices when a lyric line overflows [maxWidthPx].
+ * Pure helper (also unit-testable with any width measurer) that keeps exact string length so every
+ * [LyricWord] UTF-16 offset remains 100% preserved.
+ */
+internal fun selectCjkClauseBreakIndices(
+    text: String,
+    maxWidthPx: Float,
+    measureSegmentWidth: (String) -> Float,
+): IntArray {
+    if (text.length < 6 || '\n' in text || maxWidthPx <= 0f) return IntArray(0)
+    if (measureSegmentWidth(text) <= maxWidthPx) return IntArray(0)
+
+    // Collect candidate inter-clause spaces where at least one neighboring non-space char is CJK.
+    val candidates = ArrayList<Int>(4)
+    var i = 1
+    while (i < text.lastIndex) {
+        if (text[i] == ' ' || text[i] == '\u3000') {
+            var end = i
+            while (end + 1 < text.lastIndex && (text[end + 1] == ' ' || text[end + 1] == '\u3000')) {
+                end++
+            }
+            val leftChar = text[i - 1]
+            val rightChar = text[end + 1]
+            if (!leftChar.isWhitespace() && !rightChar.isWhitespace() &&
+                (isCjkOrClauseChar(leftChar) || isCjkOrClauseChar(rightChar))
+            ) {
+                candidates += end
+            }
+            i = end + 1
+        } else {
+            i++
+        }
+    }
+    if (candidates.isEmpty()) return IntArray(0)
+
+    // First choice: a single clean break where BOTH halves fit on 1 line, closest to visual midpoint.
+    var bestSingle = -1
+    var bestBalance = Float.POSITIVE_INFINITY
+    val totalLen = text.length.toFloat()
+    for (idx in candidates) {
+        val left = text.substring(0, idx).trimEnd()
+        val right = text.substring(idx + 1).trimStart()
+        if (left.isEmpty() || right.isEmpty()) continue
+        if (measureSegmentWidth(left) <= maxWidthPx && measureSegmentWidth(right) <= maxWidthPx) {
+            val balance = abs(idx / totalLen - 0.50f)
+            if (balance < bestBalance) {
+                bestBalance = balance
+                bestSingle = idx
+            }
+        }
+    }
+    if (bestSingle >= 0) return intArrayOf(bestSingle)
+
+    // Multi-clause fallback (3+ clauses): greedily break at the rightmost clause space that fits each row.
+    val breaks = ArrayList<Int>(3)
+    var rowStart = 0
+    while (rowStart < text.length) {
+        val tail = text.substring(rowStart).trimStart()
+        if (tail.isEmpty() || measureSegmentWidth(tail) <= maxWidthPx) break
+        var chosen = -1
+        for (idx in candidates) {
+            if (idx <= rowStart) continue
+            val seg = text.substring(rowStart, idx).trim()
+            if (seg.isNotEmpty() && measureSegmentWidth(seg) <= maxWidthPx) {
+                chosen = idx
+            } else if (chosen >= 0) {
+                break
+            }
+        }
+        if (chosen < 0) break
+        breaks += chosen
+        rowStart = chosen + 1
+    }
+    return breaks.toIntArray()
+}
+
+internal fun applyDisplayLineBreaks(line: LyricLine, breakIndices: IntArray): LyricLine {
+    if (breakIndices.isEmpty()) return line
+    val chars = line.text.toCharArray()
+    for (idx in breakIndices) {
+        if (idx in chars.indices && (chars[idx] == ' ' || chars[idx] == '\u3000')) {
+            chars[idx] = '\n'
+        }
+    }
+    val newText = String(chars)
+    if (newText == line.text) return line
+    if (line.words.isEmpty()) return line.copy(text = newText)
+    var wordsChanged = false
+    val newWords = line.words.map { w ->
+        if (w.startChar in 0..newText.length && w.endChar in w.startChar..newText.length) {
+            val expected = newText.substring(w.startChar, w.endChar)
+            if (expected != w.text) {
+                wordsChanged = true
+                w.copy(text = expected)
+            } else w
+        } else w
+    }
+    return if (wordsChanged) line.copy(text = newText, words = newWords) else line.copy(text = newText)
+}
+
+private fun formatLyricDisplayLine(
+    line: LyricLine,
+    rowWidthPx: Int,
+    textMeasurer: TextMeasurer,
+    style: TextStyle,
+): LyricLine {
+    if (rowWidthPx <= 0 || line.text.length < 6 || '\n' in line.text) return line
+    val hasSpace = line.text.any { it == ' ' || it == '\u3000' }
+    if (!hasSpace) return line
+    // Leave tiny 2 px safety margin so StaticLayout never wraps a tight 1-line fit onto 2 rows.
+    val limitPx = (rowWidthPx - 2).coerceAtLeast(1).toFloat()
+    val breaks = selectCjkClauseBreakIndices(line.text, limitPx) { seg ->
+        textMeasurer.measure(
+            text = seg,
+            style = style,
+            maxLines = 1,
+            softWrap = false,
+            constraints = Constraints(maxWidth = Constraints.Infinity),
+        ).size.width.toFloat()
+    }
+    return applyDisplayLineBreaks(line, breaks)
+}
 
 internal fun formatLyricBrowseTime(ms: Long): String {
     val totalSec = (ms / 1_000L).coerceAtLeast(0L)

@@ -259,28 +259,6 @@ internal class PlayerCoverTransition(val source: PlayerCoverSource) {
         // jump from Full paint to a smaller intermediate shared image (e.g. fast A→B→A).
         if (progress >= .999f && current != null && current.hasJoinedMirrors()) sharedInterrupted = false
     }
-
-    fun canRender(uri: String?, bitmapWidth: Int, bitmapHeight: Int, hostSize: Size, hostOrigin: Offset): Boolean {
-        val measured = target ?: return false
-        if (!artworkEnabled || uri == null || uri != source.uri || !source.prepared ||
-            bitmapWidth <= 0 || bitmapHeight <= 0 || !hostSize.validCoverSize() ||
-            !hostOrigin.x.isFinite() || !hostOrigin.y.isFinite()
-        ) return false
-        // A restored or resized screen must not reuse an old pixel anchor.
-        if (abs(source.rootSize.width - hostSize.width) > 1f || abs(source.rootSize.height - hostSize.height) > 1f ||
-            abs(measured.hostSize.width - hostSize.width) > 1f || abs(measured.hostSize.height - hostSize.height) > 1f
-        ) return false
-        val local = source.boundsInRoot.translate(-hostOrigin)
-        val viewport = Rect(Offset.Zero, hostSize)
-        val edgesContained = listOfNotNull(measured.topTransitionBounds, measured.bottomTransitionBounds).all {
-            it.validCoverRect() && measured.bounds.contains(it.topLeft) &&
-                measured.bounds.contains(it.bottomRight - Offset(.01f, .01f))
-        }
-        return local.validCoverRect() && viewport.contains(local.topLeft) &&
-            viewport.contains(local.bottomRight - Offset(.01f, .01f)) &&
-            viewport.contains(measured.bounds.topLeft) && viewport.contains(measured.bounds.bottomRight - Offset(.01f, .01f)) &&
-            edgesContained && playerCoverPose(local, measured.bounds, bitmapWidth.toFloat(), bitmapHeight.toFloat(), 1f, 0f) != null
-    }
 }
 
 /** The compact outline begins at Mini's physical radius and reaches the four system corners. */
@@ -405,13 +383,6 @@ internal class PlayerCoverPresentation(
         val page = pagePose() ?: return null
         return playerArtworkCropBounds(transition.source.boundsInRoot.translate(-hostOrigin),
             target.bounds, page.scale, progress())
-    }
-
-    fun artworkCropPose(): PlayerCoverPose? {
-        val crop = artworkCropBounds() ?: return null
-        val pixels = pixels ?: return null
-        val window = playerCoverCropWindow(crop, pixels.bitmap.width.toFloat(), pixels.bitmap.height.toFloat()) ?: return null
-        return PlayerCoverPose(crop, window, 0f)
     }
 
     /** Reveal original reflection pixels by extending their visible geometry, without a fade. */

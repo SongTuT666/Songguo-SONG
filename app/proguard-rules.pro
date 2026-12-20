@@ -1,3 +1,7 @@
+# Repackage obfuscated classes into a single package and allow R8 cross-package inlining/merging.
+-repackageclasses 'o'
+-allowaccessmodification
+
 # Keep line numbers and runtime-visible annotations needed by serialization/coroutines/Room/Hilt while stripping compile-time invisible annotations.
 -keepattributes SourceFile,LineNumberTable,Signature,InnerClasses,EnclosingMethod,RuntimeVisibleAnnotations,RuntimeVisibleParameterAnnotations,RuntimeVisibleTypeAnnotations,AnnotationDefault
 -renamesourcefileattribute SourceFile

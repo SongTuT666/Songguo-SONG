@@ -203,6 +203,14 @@ class SettingsViewModel @Inject constructor(
         settingsRepository.emilyEditor.edit(viewModelScope, value)
     }
 
+    internal val dailyCdShelfEnabled: StateFlow<Boolean?> = settingsRepository.dailyCdShelfEnabled
+        .map<Boolean, Boolean?> { it }
+        .stateIn(viewModelScope, SharingStarted.Eagerly, null)
+
+    internal fun setDailyCdShelfEnabled(enabled: Boolean) {
+        viewModelScope.launch { settingsRepository.setDailyCdShelfEnabled(enabled) }
+    }
+
     internal val displayRefreshRatePreference: StateFlow<DisplayRefreshRatePreference?> =
         settingsRepository.displayRefreshRatePreference
             .map<DisplayRefreshRatePreference, DisplayRefreshRatePreference?> { it }
@@ -281,13 +289,6 @@ class SettingsViewModel @Inject constructor(
 
     fun setFusionCacheLimitMb(limitMb: Int) {
         viewModelScope.launch { settingsRepository.setFusionCacheLimitMb(limitMb) }
-    }
-
-    val audioFadeEnabled: StateFlow<Boolean> = settingsRepository.audioFadeEnabled
-        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000L), true)
-
-    fun setAudioFadeEnabled(enabled: Boolean) {
-        viewModelScope.launch { settingsRepository.setAudioFadeEnabled(enabled) }
     }
 
     val autoAdaptQualityByNetwork: StateFlow<Boolean> = settingsRepository.autoAdaptQualityByNetwork
@@ -654,6 +655,20 @@ internal fun SettingsScreen(
                 SettingsCategory.APPEARANCE -> {
                     when (pageSub) {
                         null -> {
+                            settingsSection(selectedCategory, "daily-shelf-style", 12.dp) {
+                                val cdShelf by viewModel.dailyCdShelfEnabled.collectAsStateWithLifecycle()
+                                PlaybackChoiceSetting(
+                                    title = "每日推荐样式",
+                                    tag = "settings_daily_shelf_style",
+                                    value = cdShelf ?: false,
+                                    options = listOf(false, true),
+                                    label = { if (it) "CD 唱片" else "相纸歌片" },
+                                    optionId = { if (it) "cd" else "photo" },
+                                    enabled = cdShelf != null && detailInteractive,
+                                    onSelect = viewModel::setDailyCdShelfEnabled,
+                                    menuWidthDp = 140.dp,
+                                )
+                            }
                             SettingsSubpageGroupCard(
                                 subpages = listOf(SettingsSubpage.APPEARANCE_VISUAL),
                                 glassShape = glassShape,
@@ -727,8 +742,7 @@ internal fun SettingsScreen(
                             ) {
                                 val onlyLoggedInSearchSources by viewModel.onlyLoggedInSearchSources.collectAsStateWithLifecycle()
                                 PlaybackSettingSwitch(
-                                    title = "仅显示已登录搜索源",
-                                    description = "本地音乐始终显示",
+                                    title = "仅显示当前源",
                                     checked = onlyLoggedInSearchSources,
                                     tag = "settings_only_logged_in_search_sources",
                                     palette = palette,
@@ -821,7 +835,7 @@ internal fun SettingsScreen(
                                     onSelect = viewModel::setAudioDecoderPreference,
                                 )
                             }
-                            settingsSection(selectedCategory, "auto-adapt-quality", 0.dp) {
+                            settingsSection(selectedCategory, "auto-adapt-quality", 12.dp) {
                                 val autoAdaptQuality by viewModel.autoAdaptQualityByNetwork.collectAsStateWithLifecycle()
                                 PlaybackSettingSwitch(
                                     title = "根据网络自动调节音质",
@@ -830,6 +844,10 @@ internal fun SettingsScreen(
                                     palette = palette,
                                     onChange = viewModel::setAutoAdaptQualityByNetwork,
                                 )
+                            }
+                            SettingsSubgroupHeader("歌词语音对齐")
+                            settingsSection(selectedCategory, "lyric-alignment-model", 0.dp) {
+                                MandarinAlignmentSettings(palette, detailInteractive)
                             }
                         }
                         SettingsSubpage.PLAYBACK_BEHAVIOR -> {

@@ -87,6 +87,7 @@ import androidx.compose.ui.window.Popup
 import androidx.compose.ui.window.PopupProperties
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
+import com.songguomusic.app.data.prefs.DAILY_PAPER_ONBOARDING_SCENE_ID
 import com.songguomusic.app.data.prefs.ONBOARDING_SKIP_ALL_TOKEN
 import com.songguomusic.app.data.prefs.SettingsRepository
 import com.songguomusic.app.ui.theme.SongText as Text
@@ -96,9 +97,18 @@ import kotlin.math.roundToInt
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
+
+internal enum class DailyShelfOnboardingMode { NONE, PAPER, CD }
+
+internal fun resolveDailyOnboardingScene(mode: DailyShelfOnboardingMode): OnboardingScene? = when (mode) {
+    DailyShelfOnboardingMode.PAPER -> OnboardingScene.DAILY_PAPER
+    DailyShelfOnboardingMode.CD -> OnboardingScene.DAILY_CD
+    DailyShelfOnboardingMode.NONE -> null
+}
 
 /**
  * Screen-coordinate anchor registry: zero Compose State writes during normal browsing/scrolling
@@ -112,6 +122,7 @@ internal class OnboardingAnchorRegistry {
     @Volatile var listening: Boolean = false
     val version = mutableIntStateOf(0)
     val accountSheetExpanded = mutableStateOf(false)
+    val dailyShelfMode = mutableStateOf(DailyShelfOnboardingMode.NONE)
 
     fun update(key: String, token: Any, rectOnScreen: Rect) {
         if (rectOnScreen.width <= 1f || rectOnScreen.height <= 1f) return
@@ -330,6 +341,69 @@ internal enum class OnboardingScene(
             ),
         ),
     ),
+    DAILY_PAPER(
+        id = DAILY_PAPER_ONBOARDING_SCENE_ID,
+        sceneLabel = "相纸歌片",
+        accent = Color(0xFFE5B567),
+        steps = listOf(
+            OnboardingStep(
+                id = "daily_paper_gestures",
+                title = "滑动翻片 · 单击抽看 · 双击收藏",
+                detail = "左右滑动可连续翻阅每日相纸；轻点相纸抽起放大细看，双击即可收藏并切换为镭射烫金质感。",
+                anchorKey = "daily_paper_card",
+                fallbackAnchorKey = "daily_cd_shelf",
+                cornerRadiusDp = 12f,
+                paddingDp = 8f,
+                fallbackLeftF = 0.14f,
+                fallbackTopF = 0.16f,
+                fallbackRightF = 0.86f,
+                fallbackBottomF = 0.57f,
+                preferTooltipBelow = true,
+            ),
+            OnboardingStep(
+                id = "daily_paper_play",
+                title = "纸面浮雕圆钮，一键播放",
+                detail = "轻点相纸右下角内嵌的纸面圆钮即可直接播放或暂停，无需等待双击判定。",
+                anchorKey = "daily_paper_play",
+                fallbackAnchorKey = "daily_paper_card",
+                shapeKind = SpotlightShapeKind.CIRCLE,
+                paddingDp = 5f,
+                fallbackLeftF = 0.67f,
+                fallbackTopF = 0.49f,
+                fallbackRightF = 0.81f,
+                fallbackBottomF = 0.56f,
+                preferTooltipBelow = false,
+            ),
+            OnboardingStep(
+                id = "daily_paper_caption",
+                title = "轻点换热评 · 播放切歌词",
+                detail = "浏览或暂停时展示精选热评，点一下文案可随机换一条；播放当前歌曲后将自动切为逐字同步歌词。",
+                anchorKey = "daily_paper_caption",
+                fallbackAnchorKey = "daily_cd_shelf",
+                cornerRadiusDp = 18f,
+                paddingDp = 4f,
+                fallbackLeftF = 0.08f,
+                fallbackTopF = 0.59f,
+                fallbackRightF = 0.92f,
+                fallbackBottomF = 0.69f,
+                preferTooltipBelow = false,
+            ),
+            OnboardingStep(
+                id = "daily_paper_bottom_nav",
+                title = "刻度速览 · 上滑展开列表",
+                detail = "拖动暖金刻度尺可快速跨曲选歌；底部上滑或点箭头展开完整列表，在「设置 → 外观与动效」中也可随时切回 CD 唱片样式。",
+                anchorKey = "daily_paper_bottom_nav",
+                fallbackAnchorKey = "daily_cd_list",
+                cornerRadiusDp = 22f,
+                paddingDp = 6f,
+                fallbackLeftF = 0.12f,
+                fallbackTopF = 0.70f,
+                fallbackRightF = 0.88f,
+                fallbackBottomF = 0.86f,
+                preferTooltipBelow = false,
+            ),
+        ),
+    ),
     DAILY_CD(
         id = "daily_cd",
         sceneLabel = "每日推荐",
@@ -505,13 +579,31 @@ internal enum class OnboardingScene(
     companion object {
         fun isSeen(seenSet: Set<String>, scene: OnboardingScene): Boolean =
             ONBOARDING_SKIP_ALL_TOKEN in seenSet || scene.id in seenSet
+
+        fun isSeen(state: OnboardingSeenState, scene: OnboardingScene): Boolean = when (scene) {
+            // New 相纸歌片 style owns an independent first-entry flag so users who skipped
+            // legacy guides before this style existed still receive its one-time introduction.
+            DAILY_PAPER -> state.dailyPaperSeen || scene.id in state.seenScenes
+            else -> isSeen(state.seenScenes, scene)
+        }
     }
 }
+
+internal data class OnboardingSeenState(
+    val seenScenes: Set<String>,
+    val dailyPaperSeen: Boolean,
+)
 
 @HiltViewModel
 class OnboardingGuideViewModel @Inject constructor(
     private val settingsRepository: SettingsRepository,
 ) : ViewModel() {
+    internal val seenState: StateFlow<OnboardingSeenState?> = combine(
+        settingsRepository.seenOnboardingScenes,
+        settingsRepository.dailyPaperOnboardingSeen,
+        ::OnboardingSeenState,
+    ).stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000L), null)
+
     val seenScenes: StateFlow<Set<String>?> = settingsRepository.seenOnboardingScenes
         .map<Set<String>, Set<String>?> { it }
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000L), null)
@@ -540,13 +632,13 @@ private val TooltipButtonShape = RoundedCornerShape(14.dp)
 @Composable
 internal fun OnboardingGuideOverlay(
     scene: OnboardingScene?,
-    seenScenes: Set<String>?,
+    seenState: OnboardingSeenState?,
     enabled: Boolean,
     glassColor: Color = Color(0xFF7B8C80),
     onAcknowledge: (OnboardingScene) -> Unit,
     onSkipAll: () -> Unit,
 ) {
-    val candidate = if (enabled && scene != null && seenScenes != null && !OnboardingScene.isSeen(seenScenes, scene)) {
+    val candidate = if (enabled && scene != null && seenState != null && !OnboardingScene.isSeen(seenState, scene)) {
         scene
     } else null
 

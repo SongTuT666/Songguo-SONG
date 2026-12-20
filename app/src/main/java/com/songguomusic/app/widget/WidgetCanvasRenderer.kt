@@ -23,6 +23,7 @@ import android.util.LruCache
 import androidx.annotation.DrawableRes
 import androidx.core.graphics.ColorUtils
 import androidx.palette.graphics.Palette
+import com.songguomusic.app.ui.components.boxBlurArgbInto
 import java.time.DayOfWeek
 import java.time.LocalDate
 import kotlin.math.abs
@@ -942,58 +943,10 @@ internal object WidgetCanvasRenderer {
         mutable.getPixels(pixels, 0, sw, 0, 0, sw, sh)
         val scratch = IntArray(sw * sh)
         repeat(2) {
-            boxBlurHorizontal(pixels, scratch, sw, sh, radius)
-            boxBlurVertical(scratch, pixels, sw, sh, radius)
+            boxBlurArgbInto(pixels, sw, sh, radius, scratch, pixels)
         }
         mutable.setPixels(pixels, 0, sw, 0, 0, sw, sh)
         return mutable
-    }
-
-    private fun boxBlurHorizontal(src: IntArray, dst: IntArray, w: Int, h: Int, radius: Int) {
-        val div = radius * 2 + 1
-        for (y in 0 until h) {
-            val row = y * w
-            var rSum = 0
-            var gSum = 0
-            var bSum = 0
-            for (i in -radius..radius) {
-                val p = src[row + i.coerceIn(0, w - 1)]
-                rSum += (p shr 16) and 0xFF
-                gSum += (p shr 8) and 0xFF
-                bSum += p and 0xFF
-            }
-            for (x in 0 until w) {
-                dst[row + x] = (0xFF shl 24) or ((rSum / div) shl 16) or ((gSum / div) shl 8) or (bSum / div)
-                val outP = src[row + (x - radius).coerceIn(0, w - 1)]
-                val inP = src[row + (x + radius + 1).coerceIn(0, w - 1)]
-                rSum += ((inP shr 16) and 0xFF) - ((outP shr 16) and 0xFF)
-                gSum += ((inP shr 8) and 0xFF) - ((outP shr 8) and 0xFF)
-                bSum += (inP and 0xFF) - (outP and 0xFF)
-            }
-        }
-    }
-
-    private fun boxBlurVertical(src: IntArray, dst: IntArray, w: Int, h: Int, radius: Int) {
-        val div = radius * 2 + 1
-        for (x in 0 until w) {
-            var rSum = 0
-            var gSum = 0
-            var bSum = 0
-            for (i in -radius..radius) {
-                val p = src[i.coerceIn(0, h - 1) * w + x]
-                rSum += (p shr 16) and 0xFF
-                gSum += (p shr 8) and 0xFF
-                bSum += p and 0xFF
-            }
-            for (y in 0 until h) {
-                dst[y * w + x] = (0xFF shl 24) or ((rSum / div) shl 16) or ((gSum / div) shl 8) or (bSum / div)
-                val outP = src[(y - radius).coerceIn(0, h - 1) * w + x]
-                val inP = src[(y + radius + 1).coerceIn(0, h - 1) * w + x]
-                rSum += ((inP shr 16) and 0xFF) - ((outP shr 16) and 0xFF)
-                gSum += ((inP shr 8) and 0xFF) - ((outP shr 8) and 0xFF)
-                bSum += (inP and 0xFF) - (outP and 0xFF)
-            }
-        }
     }
 
     private val softLiquidIconCache = object : LruCache<String, Bitmap>(32) {

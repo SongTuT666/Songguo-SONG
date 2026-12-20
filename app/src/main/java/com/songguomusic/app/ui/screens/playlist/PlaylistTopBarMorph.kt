@@ -22,6 +22,7 @@ import androidx.compose.ui.draw.drawWithContent
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusProperties
 import androidx.compose.ui.focus.focusRequester
+import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Rect
 import androidx.compose.ui.geometry.RoundRect
@@ -46,6 +47,7 @@ import androidx.compose.ui.zIndex
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
+import com.songguomusic.app.ui.LocalPlayerOverlayCoversContent
 import com.songguomusic.app.ui.components.*
 import com.songguomusic.app.ui.components.chrome.*
 import com.songguomusic.app.ui.motion.*
@@ -75,6 +77,12 @@ private class TopBarSearchMotion(initial: Float) {
         revision++
     }
 }
+
+internal fun playlistSearchFieldCanFocus(
+    editable: Boolean,
+    pickerOwnsSource: Boolean,
+    playerCoversSource: Boolean,
+): Boolean = editable && !pickerOwnsSource && !playerCoversSource
 
 /** One persistent inline shell. Logical input ownership never waits for its spring. */
 @Composable
@@ -118,6 +126,9 @@ internal fun PlaylistTopBarMorph(
     val pickerOwner = LocalArtistPickerPlaybackOwner.current
     val pickerOwnsSource = pickerOwner != null && pickerOwner == LocalSurfaceOwner.current
     val currentPickerOwnsSource by rememberUpdatedState(pickerOwnsSource)
+    val playerCoversSource = LocalPlayerOverlayCoversContent.current
+    val currentPlayerCoversSource by rememberUpdatedState(playerCoversSource)
+    var fieldFocused by remember { mutableStateOf(false) }
     val closeSearch: () -> Unit = {
         inputActive.value = false
         onSearchQueryChange("")
@@ -151,13 +162,20 @@ internal fun PlaylistTopBarMorph(
     val editable = remember(searchHeader) { derivedStateOf { fieldVisible.value && readyForInput } }
     LaunchedEffect(active, showSearch, holdForMenu, readyForInput) {
         // Focus follows the real field once the menu returns its shared shell.
-        if (active && editable.value && !pickerOwnsSource) {
+        // Intentionally exclude playerCoversSource from keys so closing Full Player never reopens IME.
+        if (active && editable.value && !pickerOwnsSource && !playerCoversSource) {
             withFrameNanos { }
-            if (editable.value && !currentPickerOwnsSource) focus.requestFocus()
+            if (editable.value && !currentPickerOwnsSource && !currentPlayerCoversSource) focus.requestFocus()
+        }
+    }
+    LaunchedEffect(playerCoversSource) {
+        if (playerCoversSource && fieldFocused) {
+            focusManager.clearFocus(force = true)
+            keyboard?.hide()
         }
     }
     LaunchedEffect(active, showSearch) {
-        if (!active && !pickerOwnsSource) {
+        if (!active && !pickerOwnsSource && !playerCoversSource) {
             focusManager.clearFocus()
             keyboard?.hide()
         }
@@ -306,15 +324,22 @@ internal fun PlaylistTopBarMorph(
                                         alpha = navigationSearchCapsuleTextAlpha(progress())
                                     }.padding(start = TopBarSearchTextStart, end = PageHeaderMetrics.TouchSize)) {
                                     BasicTextField(value = searchQuery,
-                                        onValueChange = { if (editable.value) onSearchQueryChange(it) },
-                                        readOnly = !editable.value, singleLine = true,
+                                        onValueChange = { if (editable.value && !currentPlayerCoversSource) onSearchQueryChange(it) },
+                                        readOnly = !editable.value || currentPlayerCoversSource, singleLine = true,
                                         cursorBrush = SolidColor(MaterialTheme.colorScheme.onSurface),
                                         textStyle = inputStyle.copy(
                                             color = songTextColor(MaterialTheme.colorScheme.onSurface)),
                                         keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search),
                                         keyboardActions = KeyboardActions(onSearch = { keyboard?.hide() }),
                                         modifier = Modifier.fillMaxSize().focusRequester(focus)
-                                            .focusProperties { canFocus = editable.value && !currentPickerOwnsSource },
+                                            .onFocusChanged { fieldFocused = it.isFocused }
+                                            .focusProperties {
+                                                canFocus = playlistSearchFieldCanFocus(
+                                                    editable = editable.value,
+                                                    pickerOwnsSource = currentPickerOwnsSource,
+                                                    playerCoversSource = currentPlayerCoversSource,
+                                                )
+                                            },
                                         decorationBox = { field ->
                                             Box(Modifier.fillMaxSize(), contentAlignment = Alignment.CenterStart) {
                                                 if (searchQuery.isBlank()) Text(searchLabel,

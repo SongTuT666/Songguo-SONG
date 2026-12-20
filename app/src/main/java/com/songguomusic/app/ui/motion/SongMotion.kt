@@ -72,13 +72,6 @@ data class SongMotionScheme(
     fun delayMillis(normalMillis: Int): Int =
         if (spatialMotionEnabled) scaledMillis(normalMillis) else 0
 
-    /** Caps staggered entrances so a long list never turns into a waterfall animation. */
-    fun staggerDelayMillis(index: Int): Int {
-        if (!spatialMotionEnabled) return 0
-        val cappedIndex = index.coerceIn(0, SongMotionDurations.MAX_STAGGERED_ITEMS - 1)
-        return delayMillis(cappedIndex * SongMotionDurations.STAGGER)
-    }
-
     private fun scaledMillis(normalMillis: Int): Int =
         (normalMillis.coerceAtLeast(0).toDouble() / effectiveAnimationSpeed)
             .coerceAtMost(Int.MAX_VALUE.toDouble()).roundToInt()
@@ -147,18 +140,8 @@ data class SongMotionScheme(
         delayMillis = delayMillis,
     )
 
-    fun <T> standardExit(delayMillis: Int = 0): DurationBasedAnimationSpec<T> = response(
-        durationMillis = SongMotionDurations.STANDARD_EXIT,
-        delayMillis = delayMillis,
-    )
-
     fun <T> hero(delayMillis: Int = 0): DurationBasedAnimationSpec<T> = response(
         durationMillis = SongMotionDurations.HERO,
-        delayMillis = delayMillis,
-    )
-
-    fun <T> heroExit(delayMillis: Int = 0): DurationBasedAnimationSpec<T> = response(
-        durationMillis = SongMotionDurations.HERO_EXIT,
         delayMillis = delayMillis,
     )
 

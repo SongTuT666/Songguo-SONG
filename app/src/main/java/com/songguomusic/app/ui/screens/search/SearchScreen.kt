@@ -10,6 +10,9 @@ import android.net.Uri
 import android.util.Log
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.Crossfade
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.spring
+import androidx.compose.animation.core.tween
 import androidx.compose.ui.focus.onFocusChanged
 import com.songguomusic.app.ui.components.rememberGlassPanelMotion
 import com.songguomusic.app.ui.components.ButtonGlassExpansion
@@ -37,6 +40,7 @@ import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
@@ -99,6 +103,7 @@ import androidx.compose.ui.graphics.layer.GraphicsLayer
 import androidx.compose.ui.graphics.layer.drawLayer
 import androidx.compose.ui.draw.drawWithContent
 import androidx.compose.ui.graphics.drawscope.withTransform
+import androidx.compose.ui.zIndex
 import androidx.compose.ui.layout.Layout
 import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.geometry.Offset
@@ -224,6 +229,7 @@ import kotlinx.coroutines.flow.flatMapLatest
 import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.flow.flowOn
 import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.drop
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.onStart
 import kotlinx.coroutines.flow.stateIn
@@ -308,10 +314,14 @@ class SearchViewModel @Inject constructor(
     private var searchGeneration = 0L
     private var loadMoreJob: Job? = null
     private val mutablePlayingOnlineId = MutableStateFlow<String?>(null)
-    private val mutableNotice = MutableStateFlow<String?>(null)
     private val browsingSelection = mineLayoutRepository.sourceSwitcherSelection
         .stateIn(viewModelScope, SharingStarted.Eagerly, null)
-    private val activePluginSource = pluginAppRepository.activeSource
+    private val localSelectedSourceSelection = MutableStateFlow<String?>(null)
+    private val rememberedSourceSelection: StateFlow<String?> = combine(
+        localSelectedSourceSelection,
+        searchHistoryRepository.selectedSourceSelection,
+    ) { local, persisted -> local ?: persisted }
+        .stateIn(viewModelScope, SharingStarted.Eagerly, null)
     private val mutableOnlineResultKey = MutableStateFlow<CatalogSearchKey?>(null)
     internal val onlineResultKey: StateFlow<CatalogSearchKey?> = mutableOnlineResultKey
     private val pluginResultScopes = mutableMapOf<String, String>()
@@ -333,11 +343,8 @@ class SearchViewModel @Inject constructor(
     val onlineLoading: StateFlow<Boolean> = mutableOnlineLoading
     val loadingMore: StateFlow<Boolean> = mutableOnlineLoadingMore
     val playingOnlineId: StateFlow<String?> = mutablePlayingOnlineId
-    val notice: StateFlow<String?> = mutableNotice
     val history: StateFlow<List<String>> = searchHistoryRepository.history
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000L), emptyList())
-    private val rememberedSource: StateFlow<MusicSource> = searchHistoryRepository.selectedSource
-        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000L), MusicSource.NETEASE)
     private val neteaseUserId = accountRepository.session.map { it?.profile?.userId }.distinctUntilChanged()
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000L), null)
     private val qqSession = platformAccountRepository.session(MusicSource.QQ)
@@ -348,52 +355,56 @@ class SearchViewModel @Inject constructor(
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000L), null)
     private val bodianSession = platformAccountRepository.session(MusicSource.BODIAN)
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000L), null)
-    private val builtInSources: StateFlow<List<MusicSource>> = combine(
-        settingsRepository.onlyLoggedInSearchSources,
-        neteaseUserId.map { it != null },
-        combine(
-            qqSession.map { it?.loggedIn == true },
-            kugouSession.map { it?.loggedIn == true },
-            qishuiSession.map { it?.loggedIn == true },
-            bodianSession.map { it?.loggedIn == true },
-        ) { qq, kugou, qishui, bodian ->
-            buildSet {
-                if (qq) add(MusicSource.QQ)
-                if (kugou) add(MusicSource.KUGOU)
-                if (qishui) add(MusicSource.QISHUI)
-                if (bodian) add(MusicSource.BODIAN)
-            }
-        },
-    ) { onlyLoggedIn, netease, platformLoggedIn ->
-        val loggedInSources = buildSet {
-            if (netease) add(MusicSource.NETEASE)
-            addAll(platformLoggedIn)
-        }
-        resolveSearchSourceOptions(onlyLoggedIn, loggedInSources)
-    }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000L), searchSourceOptions.filter { it != MusicSource.PLUGIN })
     private val pluginsForSearch = combine(
-        pluginStore.plugins, settingsRepository.onlyLoggedInSearchSources,
+        pluginStore.plugins,
         musicPlugins.accountChanges.onStart { emit("") },
-    ) { installed, onlyLoggedIn, _ ->
-        val searchable = installed.filter { plugin ->
-            val capabilities = plugin.capabilities
-            plugin.enabled && "search" in capabilities &&
-                (!onlyLoggedIn || ("signIn" !in capabilities && "account" !in capabilities) ||
-                    musicPlugins.isSignedIn(plugin.manifest.id))
-        }.mapTo(mutableSetOf()) { it.manifest.id }
-        SearchPluginOptions(installed, searchable)
-    }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000L), SearchPluginOptions())
-    private val searchAvailability = combine(builtInSources, pluginsForSearch) { sources, options ->
-        SearchAvailability(visibleSearchSourceOptions(sources, options.searchable.isNotEmpty()), options)
-    }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000L), SearchAvailability())
+    ) { installed, _ ->
+        val searchableList = installed.filter { plugin ->
+            plugin.enabled && "search" in plugin.capabilities
+        }
+        val searchableIds = searchableList.mapTo(mutableSetOf()) { it.manifest.id }
+        val snapshots = buildMap {
+            for (plugin in searchableList) {
+                pluginAppRepository.snapshotForPlugin(plugin.manifest.id)?.let { put(plugin.manifest.id, it) }
+            }
+        }
+        SearchPluginOptions(installed, searchableList, searchableIds, snapshots)
+    }.stateIn(viewModelScope, SharingStarted.Eagerly, SearchPluginOptions())
+    private val searchAvailability = combine(
+        settingsRepository.onlyLoggedInSearchSources,
+        browsingSelection,
+        rememberedSourceSelection,
+        pluginsForSearch,
+    ) { onlyCurrentSource, browsing, remembered, plugins ->
+        val options = buildSearchSourceOptions(
+            onlyCurrentSource = onlyCurrentSource,
+            browsingSelection = browsing,
+            installedPlugins = plugins.installed,
+            searchablePlugins = plugins.searchableList,
+            fallbackSelection = remembered,
+        )
+        SearchAvailability(options, plugins)
+    }.stateIn(viewModelScope, SharingStarted.Eagerly, SearchAvailability())
     internal val sourceScope = combine(
-        browsingSelection, rememberedSource, searchAvailability, activePluginSource,
-    ) { selection, remembered, availability, plugin ->
-        resolveSearchSourceScope(selection, remembered, availability.sources,
-            availability.plugins.installed, availability.plugins.searchable, plugin)
-    }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000L), SearchSourceScope(MusicSource.NETEASE))
-    val availableSources: StateFlow<List<MusicSource>> = searchAvailability.map { it.sources }
-        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000L), SearchAvailability().sources)
+        rememberedSourceSelection,
+        browsingSelection,
+        searchAvailability,
+    ) { selected, browsing, availability ->
+        resolveSearchSourceScope(
+            selectedSearchSelection = selected,
+            browsingSelection = browsing,
+            availableOptions = availability.options,
+            installedPlugins = availability.plugins.installed,
+            searchablePlugins = availability.plugins.searchable,
+            pluginSnapshots = availability.plugins.snapshots,
+        )
+    }.stateIn(viewModelScope, SharingStarted.Eagerly, SearchSourceScope(MusicSource.NETEASE, "builtin:NETEASE"))
+    internal val availableSourceOptions: StateFlow<List<SearchSourceOption>> = searchAvailability
+        .map { it.options }
+        .stateIn(viewModelScope, SharingStarted.Eagerly, SearchAvailability().options)
+    val availableSources: StateFlow<List<MusicSource>> = availableSourceOptions
+        .map { options -> options.map(SearchSourceOption::source).distinct() }
+        .stateIn(viewModelScope, SharingStarted.Eagerly, SearchAvailability().options.map(SearchSourceOption::source))
     private val selectedSource = sourceScope.map { it.source }.distinctUntilChanged()
     val onlineEnabled: StateFlow<Boolean> = settingsRepository.onlineSourceEnabled
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000L), true)
@@ -526,21 +537,17 @@ class SearchViewModel @Inject constructor(
                         musicRepository.observeSongs().collect { result ->
                             allSongs.value = result.getOrDefault(emptyList())
                             if (result.isFailure) {
-                                val message = "本地音乐加载失败，请检查读取权限后重试"
-                                mutableNotice.value = message
-                                AppNoticeCenter.post(message, failure = true)
+                                AppNoticeCenter.post("本地音乐加载失败，请检查读取权限后重试", failure = true)
                             }
                         }
                     } else allSongs.value = emptyList()
                 }
         }
         viewModelScope.launch {
-            combine(browsingSelection, rememberedSource, availableSources) { selection, remembered, available ->
-                if (selection == null) fallbackSearchSource(remembered, available).takeIf { it != remembered }
-                else null
-            }.distinctUntilChanged().collectLatest { effective ->
-                if (effective != null && browsingSelection.value == null) {
-                    searchHistoryRepository.setSelectedSource(effective)
+            mineLayoutRepository.sourceSwitcherSelection.drop(1).collectLatest { selection ->
+                if (selection != null && availableSourceOptions.value.any { it.selectionKey == selection }) {
+                    localSelectedSourceSelection.value = selection
+                    searchHistoryRepository.setSelectedSourceSelection(selection)
                 }
             }
         }
@@ -552,7 +559,7 @@ class SearchViewModel @Inject constructor(
                 val (requestedKey, enabled, scope) = request
                 val (text, source, kind) = requestedKey
                 if (!enabled || scope.unavailableMessage != null || pendingCatalogReturn?.let {
-                        it.key != requestedKey || it.browsingSelection != scope.browsingSelection
+                        it.key != requestedKey || it.browsingSelection != scope.selectionKey
                     } == true) pendingCatalogReturn = null
                 // Cancel obsolete requests immediately, not after the next debounce window.
                 searchGeneration++
@@ -576,7 +583,7 @@ class SearchViewModel @Inject constructor(
                 mutableOnlineResultKey.value = requestedKey
                 mutableOnlineLoading.value = true
                 val generation = searchGeneration
-                val selection = scope.browsingSelection
+                val selection = scope.selectionKey
                 val selectionChanged = selection != lastRequestedSelection
                 lastRequestedSelection = selection
                 try {
@@ -663,7 +670,7 @@ class SearchViewModel @Inject constructor(
     private fun isCurrentSearch(generation: Long, key: CatalogSearchKey): Boolean {
         val scope = sourceScope.value
         return generation == searchGeneration && onlineEnabled.value &&
-            browsingSelection.value == scope.browsingSelection && scope.unavailableMessage == null &&
+            scope.unavailableMessage == null &&
             scope.key(query.value, mutableResultKind.value) == key
     }
 
@@ -671,9 +678,7 @@ class SearchViewModel @Inject constructor(
 
     private fun isCurrentResult(song: Song): Boolean {
         val scope = sourceScope.value
-        if (browsingSelection.value != scope.browsingSelection ||
-            scope.unavailableMessage != null || !scope.includes(song)
-        ) return false
+        if (scope.unavailableMessage != null || !scope.includes(song)) return false
         return if (song.source == MusicSource.LOCAL) {
             localResults.value.any { it.stableKey == song.stableKey }
         } else onlineEnabled.value && mutableOnlineResultKey.value == currentSearchKey() &&
@@ -713,9 +718,7 @@ class SearchViewModel @Inject constructor(
         val owner = platformAccountRepository.pluginSongAccountOwner(song)
         val action = if (scope != null && owner != null) PluginSearchAction(song, pluginId, scope, owner, searchGeneration) else null
         if (action == null || !pluginSearchActionCurrent(action)) {
-            val message = "音源或账号已变化，请重新搜索后操作"
-            mutableNotice.value = message
-            AppNoticeCenter.post(message, failure = true)
+            AppNoticeCenter.post("音源或账号已变化，请重新搜索后操作", failure = true)
             return null
         }
         return action
@@ -770,7 +773,7 @@ class SearchViewModel @Inject constructor(
         val generation = searchGeneration
         val songKey = song.platformRowKey()
         return origin.afterSongPageOpens(isCurrent = {
-            generation == searchGeneration && origin.browsingSelection == browsingSelection.value &&
+            generation == searchGeneration && origin.browsingSelection == sourceScope.value.selectionKey &&
                 isCurrentCatalogResult(origin.key, songKey)
         }) { accepted ->
             rememberQuery(accepted.key.query)
@@ -779,7 +782,7 @@ class SearchViewModel @Inject constructor(
     }
 
     internal fun rememberCatalogReturn(origin: SearchDetailReturn) {
-        if (isCurrentSearch(searchGeneration, origin.key) && browsingSelection.value == origin.browsingSelection) {
+        if (isCurrentSearch(searchGeneration, origin.key) && sourceScope.value.selectionKey == origin.browsingSelection) {
             pendingCatalogReturn = origin
         }
     }
@@ -787,7 +790,7 @@ class SearchViewModel @Inject constructor(
     internal fun takeCatalogReturn(owner: String): SearchDetailReturn? {
         val origin = pendingCatalogReturn?.takeIf { it.owner == owner } ?: return null
         pendingCatalogReturn = null
-        return origin.takeIf { it.matches(owner, currentSearchKey(), browsingSelection.value) &&
+        return origin.takeIf { it.matches(owner, currentSearchKey(), sourceScope.value.selectionKey) &&
             isCurrentSearch(searchGeneration, it.key) && mutableOnlineResultKey.value == it.key }
     }
 
@@ -880,10 +883,12 @@ class SearchViewModel @Inject constructor(
         }
     }
 
-    fun setSelectedSource(source: MusicSource) {
-        if (browsingSelection.value != null || source !in availableSources.value) return
-        mutableResultKind.value = resolveSearchResultKind(source, mutableResultKind.value)
-        viewModelScope.launch { searchHistoryRepository.setSelectedSource(source) }
+    internal fun selectSearchSource(option: SearchSourceOption) {
+        if (availableSourceOptions.value.none { it.selectionKey == option.selectionKey }) return
+        val key = option.selectionKey
+        localSelectedSourceSelection.value = key
+        mutableResultKind.value = resolveSearchResultKind(option.source, mutableResultKind.value)
+        viewModelScope.launch { searchHistoryRepository.setSelectedSourceSelection(key) }
     }
 
     fun rememberQuery(text: String) {
@@ -1027,13 +1032,11 @@ class SearchViewModel @Inject constructor(
                     else -> null
                 }
                 if (message != null) {
-                    mutableNotice.value = "《${song.title}》$message"
                     AppNoticeCenter.post(message)
                 }
             } catch (cancelled: CancellationException) {
                 throw cancelled
             } catch (error: Exception) {
-                mutableNotice.value = error.message ?: "红心操作失败"
                 AppNoticeCenter.postFailure("${song.source.displayName}红心操作未完成", error)
             } finally {
                 mutablePlayingOnlineId.value = null
@@ -1077,9 +1080,7 @@ class SearchViewModel @Inject constructor(
             MusicSource.PLUGIN -> {
                 val plugin = capturePluginSearchAction(song) ?: return
                 if (!plugin.belongsTo(displayedAccount)) {
-                    val message = "音源或账号已变化，请重新搜索后操作"
-                    mutableNotice.value = message
-                    AppNoticeCenter.post(message, failure = true)
+                    AppNoticeCenter.post("音源或账号已变化，请重新搜索后操作", failure = true)
                     return
                 }
                 plugin
@@ -1140,7 +1141,6 @@ class SearchViewModel @Inject constructor(
             } catch (error: Exception) {
                 if (current()) {
                     val message = error.message ?: "歌单加载失败，请刷新后重试"
-                    mutableNotice.value = message
                     when (action) {
                         is QqSearchPlaylistAction -> AppNoticeCenter.post("QQ 歌单读取失败，请刷新重试", failure = true)
                         is QishuiSearchPlaylistAction -> AppNoticeCenter.post("汽水歌单读取失败，请刷新重试", failure = true)
@@ -1185,21 +1185,15 @@ class SearchViewModel @Inject constructor(
                         is PluginSearchAction -> null
                     },
                 )
-                mutableNotice.value = "已收藏到《${playlist.name}》"
                 AppNoticeCenter.post("已加入《${playlist.name}》")
             } catch (cancelled: CancellationException) {
                 throw cancelled
             } catch (error: Exception) {
-                mutableNotice.value = error.message ?: "收藏到歌单失败"
                 AppNoticeCenter.postFailure("未能加入《${playlist.name}》", error)
             } finally {
                 playlistAdding.value = false
             }
         }
-    }
-
-    fun clearNotice() {
-        mutableNotice.value = null
     }
 }
 
@@ -1302,11 +1296,15 @@ internal fun appendAlbumSearchPage(
 
 private data class SearchPluginOptions(
     val installed: List<InstalledMusicPlugin> = emptyList(),
+    val searchableList: List<InstalledMusicPlugin> = emptyList(),
     val searchable: Set<String> = emptySet(),
+    val snapshots: Map<String, PluginAppSource> = emptyMap(),
 )
 
 private data class SearchAvailability(
-    val sources: List<MusicSource> = searchSourceOptions.filter { it != MusicSource.PLUGIN },
+    val options: List<SearchSourceOption> = searchSourceOptions
+        .filter { it != MusicSource.PLUGIN }
+        .map { SearchSourceOption(it) },
     val plugins: SearchPluginOptions = SearchPluginOptions(),
 )
 
@@ -1379,6 +1377,121 @@ internal fun Song.canPlayFromSearch(grouped: Boolean = false): Boolean = when (s
 private const val SEARCH_PAGE_SIZE = 20
 private const val STANDALONE_SEARCH_OWNER = "standalone-search"
 
+private class BoundSearchUiState(
+    val localResults: List<Song>,
+    val onlineResults: List<Song>,
+    val artistResults: List<CatalogArtist>,
+    val albumResults: List<CatalogAlbum>,
+    val playlistResults: List<PlatformPlaylist>,
+    val resultKind: SearchResultKind,
+    val searchError: String?,
+    val songCreditKey: CatalogSearchKey?,
+    val loadMoreError: String?,
+    val onlineLoading: Boolean,
+    val loadingMore: Boolean,
+    val hasMoreResults: Boolean,
+    val onlineEnabled: Boolean,
+    val playingOnlineId: String?,
+    val localFavoriteIds: Set<Long>,
+    val searchFavorites: Map<String, SearchFavoriteRows>,
+    val history: List<String>,
+    val sourceScope: SearchSourceScope,
+    val onlineResultKey: CatalogSearchKey?,
+    val availableSourceOptions: List<SearchSourceOption>,
+    val queryText: String,
+) {
+    val activeSourceOption: SearchSourceOption
+        get() = SearchSourceOption(sourceScope.source, sourceScope.pluginId, sourceScope.pluginName)
+}
+
+@Composable
+private fun rememberBoundSearchUiState(viewModel: SearchViewModel): BoundSearchUiState = BoundSearchUiState(
+    localResults = viewModel.localResults.collectAsStateWithLifecycle().value,
+    onlineResults = viewModel.onlineResults.collectAsStateWithLifecycle().value,
+    artistResults = viewModel.artistResults.collectAsStateWithLifecycle().value,
+    albumResults = viewModel.albumResults.collectAsStateWithLifecycle().value,
+    playlistResults = viewModel.playlistResults.collectAsStateWithLifecycle().value,
+    resultKind = viewModel.resultKind.collectAsStateWithLifecycle().value,
+    searchError = viewModel.searchError.collectAsStateWithLifecycle().value,
+    songCreditKey = viewModel.songCreditKey.collectAsStateWithLifecycle().value,
+    loadMoreError = viewModel.loadMoreError.collectAsStateWithLifecycle().value,
+    onlineLoading = viewModel.onlineLoading.collectAsStateWithLifecycle().value,
+    loadingMore = viewModel.loadingMore.collectAsStateWithLifecycle().value,
+    hasMoreResults = viewModel.hasMoreResults.collectAsStateWithLifecycle().value,
+    onlineEnabled = viewModel.onlineEnabled.collectAsStateWithLifecycle().value,
+    playingOnlineId = viewModel.playingOnlineId.collectAsStateWithLifecycle().value,
+    localFavoriteIds = viewModel.localFavoriteIds.collectAsStateWithLifecycle().value,
+    searchFavorites = viewModel.searchFavorites.collectAsStateWithLifecycle().value,
+    history = viewModel.history.collectAsStateWithLifecycle().value,
+    sourceScope = viewModel.sourceScope.collectAsStateWithLifecycle().value,
+    onlineResultKey = viewModel.onlineResultKey.collectAsStateWithLifecycle().value,
+    availableSourceOptions = viewModel.availableSourceOptions.collectAsStateWithLifecycle().value,
+    queryText = viewModel.queryText.collectAsStateWithLifecycle().value,
+)
+
+@Composable
+private fun BoundSearchResultsContent(
+    viewModel: SearchViewModel,
+    state: BoundSearchUiState,
+    modifier: Modifier,
+    onUseHistory: (String) -> Unit,
+    onPlayLocal: (Int) -> Unit,
+    onPlayOnline: (List<Song>, Int) -> Unit,
+    onAddToPlaylist: (Song, SearchFavoriteAccount?) -> Unit,
+    playlistPicker: @Composable () -> Unit,
+    onSelectKind: (SearchResultKind) -> Unit,
+    onOpenArtist: (CatalogArtist, SearchListPosition) -> Unit,
+    onOpenAlbum: (CatalogAlbum, SearchListPosition) -> Unit,
+    onOpenPlaylist: (PlatformPlaylist, SearchListPosition, CatalogSearchKey) -> Unit,
+    songReturnOwner: String?,
+    restoredSearch: SearchDetailReturn?,
+    inputAllowed: () -> Boolean = { true },
+) {
+    SearchResultsContent(
+        queryText = state.queryText,
+        resultKind = state.resultKind,
+        artistResults = state.artistResults,
+        albumResults = state.albumResults,
+        playlistResults = state.playlistResults,
+        searchError = state.searchError,
+        songCreditKey = state.songCreditKey,
+        loadMoreError = state.loadMoreError,
+        localResults = state.localResults,
+        onlineResults = state.onlineResults,
+        onlineLoading = state.onlineLoading,
+        loadingMore = state.loadingMore,
+        hasMoreResults = state.hasMoreResults,
+        onlineEnabled = state.onlineEnabled,
+        playingOnlineId = state.playingOnlineId,
+        canStartOnlinePlayback = { viewModel.playingOnlineId.value == null },
+        localFavoriteIds = state.localFavoriteIds,
+        searchFavorites = state.searchFavorites,
+        sourceScope = state.sourceScope,
+        onlineResultKey = state.onlineResultKey,
+        history = state.history,
+        modifier = modifier,
+        onClearHistory = viewModel::clearHistory,
+        onUseHistory = onUseHistory,
+        onPlayLocal = onPlayLocal,
+        onPlayOnline = onPlayOnline,
+        onToggleFavorite = viewModel::toggleFavorite,
+        prepareQishuiFavorites = viewModel::prepareQishuiSearchFavorites,
+        onPlayNext = viewModel::playNext,
+        onAddToPlaylist = onAddToPlaylist,
+        playlistPicker = playlistPicker,
+        onLoadMore = viewModel::loadMore,
+        onRetry = viewModel::retrySearch,
+        onSelectKind = onSelectKind,
+        onOpenArtist = onOpenArtist,
+        onOpenAlbum = onOpenAlbum,
+        onOpenPlaylist = onOpenPlaylist,
+        songReturnOwner = songReturnOwner,
+        prepareSongPageReturn = viewModel::prepareSongPageReturn,
+        restoredSearch = restoredSearch,
+        inputAllowed = inputAllowed,
+    )
+}
+
 @Composable
 fun SearchScreen(
     onBack: () -> Unit,
@@ -1386,28 +1499,24 @@ fun SearchScreen(
     onOpenPublicPlaylist: (PlatformPlaylist) -> Unit,
     viewModel: SearchViewModel = hiltViewModel(),
 ) {
-    val localResults by viewModel.localResults.collectAsStateWithLifecycle()
-    val onlineResults by viewModel.onlineResults.collectAsStateWithLifecycle()
-    val artistResults by viewModel.artistResults.collectAsStateWithLifecycle()
-    val albumResults by viewModel.albumResults.collectAsStateWithLifecycle()
-    val playlistResults by viewModel.playlistResults.collectAsStateWithLifecycle()
-    val resultKind by viewModel.resultKind.collectAsStateWithLifecycle()
-    val searchError by viewModel.searchError.collectAsStateWithLifecycle()
-    val songCreditKey by viewModel.songCreditKey.collectAsStateWithLifecycle()
-    val loadMoreError by viewModel.loadMoreError.collectAsStateWithLifecycle()
-    val onlineLoading by viewModel.onlineLoading.collectAsStateWithLifecycle()
-    val loadingMore by viewModel.loadingMore.collectAsStateWithLifecycle()
-    val hasMoreResults by viewModel.hasMoreResults.collectAsStateWithLifecycle()
-    val onlineEnabled by viewModel.onlineEnabled.collectAsStateWithLifecycle()
-    val playingOnlineId by viewModel.playingOnlineId.collectAsStateWithLifecycle()
-    val localFavoriteIds by viewModel.localFavoriteIds.collectAsStateWithLifecycle()
-    val searchFavorites by viewModel.searchFavorites.collectAsStateWithLifecycle()
-    val history by viewModel.history.collectAsStateWithLifecycle()
-    val sourceScope by viewModel.sourceScope.collectAsStateWithLifecycle()
-    val onlineResultKey by viewModel.onlineResultKey.collectAsStateWithLifecycle()
-    val availableSources by viewModel.availableSources.collectAsStateWithLifecycle()
-    val queryText by viewModel.queryText.collectAsStateWithLifecycle()
-    var sourceMenuExpanded by remember(sourceScope.browsingSelection) { mutableStateOf(false) }
+    val ui = rememberBoundSearchUiState(viewModel)
+    val localResults = ui.localResults
+    val resultKind = ui.resultKind
+    val sourceScope = ui.sourceScope
+    val availableSourceOptions = ui.availableSourceOptions
+    val queryText = ui.queryText
+    var sourceMenuExpanded by remember { mutableStateOf(false) }
+    val activeSourceOption = remember(sourceScope) { ui.activeSourceOption }
+    LaunchedEffect(availableSourceOptions.size) {
+        if (availableSourceOptions.size <= 1) sourceMenuExpanded = false
+    }
+    val motion = LocalSongMotion.current
+    val sourceExpandProgress by animateFloatAsState(
+        targetValue = if (sourceMenuExpanded && availableSourceOptions.size > 1) 1f else 0f,
+        animationSpec = searchSourceTrayAnimationSpec(sourceMenuExpanded, motion.spatialMotionEnabled),
+        label = "standaloneSearchSourceExpand",
+    )
+    val leftContentAlpha = searchSourceTrayLeftContentAlpha(sourceExpandProgress)
 
     val focusRequester = remember { FocusRequester() }
     val keyboard = LocalSoftwareKeyboardController.current
@@ -1418,7 +1527,7 @@ fun SearchScreen(
     fun openCatalogResult(itemKey: String, position: SearchListPosition,
         key: CatalogSearchKey = sourceScope.key(queryText, resultKind), open: () -> Unit) {
         if (!viewModel.isCurrentCatalogResult(key, itemKey)) return
-        val origin = SearchDetailReturn(STANDALONE_SEARCH_OWNER, key, sourceScope.browsingSelection, position)
+        val origin = SearchDetailReturn(STANDALONE_SEARCH_OWNER, key, sourceScope.selectionKey, position)
         viewModel.rememberQuery(queryText)
         keyboard?.hide()
         open()
@@ -1457,57 +1566,70 @@ fun SearchScreen(
                         tint = MaterialTheme.colorScheme.onSurface,
                     )
                 }
-                OutlinedTextField(
-                    value = queryText,
-                    onValueChange = viewModel::setQuery,
-                    singleLine = true,
-                    placeholder = { Text(searchPlaceholder(sourceScope.source, sourceScope.pluginName)) },
-                    leadingIcon = { Icon(Icons.Filled.Search, contentDescription = null) },
-                    trailingIcon = {
-                        SearchSourceSelector(
-                            selectedSource = sourceScope.source,
-                            onSelect = viewModel::setSelectedSource,
-                            expanded = sourceMenuExpanded,
-                            onExpandedChange = { sourceMenuExpanded = it },
-                            availableSources = availableSources,
-                            pluginSourceName = sourceScope.pluginName,
-                            pluginSourceId = sourceScope.pluginId,
-                            browsingSourceLocked = sourceScope.browsingSelection != null,
-                        )
-                    },
-                    keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search),
-                    keyboardActions = KeyboardActions(onSearch = {
-                        viewModel.rememberQuery(queryText)
-                        viewModel.submitQuery(queryText)
-                    }),
-                    modifier = Modifier.weight(1f).padding(end = 12.dp).focusRequester(focusRequester),
-                )
+                Box(
+                    modifier = Modifier.weight(1f).padding(end = 12.dp),
+                    contentAlignment = Alignment.CenterEnd,
+                ) {
+                    OutlinedTextField(
+                        value = queryText,
+                        onValueChange = { next ->
+                            if (sourceMenuExpanded) sourceMenuExpanded = false
+                            viewModel.setQuery(next)
+                        },
+                        singleLine = true,
+                        textStyle = MaterialTheme.typography.bodyLarge.copy(
+                            color = MaterialTheme.colorScheme.onSurface.copy(alpha = leftContentAlpha),
+                        ),
+                        placeholder = {
+                            Text(
+                                text = searchPlaceholder(sourceScope),
+                                modifier = Modifier.graphicsLayer {
+                                    alpha = leftContentAlpha
+                                    translationX = -10.dp.toPx() * sourceExpandProgress.coerceIn(0f, 1f)
+                                },
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        },
+                        leadingIcon = {
+                            Icon(
+                                Icons.Filled.Search,
+                                contentDescription = null,
+                                modifier = Modifier.graphicsLayer {
+                                    alpha = leftContentAlpha
+                                    translationX = -10.dp.toPx() * sourceExpandProgress.coerceIn(0f, 1f)
+                                },
+                            )
+                        },
+                        trailingIcon = { Spacer(Modifier.size(PageHeaderMetrics.TouchSize)) },
+                        keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search),
+                        keyboardActions = KeyboardActions(onSearch = {
+                            sourceMenuExpanded = false
+                            viewModel.rememberQuery(queryText)
+                            viewModel.submitQuery(queryText)
+                        }),
+                        modifier = Modifier.fillMaxWidth().focusRequester(focusRequester),
+                    )
+                    InlineSearchSourceSwitcher(
+                        selectedOption = activeSourceOption,
+                        availableOptions = availableSourceOptions,
+                        expanded = sourceMenuExpanded,
+                        expandProgress = sourceExpandProgress,
+                        onExpandedChange = { open ->
+                            sourceMenuExpanded = open && availableSourceOptions.size > 1
+                        },
+                        onSelect = viewModel::selectSearchSource,
+                        iconSize = 25.dp,
+                        slotHeight = PageHeaderMetrics.TouchSize,
+                        modifier = Modifier.fillMaxWidth().padding(horizontal = 4.dp),
+                    )
+                }
             }
 
-            SearchResultsContent(
-                queryText = queryText,
-                resultKind = resultKind,
-                artistResults = artistResults,
-                albumResults = albumResults,
-                playlistResults = playlistResults,
-                searchError = searchError,
-                songCreditKey = songCreditKey,
-                loadMoreError = loadMoreError,
-                localResults = localResults,
-                onlineResults = onlineResults,
-                onlineLoading = onlineLoading,
-                loadingMore = loadingMore,
-                hasMoreResults = hasMoreResults,
-                onlineEnabled = onlineEnabled,
-                playingOnlineId = playingOnlineId,
-                canStartOnlinePlayback = { viewModel.playingOnlineId.value == null },
-                localFavoriteIds = localFavoriteIds,
-                searchFavorites = searchFavorites,
-                sourceScope = sourceScope,
-                onlineResultKey = onlineResultKey,
-                history = history,
+            BoundSearchResultsContent(
+                viewModel = viewModel,
+                state = ui,
                 modifier = Modifier.fillMaxSize(),
-                onClearHistory = viewModel::clearHistory,
                 onUseHistory = { query ->
                     viewModel.submitQuery(query)
                     viewModel.rememberQuery(query)
@@ -1520,16 +1642,11 @@ fun SearchScreen(
                     viewModel.rememberQuery(queryText)
                     viewModel.playOnline(list, index, onOpenPlayer)
                 },
-                onToggleFavorite = viewModel::toggleFavorite,
-                prepareQishuiFavorites = viewModel::prepareQishuiSearchFavorites,
-                onPlayNext = viewModel::playNext,
                 onAddToPlaylist = { song, account ->
                     keyboard?.hide()
                     viewModel.openPlaylistPicker(song, account)
                 },
                 playlistPicker = { SearchPlaylistPicker(viewModel) },
-                onLoadMore = viewModel::loadMore,
-                onRetry = viewModel::retrySearch,
                 onSelectKind = viewModel::setResultKind,
                 onOpenArtist = { artist, position ->
                     openCatalogResult(artist.stableKey, position) { catalogNavigation.openArtist(artist) }
@@ -1541,7 +1658,6 @@ fun SearchScreen(
                     openCatalogResult(playlist.searchResultKey, position, key) { onOpenPublicPlaylist(playlist) }
                 },
                 songReturnOwner = STANDALONE_SEARCH_OWNER,
-                prepareSongPageReturn = viewModel::prepareSongPageReturn,
                 restoredSearch = restoredSearch,
             )
         }
@@ -1597,27 +1713,13 @@ internal fun SearchGlassOverlay(
     sourceKey: String? = null,
     restoredSearch: SearchDetailReturn? = null,
 ) {
-    val localResults by viewModel.localResults.collectAsStateWithLifecycle()
-    val onlineResults by viewModel.onlineResults.collectAsStateWithLifecycle()
-    val artistResults by viewModel.artistResults.collectAsStateWithLifecycle()
-    val albumResults by viewModel.albumResults.collectAsStateWithLifecycle()
-    val playlistResults by viewModel.playlistResults.collectAsStateWithLifecycle()
-    val resultKind by viewModel.resultKind.collectAsStateWithLifecycle()
-    val searchError by viewModel.searchError.collectAsStateWithLifecycle()
-    val songCreditKey by viewModel.songCreditKey.collectAsStateWithLifecycle()
-    val loadMoreError by viewModel.loadMoreError.collectAsStateWithLifecycle()
-    val onlineLoading by viewModel.onlineLoading.collectAsStateWithLifecycle()
-    val loadingMore by viewModel.loadingMore.collectAsStateWithLifecycle()
-    val hasMoreResults by viewModel.hasMoreResults.collectAsStateWithLifecycle()
-    val onlineEnabled by viewModel.onlineEnabled.collectAsStateWithLifecycle()
-    val playingOnlineId by viewModel.playingOnlineId.collectAsStateWithLifecycle()
-    val localFavoriteIds by viewModel.localFavoriteIds.collectAsStateWithLifecycle()
-    val searchFavorites by viewModel.searchFavorites.collectAsStateWithLifecycle()
-    val history by viewModel.history.collectAsStateWithLifecycle()
-    val sourceScope by viewModel.sourceScope.collectAsStateWithLifecycle()
-    val onlineResultKey by viewModel.onlineResultKey.collectAsStateWithLifecycle()
-    val availableSources by viewModel.availableSources.collectAsStateWithLifecycle()
-    val queryText by viewModel.queryText.collectAsStateWithLifecycle()
+    val ui = rememberBoundSearchUiState(viewModel)
+    val localResults = ui.localResults
+    val resultKind = ui.resultKind
+    val sourceScope = ui.sourceScope
+    val availableSourceOptions = ui.availableSourceOptions
+    val queryText = ui.queryText
+    val activeSourceOption = remember(sourceScope) { ui.activeSourceOption }
     val focusRequester = remember { FocusRequester() }
     val keyboard = LocalSoftwareKeyboardController.current
     val focusManager = LocalFocusManager.current
@@ -1660,7 +1762,7 @@ internal fun SearchGlassOverlay(
         }
         onDispose { reopenController?.unbind(panelMotion) }
     }
-    var sourceMenuExpanded by remember(sourceScope.browsingSelection) { mutableStateOf(false) }
+    var sourceMenuExpanded by remember { mutableStateOf(false) }
     val fieldInk = if (compactSourceSelector) playbackGlassForegroundColor(ClearGlassInk) else ClearGlassInk
     val fieldSecondaryInk = if (compactSourceSelector) playbackGlassForegroundColor(ClearGlassSecondaryInk) else ClearGlassSecondaryInk
     val sourceSelectorInputAllowed by remember(panelMotion, compactSourceSelector) {
@@ -1668,9 +1770,15 @@ internal fun SearchGlassOverlay(
             !panelMotion.closing && (!compactSourceSelector || panelMotion.visualProgress >= .12f)
         }
     }
-    LaunchedEffect(sourceSelectorInputAllowed) {
-        if (!sourceSelectorInputAllowed) sourceMenuExpanded = false
+    LaunchedEffect(sourceSelectorInputAllowed, availableSourceOptions.size) {
+        if (!sourceSelectorInputAllowed || availableSourceOptions.size <= 1) sourceMenuExpanded = false
     }
+    val sourceExpandProgress by animateFloatAsState(
+        targetValue = if (sourceMenuExpanded && sourceSelectorInputAllowed && availableSourceOptions.size > 1) 1f else 0f,
+        animationSpec = searchSourceTrayAnimationSpec(sourceMenuExpanded, motion.spatialMotionEnabled),
+        label = "overlaySearchSourceExpand",
+    )
+    val leftContentAlpha = searchSourceTrayLeftContentAlpha(sourceExpandProgress)
 
     DisposableEffect(Unit) {
         onDispose {
@@ -1696,7 +1804,7 @@ internal fun SearchGlassOverlay(
     fun openCatalogResult(itemKey: String, position: SearchListPosition,
         key: CatalogSearchKey = sourceScope.key(queryText, resultKind), open: () -> Unit) {
         if (!viewModel.isCurrentCatalogResult(key, itemKey)) return
-        val origin = sourceKey?.let { SearchDetailReturn(it, key, sourceScope.browsingSelection, position) }
+        val origin = sourceKey?.let { SearchDetailReturn(it, key, sourceScope.selectionKey, position) }
         viewModel.rememberQuery(queryText)
         close {
             if (viewModel.isCurrentCatalogResult(key, itemKey)) {
@@ -1774,7 +1882,9 @@ internal fun SearchGlassOverlay(
                                         maxDistance = maxDistance,
                                         touchSlop = viewConfiguration.touchSlop,
                                     )
-                                ) close()
+                                ) {
+                                    if (sourceMenuExpanded) sourceMenuExpanded = false else close()
+                                }
                                 break
                             }
                         }
@@ -1822,7 +1932,7 @@ internal fun SearchGlassOverlay(
                     // The persistent Root lens now owns this field's browsing content/input.
                     Spacer(Modifier.fillMaxWidth().height(searchFieldHeight))
                 } else {
-                Row(
+                Box(
                     modifier = Modifier
                         .padding(start = searchFieldStartInset, end = searchFieldEndInset)
                         .fillMaxWidth()
@@ -1835,104 +1945,131 @@ internal fun SearchGlassOverlay(
                             indication = null,
                             enabled = panelMotion.canReopen,
                         ) {
-                            if (panelMotion.reopen()) {
+                            if (sourceMenuExpanded) {
+                                sourceMenuExpanded = false
+                            } else if (panelMotion.reopen()) {
                                 focusRequester.requestFocus()
                                 keyboard?.show()
                             }
-                        }
-                        .padding(start = 14.dp, end = if (compactSourceSelector) 0.dp else 14.dp),
-                    verticalAlignment = Alignment.CenterVertically,
+                        },
                 ) {
-                    Icon(
-                        Icons.Filled.Search,
-                        contentDescription = null,
-                        tint = fieldSecondaryInk,
-                        modifier = Modifier.size(PageHeaderMetrics.IconSize),
-                    )
-                    Spacer(Modifier.width(PageHeaderMetrics.ButtonContentGap))
-                    BasicTextField(
-                        value = queryText,
-                        onValueChange = viewModel::setQuery,
+                    Row(
                         modifier = Modifier
-                            .weight(1f)
-                            .testTag("search_input")
-                            .pointerInput(panelMotion) {
-                                awaitEachGesture {
-                                    // Observe explicit contact before BasicTextField consumes it.
-                                    // Automatic focus must not reverse an accepted dismissal.
-                                    awaitFirstDown(
-                                        requireUnconsumed = false,
-                                        pass = androidx.compose.ui.input.pointer.PointerEventPass.Initial,
-                                    )
-                                    if (panelMotion.closing && panelMotion.canReopen && panelMotion.reopen()) {
-                                        focusRequester.requestFocus()
-                                        keyboard?.show()
+                            .matchParentSize()
+                            .padding(
+                                start = 14.dp,
+                                end = if (compactSourceSelector) PageHeaderMetrics.TouchSize else 56.dp,
+                            )
+                            .graphicsLayer {
+                                alpha = leftContentAlpha
+                                val shift = sourceExpandProgress.coerceIn(0f, 1f)
+                                translationX = -10.dp.toPx() * shift
+                                val scale = 1f - 0.04f * shift
+                                scaleX = scale
+                                scaleY = scale
+                            },
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Icon(
+                            Icons.Filled.Search,
+                            contentDescription = null,
+                            tint = fieldSecondaryInk,
+                            modifier = Modifier.size(PageHeaderMetrics.IconSize),
+                        )
+                        Spacer(Modifier.width(PageHeaderMetrics.ButtonContentGap))
+                        BasicTextField(
+                            value = queryText,
+                            onValueChange = { next ->
+                                if (sourceMenuExpanded) sourceMenuExpanded = false
+                                viewModel.setQuery(next)
+                            },
+                            modifier = Modifier
+                                .weight(1f)
+                                .testTag("search_input")
+                                .pointerInput(panelMotion) {
+                                    awaitEachGesture {
+                                        // Observe explicit contact before BasicTextField consumes it.
+                                        // Automatic focus must not reverse an accepted dismissal.
+                                        awaitFirstDown(
+                                            requireUnconsumed = false,
+                                            pass = androidx.compose.ui.input.pointer.PointerEventPass.Initial,
+                                        )
+                                        if (panelMotion.closing && panelMotion.canReopen && panelMotion.reopen()) {
+                                            focusRequester.requestFocus()
+                                            keyboard?.show()
+                                        }
                                     }
                                 }
-                            }
-                            .focusRequester(focusRequester)
-                            .onFocusChanged { focus ->
-                                if (focus.isFocused && !panelMotion.closing) panelMotion.reopen()
-                            },
-                        enabled = panelMotion.canReopen,
-                        singleLine = true,
-                        textStyle = MaterialTheme.typography.bodyMedium.copy(
-                            fontSize = PageHeaderMetrics.ButtonLabelSize,
-                            lineHeight = PageHeaderMetrics.ButtonLabelLineHeight,
-                            color = songTextColor(fieldInk),
-                        ),
-                        cursorBrush = SolidColor((if (compactSourceSelector) fieldInk else Color.White).copy(alpha = 0.92f)),
-                        keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search),
-                        keyboardActions = KeyboardActions(onSearch = {
-                            viewModel.rememberQuery(queryText)
-                            viewModel.submitQuery(queryText)
-                        }),
-                        decorationBox = { innerTextField ->
-                            Box(contentAlignment = Alignment.CenterStart) {
-                                if (queryText.isBlank()) {
-                                    Text(
-                                        text = searchPlaceholder(sourceScope.source, sourceScope.pluginName),
-                                        style = MaterialTheme.typography.bodyMedium.copy(
-                                            fontSize = PageHeaderMetrics.ButtonLabelSize,
-                                            lineHeight = PageHeaderMetrics.ButtonLabelLineHeight,
-                                        ),
-                                        // 与主页关闭态完全同亮度，切换成输入控件时不闪。
-                                        color = fieldSecondaryInk,
-                                        maxLines = 1,
-                                        overflow = TextOverflow.Ellipsis,
-                                    )
+                                .focusRequester(focusRequester)
+                                .onFocusChanged { focus ->
+                                    if (focus.isFocused && !panelMotion.closing) panelMotion.reopen()
+                                },
+                            enabled = panelMotion.canReopen,
+                            singleLine = true,
+                            textStyle = MaterialTheme.typography.bodyMedium.copy(
+                                fontSize = PageHeaderMetrics.ButtonLabelSize,
+                                lineHeight = PageHeaderMetrics.ButtonLabelLineHeight,
+                                color = songTextColor(fieldInk),
+                            ),
+                            cursorBrush = SolidColor((if (compactSourceSelector) fieldInk else Color.White).copy(alpha = 0.92f)),
+                            keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search),
+                            keyboardActions = KeyboardActions(onSearch = {
+                                sourceMenuExpanded = false
+                                viewModel.rememberQuery(queryText)
+                                viewModel.submitQuery(queryText)
+                            }),
+                            decorationBox = { innerTextField ->
+                                Box(contentAlignment = Alignment.CenterStart) {
+                                    if (queryText.isBlank()) {
+                                        Text(
+                                            text = searchPlaceholder(sourceScope),
+                                            style = MaterialTheme.typography.bodyMedium.copy(
+                                                fontSize = PageHeaderMetrics.ButtonLabelSize,
+                                                lineHeight = PageHeaderMetrics.ButtonLabelLineHeight,
+                                            ),
+                                            // 与主页关闭态完全同亮度，切换成输入控件时不闪。
+                                            color = fieldSecondaryInk,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis,
+                                        )
+                                    }
+                                    innerTextField()
                                 }
-                                innerTextField()
+                            },
+                        )
+                    }
+                    InlineSearchSourceSwitcher(
+                        selectedOption = activeSourceOption,
+                        availableOptions = availableSourceOptions,
+                        expanded = sourceMenuExpanded && sourceSelectorInputAllowed,
+                        expandProgress = sourceExpandProgress,
+                        onExpandedChange = { open ->
+                            if (!open || (sourceSelectorInputAllowed && availableSourceOptions.size > 1)) {
+                                sourceMenuExpanded = open
                             }
                         },
+                        onSelect = viewModel::selectSearchSource,
+                        enabled = sourceSelectorInputAllowed,
+                        iconSize = if (compactSourceSelector) PageHeaderMetrics.IconSize else 25.dp,
+                        slotHeight = searchFieldHeight,
+                        anchorIconModifier = if (compactSourceSelector) Modifier.drawWithContent {
+                            val pose = searchSourceIconPose(panelMotion.visualProgress)
+                            val offsetY = pose.offsetYDp.dp.toPx()
+                            withTransform({
+                                translate(0f, offsetY)
+                                scale(pose.scaleX, pose.scaleY, center)
+                            }) { this@drawWithContent.drawContent() }
+                        } else Modifier,
+                        anchorContainerModifier = if (compactSourceSelector) Modifier.graphicsLayer {
+                            // This slot is present from the first frame. Its sharp icon
+                            // follows the same panel clock instead of mounting at p=1.
+                            val t = ((panelMotion.visualProgress - .04f) / .56f).coerceIn(0f, 1f)
+                            alpha = t * t * (3f - 2f * t)
+                        } else Modifier,
+                        modifier = Modifier
+                            .align(Alignment.CenterEnd)
+                            .padding(end = if (compactSourceSelector) 0.dp else 10.dp),
                     )
-                        SearchSourceSelector(
-                            selectedSource = sourceScope.source,
-                            onSelect = viewModel::setSelectedSource,
-                            expanded = sourceMenuExpanded && sourceSelectorInputAllowed,
-                            onExpandedChange = { if (!it || sourceSelectorInputAllowed) sourceMenuExpanded = it },
-                            availableSources = availableSources,
-                            pluginSourceName = sourceScope.pluginName,
-                            pluginSourceId = sourceScope.pluginId,
-                            browsingSourceLocked = sourceScope.browsingSelection != null,
-                            compact = compactSourceSelector,
-                            enabled = sourceSelectorInputAllowed,
-                            ownerInline = sourceKey != null,
-                            iconModifier = if (compactSourceSelector) Modifier.drawWithContent {
-                                val pose = searchSourceIconPose(panelMotion.visualProgress)
-                                val offsetY = pose.offsetYDp.dp.toPx()
-                                withTransform({
-                                    translate(0f, offsetY)
-                                    scale(pose.scaleX, pose.scaleY, center)
-                                }) { this@drawWithContent.drawContent() }
-                            } else Modifier,
-                            modifier = if (compactSourceSelector) Modifier.size(48.dp).graphicsLayer {
-                                // This slot is present from the first frame. Its sharp icon
-                                // follows the same panel clock instead of mounting at p=1.
-                                val t = ((panelMotion.visualProgress - .04f) / .56f).coerceIn(0f, 1f)
-                                alpha = t * t * (3f - 2f * t)
-                            } else Modifier,
-                        )
                 }
                 }
                 }
@@ -1969,31 +2106,12 @@ internal fun SearchGlassOverlay(
                     resultsSurface {
                         // The shared overlay samples Home and gives only the results and
                         // their nested controls the Mini's optics and matching foreground.
-                        SearchResultsContent(
-                            queryText = queryText,
-                            resultKind = resultKind,
-                            artistResults = artistResults,
-                            albumResults = albumResults,
-                            playlistResults = playlistResults,
-                            searchError = searchError,
-                            songCreditKey = songCreditKey,
-                            loadMoreError = loadMoreError,
-                            localResults = localResults,
-                            onlineResults = onlineResults,
-                            onlineLoading = onlineLoading,
-                            loadingMore = loadingMore,
-                            hasMoreResults = hasMoreResults,
-                            onlineEnabled = onlineEnabled,
-                            playingOnlineId = playingOnlineId,
-                            canStartOnlinePlayback = { viewModel.playingOnlineId.value == null },
-                            localFavoriteIds = localFavoriteIds,
-                            searchFavorites = searchFavorites,
-                            sourceScope = sourceScope,
-                            onlineResultKey = onlineResultKey,
-                            history = history,
+                        BoundSearchResultsContent(
+                            viewModel = viewModel,
+                            state = ui,
                             modifier = Modifier.fillMaxWidth().heightIn(min = 132.dp, max = SearchResultsMaxHeight),
-                            onClearHistory = viewModel::clearHistory,
                             onUseHistory = { query ->
+                                sourceMenuExpanded = false
                                 viewModel.submitQuery(query)
                                 viewModel.rememberQuery(query)
                                 focusRequester.requestFocus()
@@ -2008,9 +2126,6 @@ internal fun SearchGlassOverlay(
                                     close(onOpenPlayer)
                                 }
                             },
-                            onToggleFavorite = viewModel::toggleFavorite,
-                            prepareQishuiFavorites = viewModel::prepareQishuiSearchFavorites,
-                            onPlayNext = viewModel::playNext,
                             onAddToPlaylist = { song, account ->
                                 keyboard?.hide()
                                 viewModel.openPlaylistPicker(song, account)
@@ -2018,9 +2133,10 @@ internal fun SearchGlassOverlay(
                             playlistPicker = {
                                 SearchPlaylistPicker(viewModel, inputAllowed = { !panelMotion.closing && !currentReturningToBrowse })
                             },
-                            onLoadMore = viewModel::loadMore,
-                            onRetry = viewModel::retrySearch,
-                            onSelectKind = viewModel::setResultKind,
+                            onSelectKind = { kind ->
+                                sourceMenuExpanded = false
+                                viewModel.setResultKind(kind)
+                            },
                             onOpenArtist = { artist, position ->
                                 openCatalogResult(artist.stableKey, position) { catalogNavigation.openArtist(artist) }
                             },
@@ -2031,7 +2147,6 @@ internal fun SearchGlassOverlay(
                                 openCatalogResult(playlist.searchResultKey, position, key) { onOpenPublicPlaylist(playlist) }
                             },
                             songReturnOwner = sourceKey,
-                            prepareSongPageReturn = viewModel::prepareSongPageReturn,
                             restoredSearch = restoredSearch,
                             inputAllowed = { !panelMotion.closing && !currentReturningToBrowse },
                         )
@@ -2329,7 +2444,7 @@ private fun SearchResultsContent(
                                     preparePageReturn = songReturnOwner?.let { owner ->
                                         {
                                             if (inputAllowed()) prepareSongPageReturn(song,
-                                                SearchDetailReturn(owner, currentKey, sourceScope.browsingSelection, position()))
+                                                SearchDetailReturn(owner, currentKey, sourceScope.selectionKey, position()))
                                             else null
                                         }
                                     },
@@ -2521,31 +2636,12 @@ internal val searchSourceOptions = listOf(
     MusicSource.LOCAL,
 )
 
-internal fun resolveSearchSourceOptions(
-    onlyLoggedIn: Boolean,
-    loggedInSources: Set<MusicSource>,
-): List<MusicSource> = if (onlyLoggedIn) {
-    searchSourceOptions.filter { it == MusicSource.LOCAL || it in loggedInSources }
-} else {
-    searchSourceOptions
-}
-
-internal fun visibleSearchSourceOptions(
-    sourceOptions: List<MusicSource>,
-    hasSearchablePlugin: Boolean,
-): List<MusicSource> {
-    val builtIn = sourceOptions.filter { it != MusicSource.PLUGIN }
-    return if (hasSearchablePlugin) builtIn.toMutableList().apply {
-        add(indexOf(MusicSource.LOCAL).coerceAtLeast(0), MusicSource.PLUGIN)
-    } else builtIn
-}
-
-internal fun fallbackSearchSource(
-    selectedSource: MusicSource,
-    availableSources: List<MusicSource>,
-): MusicSource = selectedSource.takeIf { it in availableSources }
-    ?: availableSources.firstOrNull()
-    ?: MusicSource.LOCAL
+internal fun searchPlaceholder(scope: SearchSourceScope): String =
+    if (scope.browsingSelection == null && scope.unavailableMessage != null) {
+        "请先登录搜索源..."
+    } else {
+        searchPlaceholder(scope.source, scope.pluginName)
+    }
 
 fun searchPlaceholder(source: MusicSource, pluginSourceName: String? = null): String = when (source) {
     MusicSource.NETEASE -> "搜索网易云音乐..."
@@ -2558,139 +2654,194 @@ fun searchPlaceholder(source: MusicSource, pluginSourceName: String? = null): St
     MusicSource.PLUGIN -> pluginSourceName?.let { "搜索${it}..." } ?: "搜索已启用的插件音源..."
 }
 
+private fun searchSourceTrayAnimationSpec(
+    expanding: Boolean,
+    spatialMotion: Boolean,
+): androidx.compose.animation.core.AnimationSpec<Float> = when {
+    !spatialMotion -> tween(durationMillis = 160)
+    expanding -> spring(dampingRatio = 0.56f, stiffness = 340f, visibilityThreshold = 0.001f)
+    else -> spring(dampingRatio = 0.76f, stiffness = 460f, visibilityThreshold = 0.001f)
+}
+
 @Composable
-fun SearchSourceSelector(
-    selectedSource: MusicSource,
-    onSelect: (MusicSource) -> Unit,
+internal fun InlineSearchSourceSwitcher(
+    selectedOption: SearchSourceOption,
+    availableOptions: List<SearchSourceOption>,
     expanded: Boolean,
+    expandProgress: Float,
     onExpandedChange: (Boolean) -> Unit,
-    availableSources: List<MusicSource> = searchSourceOptions,
+    onSelect: (SearchSourceOption) -> Unit,
     modifier: Modifier = Modifier,
-    compact: Boolean = false,
     enabled: Boolean = true,
-    ownerInline: Boolean = false,
-    pluginSourceName: String? = null,
-    browsingSourceLocked: Boolean = false,
-    pluginSourceId: String? = null,
-    iconModifier: Modifier = Modifier,
+    iconSize: Dp = PageHeaderMetrics.IconSize,
+    slotHeight: Dp = PageHeaderMetrics.TouchSize,
+    anchorIconModifier: Modifier = Modifier,
+    anchorContainerModifier: Modifier = Modifier,
 ) {
-    if (browsingSourceLocked) {
-        val size = if (compact) PageHeaderMetrics.TouchSize else 36.dp
-        val iconSize = if (compact) PageHeaderMetrics.IconSize else 27.dp
-        Box(modifier.size(size).testTag("search_active_source"), contentAlignment = Alignment.Center) {
-            SearchSourceIcon(selectedSource, Modifier.size(iconSize).then(iconModifier),
-                pluginSourceName = pluginSourceName, pluginSourceId = pluginSourceId)
-        }
-        return
+    val canExpand = availableOptions.size > 1
+    var frozenOptions by remember { mutableStateOf<List<SearchSourceOption>>(emptyList()) }
+    val orderedFromLive = remember(availableOptions, selectedOption.selectionKey) {
+        val active = availableOptions.firstOrNull { it.selectionKey == selectedOption.selectionKey }
+            ?: selectedOption
+        availableOptions.filterNot { it.selectionKey == active.selectionKey } + active
     }
-    if (compact) {
-        Box(modifier) {
-            IconButton(
-                onClick = { onExpandedChange(!expanded) },
-                enabled = enabled,
-                elasticTap = true,
-                modifier = Modifier.size(PageHeaderMetrics.TouchSize).testTag("topbar_search_source"),
-            ) {
-                SearchSourceIcon(selectedSource, Modifier.size(PageHeaderMetrics.IconSize).then(iconModifier), animateChanges = true,
-                    pluginSourceName = pluginSourceName, pluginSourceId = pluginSourceId)
-            }
-            // A retiring search must not leave a separate focusable Popup or
-            // owner menu alive after its complete input body has been withdrawn.
-            if (!ownerInline || enabled) LiquidGlassDropdownMenu(
-                expanded = expanded,
-                onDismissRequest = { onExpandedChange(false) },
-                modifier = Modifier.width((48 * availableSources.size).dp).height(48.dp),
-                alignToAnchorEnd = true,
-                expandToLeft = true,
-                // The opener is a bare logo inside the search glass, with no outside shadow.
-                sourceShadowElevationDp = 0f,
-                paneTitle = "选择搜索音源",
-                ownerInline = ownerInline,
-            ) {
-                val requestImmediate = LocalGlassMenuImmediate.current
-                // Freeze order for the complete menu lifetime, including its returning frames.
-                val orderedSources = remember {
-                    availableSources.filterNot { it == selectedSource } +
-                        availableSources.filter { it == selectedSource }
+    LaunchedEffect(expanded, availableOptions) {
+        if (expanded) frozenOptions = orderedFromLive
+    }
+    LaunchedEffect(expanded, expandProgress <= 0.002f) {
+        if (!expanded && expandProgress <= 0.002f) frozenOptions = emptyList()
+    }
+    val trayVisible = expanded || expandProgress > 0.002f
+    val displayedOptions = if (trayVisible) frozenOptions.ifEmpty { orderedFromLive } else listOf(selectedOption)
+    val density = LocalDensity.current
+
+    BoxWithConstraints(
+        modifier = modifier.fillMaxWidth().height(slotHeight),
+        contentAlignment = Alignment.CenterEnd,
+    ) {
+        if (availableOptions.isEmpty()) {
+            Spacer(Modifier.align(Alignment.CenterEnd).size(slotHeight))
+            return@BoxWithConstraints
+        }
+        if (!trayVisible) {
+            if (!canExpand) {
+                Box(
+                    modifier = Modifier
+                        .align(Alignment.CenterEnd)
+                        .size(slotHeight)
+                        .then(anchorContainerModifier)
+                        .testTag("topbar_search_source"),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    SearchSourceIcon(
+                        source = selectedOption.source,
+                        modifier = Modifier.size(iconSize).then(anchorIconModifier),
+                        animateChanges = true,
+                        pluginSourceName = selectedOption.pluginName,
+                        pluginSourceId = selectedOption.pluginId,
+                    )
                 }
-                CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Ltr) {
-                    Row(Modifier.horizontalScroll(rememberScrollState(), reverseScrolling = true),
-                        verticalAlignment = Alignment.CenterVertically) {
-                        orderedSources.forEach { source ->
-                            key(source) {
+            } else {
+                IconButton(
+                    onClick = { if (enabled) onExpandedChange(true) },
+                    enabled = enabled,
+                    elasticTap = true,
+                    modifier = Modifier
+                        .align(Alignment.CenterEnd)
+                        .size(slotHeight)
+                        .then(anchorContainerModifier)
+                        .testTag("topbar_search_source"),
+                ) {
+                    SearchSourceIcon(
+                        source = selectedOption.source,
+                        modifier = Modifier.size(iconSize).then(anchorIconModifier),
+                        animateChanges = true,
+                        pluginSourceName = selectedOption.pluginName,
+                        pluginSourceId = selectedOption.pluginId,
+                    )
+                }
+            }
+            return@BoxWithConstraints
+        }
+
+        val count = displayedOptions.size.coerceAtLeast(1)
+        val horizontalReserve = 8.dp
+        val naturalSlot = slotHeight
+        val fittedSlot = if (naturalSlot * count <= maxWidth - horizontalReserve) {
+            naturalSlot
+        } else {
+            ((maxWidth - horizontalReserve) / count).coerceAtLeast(42.dp)
+        }
+        val needsScroll = fittedSlot * count > maxWidth - horizontalReserve
+        val slotStepPx = with(density) { fittedSlot.toPx() }
+
+        if (expanded) {
+            Box(
+                modifier = Modifier
+                    .matchParentSize()
+                    .clickable(
+                        interactionSource = remember { MutableInteractionSource() },
+                        indication = null,
+                    ) { onExpandedChange(false) },
+            )
+        }
+
+        val rowModifier = Modifier
+            .align(Alignment.CenterEnd)
+            .fillMaxWidth()
+            .height(slotHeight)
+
+        Box(modifier = rowModifier, contentAlignment = Alignment.CenterEnd) {
+            CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Ltr) {
+                Row(
+                    modifier = if (needsScroll) {
+                        Modifier.horizontalScroll(rememberScrollState(), reverseScrolling = true)
+                    } else {
+                        Modifier
+                    },
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    displayedOptions.forEachIndexed { index, option ->
+                        key(option.selectionKey) {
+                            val distFromRight = displayedOptions.lastIndex - index
+                            val isAnchor = distFromRight == 0
+                            val shownOption = if (isAnchor && !expanded) selectedOption else option
+                            val isSelected = if (expanded) {
+                                option.selectionKey == selectedOption.selectionKey
+                            } else {
+                                isAnchor
+                            }
+                            val pose = searchSourceTrayItemPose(expandProgress, distFromRight, slotStepPx)
+                            val optionTag = if (option.source == MusicSource.PLUGIN && !option.pluginId.isNullOrBlank()) {
+                                "topbar_search_source_option_PLUGIN_${option.pluginId}"
+                            } else {
+                                "topbar_search_source_option_${option.source.name}"
+                            }
+                            Box(
+                                modifier = Modifier
+                                    .width(fittedSlot)
+                                    .height(slotHeight)
+                                    .zIndex(if (isAnchor) 2f else 1f - distFromRight * 0.05f)
+                                    .graphicsLayer {
+                                        translationX = pose.translationXPx
+                                        scaleX = pose.scaleX
+                                        scaleY = pose.scaleY
+                                        alpha = pose.alpha
+                                    },
+                                contentAlignment = Alignment.Center,
+                            ) {
                                 IconButton(
-                                    enabled = enabled && source in availableSources,
+                                    enabled = enabled && (expanded || isAnchor),
                                     elasticTap = true,
-                                    modifier = Modifier.size(48.dp)
-                                        .testTag("topbar_search_source_option_${source.name}")
-                                        .semantics { selected = source == selectedSource },
+                                    modifier = Modifier
+                                        .fillMaxSize()
+                                        .then(if (isAnchor) anchorContainerModifier else Modifier)
+                                        .testTag(if (expanded) optionTag else "topbar_search_source")
+                                        .semantics { selected = isSelected },
                                     onClick = {
-                                        // Submit the real source now; the owner still finishes its visual close.
-                                        if (requestImmediate == null) {
-                                            onSelect(source)
+                                        if (expanded) {
+                                            if (option.selectionKey != selectedOption.selectionKey) {
+                                                onSelect(option)
+                                            }
                                             onExpandedChange(false)
-                                        } else requestImmediate { onSelect(source) }
+                                        } else if (canExpand && enabled) {
+                                            onExpandedChange(true)
+                                        }
                                     },
                                 ) {
-                                    SearchSourceIcon(source, Modifier.size(PageHeaderMetrics.IconSize),
-                                        pluginSourceName = pluginSourceName, pluginSourceId = pluginSourceId)
+                                    SearchSourceIcon(
+                                        source = shownOption.source,
+                                        modifier = Modifier.size(iconSize).then(if (isAnchor) anchorIconModifier else Modifier),
+                                        animateChanges = isAnchor,
+                                        pluginSourceName = shownOption.pluginName,
+                                        pluginSourceId = shownOption.pluginId,
+                                    )
                                 }
                             }
                         }
                     }
                 }
             }
-        }
-        return
-    }
-    val motion = LocalSongMotion.current
-    Row(modifier = modifier, verticalAlignment = Alignment.CenterVertically) {
-        AnimatedVisibility(
-            visible = expanded,
-            enter = if (motion.spatialMotionEnabled) {
-                fadeIn(animationSpec = motion.fade()) +
-                    expandHorizontally(
-                        animationSpec = motion.surface(),
-                        expandFrom = Alignment.End,
-                        clip = true,
-                    )
-            } else {
-                fadeIn(animationSpec = motion.fade())
-            },
-            exit = if (motion.spatialMotionEnabled) {
-                fadeOut(animationSpec = motion.fade()) +
-                    shrinkHorizontally(
-                        animationSpec = motion.surface(),
-                        shrinkTowards = Alignment.End,
-                        clip = true,
-                    )
-            } else {
-                fadeOut(animationSpec = motion.fade())
-            },
-        ) {
-            Row(verticalAlignment = Alignment.CenterVertically) {
-                availableSources.filterNot { it == selectedSource }.forEach { source ->
-                    IconButton(
-                        onClick = {
-                            onSelect(source)
-                            onExpandedChange(false)
-                        },
-                        modifier = Modifier.size(33.dp),
-                        elasticTap = true,
-                    ) {
-                        SearchSourceIcon(source, Modifier.size(25.dp),
-                            pluginSourceName = pluginSourceName, pluginSourceId = pluginSourceId)
-                    }
-                }
-            }
-        }
-        IconButton(
-            onClick = { onExpandedChange(!expanded) },
-            modifier = Modifier.size(36.dp),
-            elasticTap = true,
-        ) {
-            SearchSourceIcon(selectedSource, Modifier.size(27.dp),
-                pluginSourceName = pluginSourceName, pluginSourceId = pluginSourceId)
         }
     }
 }

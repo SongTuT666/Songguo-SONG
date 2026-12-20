@@ -13,6 +13,7 @@ import java.util.Locale
 import javax.inject.Inject
 import javax.inject.Singleton
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.map
 import kotlinx.serialization.decodeFromString
 import kotlinx.serialization.encodeToString
@@ -38,6 +39,19 @@ private val selectableSearchSources = setOf(
     MusicSource.BODIAN,
     MusicSource.LOCAL,
 )
+
+internal fun normalizeSearchSourceSelection(raw: String?): String? {
+    val value = raw?.trim()?.takeIf(String::isNotEmpty) ?: return null
+    browsingPluginId(value)?.let { return "plugin:$it" }
+    val builtinName = if (value.startsWith("builtin:")) value.removePrefix("builtin:") else value
+    val source = runCatching { MusicSource.valueOf(builtinName) }.getOrNull() ?: return null
+    return "builtin:${source.name}".takeIf { source in selectableSearchSources }
+}
+
+private fun encodeSearchSourceSelection(selection: String): String? {
+    val normalized = normalizeSearchSourceSelection(selection) ?: return null
+    return if (normalized.startsWith("builtin:")) normalized.removePrefix("builtin:") else normalized
+}
 
 internal fun normalizeSearchHistory(items: List<String>): List<String> {
     val seen = hashSetOf<String>()
@@ -76,12 +90,9 @@ class SearchHistoryRepository internal constructor(private val store: DataStore<
         normalizeSearchHistory(prefs.readSavedQueries().orEmpty())
     }
 
-    val selectedSource: Flow<MusicSource> = store.data.map { prefs ->
-        prefs[selectedSearchSourceKey]
-            ?.let { runCatching { MusicSource.valueOf(it) }.getOrNull() }
-            ?.takeIf { it in selectableSearchSources }
-            ?: MusicSource.NETEASE
-    }
+    val selectedSourceSelection: Flow<String?> = store.data.map { prefs ->
+        normalizeSearchSourceSelection(prefs[selectedSearchSourceKey])
+    }.distinctUntilChanged()
 
     suspend fun rememberQuery(query: String) {
         val normalized = query.trim()
@@ -96,8 +107,8 @@ class SearchHistoryRepository internal constructor(private val store: DataStore<
         store.edit { prefs -> prefs.remove(searchHistoryKey) }
     }
 
-    suspend fun setSelectedSource(source: MusicSource) {
-        if (source !in selectableSearchSources) return
-        store.edit { prefs -> prefs[selectedSearchSourceKey] = source.name }
+    suspend fun setSelectedSourceSelection(selection: String) {
+        val encoded = encodeSearchSourceSelection(selection) ?: return
+        store.edit { prefs -> prefs[selectedSearchSourceKey] = encoded }
     }
 }

@@ -11,6 +11,10 @@ import com.songguomusic.app.data.model.supportsAlbumCatalog
 import com.songguomusic.app.data.model.supportsArtistCatalog
 import com.songguomusic.app.data.model.supportsAlbumSearch
 import com.songguomusic.app.data.model.supportsArtistSearch
+import com.songguomusic.app.data.plugins.InstalledMusicPlugin
+import com.songguomusic.app.data.plugins.PluginManifest
+import com.songguomusic.app.data.plugins.PluginAppSource
+import com.songguomusic.app.data.prefs.normalizeSearchSourceSelection
 import com.songguomusic.app.data.remote.AccountFavoriteSnapshot
 import com.songguomusic.app.data.remote.PlatformPlaylist
 import com.songguomusic.app.data.remote.PlatformSession
@@ -203,21 +207,27 @@ class SearchResultsRegressionTest {
     }
 
     @Test fun publicQishuiSearchPreservesTabAndListPositionAcrossAccountChanges() = runBlocking {
-        fun scope(loggedIn: Set<MusicSource>) = resolveSearchSourceScope("builtin:QISHUI", MusicSource.QQ,
-            resolveSearchSourceOptions(false, loggedIn), emptyList(), emptySet(), null)
-        val signedOut = scope(emptySet())
-        val signedIn = scope(setOf(MusicSource.QISHUI))
+        fun scope() = resolveSearchSourceScope(
+            selectedSearchSelection = null,
+            browsingSelection = "builtin:QISHUI",
+            availableOptions = buildSearchSourceOptions(onlyCurrentSource = false, browsingSelection = "builtin:QISHUI"),
+            installedPlugins = emptyList(),
+            searchablePlugins = emptySet(),
+            pluginSnapshots = emptyMap(),
+        )
+        val signedOut = scope()
+        val signedIn = scope()
         val kind = SearchResultKind.PLAYLISTS
         val key = signedOut.key(" 夜晚 ", kind)
-        val origin = SearchDetailReturn("home-entry", key, signedOut.browsingSelection, SearchListPosition(3, 7))
+        val origin = SearchDetailReturn("home-entry", key, signedOut.selectionKey, SearchListPosition(3, 7))
         assertNull(signedOut.unavailableMessage)
         assertEquals("夜晚", key.query)
         assertEquals(key, signedIn.key("夜晚", kind))
-        assertTrue(origin.matches(origin.owner, signedIn.key("夜晚", kind), signedIn.browsingSelection))
+        assertTrue(origin.matches(origin.owner, signedIn.key("夜晚", kind), signedIn.selectionKey))
         assertEquals(SearchListPosition(3, 7), origin.position)
-        assertFalse(origin.matches(origin.owner, signedIn.key("晨光", kind), signedIn.browsingSelection))
-        assertFalse(origin.matches(origin.owner, signedIn.key("夜晚", SearchResultKind.SONGS), signedIn.browsingSelection))
-        assertFalse(origin.matches("other-entry", key, signedIn.browsingSelection))
+        assertFalse(origin.matches(origin.owner, signedIn.key("晨光", kind), signedIn.selectionKey))
+        assertFalse(origin.matches(origin.owner, signedIn.key("夜晚", SearchResultKind.SONGS), signedIn.selectionKey))
+        assertFalse(origin.matches("other-entry", key, signedIn.selectionKey))
 
         val publicRow = PlatformPlaylist(key.source, "401", "夜间歌单", writable = false,
             platformData = mapOf(QISHUI_PUBLIC_PLAYLIST to "true"))
@@ -480,5 +490,144 @@ class SearchResultsRegressionTest {
         assertEquals("generation-a", displayed.generation)
         assertTrue(displayed.stillMatches(qqSignedIn.searchFavoriteAccount()))
         assertFalse(displayed.stillMatches(qqSignedIn.copy(credentialGeneration = "generation-b").searchFavoriteAccount()))
+    }
+
+    @Test fun onlyCurrentSearchSourcePinsToBrowsingSourceAndOffExposesAllSources() {
+        val mygotify = InstalledMusicPlugin(
+            manifest = PluginManifest(id = "mygotify", name = "MyGotify", version = "1.0.0"),
+            enabled = true,
+            capabilities = setOf("search", "signIn"),
+            contentHash = "hash-1",
+        )
+        val mygotifySnapshot = PluginAppSource(
+            id = "mygotify",
+            name = "MyGotify",
+            accountId = "u1",
+            nickname = "User",
+            avatarUrl = "",
+            capabilities = setOf("search", "signIn"),
+            scope = "scope-1",
+            contentHash = "hash-1",
+        )
+
+        // OFF: all built-in + enabled searchable plugins + LOCAL are selectable regardless of browsing source.
+        val allOptions = buildSearchSourceOptions(
+            onlyCurrentSource = false,
+            browsingSelection = "builtin:NETEASE",
+            installedPlugins = listOf(mygotify),
+            searchablePlugins = listOf(mygotify),
+        )
+        assertEquals(
+            listOf("builtin:NETEASE", "builtin:KUGOU", "builtin:QQ", "builtin:QISHUI", "builtin:BODIAN", "plugin:mygotify", "builtin:LOCAL"),
+            allOptions.map(SearchSourceOption::selectionKey),
+        )
+
+        val pickedQq = resolveSearchSourceScope(
+            selectedSearchSelection = "builtin:QQ",
+            browsingSelection = "builtin:NETEASE",
+            availableOptions = allOptions,
+            installedPlugins = listOf(mygotify),
+            searchablePlugins = setOf("mygotify"),
+            pluginSnapshots = mapOf("mygotify" to mygotifySnapshot),
+        )
+        assertEquals(MusicSource.QQ, pickedQq.source)
+        assertNull(pickedQq.unavailableMessage)
+
+        val pickedPlugin = resolveSearchSourceScope(
+            selectedSearchSelection = "plugin:mygotify",
+            browsingSelection = "builtin:NETEASE",
+            availableOptions = allOptions,
+            installedPlugins = listOf(mygotify),
+            searchablePlugins = setOf("mygotify"),
+            pluginSnapshots = mapOf("mygotify" to mygotifySnapshot),
+        )
+        assertEquals(MusicSource.PLUGIN, pickedPlugin.source)
+        assertEquals("mygotify", pickedPlugin.pluginId)
+        assertEquals(mygotifySnapshot, pickedPlugin.plugin)
+        assertNull(pickedPlugin.unavailableMessage)
+
+        // ON: ONLY the active browsing source is exposed (even if another search source was previously selected).
+        val onlyNetease = buildSearchSourceOptions(
+            onlyCurrentSource = true,
+            browsingSelection = "builtin:NETEASE",
+            installedPlugins = listOf(mygotify),
+            searchablePlugins = listOf(mygotify),
+        )
+        assertEquals(listOf("builtin:NETEASE"), onlyNetease.map(SearchSourceOption::selectionKey))
+        val snappedToNetease = resolveSearchSourceScope(
+            selectedSearchSelection = "builtin:KUGOU",
+            browsingSelection = "builtin:NETEASE",
+            availableOptions = onlyNetease,
+            installedPlugins = listOf(mygotify),
+            searchablePlugins = setOf("mygotify"),
+            pluginSnapshots = mapOf("mygotify" to mygotifySnapshot),
+        )
+        assertEquals(MusicSource.NETEASE, snappedToNetease.source)
+        assertNull(snappedToNetease.unavailableMessage)
+
+        // ON while browsing a plugin pins strictly to that plugin.
+        val onlyMygotify = buildSearchSourceOptions(
+            onlyCurrentSource = true,
+            browsingSelection = "plugin:mygotify",
+            installedPlugins = listOf(mygotify),
+            searchablePlugins = listOf(mygotify),
+        )
+        assertEquals(listOf("plugin:mygotify"), onlyMygotify.map(SearchSourceOption::selectionKey))
+        val snappedToPlugin = resolveSearchSourceScope(
+            selectedSearchSelection = "builtin:QQ",
+            browsingSelection = "plugin:mygotify",
+            availableOptions = onlyMygotify,
+            installedPlugins = listOf(mygotify),
+            searchablePlugins = setOf("mygotify"),
+            pluginSnapshots = mapOf("mygotify" to mygotifySnapshot),
+        )
+        assertEquals(MusicSource.PLUGIN, snappedToPlugin.source)
+        assertEquals("mygotify", snappedToPlugin.pluginId)
+        assertNull(snappedToPlugin.unavailableMessage)
+
+        // ON while browsing LOCAL pins strictly to LOCAL.
+        val onlyLocal = buildSearchSourceOptions(
+            onlyCurrentSource = true,
+            browsingSelection = "builtin:LOCAL",
+        )
+        assertEquals(listOf("builtin:LOCAL"), onlyLocal.map(SearchSourceOption::selectionKey))
+    }
+
+    @Test fun searchSourceSelectionNormalizationPreservesLegacyBuiltinsAndPlugins() {
+        assertEquals("builtin:NETEASE", normalizeSearchSourceSelection("NETEASE"))
+        assertEquals("builtin:QQ", normalizeSearchSourceSelection("builtin:QQ"))
+        assertEquals("builtin:LOCAL", normalizeSearchSourceSelection("LOCAL"))
+        assertEquals("plugin:mygotify", normalizeSearchSourceSelection("plugin:mygotify"))
+        assertNull(normalizeSearchSourceSelection(null))
+        assertNull(normalizeSearchSourceSelection(""))
+        assertNull(normalizeSearchSourceSelection("PLUGIN"))
+        assertNull(normalizeSearchSourceSelection("builtin:UNKNOWN"))
+    }
+
+    @Test fun searchSourceTrayHidesLeftTextEarlyAndOvershootsLeftwardElastically() {
+        assertEquals(1f, searchSourceTrayLeftContentAlpha(0f), 1e-4f)
+        assertTrue(searchSourceTrayLeftContentAlpha(0.20f) in 0.4f..0.7f)
+        assertEquals(0f, searchSourceTrayLeftContentAlpha(0.42f), 1e-4f)
+        assertEquals(0f, searchSourceTrayLeftContentAlpha(1f), 1e-4f)
+        assertEquals(0f, searchSourceTrayLeftContentAlpha(1.12f), 1e-4f)
+
+        val slotPx = 120f
+        val anchorAtRest = searchSourceTrayItemPose(0f, distanceFromRight = 0, slotStepPx = slotPx)
+        assertEquals(0f, anchorAtRest.translationXPx, 1e-3f)
+        assertEquals(1f, anchorAtRest.alpha, 1e-3f)
+
+        val collapsedItem = searchSourceTrayItemPose(0f, distanceFromRight = 2, slotStepPx = slotPx)
+        assertEquals(240f, collapsedItem.translationXPx, 1e-2f)
+        assertEquals(0f, collapsedItem.alpha, 1e-3f)
+
+        val settledItem = searchSourceTrayItemPose(1f, distanceFromRight = 2, slotStepPx = slotPx)
+        assertEquals(0f, settledItem.translationXPx, 1e-2f)
+        assertEquals(1f, settledItem.scaleX, 1e-3f)
+        assertEquals(1f, settledItem.alpha, 1e-3f)
+
+        val overshootItem = searchSourceTrayItemPose(1.10f, distanceFromRight = 2, slotStepPx = slotPx)
+        assertTrue("Expected elastic leftward overshoot < 0, got ${overshootItem.translationXPx}", overshootItem.translationXPx < -2f)
+        assertTrue("Expected elastic scale pop > 1, got ${overshootItem.scaleX}", overshootItem.scaleX > 1.01f)
+        assertEquals(1f, overshootItem.alpha, 1e-3f)
     }
 }

@@ -30,21 +30,38 @@ object WordTimedLyricsParser {
         ?.groupValues?.get(1)?.toLongOrNull()
 
     /** A line header by itself does not carry word timing. */
-    internal fun containsWordTimings(raw: String, format: LyricWordTimingFormat): Boolean =
-        raw.lineSequence().any { line ->
+    internal fun containsWordTimings(raw: String, format: LyricWordTimingFormat): Boolean {
+        if (format == LyricWordTimingFormat.TTML) {
+            return TtmlLyricsParser.looksLikeXml(raw) &&
+                TtmlLyricsParser.parse(raw)?.lines?.any { it.words.isNotEmpty() } == true
+        }
+        return raw.lineSequence().any { line ->
             val body = timedLine.matchEntire(line.trim())?.groupValues?.get(3) ?: return@any false
             when (format) {
                 LyricWordTimingFormat.YRC -> yrcWord.containsMatchIn(body)
                 LyricWordTimingFormat.QRC -> qrcWord.containsMatchIn(body) || yrcWord.containsMatchIn(body)
                 LyricWordTimingFormat.KRC -> krcWord.containsMatchIn(body)
+                LyricWordTimingFormat.TTML -> false
             }
         }
+    }
 
     fun parse(
         raw: String,
         format: LyricWordTimingFormat,
         offsetMs: Long = WordTimedLyricsParser.offsetMs(raw),
-    ): List<LyricLine> = raw.lineSequence().mapNotNull { sourceLine ->
+    ): List<LyricLine> {
+        if (format == LyricWordTimingFormat.TTML) {
+            val doc = TtmlLyricsParser.parse(raw) ?: return emptyList()
+            if (offsetMs == 0L) return doc.lines
+            return doc.lines.map { line ->
+                line.copy(
+                    timeMs = (line.timeMs + offsetMs).coerceAtLeast(0L),
+                    words = line.words.map { w -> w.copy(timeMs = (w.timeMs + offsetMs).coerceAtLeast(0L)) },
+                )
+            }
+        }
+        return raw.lineSequence().mapNotNull { sourceLine ->
         val match = timedLine.matchEntire(sourceLine.trim()) ?: return@mapNotNull null
         val start = match.groupValues[1].toLongOrNull() ?: return@mapNotNull null
         val duration = match.groupValues[2].toLongOrNull() ?: return@mapNotNull null
@@ -89,6 +106,7 @@ object WordTimedLyricsParser {
                     WordPart(body.substring(word.range.last + 1, textEnd), start + relativeStart, length)
                 }
             }
+            LyricWordTimingFormat.TTML -> emptyList()
         }
         if (parts.isEmpty()) return@mapNotNull null
         val text = StringBuilder()
@@ -111,6 +129,7 @@ object WordTimedLyricsParser {
         LyricLine((start + offsetMs).coerceAtLeast(0L), normalizedText,
             durationMs = duration, words = normalizedWords)
     }.sortedBy(LyricLine::timeMs).toList()
+    }
 
     /**
      * Existing line/translation text and timestamps stay authoritative. Only a same-text,

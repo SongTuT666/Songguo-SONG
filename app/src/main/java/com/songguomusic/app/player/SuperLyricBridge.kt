@@ -15,14 +15,7 @@ import kotlinx.coroutines.withContext
 internal data class SuperLyricServerStatus(
     val available: Boolean = false,
     val serverApiVersion: Int = 0,
-) {
-    val summaryLabel: String
-        get() = when {
-            !available -> "未检测到本机服务端（静默待机，零开销）"
-            serverApiVersion >= 40 -> "已连接服务端（V${serverApiVersion / 10} 整曲逐字文档通道）"
-            else -> "已连接兼容服务端（3.x 通道）"
-        }
-}
+)
 
 /**
  * Pure JVM-testable converter from 松果 SONG's [LyricDocument] to SuperLyricApi 4.0 [Lyric].

@@ -12,6 +12,7 @@ import com.songguomusic.app.data.model.Song
 import com.songguomusic.app.data.prefs.FluidLiveUpdatesFeatureConfig
 import com.songguomusic.app.data.prefs.SettingsRepository
 import com.songguomusic.app.data.prefs.SystemLiveLyricsChannelsConfig
+import com.songguomusic.app.data.remote.CrossSourceLyricsEnricher
 import com.songguomusic.app.data.repository.LyricsRepository
 import com.songguomusic.app.widget.SongWidgetUpdater
 import dagger.hilt.android.qualifiers.ApplicationContext
@@ -191,6 +192,7 @@ internal fun vivoLoopModeToPlayMode(loopMode: Int): PlayMode = when (loopMode) {
 class SystemLiveLyricsBridge @Inject constructor(
     @ApplicationContext private val context: Context,
     private val lyricsRepository: LyricsRepository,
+    private val crossSourceLyricsEnricher: CrossSourceLyricsEnricher,
     private val settingsRepository: SettingsRepository,
     private val fluidLiveUpdates: FluidLiveUpdateCoordinator,
     private val widgetUpdater: SongWidgetUpdater,
@@ -205,6 +207,15 @@ class SystemLiveLyricsBridge @Inject constructor(
 
     private val _state = MutableStateFlow(SystemLiveMetadataState(vivoDevice = isVivo))
     internal val state: StateFlow<SystemLiveMetadataState> = _state.asStateFlow()
+    private val enhancedLyrics = MutableStateFlow<Pair<String, LyricDocument>?>(null)
+
+    /** Publishes an enriched or acoustically refined authentic word-timed document for live OEM sync. */
+    internal fun publishEnhancedLyrics(songKey: String, document: LyricDocument) {
+        if (document.lines.none { it.hasAuthenticWordTiming() }) return
+        val current = enhancedLyrics.value
+        if (current != null && current.first == songKey && current.second == document) return
+        enhancedLyrics.value = songKey to document
+    }
 
     @Volatile private var activeDocument: LyricDocument? = null
     @Volatile private var activeSong: Song? = null
@@ -273,13 +284,22 @@ class SystemLiveLyricsBridge @Inject constructor(
                 base.copy(fluidFeatures = fluidFeatures)
             }.distinctUntilChanged()
 
+            val enhancedForSongFlow = combine(
+                playerController.currentSong.map { it?.stableKey },
+                enhancedLyrics,
+            ) { key, enhanced ->
+                if (key != null && enhanced?.first == key) enhanced.second else null
+            }.distinctUntilChanged()
+
             combine(
                 playerController.currentSong.distinctUntilChanged { a, b ->
                     a?.stableKey == b?.stableKey && a?.title == b?.title && a?.artist == b?.artist
                 },
                 lyricConfigFlow,
-            ) { song, config -> song to config }
-                .collectLatest { (song, config) ->
+                crossSourceLyricsEnricher.overrideRevision,
+                enhancedForSongFlow,
+            ) { song, config, _, enhancedDoc -> Triple(song, config, enhancedDoc) }
+                .collectLatest { (song, config, enhancedDoc) ->
                     val channels = config.channels
                     val fluidFeatures = config.fluidFeatures
                     activeChannels = channels
@@ -368,7 +388,7 @@ class SystemLiveLyricsBridge @Inject constructor(
                         }
                     }
 
-                    val document = prefetchedDoc ?: try {
+                    val baseDocument = enhancedDoc ?: prefetchedDoc ?: try {
                         lyricsRepository.loadLyrics(
                             song = song,
                             includeWordTimings = true,
@@ -381,6 +401,11 @@ class SystemLiveLyricsBridge @Inject constructor(
                     } catch (error: Exception) {
                         Log.d(TAG, "System live lyrics load skipped: ${error.message}")
                         null
+                    }
+                    val document = if (enhancedDoc != null) {
+                        enhancedDoc
+                    } else {
+                        runCatching { crossSourceLyricsEnricher.peekCached(song, baseDocument) }.getOrNull() ?: baseDocument
                     }
                     activeDocument = document
 

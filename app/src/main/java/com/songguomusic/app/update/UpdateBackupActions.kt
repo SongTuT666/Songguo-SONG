@@ -41,6 +41,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.animation.core.animateFloatAsState
 import com.songguomusic.app.R
 import com.songguomusic.app.ui.components.AppNoticeCenter
+import com.songguomusic.app.ui.components.SettingsLiquidGlassCircleButton
 import com.songguomusic.app.ui.components.GlassPressKind
 import com.songguomusic.app.ui.components.rememberGlassIconIndication
 import com.songguomusic.app.ui.motion.LocalSongMotion
@@ -137,55 +138,17 @@ private fun LanzouBackupIconButton(
     ink: Color,
     onClick: () -> Unit,
 ) {
-    val motion = LocalSongMotion.current
-    val interactionSource = remember { MutableInteractionSource() }
-    val pressed by interactionSource.collectIsPressedAsState()
-    val scale by animateFloatAsState(
-        targetValue = if (pressed) 0.90f else 1f,
-        animationSpec = motion.spatialSpring(dampingRatio = 0.60f, stiffness = 700f),
-        label = "lanzouIconScale",
-    )
-    val indication = rememberGlassIconIndication(GlassPressKind.Icon)
-    Box(
-        modifier = Modifier
-            .size(48.dp)
-            .semantics { contentDescription = "打开蓝奏云并复制提取码" }
-            .testTag("update_backup_lanzou_button")
-            .clickable(
-                interactionSource = interactionSource,
-                indication = null,
-                role = Role.Button,
-                onClick = onClick,
-            ),
-        contentAlignment = Alignment.Center,
+    SettingsLiquidGlassCircleButton(
+        ink = ink,
+        contentDescription = "打开蓝奏云并复制提取码",
+        testTag = "update_backup_lanzou_button",
+        onClick = onClick,
+        pressDampingRatio = 0.60f,
     ) {
-        Box(
-            modifier = Modifier
-                .size(44.dp)
-                .graphicsLayer {
-                    scaleX = scale
-                    scaleY = scale
-                },
-            contentAlignment = Alignment.Center,
-        ) {
-            UpdateLiquidGlassButtonBackdrop(
-                shape = CircleShape,
-                ink = ink,
-                modifier = Modifier.matchParentSize(),
-            )
-            Box(
-                modifier = Modifier
-                    .matchParentSize()
-                    .clip(CircleShape)
-                    .indication(interactionSource, indication),
-                contentAlignment = Alignment.Center,
-            ) {
-                Image(
-                    painter = painterResource(R.drawable.lanzou_cloud_mark),
-                    contentDescription = null,
-                    modifier = Modifier.size(24.dp),
-                )
-            }
-        }
+        Image(
+            painter = painterResource(R.drawable.lanzou_cloud_mark),
+            contentDescription = null,
+            modifier = Modifier.size(24.dp),
+        )
     }
 }

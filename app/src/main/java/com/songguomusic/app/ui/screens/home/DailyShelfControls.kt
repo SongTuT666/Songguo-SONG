@@ -1,282 +1,329 @@
 package com.songguomusic.app.ui.screens.home
 
 import androidx.compose.animation.AnimatedContent
-import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.Animatable
-import androidx.compose.animation.core.LinearEasing
-import androidx.compose.animation.core.RepeatMode
-import androidx.compose.animation.core.animateFloat
-import androidx.compose.animation.core.infiniteRepeatable
-import androidx.compose.animation.core.rememberInfiniteTransition
-import androidx.compose.animation.core.spring
-import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
-import androidx.compose.animation.scaleIn
-import androidx.compose.animation.scaleOut
 import androidx.compose.animation.slideInVertically
 import androidx.compose.animation.slideOutVertically
 import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.Canvas
-import androidx.compose.foundation.background
-import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
-import androidx.compose.material3.CircularProgressIndicator
-import androidx.compose.ui.geometry.CornerRadius
-import androidx.compose.ui.geometry.Size
-import com.songguomusic.app.ui.components.LocalPlaybackLight
-import com.songguomusic.app.ui.motion.LocalSongMotion
-import kotlin.math.PI
-import kotlin.math.sin
 import androidx.compose.foundation.interaction.MutableInteractionSource
-import androidx.compose.foundation.layout.Arrangement
-import androidx.compose.foundation.layout.Box
-import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.Row
-import androidx.compose.foundation.layout.Spacer
-import androidx.compose.foundation.layout.fillMaxSize
-import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.height
-import androidx.compose.foundation.layout.padding
-import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.layout.width
-import androidx.compose.foundation.layout.wrapContentHeight
-import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.filled.Lock
 import androidx.compose.material.icons.filled.KeyboardArrowUp
-import androidx.compose.material.icons.automirrored.filled.PlaylistAdd
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.runtime.Composable
-import androidx.compose.runtime.LaunchedEffect
-import androidx.compose.runtime.SideEffect
-import androidx.compose.runtime.derivedStateOf
-import androidx.compose.runtime.getValue
-import androidx.compose.runtime.remember
-import androidx.compose.runtime.rememberUpdatedState
+import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.draw.drawWithCache
-import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.graphics.StrokeCap
+import androidx.compose.ui.graphics.Path
+import androidx.compose.ui.graphics.Shadow
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.platform.LocalDensity
-import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.platform.LocalLayoutDirection
+import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
-import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.semantics.stateDescription
+import androidx.compose.ui.text.PlatformTextStyle
+import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.text.font.FontStyle
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.rememberTextMeasurer
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Constraints
 import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.compose.LocalLifecycleOwner
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import androidx.lifecycle.repeatOnLifecycle
+import com.songguomusic.app.data.model.LyricDocument
+import com.songguomusic.app.data.model.LyricLine
 import com.songguomusic.app.data.model.Song
-import com.songguomusic.app.ui.components.SoftLiquidActiveTint
-import com.songguomusic.app.ui.components.PageHeaderMetrics
-import com.songguomusic.app.ui.components.SoftLiquidGlyph
-import com.songguomusic.app.ui.components.SoftLiquidIcon
+import com.songguomusic.app.data.model.matchesPlatformTrack
+import com.songguomusic.app.data.remote.isPlaceholderLyricLine
+import com.songguomusic.app.lyrics.LrcParser
+import com.songguomusic.app.lyrics.LyricTimeline
+import com.songguomusic.app.lyrics.SmoothLyricClock
+import com.songguomusic.app.lyrics.WordTimedLyricText
+import com.songguomusic.app.player.MutableLyricPlaybackClockSample
+import com.songguomusic.app.player.isSystemLyricCreditOrNoticeLine
+import com.songguomusic.app.player.isValidSystemTranslation
 import com.songguomusic.app.ui.components.SoftLiquidPearlWhite
-import com.songguomusic.app.ui.components.favoriteCelebration
-import com.songguomusic.app.ui.components.rememberFavoriteCelebration
-import com.songguomusic.app.ui.components.SongVipBadge
-import com.songguomusic.app.ui.components.GlassDropdownMenuItem
-import com.songguomusic.app.ui.components.LiquidGlassDropdownMenu
-import com.songguomusic.app.ui.components.chrome.rememberSongChromeNavigationMaterial
-import com.songguomusic.app.ui.components.requiresVipBadge
-import com.songguomusic.app.ui.components.songMetadataMarquee
 import com.songguomusic.app.ui.motion.LocalSongMotion
-import com.songguomusic.app.ui.motion.recordSurfaceVisual
-import com.songguomusic.app.ui.motion.rememberSurfaceVisual
-import com.songguomusic.app.ui.motion.surfaceControlSource
 import com.songguomusic.app.ui.theme.SongText as Text
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.isActive
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
 internal val DailyShelfListHintHeight = 48.dp
 
-/** A compact native type hierarchy leaves the record sleeve as the dominant object. */
-@Composable
-internal fun DailyShelfMetadata(song: Song, modifier: Modifier = Modifier) {
-    val titleLineHeight = 30.sp
-    val artistLineHeight = 18.sp
-    val density = LocalDensity.current
-    val titleSlotHeight = with(density) { titleLineHeight.toDp() }
-    val artistSlotHeight = with(density) { artistLineHeight.toDp() }.coerceAtLeast(15.dp)
-    // Browsing replaces the text without resizing the adjacent WebGL viewport.
-    Column(modifier.fillMaxWidth().padding(horizontal = RecommendationHorizontalPadding, vertical = 10.dp),
-        horizontalAlignment = Alignment.CenterHorizontally) {
-        Text(
-            text = song.title,
-            modifier = Modifier.fillMaxWidth().height(titleSlotHeight).wrapContentHeight(unbounded = true)
-                .songMetadataMarquee().testTag("daily_shelf_selected"),
-            style = MaterialTheme.typography.titleLarge.copy(
-                fontFamily = FontFamily.SansSerif,
-                fontSize = 24.sp,
-                lineHeight = titleLineHeight,
-                letterSpacing = (-.25).sp,
-                fontWeight = FontWeight.Medium,
-            ),
-            textAlign = TextAlign.Center,
-            maxLines = 1,
-            minLines = 1,
-            softWrap = false,
-            overflow = TextOverflow.Clip,
+/** One entry per lead phrase. Only the playing card has a lyric clock. */
+internal class PaperLyrics private constructor(val lines: List<LyricLine>, val timeline: LyricTimeline) {
+    fun indexAt(time: Long): Int {
+        val state = timeline.at(time)
+        return (state.voiceIndex ?: state.focusIndex).coerceIn(lines.indices)
+    }
+
+    companion object {
+        // Additional arrangement credits found at the start of recommendation tracks.
+        private val personnel = Regex(
+            """^\s*(?:指挥(?:家)?|乐团|管弦乐(?:团)?|录音室|合声|配器|制作统筹|出版|Conductor|Orchestra|Orchestration)\s*[:：]""",
+            RegexOption.IGNORE_CASE,
         )
-        Spacer(Modifier.height(9.dp))
-        Row(Modifier.fillMaxWidth().height(artistSlotHeight), verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.Center) {
-            Text(
-                text = song.displayArtist,
-                modifier = Modifier.weight(1f, fill = false).wrapContentHeight(unbounded = true).songMetadataMarquee(),
-                style = MaterialTheme.typography.bodyMedium.copy(
-                    fontFamily = FontFamily.SansSerif,
-                    fontSize = 13.sp,
-                    lineHeight = artistLineHeight,
-                    letterSpacing = .15.sp,
-                    fontWeight = FontWeight.Normal,
-                ),
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                textAlign = TextAlign.Center,
-                maxLines = 1,
-                softWrap = false,
-                overflow = TextOverflow.Clip,
-            )
-            if (song.requiresVipBadge()) {
-                Spacer(Modifier.width(7.dp))
-                SongVipBadge(song)
+
+        fun from(document: LyricDocument): PaperLyrics? {
+            val lines = document.lines.filter {
+                !it.isBackground && it.text.isNotBlank() && it.text.trim() != "//" &&
+                    !LrcParser.isLyricCreditLine(it.text) && !personnel.containsMatchIn(it.text) &&
+                    !isPlaceholderLyricLine(it.text) && !isSystemLyricCreditOrNoticeLine(it.text)
             }
-            song.dailyUnavailableReason()?.let { reason ->
-                Spacer(Modifier.width(7.dp))
-                Icon(Icons.Filled.Lock, reason, Modifier.size(15.dp))
-            }
+            if (lines.isEmpty()) return null
+            return PaperLyrics(lines, LyricTimeline(document.copy(lines = lines)))
         }
     }
 }
 
+internal fun paperLyricKey(song: Song, currentSong: Song?, isPlaying: Boolean): String? =
+    currentSong?.takeIf { isPlaying && it.matchesPlatformTrack(song) }?.stableKey
+
 @Composable
-internal fun DailyShelfControls(
-    song: Song,
-    isFavorite: Boolean?,
-    isPlayingSelected: Boolean = false,
-    busy: Boolean,
-    playBusy: Boolean,
-    favoriteBusy: Boolean,
-    canStartPlayback: () -> Boolean,
-    onPlay: () -> Unit,
-    onTogglePlaying: () -> Unit = {},
-    onToggleFavorite: () -> Unit,
-    onPlayNext: () -> Unit,
-    onAddToPlaylist: () -> Unit,
-    moreExpanded: Boolean,
-    onMoreExpandedChange: (Boolean) -> Unit,
-    modifier: Modifier = Modifier,
+private fun PaperCaptionOrnament() {
+    Canvas(Modifier.size(72.dp, 6.dp)) {
+        val gold = Color(0xFFFFE9BB)
+        val x = center.x
+        val y = center.y
+        val gap = 7.dp.toPx()
+        val hair = .65.dp.toPx()
+        val light = gold.copy(alpha = .65f)
+        drawLine(Brush.horizontalGradient(listOf(Color.Transparent, light), 0f, x-gap),
+            Offset(0f,y), Offset(x-gap,y), hair)
+        drawLine(Brush.horizontalGradient(listOf(light,Color.Transparent), x+gap, size.width),
+            Offset(x+gap,y), Offset(size.width,y), hair)
+        drawPath(Path().apply {
+            moveTo(x,y*.12f); lineTo(x+y,y); lineTo(x,y*1.88f); lineTo(x-y,y); close()
+        }, gold.copy(alpha = .87f))
+    }
+}
+
+@Composable
+internal fun DailyPaperCaption(
+    song: Song, viewModel: DailyRecommendationViewModel, owner: String, currentSong: Song?,
+    isPlaying: Boolean, ready: Boolean, entering: Boolean, modifier: Modifier,
 ) {
-    LaunchedEffect(song.stableKey) { onMoreExpandedChange(false) }
-    val favoriteFeedback = rememberFavoriteCelebration(song.stableKey.takeIf { isFavorite != null }, isFavorite)
-    Row(modifier.fillMaxWidth().padding(horizontal = RecommendationHorizontalPadding, vertical = 8.dp).height(60.dp),
-        horizontalArrangement = Arrangement.spacedBy(14.dp), verticalAlignment = Alignment.CenterVertically) {
-        DailyShelfGlassAction("daily_shelf_favorite", { favoriteFeedback.toggle(isFavorite, onToggleFavorite) },
-            enabled = !busy && !favoriteBusy, pending = favoriteBusy, elasticTap = true,
-            modifier = Modifier.semantics { if (favoriteBusy) stateDescription = "正在同步红心" }) {
-            SoftLiquidIcon(
-                glyph = if (isFavorite == true) SoftLiquidGlyph.FAVORITE_FILLED else SoftLiquidGlyph.FAVORITE_OUTLINE,
-                contentDescription = when (isFavorite) {
-                    true -> "取消红心"
-                    false -> "添加红心"
-                    null -> "读取红心状态并切换"
-                },
-                modifier = Modifier.size(PageHeaderMetrics.IconSize).favoriteCelebration(favoriteFeedback),
-                tint = if (isFavorite == true) SoftLiquidActiveTint else SoftLiquidPearlWhite,
-            )
+    val lifecycle = LocalLifecycleOwner.current.lifecycle
+    val motion = LocalSongMotion.current
+    val currentKey = paperLyricKey(song, currentSong, isPlaying)
+    var score by remember(owner, song.stableKey) { mutableStateOf<PaperLyrics?>(null) }
+    var comment by remember(owner, song.stableKey, currentKey) { mutableStateOf<PaperComment?>(null) }
+    val arrival = remember(owner, song.stableKey, currentKey) { Animatable(0f) }
+    fun hasCaption() = if (currentKey != null) score != null else comment != null
+    val hasContent = hasCaption()
+    val canRead = if (currentKey == null) entering else ready
+    LaunchedEffect(owner, song.stableKey, currentKey, canRead, lifecycle) {
+        if (!canRead || hasContent) return@LaunchedEffect
+        if (currentKey == null) {
+            // A warm quote can join the very first page transition, before NavHost resumes.
+            viewModel.cachedPaperComment(song, owner)?.let {
+                arrival.snapTo(1f)
+                comment = it
+                return@LaunchedEffect
+            }
         }
-        DailyShelfPlayButton(
-            state = when {
-                playBusy -> DailyShelfPlayState.CONNECTING
-                isPlayingSelected -> DailyShelfPlayState.PLAYING
-                else -> DailyShelfPlayState.IDLE
-            },
-            enabled = !busy && !playBusy && (isPlayingSelected || canStartPlayback()),
-            onClick = {
-                if (isPlayingSelected) onTogglePlaying()
-                else if (canStartPlayback()) onPlay()
-            },
-            modifier = Modifier.weight(1f),
-        )
-        Box {
-            val moreKey = remember { "daily-shelf-more:${java.util.UUID.randomUUID()}" }
-            val moreVisual = rememberSurfaceVisual()
-            val moreGlyph = rememberSurfaceVisual()
-            SideEffect { moreVisual.foreground = moreGlyph }
-            DailyShelfGlassAction("daily_shelf_more", { onMoreExpandedChange(!moreExpanded) },
-                glassModifier = Modifier.surfaceControlSource(moreVisual, listOf(moreKey), PageHeaderMetrics.ButtonSurfaceSize / 2)) {
-                DailyShelfMoreIcon(Modifier.size(PageHeaderMetrics.IconSize).recordSurfaceVisual(moreGlyph))
+        val active = if (currentKey == null) Lifecycle.State.STARTED else Lifecycle.State.RESUMED
+        lifecycle.repeatOnLifecycle(active) {
+            if (hasCaption()) return@repeatOnLifecycle
+            try {
+                if (currentKey == null) {
+                    // Draw once per selection, never in composition or while passing through a card.
+                    comment = viewModel.paperComment(song, owner)
+                } else {
+                    score = withContext(Dispatchers.Default) { viewModel.paperLyrics(song) }
+                }
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (_: Exception) {
+                // An unavailable caption leaves the same space empty.
             }
-            LiquidGlassDropdownMenu(
-                expanded = moreExpanded,
-                onDismissRequest = { onMoreExpandedChange(false) },
-                ownerInline = true,
-                returnTargetKey = moreKey,
-                paneTitle = "歌曲操作",
-            ) {
-                GlassDropdownMenuItem(
-                    text = { Text("下一首播放") },
-                    leadingIcon = {
-                        SoftLiquidIcon(SoftLiquidGlyph.NEXT, modifier = Modifier.size(22.dp))
-                    },
-                    enabled = !busy && !playBusy && song.dailyUnavailableReason() == null,
-                    executeImmediately = true,
-                    onClick = {
-                        onMoreExpandedChange(false)
-                        onPlayNext()
-                    },
-                )
-                GlassDropdownMenuItem(
-                    text = { Text("添加到歌单") },
-                    leadingIcon = { Icon(Icons.AutoMirrored.Filled.PlaylistAdd, null, Modifier.size(22.dp)) },
-                    enabled = !busy && !playBusy,
-                    opensChildSurface = true,
-                    onClick = {
-                        onMoreExpandedChange(false)
-                        onAddToPlaylist()
-                    },
-                )
-                com.songguomusic.app.ui.components.SaveSongCoverMenuItem(
-                    song = song,
-                    onDismiss = { onMoreExpandedChange(false) },
-                )
+        }
+    }
+    LaunchedEffect(arrival, hasContent) {
+        if (hasContent && arrival.value < 1f) arrival.animateTo(1f, motion.optical(if (currentKey == null) 100 else 235))
+    }
+    val tag = if (currentKey == null) "daily_paper_comment" else "daily_paper_lyrics"
+    Box(modifier.clipToBounds().testTag(tag), contentAlignment = Alignment.Center) {
+        val ink = Modifier.fillMaxSize().graphicsLayer {
+            alpha = arrival.value
+            translationY = (1f - arrival.value) * 5.dp.toPx()
+        }
+        if (currentKey == null) {
+            val quote = comment ?: return@Box
+            val scope = rememberCoroutineScope()
+            // One fixed tap target survives the whole text handoff. The viewport still owns vertical drags.
+            AnimatedContent(
+                targetState = quote, contentAlignment = Alignment.Center,
+                modifier = ink.clickable(
+                    interactionSource = null, indication = null, enabled = ready,
+                    role = Role.Button, onClickLabel = "换一条热评",
+                ) {
+                    val next = viewModel.cachedPaperComment(song, owner)
+                    if (next != null) comment = next
+                    else scope.launch {
+                        viewModel.paperComment(song, owner)?.let { comment = it }
+                    }
+                },
+                transitionSpec = {
+                    if (!motion.spatialMotionEnabled) {
+                        return@AnimatedContent (fadeIn(motion.optical(100)) togetherWith
+                            fadeOut(motion.optical(90))).using(null)
+                    }
+                    val enter = fadeIn(motion.optical(215, delayMillis = 55)) +
+                        slideInVertically(motion.response(345, delayMillis = 30)) { it / 7 }
+                    val exit = fadeOut(motion.optical(130)) +
+                        slideOutVertically(motion.optical(165)) { -it / 9 }
+                    (enter togetherWith exit).using(null)
+                },
+                label = "paperComment",
+            ) { item ->
+                PaperVerse("“${item.text}”", item.author.takeIf { it.isNotBlank() }?.let { "— $it" })
             }
+            return@Box
+        }
+        val page = score ?: return@Box
+        val translation by viewModel.showPaperTranslation.collectAsStateWithLifecycle(initialValue = true)
+        val offset = remember(currentKey, viewModel) { viewModel.paperOffset(currentKey) }
+            .collectAsStateWithLifecycle(initialValue = 0L)
+        val running = ready && motion.spatialMotionEnabled
+        val exact = remember(currentKey) { mutableDoubleStateOf(viewModel.paperPosition.value.toDouble()) }
+        // Read frame time in the ink layer. Recompose only when a phrase boundary changes.
+        LaunchedEffect(currentKey, running, lifecycle) {
+            lifecycle.repeatOnLifecycle(Lifecycle.State.RESUMED) {
+                if (running) {
+                    val clock = SmoothLyricClock()
+                    val sample = MutableLyricPlaybackClockSample()
+                    while (isActive) withFrameNanos { frame ->
+                        if (viewModel.samplePaperClock(currentKey, sample)) {
+                            exact.doubleValue = clock.sample(frame, sample.positionMs,
+                                sample.isActuallyPlaying, sample.playbackSpeed)
+                        }
+                    }
+                } else {
+                    viewModel.paperPosition.collect { exact.doubleValue = it.toDouble() }
+                }
+            }
+        }
+        val time = remember(exact, offset) { { (exact.doubleValue + offset.value).coerceAtLeast(0.0) } }
+        val index by remember(page, currentKey, time) {
+            derivedStateOf(structuralEqualityPolicy()) { page.indexAt(time().toLong()) }
+        }
+        AnimatedContent(
+            targetState = index, contentAlignment = Alignment.Center,
+            modifier = ink,
+            transitionSpec = {
+                if (motion.spatialMotionEnabled) {
+                    // Keep the total duration. Clear the old translation before the next
+                    // phrase can paint over it, even on tightly spaced lines.
+                    val enter = fadeIn(motion.optical(165, delayMillis = 75)) +
+                        slideInVertically(motion.optical(205, delayMillis = 40)) { it / 10 }
+                    val exit = fadeOut(motion.optical(90)) +
+                        slideOutVertically(motion.optical(130)) { -it / 12 }
+                    (enter togetherWith exit).using(null)
+                } else fadeIn(motion.optical(0)) togetherWith fadeOut(motion.optical(0))
+            }, label = "paperLyricLine",
+        ) { i ->
+            val line = page.lines[i]
+            val second = line.translation?.takeIf { translation && isValidSystemTranslation(line.text, it) }
+                ?: page.lines.getOrNull(i + 1)?.text
+            PaperVerse(line.text, second, line, time, page.timeline.window(i)?.end)
         }
     }
 }
 
+// Small printer's ornament, warm stock and serif italics echo the print without adding a panel.
 @Composable
-private fun DailyShelfMoreIcon(modifier: Modifier) {
-    Box(modifier.semantics { contentDescription = "更多操作" }.drawWithCache {
-        val radius = size.width * .095f
-        val dots = List(3) { index ->
-            val center = Offset(size.width * .5f, size.height * (.25f + .25f * index))
-            center to Brush.radialGradient(
-                listOf(Color.White, SoftLiquidPearlWhite, Color(0xFFA69A9F)),
-                center = center - Offset(radius * .35f, radius * .45f),
-                radius = radius * 1.7f,
-            )
+private fun PaperVerse(
+    text: String, second: String?, line: LyricLine? = null, time: (() -> Double)? = null, end: Long? = null,
+) {
+    BoxWithConstraints(Modifier.fillMaxSize().padding(horizontal = 23.dp), contentAlignment = Alignment.Center) {
+        val measurer = rememberTextMeasurer()
+        val measureWidth = constraints.maxWidth
+        val available = constraints.maxHeight
+        val lyric = line != null
+        val timed = !line?.words.isNullOrEmpty()
+        val bounds = Constraints(maxWidth = measureWidth)
+        // The karaoke renderer turns the text layout into an alpha mask. A text shadow would
+        // become a second strip of white ink, cut off at the mask's lower edge.
+        val fontMetrics = if (lyric) PlatformTextStyle(includeFontPadding = true) else null
+        val (type, layout) = remember(text, lyric, timed, measurer, measureWidth, available) {
+            val style = TextStyle(fontFamily = FontFamily.Serif, fontSize = 17.sp, lineHeight = 21.sp,
+                fontStyle = if (text.any { it in 'A'..'Z' || it in 'a'..'z' }) FontStyle.Italic else FontStyle.Normal,
+                textAlign = TextAlign.Center, platformStyle = fontMetrics,
+                shadow = if (timed) Shadow.None else Shadow(Color(0x570E0C08), Offset(0f, 2f), 5f))
+            val full = measurer.measure(text, style = style, constraints = bounds, maxLines = 2)
+            val resolved = if (full.hasVisualOverflow || full.lineCount > 1 || full.size.height > available) {
+                style.copy(fontSize = 15.sp, lineHeight = 19.sp)
+            } else style
+            val actual = if (resolved === style) full else measurer.measure(text,
+                style = resolved, constraints = bounds, maxLines = 2)
+            resolved to actual
         }
-        onDrawBehind {
-            for ((center, brush) in dots) {
-                drawCircle(brush = brush, radius = radius, center = center)
+        val fits = !layout.hasVisualOverflow && layout.size.height <= available
+        val rows = layout.lineCount
+        val secondaryStyle = remember(lyric) {
+            TextStyle(fontFamily = FontFamily.Serif, fontSize = 12.sp, lineHeight = 16.sp,
+                textAlign = TextAlign.Center, platformStyle = fontMetrics)
+        }
+        // Use actual glyph heights for this font size and script. A partly visible line looks
+        // like a broken baseline, so give up the ornament before giving up the second line.
+        val secondHeight = remember(measurer, second, secondaryStyle, measureWidth) {
+            if (second == null) 0 else measurer.measure(second, style = secondaryStyle, constraints = bounds,
+                overflow = TextOverflow.Ellipsis, maxLines = 1).size.height
+        }
+        val density = LocalDensity.current
+        val space = available - layout.size.height - with(density) { 4.dp.roundToPx() }
+        val secondarySpace = secondHeight + with(density) { 3.dp.roundToPx() }
+        val roomForSecondLine = secondHeight > 0 && (rows == 1 || !lyric) &&
+            space >= secondarySpace && maxHeight >= (if (rows == 1) 45.dp else 60.dp)
+        val ornament = lyric && maxHeight >= 60.dp && rows == 1 &&
+            space >= with(density) { 11.dp.roundToPx() } + (if (roomForSecondLine) secondarySpace else 0)
+        Column(Modifier.fillMaxWidth(), horizontalAlignment = Alignment.CenterHorizontally,
+            verticalArrangement = Arrangement.Center) {
+            if (ornament) {
+                PaperCaptionOrnament()
+                Spacer(Modifier.height(5.dp))
+            }
+            if (line != null && time != null && fits && timed) {
+                WordTimedLyricText(line, true, { time().toLong() }, type, Modifier.fillMaxWidth(),
+                    lyricPositionExactMs = time, singStartMs = line.sungStartMs, singEndMs = end)
+            } else {
+                Text(text, style = type, color = Color(0xFFFFF9ED),
+                    maxLines = 2, overflow = TextOverflow.Ellipsis)
+            }
+            if (roomForSecondLine && second != null) {
+                Spacer(Modifier.height(3.dp))
+                Text(second, style = secondaryStyle, color = Color(0xB5FFF4DF),
+                    maxLines = 1, overflow = TextOverflow.Ellipsis)
             }
         }
-    })
+    }
 }
 
 @Composable
@@ -315,27 +362,10 @@ internal fun DailyShelfListHint(onShowList: () -> Unit, swipeProgress: () -> Flo
                 center = center,
                 radius = radius,
             )
-            val maxHalfLine = 36.dp.toPx()
-            val lineY = size.height - 24.dp.toPx()
-            val lineBrush = Brush.horizontalGradient(
-                listOf(Color.Transparent, SoftLiquidPearlWhite.copy(alpha = .50f), Color.Transparent),
-                startX = center.x - maxHalfLine,
-                endX = center.x + maxHalfLine,
-            )
-            val strokePx = 1.dp.toPx()
             onDrawBehind {
                 val strength = maxOf(cue.value, swipeProgress().coerceIn(0f, 1f))
                 if (strength <= .001f) return@onDrawBehind
                 drawCircle(glowBrush, radius = radius, center = center, alpha = strength)
-                val halfLine = (28f + 8f * strength).dp.toPx()
-                drawLine(
-                    brush = lineBrush,
-                    start = Offset(center.x - halfLine, lineY),
-                    end = Offset(center.x + halfLine, lineY),
-                    strokeWidth = strokePx,
-                    cap = StrokeCap.Round,
-                    alpha = strength,
-                )
             }
         })
         Row(Modifier.align(Alignment.BottomCenter).graphicsLayer {
@@ -352,172 +382,6 @@ internal fun DailyShelfListHint(onShowList: () -> Unit, swipeProgress: () -> Flo
                 style = MaterialTheme.typography.labelMedium.copy(fontFamily = FontFamily.SansSerif,
                     fontSize = 12.sp, lineHeight = 18.sp, fontWeight = FontWeight.Medium),
                 color = SoftLiquidPearlWhite, maxLines = 1)
-        }
-    }
-}
-
-/** The daily controls sample the same optical material as the Home settings capsule. */
-@Composable
-internal fun DailyShelfGlassAction(
-    tag: String,
-    onClick: () -> Unit,
-    enabled: Boolean = true,
-    modifier: Modifier = Modifier,
-    glassModifier: Modifier = Modifier,
-    pending: Boolean = false,
-    elasticTap: Boolean = false,
-    content: @Composable () -> Unit,
-) {
-    RecommendationGlassAction(
-        materialAvailable = rememberSongChromeNavigationMaterial() != null,
-        enabled = enabled,
-        onClick = onClick,
-        tag = tag,
-        modifier = modifier.size(PageHeaderMetrics.TouchSize),
-        elasticTap = elasticTap,
-        glassModifier = Modifier.shadow(6.dp, CircleShape, clip = false,
-            ambientColor = Color.Black.copy(alpha = .22f), spotColor = Color.Black.copy(alpha = .22f))
-            .then(glassModifier),
-    ) {
-        Box(Modifier.fillMaxSize().graphicsLayer { alpha = if (enabled || pending) 1f else .42f },
-            contentAlignment = Alignment.Center) { content() }
-    }
-}
-
-internal enum class DailyShelfPlayState { IDLE, CONNECTING, PLAYING }
-
-@Composable
-private fun DailyShelfPlayButton(
-    state: DailyShelfPlayState,
-    enabled: Boolean,
-    onClick: () -> Unit,
-    modifier: Modifier,
-) {
-    val shape = RoundedCornerShape(50)
-    val motion = LocalSongMotion.current
-    val accent = LocalPlaybackLight.current
-    val playing = state == DailyShelfPlayState.PLAYING
-    val connecting = state == DailyShelfPlayState.CONNECTING
-
-    // Q-elastic spring pop whenever the pill transitions between idle / connecting / playing.
-    val popScale = remember { Animatable(1f) }
-    LaunchedEffect(state) {
-        if (!motion.animationsEnabled || !motion.spatialMotionEnabled) {
-            popScale.snapTo(1f)
-            return@LaunchedEffect
-        }
-        val targetPeak = if (playing) 1.06f else 0.965f
-        popScale.animateTo(targetPeak, animationSpec = tween(durationMillis = 105))
-        popScale.animateTo(1f, animationSpec = spring(dampingRatio = 0.46f, stiffness = 460f))
-    }
-
-    val activeFill by animateColorAsState(
-        targetValue = if (playing) accent.copy(alpha = 0.24f) else Color.Transparent,
-        animationSpec = motion.optical(240),
-        label = "dailyShelfPlayFill",
-    )
-    val activeBorder by animateColorAsState(
-        targetValue = if (playing) Color.White.copy(alpha = 0.34f) else Color.Transparent,
-        animationSpec = motion.optical(240),
-        label = "dailyShelfPlayBorder",
-    )
-
-    RecommendationGlassAction(
-        materialAvailable = rememberSongChromeNavigationMaterial() != null,
-        enabled = enabled,
-        onClick = onClick,
-        tag = "daily_shelf_play",
-        elasticTap = true,
-        modifier = modifier
-            .height(PageHeaderMetrics.TouchSize)
-            .graphicsLayer {
-                scaleX = popScale.value
-                scaleY = popScale.value
-            }
-            .semantics {
-                stateDescription = when (state) {
-                    DailyShelfPlayState.PLAYING -> "播放中"
-                    DailyShelfPlayState.CONNECTING -> "正在连接"
-                    DailyShelfPlayState.IDLE -> "播放这首"
-                }
-            },
-        glassModifier = Modifier
-            .shadow(
-                elevation = if (playing) 10.dp else 6.dp,
-                shape = shape,
-                clip = false,
-                ambientColor = if (playing) accent.copy(alpha = 0.36f) else Color.Black.copy(alpha = .22f),
-                spotColor = if (playing) accent.copy(alpha = 0.36f) else Color.Black.copy(alpha = .22f),
-            )
-            .clip(shape)
-            .background(activeFill)
-            .border(1.dp, activeBorder, shape),
-    ) {
-        AnimatedContent(
-            targetState = state,
-            modifier = Modifier
-                .fillMaxSize()
-                .graphicsLayer { alpha = if (enabled || connecting) 1f else .55f },
-            transitionSpec = {
-                val enter = fadeIn(motion.optical(170)) +
-                    scaleIn(motion.spatialSpring(.56f, 520f), initialScale = 0.84f) +
-                    slideInVertically(motion.spatialSpring(.62f, 500f)) { it / 4 }
-                val exit = fadeOut(motion.optical(110)) +
-                    scaleOut(motion.optical(130), targetScale = 0.88f) +
-                    slideOutVertically(motion.optical(120)) { -it / 4 }
-                enter togetherWith exit
-            },
-            contentAlignment = Alignment.Center,
-            label = "dailyShelfPlayState",
-        ) { current ->
-            Row(
-                Modifier.fillMaxSize(),
-                horizontalArrangement = Arrangement.Center,
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                when (current) {
-                    DailyShelfPlayState.IDLE -> {
-                        SoftLiquidIcon(
-                            glyph = SoftLiquidGlyph.PLAY,
-                            tint = SoftLiquidPearlWhite,
-                            modifier = Modifier.size(PageHeaderMetrics.IconSize),
-                        )
-                    }
-                    DailyShelfPlayState.CONNECTING -> {
-                        CircularProgressIndicator(
-                            modifier = Modifier.size(18.dp),
-                            color = SoftLiquidPearlWhite,
-                            trackColor = SoftLiquidPearlWhite.copy(alpha = 0.22f),
-                            strokeWidth = 2.dp,
-                        )
-                    }
-                    DailyShelfPlayState.PLAYING -> {
-                        SongPlayingWaveIndicator(
-                            color = SoftLiquidPearlWhite,
-                            animate = motion.animationsEnabled &&
-                                com.songguomusic.app.ui.motion.LocalDecorativeMotionAllowed.current,
-                            modifier = Modifier.size(width = 20.dp, height = 18.dp),
-                        )
-                    }
-                }
-                Spacer(Modifier.width(PageHeaderMetrics.ButtonContentGap))
-                Text(
-                    text = when (current) {
-                        DailyShelfPlayState.IDLE -> "播放这首"
-                        DailyShelfPlayState.CONNECTING -> "正在连接"
-                        DailyShelfPlayState.PLAYING -> "播放中"
-                    },
-                    color = SoftLiquidPearlWhite,
-                    style = MaterialTheme.typography.labelLarge.copy(
-                        fontFamily = FontFamily.SansSerif,
-                        fontWeight = FontWeight.SemiBold,
-                        fontSize = PageHeaderMetrics.ButtonLabelSize,
-                        lineHeight = PageHeaderMetrics.ButtonLabelLineHeight,
-                        letterSpacing = .25.sp,
-                    ),
-                    maxLines = 1,
-                )
-            }
         }
     }
 }

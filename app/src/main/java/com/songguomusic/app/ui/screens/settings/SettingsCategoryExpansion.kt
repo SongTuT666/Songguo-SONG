@@ -319,13 +319,6 @@ internal class SettingsCategoryExpansionState internal constructor(
         return (position * (target.toDouble() - from) + tangent * span * slope) / span
     }
 
-    internal fun activateReturningMenu(owner: Long, selected: SettingsCategory): Boolean {
-        val request = drag?.takeIf { it.owner == owner && it.owner == generation && !it.claimed } ?: return false
-        if (request.category != category || !isMenuInteractive) return false
-        open(selected)
-        return category == selected && targetProgress == 1f
-    }
-
     internal fun updateInputAllowed(allowed: Boolean) {
         if (disposed || inputAllowed == allowed) return
         inputAllowed = allowed

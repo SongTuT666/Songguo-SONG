@@ -165,14 +165,6 @@ private data class CachedPrivateRadarPayload(
     val accountId: String = "",
 )
 
-/** Read-only display identity from the actual radar payload, not the daily-song cache. */
-data class PrivateRadarPreview(
-    val accountId: String,
-    val windowDate: LocalDate,
-    val playlist: RemotePlaylist?,
-    val songs: List<Song>,
-)
-
 @Serializable
 data class NeteaseSessionProfile(
     val userId: Long,
@@ -280,11 +272,6 @@ class NeteaseAccountRepository @Inject constructor(
         playlistSongsCache,
     ) { accountId, cached ->
         PlaylistSongsSnapshot(accountId?.toString(), cached[playlistId]?.takeIf { it.accountId == accountId }?.value)
-    }.distinctUntilChanged()
-    fun playlistRefreshState(playlistId: Long): Flow<MetadataRefreshState> = combine(session, songRefresh) { active, states ->
-        states[playlistId]?.takeIf {
-            it.owner.accountId == active?.profile?.userId && it.owner.epoch == playlistAccountEpoch.get()
-        }?.state ?: MetadataRefreshState()
     }.distinctUntilChanged()
     private val playlistSongRequests = KeyedRequestLanes<Long>()
     private data class CachedCommentVoiceUrl(
@@ -406,16 +393,6 @@ class NeteaseAccountRepository @Inject constructor(
             ?.takeIf { isRecommendationCacheForAccount(it.accountId, activeId) }
             ?.songs.orEmpty()
     }
-
-    /** An existing memory/disk radar payload may be displayed before its window refresh completes. */
-    val privateRadarPreview: Flow<PrivateRadarPreview?> = combine(session, privateRadarCache) { active, cached ->
-        val accountId = active?.profile?.userId?.takeIf { it > 0 }?.toString().orEmpty()
-        cached?.takeIf { isRecommendationCacheForAccount(it.accountId, accountId) }?.let { payload ->
-            runCatching { LocalDate.parse(payload.windowDate) }.getOrNull()?.let { window ->
-                PrivateRadarPreview(payload.accountId, window, payload.playlist, payload.songs)
-            }
-        }
-    }.distinctUntilChanged()
 
     /** `true`/`false` only after the VIP endpoint answered authoritatively; otherwise `null`. */
     val svipActive: StateFlow<Boolean?> = session
@@ -1497,22 +1474,6 @@ class NeteaseAccountRepository @Inject constructor(
                     isRecommendationCacheForAccount(payload.accountId, accountId) && payload.songs.isNotEmpty()
                 }
         }.getOrElse { if (it is CancellationException) throw it else null }
-    }
-
-    /** Fast local-only restore for cold-start Home display; never blocks on network. */
-    internal suspend fun restorePrivateRadarDiskCache(accountId: String): PrivateRadarPreview? {
-        if (accountId.isBlank()) return null
-        val cached = privateRadarCache.value?.takeIf { isRecommendationCacheForAccount(it.accountId, accountId) }
-            ?: readRadarFromDisk(accountId)?.also { disk ->
-                if (session.first()?.profile?.userId?.toString() == accountId &&
-                    privateRadarCache.value?.accountId != accountId
-                ) {
-                    privateRadarCache.value = disk
-                }
-            }
-            ?: return null
-        val window = parseWindowDate(cached.windowDate) ?: return null
-        return PrivateRadarPreview(cached.accountId, window, cached.playlist, cached.songs)
     }
 
     private suspend fun writeRadarToDisk(payload: CachedPrivateRadarPayload) {
@@ -3235,10 +3196,17 @@ internal class NeteaseSessionCrypto {
     }
 }
 
-internal fun parseNeteaseExclusiveRecommendedPlaylists(root: JsonObject): List<NeteaseRecommendedPlaylist> {
+internal fun parseNeteaseExclusiveRecommendedPlaylists(root: JsonObject): List<NeteaseRecommendedPlaylist> =
+    parseNeteaseRecommendedPlaylistRows(root, includeDataArray = true, fallbackReasonToCopywriter = true)
+
+private fun parseNeteaseRecommendedPlaylistRows(
+    root: JsonObject,
+    includeDataArray: Boolean,
+    fallbackReasonToCopywriter: Boolean,
+): List<NeteaseRecommendedPlaylist> {
     val code = (root["code"] as? JsonPrimitive)?.intOrNull
     if (code != null && code != 200) return emptyList()
-    val rows = (root["data"] as? JsonArray)
+    val rows = (if (includeDataArray) root["data"] as? JsonArray else null)
         ?: (root["recommend"] as? JsonArray)
         ?: (root["result"] as? JsonArray)
         ?: return emptyList()
@@ -3257,9 +3225,13 @@ internal fun parseNeteaseExclusiveRecommendedPlaylists(root: JsonObject): List<N
             ?: (obj["playCount"] as? JsonPrimitive)?.doubleOrNull?.toLong()
             ?: (obj["playcount"] as? JsonPrimitive)?.doubleOrNull?.toLong()
             ?: 0L
-        val copywriter = (obj["copywriter"] as? JsonPrimitive)?.contentOrNull?.trim()
-            ?.takeIf(String::isNotEmpty)
-            ?: (obj["reason"] as? JsonPrimitive)?.contentOrNull?.trim().orEmpty()
+        val rawCopywriter = (obj["copywriter"] as? JsonPrimitive)?.contentOrNull?.trim()
+        val copywriter = if (fallbackReasonToCopywriter) {
+            rawCopywriter?.takeIf(String::isNotEmpty)
+                ?: (obj["reason"] as? JsonPrimitive)?.contentOrNull?.trim().orEmpty()
+        } else {
+            rawCopywriter.orEmpty()
+        }
         val creatorName = ((obj["creator"] as? JsonObject)?.get("nickname") as? JsonPrimitive)?.contentOrNull?.trim().orEmpty()
         NeteaseRecommendedPlaylist(
             id = id,
@@ -3385,40 +3357,8 @@ internal fun parseNeteasePrivateRadarFromHomepage(root: JsonObject): NeteaseReco
     return null
 }
 
-internal fun parseNeteaseRecommendedPlaylists(root: JsonObject): List<NeteaseRecommendedPlaylist> {
-    val code = (root["code"] as? JsonPrimitive)?.intOrNull
-    if (code != null && code != 200) return emptyList()
-    val rows = (root["recommend"] as? JsonArray)
-        ?: (root["result"] as? JsonArray)
-        ?: return emptyList()
-    return rows.mapNotNull { element ->
-        val obj = element as? JsonObject ?: return@mapNotNull null
-        val id = (obj["id"] as? JsonPrimitive)?.longOrNull?.takeIf { it > 0L } ?: return@mapNotNull null
-        val name = (obj["name"] as? JsonPrimitive)?.contentOrNull?.trim()?.takeIf(String::isNotEmpty)
-            ?: return@mapNotNull null
-        val rawCover = (obj["picUrl"] as? JsonPrimitive)?.contentOrNull
-            ?: (obj["coverImgUrl"] as? JsonPrimitive)?.contentOrNull
-            ?: ""
-        val cover = if (rawCover.startsWith("http://")) "https://${rawCover.removePrefix("http://")}" else rawCover
-        val trackCount = (obj["trackCount"] as? JsonPrimitive)?.intOrNull?.coerceAtLeast(0) ?: 0
-        val playCount = (obj["playcount"] as? JsonPrimitive)?.longOrNull
-            ?: (obj["playCount"] as? JsonPrimitive)?.longOrNull
-            ?: (obj["playCount"] as? JsonPrimitive)?.doubleOrNull?.toLong()
-            ?: (obj["playcount"] as? JsonPrimitive)?.doubleOrNull?.toLong()
-            ?: 0L
-        val copywriter = (obj["copywriter"] as? JsonPrimitive)?.contentOrNull?.trim().orEmpty()
-        val creatorName = ((obj["creator"] as? JsonObject)?.get("nickname") as? JsonPrimitive)?.contentOrNull?.trim().orEmpty()
-        NeteaseRecommendedPlaylist(
-            id = id,
-            name = name,
-            coverUrl = cover,
-            trackCount = trackCount,
-            playCount = playCount.coerceAtLeast(0L),
-            copywriter = copywriter,
-            creatorName = creatorName,
-        )
-    }.distinctBy(NeteaseRecommendedPlaylist::id)
-}
+internal fun parseNeteaseRecommendedPlaylists(root: JsonObject): List<NeteaseRecommendedPlaylist> =
+    parseNeteaseRecommendedPlaylistRows(root, includeDataArray = false, fallbackReasonToCopywriter = false)
 
 internal fun parseNeteasePersonalFmSongs(root: JsonObject, json: Json): List<Song> {
     val code = (root["code"] as? JsonPrimitive)?.intOrNull

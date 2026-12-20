@@ -41,6 +41,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.songguomusic.app.ai.StemResources
+import com.songguomusic.app.lyrics.alignment.AlignmentResources
 import com.songguomusic.app.player.MixDiagnostics
 import com.songguomusic.app.ui.components.GlassPressKind
 import com.songguomusic.app.ui.components.SoftLiquidGlyph
@@ -62,115 +63,42 @@ internal fun StemSettings(palette: ListeningCardPalette, enabled: Boolean) {
     val app = LocalContext.current.applicationContext
     val resources = remember(app) { StemResources.get(app) }
     var state by remember(resources) { mutableStateOf(resources.state) }
-    if (!state.available) {
-        Row(
-            Modifier.fillMaxWidth().settingsDetailSurface(RoundedCornerShape(22.dp))
-                .testTag("settings_ai_stems_unsupported")
-                .heightIn(min = 52.dp).padding(horizontal = 18.dp, vertical = 10.dp),
-            verticalAlignment = Alignment.CenterVertically,
-        ) {
-            Column(Modifier.weight(1f)) {
-                Text(
-                    "AI 混音增强",
-                    style = MaterialTheme.typography.bodyLarge,
-                    fontWeight = FontWeight.Medium,
-                    color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.56f),
-                )
-                Spacer(Modifier.height(2.dp))
-                Text(
-                    "需 64 位 ARM 设备支持",
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                )
-            }
-        }
-        MixDiagnosticsRow(enabled)
-        return
-    }
     DisposableEffect(resources) {
         val stop = resources.watch { state = it }
         onDispose { stop() }
     }
-    var confirm by remember(state, enabled) { mutableStateOf(false) }
-    var pickerFailed by remember(state) { mutableStateOf(false) }
-    val picker = rememberLauncherForActivityResult(ActivityResultContracts.StartActivityForResult()) {
-        if (it.resultCode == Activity.RESULT_OK) it.data?.data?.let(resources::importModel)
-    }
-    val accessibility = LocalAccessibilityManager.current
-    BackHandler(confirm) { confirm = false }
-    if (confirm) LaunchedEffect(Unit) {
-        delay(accessibility?.calculateRecommendedTimeoutMillis(6_000, true, true, true) ?: 6_000L)
-        confirm = false
-    }
-    PlaybackSettingSwitch(
-        title = "AI 混音增强", checked = state.enabled, tag = "settings_ai_stems",
-        palette = palette, enabled = enabled && !state.busy,
-        visuallyEnabled = !state.busy,
-        onChange = {
-            confirm = false
-            pickerFailed = false
-            if (it && !state.ready) resources.download() else resources.enable(it)
+    OnDeviceModelSettingsSection(
+        available = state.available,
+        stateKey = state,
+        title = "AI 混音增强",
+        description = null,
+        unsupportedTag = "settings_ai_stems_unsupported",
+        switchTag = "settings_ai_stems",
+        resourceTag = "settings_ai_resources",
+        actionTagPrefix = "settings_ai_",
+        promptLabel = "stemPrompt",
+        checked = state.enabled,
+        busy = state.busy,
+        percent = state.percent,
+        controlsProvider = { confirm, pickerFailed -> state.controls(confirm, pickerFailed) },
+        resourceTitle = { asking ->
+            when {
+                !asking -> "AI 混音资源"
+                state.ready -> "删除模型和缓存？"
+                else -> "清除下载？"
+            }
         },
+        palette = palette,
+        enabled = enabled,
+        canRunAction = { action -> action == StemAction.PAUSE || resources.state == state },
+        onSwitchChange = { wantOn ->
+            if (wantOn && !state.ready) resources.download() else resources.enable(wantOn)
+        },
+        onDownload = resources::download,
+        onImportUri = resources::importModel,
+        onPause = resources::stop,
+        onDelete = resources::delete,
     )
-    Spacer(Modifier.height(6.dp))
-    val controls = state.controls(confirm, pickerFailed)
-    val motion = LocalSongMotion.current
-    Row(
-        Modifier.fillMaxWidth().settingsDetailSurface(RoundedCornerShape(22.dp))
-            .testTag("settings_ai_resources")
-            .heightIn(min = 52.dp).padding(start = 18.dp, end = 14.dp, top = 2.dp, bottom = 2.dp),
-        verticalAlignment = Alignment.CenterVertically,
-    ) {
-        Column(Modifier.weight(1f).padding(end = 6.dp).animateContentSize(motion.spatialSpring(.85f, 550f))) {
-            AnimatedContent(
-                targetState = confirm,
-                transitionSpec = {
-                    (fadeIn(motion.optical(135, delayMillis = 65)) + slideInVertically(motion.spatialSpring(.72f, 540f)) { it / 3 })
-                        .togetherWith(fadeOut(motion.optical(85)) + slideOutVertically(motion.optical(110)) { -it / 3 })
-                        .using(null)
-                },
-                label = "stemPrompt",
-            ) { asking ->
-                Text(
-                    when {
-                        !asking -> "AI 混音资源"
-                        state.ready -> "删除模型和缓存？"
-                        else -> "清除下载？"
-                    },
-                    style = MaterialTheme.typography.bodyLarge, fontWeight = FontWeight.Medium,
-                )
-            }
-            if (controls.detail.isNotEmpty()) {
-                Spacer(Modifier.height(2.dp))
-                Text(
-                    controls.detail, style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                )
-            }
-        }
-        StemActions(controls, state.percent, enabled) { action ->
-            if (!enabled || (action != StemAction.PAUSE && resources.state != state)) return@StemActions
-            pickerFailed = false
-            when (action) {
-                StemAction.DOWNLOAD, StemAction.RESUME, StemAction.RETRY -> resources.download()
-                StemAction.IMPORT -> try {
-                    picker.launch(Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
-                        addCategory(Intent.CATEGORY_OPENABLE)
-                        putExtra(Intent.EXTRA_LOCAL_ONLY, true)
-                        type = "*/*"
-                    })
-                } catch (_: Exception) { pickerFailed = true }
-                StemAction.PAUSE -> resources.stop()
-                StemAction.REMOVE, StemAction.DISCARD -> confirm = true
-                StemAction.CANCEL -> confirm = false
-                StemAction.CONFIRM -> if (confirm) {
-                    confirm = false
-                    resources.delete()
-                }
-                StemAction.CHECKING -> Unit
-            }
-        }
-    }
     MixDiagnosticsRow(enabled)
 }
 
@@ -330,8 +258,211 @@ internal fun ClearMixCacheRow(enabled: Boolean, clear: suspend () -> Long?) {
 }
 
 @Composable
+internal fun MandarinAlignmentSettings(palette: ListeningCardPalette, enabled: Boolean) {
+    val app = LocalContext.current.applicationContext
+    val resources = remember(app) { AlignmentResources.get(app) }
+    val state by resources.state.collectAsStateWithLifecycle()
+    val progress by resources.downloadProgress.collectAsStateWithLifecycle()
+    val errorDetail by resources.errorDetail.collectAsStateWithLifecycle()
+    val ready = state == AlignmentResources.State.READY || state == AlignmentResources.State.ACTIVE
+    val busy = state == AlignmentResources.State.COPYING || state == AlignmentResources.State.CHECKING
+    OnDeviceModelSettingsSection(
+        available = state != AlignmentResources.State.UNSUPPORTED,
+        stateKey = state,
+        title = "普通话逐字对齐",
+        description = "无逐字词源时在本地按音节对齐普通话歌词",
+        unsupportedTag = "settings_lyric_alignment_unsupported",
+        switchTag = "settings_lyric_alignment_enabled",
+        resourceTag = "settings_lyric_alignment_resources",
+        actionTagPrefix = "settings_lyric_align_",
+        promptLabel = "lyricAlignPrompt",
+        checked = state == AlignmentResources.State.ACTIVE,
+        busy = busy,
+        percent = if (state == AlignmentResources.State.COPYING) progress else -1,
+        controlsProvider = { confirm, pickerFailed ->
+            when {
+                state == AlignmentResources.State.COPYING -> StemControls(
+                    primary = StemAction.PAUSE,
+                    detail = if (progress in 0..100) "下载中 · $progress%" else "正在连接资源服务器",
+                )
+                state == AlignmentResources.State.CHECKING -> StemControls(
+                    primary = StemAction.CHECKING,
+                    detail = "校验中",
+                )
+                confirm && ready -> StemControls(
+                    primary = StemAction.CANCEL,
+                    secondary = StemAction.CONFIRM,
+                    detail = "${resources.modelSizeLabel} · 已就绪",
+                )
+                ready -> StemControls(
+                    primary = StemAction.REMOVE,
+                    detail = "${resources.modelSizeLabel} · 已就绪",
+                )
+                else -> StemControls(
+                    primary = if (state == AlignmentResources.State.FAILED) StemAction.RETRY else StemAction.DOWNLOAD,
+                    secondary = StemAction.IMPORT,
+                    detail = when {
+                        pickerFailed -> "无法打开文件选择器"
+                        state == AlignmentResources.State.FAILED -> errorDetail ?: "下载失败，请重试或导入 .sgal"
+                        else -> "约 ${resources.modelSizeLabel} · 支持在线下载或导入 .sgal"
+                    },
+                )
+            }
+        },
+        resourceTitle = { asking -> if (asking) "删除普通话逐字模型？" else "普通话逐字模型" },
+        palette = palette,
+        enabled = enabled,
+        onSwitchChange = { wantOn ->
+            if (wantOn && !ready) resources.download(autoEnable = true) else if (ready) resources.enable(wantOn)
+        },
+        onDownload = { resources.download(autoEnable = true) },
+        onImportUri = { uri -> resources.importDocument(uri, autoEnable = true) },
+        onPause = resources::cancelDownload,
+        onDelete = resources::remove,
+    )
+}
+
+@Composable
+private fun OnDeviceModelSettingsSection(
+    available: Boolean,
+    stateKey: Any,
+    title: String,
+    description: String?,
+    unsupportedTag: String,
+    switchTag: String,
+    resourceTag: String,
+    actionTagPrefix: String,
+    promptLabel: String,
+    checked: Boolean,
+    busy: Boolean,
+    percent: Int,
+    controlsProvider: (confirm: Boolean, pickerFailed: Boolean) -> StemControls,
+    resourceTitle: (askingConfirm: Boolean) -> String,
+    palette: ListeningCardPalette,
+    enabled: Boolean,
+    canRunAction: (StemAction) -> Boolean = { true },
+    onSwitchChange: (Boolean) -> Unit,
+    onDownload: () -> Unit,
+    onImportUri: (android.net.Uri) -> Unit,
+    onPause: () -> Unit,
+    onDelete: () -> Unit,
+) {
+    if (!available) {
+        Row(
+            Modifier.fillMaxWidth().settingsDetailSurface(RoundedCornerShape(22.dp))
+                .testTag(unsupportedTag)
+                .heightIn(min = 52.dp).padding(horizontal = 18.dp, vertical = 10.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Column(Modifier.weight(1f)) {
+                Text(
+                    title,
+                    style = MaterialTheme.typography.bodyLarge,
+                    fontWeight = FontWeight.Medium,
+                    color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.56f),
+                )
+                Spacer(Modifier.height(2.dp))
+                Text(
+                    "需 64 位 ARM 设备支持",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            }
+        }
+        return
+    }
+    var confirm by remember(stateKey, enabled) { mutableStateOf(false) }
+    var pickerFailed by remember(stateKey) { mutableStateOf(false) }
+    val picker = rememberLauncherForActivityResult(ActivityResultContracts.StartActivityForResult()) {
+        if (it.resultCode == Activity.RESULT_OK) it.data?.data?.let(onImportUri)
+    }
+    val accessibility = LocalAccessibilityManager.current
+    BackHandler(confirm) { confirm = false }
+    if (confirm) LaunchedEffect(Unit) {
+        delay(accessibility?.calculateRecommendedTimeoutMillis(6_000, true, true, true) ?: 6_000L)
+        confirm = false
+    }
+    PlaybackSettingSwitch(
+        title = title,
+        description = description,
+        checked = checked,
+        tag = switchTag,
+        palette = palette,
+        enabled = enabled && !busy,
+        visuallyEnabled = !busy,
+        onChange = { wantOn ->
+            confirm = false
+            pickerFailed = false
+            onSwitchChange(wantOn)
+        },
+    )
+    Spacer(Modifier.height(6.dp))
+    val controls = controlsProvider(confirm, pickerFailed)
+    val motion = LocalSongMotion.current
+    Row(
+        Modifier.fillMaxWidth().settingsDetailSurface(RoundedCornerShape(22.dp))
+            .testTag(resourceTag)
+            .heightIn(min = 52.dp).padding(start = 18.dp, end = 14.dp, top = 2.dp, bottom = 2.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Column(Modifier.weight(1f).padding(end = 6.dp).animateContentSize(motion.spatialSpring(.85f, 550f))) {
+            AnimatedContent(
+                targetState = confirm,
+                transitionSpec = {
+                    (fadeIn(motion.optical(135, delayMillis = 65)) + slideInVertically(motion.spatialSpring(.72f, 540f)) { it / 3 })
+                        .togetherWith(fadeOut(motion.optical(85)) + slideOutVertically(motion.optical(110)) { -it / 3 })
+                        .using(null)
+                },
+                label = promptLabel,
+            ) { asking ->
+                Text(
+                    resourceTitle(asking),
+                    style = MaterialTheme.typography.bodyLarge,
+                    fontWeight = FontWeight.Medium,
+                )
+            }
+            if (controls.detail.isNotEmpty()) {
+                Spacer(Modifier.height(2.dp))
+                Text(
+                    controls.detail,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            }
+        }
+        StemActions(controls, percent, enabled, tagPrefix = actionTagPrefix) { action ->
+            if (!enabled || !canRunAction(action)) return@StemActions
+            pickerFailed = false
+            when (action) {
+                StemAction.DOWNLOAD, StemAction.RESUME, StemAction.RETRY -> onDownload()
+                StemAction.IMPORT -> try {
+                    picker.launch(Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
+                        addCategory(Intent.CATEGORY_OPENABLE)
+                        putExtra(Intent.EXTRA_LOCAL_ONLY, true)
+                        type = "*/*"
+                    })
+                } catch (_: Exception) { pickerFailed = true }
+                StemAction.PAUSE -> onPause()
+                StemAction.REMOVE, StemAction.DISCARD -> confirm = true
+                StemAction.CANCEL -> confirm = false
+                StemAction.CONFIRM -> if (confirm) {
+                    confirm = false
+                    onDelete()
+                }
+                StemAction.CHECKING -> Unit
+            }
+        }
+    }
+}
+
+@Composable
 private fun StemActions(
-    controls: StemControls, percent: Int, enabled: Boolean, cache: Boolean = false, onClick: (StemAction) -> Unit,
+    controls: StemControls,
+    percent: Int,
+    enabled: Boolean,
+    cache: Boolean = false,
+    tagPrefix: String = if (cache) "settings_fusion_cache_" else "settings_ai_",
+    onClick: (StemAction) -> Unit,
 ) {
     val motion = LocalSongMotion.current
     val shape = RoundedCornerShape(50)
@@ -350,10 +481,10 @@ private fun StemActions(
                     val previous = remember { mutableStateOf(slot) }
                     if (slot != null) SideEffect { previous.value = slot }
                     val action = slot ?: previous.value ?: return@AnimatedVisibility
-                    StemButton(action, percent, enabled && slot != null, cache, onClick)
+                    StemButton(action, percent, enabled && slot != null, cache, tagPrefix, onClick)
                 }
             }
-            StemButton(controls.primary, percent, enabled, cache, onClick)
+            StemButton(controls.primary, percent, enabled, cache, tagPrefix, onClick)
         }
     }
 }
@@ -376,8 +507,15 @@ internal fun StemAction.iconColor(lightGlass: Boolean, cover: Color, pressed: Bo
 }
 
 @Composable
-private fun StemButton(action: StemAction, percent: Int, enabled: Boolean, cache: Boolean, onClick: (StemAction) -> Unit) {
-    val prefix = if (cache) "settings_fusion_cache_" else "settings_ai_"
+private fun StemButton(
+    action: StemAction,
+    percent: Int,
+    enabled: Boolean,
+    cache: Boolean,
+    tagPrefix: String,
+    onClick: (StemAction) -> Unit,
+) {
+    val prefix = tagPrefix
     val description = if (!cache) action.description else when (action) {
         StemAction.REMOVE -> "清除混音缓存"
         StemAction.CONFIRM -> "确认清除混音缓存"

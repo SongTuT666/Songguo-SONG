@@ -98,6 +98,7 @@ import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.LocalHapticFeedback
+import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.clearAndSetSemantics
@@ -128,8 +129,8 @@ import com.songguomusic.app.ui.components.AccountCardFusion
 import com.songguomusic.app.ui.components.ButtonGlassExpansion
 import com.songguomusic.app.ui.components.ButtonGlassExpansionProfile
 import com.songguomusic.app.ui.components.ButtonGlassPose
-import com.songguomusic.app.ui.components.GlassDialogBackLease
-import com.songguomusic.app.ui.components.GlassDialogBackTarget
+import com.songguomusic.app.ui.components.FluidAnchorGlassCardState
+import com.songguomusic.app.ui.components.FluidAnchorGlassOverlayHost
 import com.songguomusic.app.ui.components.GlassDialogSiblingOverlay
 import com.songguomusic.app.ui.components.GlassDialogSiblingOverlayHost
 import com.songguomusic.app.ui.components.GlassIconButton
@@ -357,119 +358,6 @@ internal fun computeLyricsSettingsFluidPose(
 }
 
 @Stable
-private class LyricsSettingsMorphState {
-    var present by mutableStateOf(false)
-        private set
-    var closing by mutableStateOf(false)
-        private set
-    var session by mutableIntStateOf(0)
-        private set
-    var revision by mutableIntStateOf(0)
-        private set
-    var sourceAnchor by mutableStateOf<SurfaceAnchor?>(null)
-        private set
-    var targetBounds by mutableStateOf<Rect?>(null)
-        private set
-    var previewExit by mutableFloatStateOf(0f)
-        private set
-    var backGestureActive by mutableStateOf(false)
-    private var needsReset = false
-
-    val morphX = Animatable(0f)
-    val morphY = Animatable(0f)
-    val returnHandoff = SourceReturnHandoff()
-
-    val motionActive: Boolean
-        get() = present && (morphX.isRunning || morphY.isRunning || previewExit > 0f)
-
-    fun consumeReset(): Boolean {
-        if (!needsReset) return false
-        needsReset = false
-        return true
-    }
-
-    fun open(anchor: SurfaceAnchor?) {
-        if (anchor == null) return
-        sourceAnchor = anchor
-        returnHandoff.reclaim()
-        previewExit = 0f
-        backGestureActive = false
-        closing = false
-        revision++
-        if (!present) {
-            session++
-            needsReset = true
-            targetBounds = null
-            present = true
-        }
-    }
-
-    fun reopen(anchor: SurfaceAnchor?) {
-        if (anchor != null) sourceAnchor = anchor
-        returnHandoff.reclaim()
-        previewExit = 0f
-        backGestureActive = false
-        closing = false
-        revision++
-    }
-
-    fun updateAnchor(anchor: SurfaceAnchor?) {
-        if (anchor != null) sourceAnchor = anchor
-    }
-
-    fun reportTarget(bounds: Rect) {
-        if (bounds.width > 0f && bounds.height > 0f && targetBounds != bounds) {
-            targetBounds = bounds
-        }
-    }
-
-    fun close() {
-        if (!present || closing) return
-        backGestureActive = false
-        closing = true
-        revision++
-    }
-
-    fun beginPreview() {
-        if (!present || closing) return
-        backGestureActive = true
-    }
-
-    fun setPreview(progress: Float) {
-        if (!present || closing) return
-        previewExit = progress.coerceIn(0f, 1f)
-    }
-
-    fun cancelPreview() {
-        backGestureActive = false
-        previewExit = 0f
-    }
-
-    fun commitPreview() {
-        backGestureActive = false
-        close()
-    }
-
-    suspend fun finishClosed() {
-        if (!closing) return
-        returnHandoff.handBack()
-        if (!closing) return
-        present = false
-        closing = false
-        previewExit = 0f
-        targetBounds = null
-    }
-
-    fun finishImmediately() {
-        present = false
-        closing = false
-        previewExit = 0f
-        backGestureActive = false
-        targetBounds = null
-    }
-}
-
-@Stable
 internal class LyricMatchControls(
     val songKey: String = "",
     val modeLabel: String,
@@ -515,7 +403,7 @@ internal fun LyricsSettingsAction(
     val anchor = { surfaceSource.returnAnchor(LyricsSettingsSource) }
     val hostCandidate = if (Build.VERSION.SDK_INT >= 33) rememberGlassDialogSiblingOverlayHost() else null
     val host = remember(hostCandidate) { hostCandidate?.takeIf { it.canAttach() } }
-    val card = remember { LyricsSettingsMorphState() }
+    val card = remember { FluidAnchorGlassCardState(Unit) }
     var fallbackOpen by remember { mutableStateOf(false) }
     val visual = rememberSurfaceVisual()
     val glyph = rememberSurfaceVisual()
@@ -541,7 +429,7 @@ internal fun LyricsSettingsAction(
         GlassIconButton(
             onClick = {
                 val resolvedAnchor = anchor()
-                if (host != null && resolvedAnchor != null) card.open(resolvedAnchor)
+                if (host != null && resolvedAnchor != null) card.open(Unit, resolvedAnchor)
                 else fallbackOpen = true
             },
             enabled = enabled && !card.present && !fallbackOpen,
@@ -602,512 +490,59 @@ internal fun LyricsSettingsAction(
     }
 }
 
-@OptIn(androidx.compose.ui.ExperimentalComposeUiApi::class)
 @Composable
 private fun LyricsSettingsFluidOverlayHost(
-    state: LyricsSettingsMorphState,
+    state: FluidAnchorGlassCardState<Unit>,
     host: GlassDialogSiblingOverlayHost,
     title: String,
     glassColor: Color,
     sourceAnchor: () -> SurfaceAnchor?,
     fields: @Composable () -> Unit,
 ) {
-    val latestSource by rememberUpdatedState(sourceAnchor)
-    val latestMotion by rememberUpdatedState(LocalSongMotion.current)
-    val density = LocalDensity.current
-    val focus = remember { FocusRequester() }
-    val focusManager = LocalFocusManager.current
-    val backLease = remember(state) { GlassDialogBackLease() }
-
-    SideEffect { state.updateAnchor(latestSource()) }
-    DisposableEffect(state) {
-        onDispose {
-            backLease.dispose()
-            state.backGestureActive = false
-        }
-    }
-    LaunchedEffect(state.present, state.closing) {
-        if (state.present && !state.closing) focus.requestFocus()
-        else if (state.closing) {
-            focusManager.clearFocus(force = true)
-            host.ownerView.requestFocus()
-        }
-    }
-
-    val targetReady = state.targetBounds != null
-    LaunchedEffect(state.session, state.closing, targetReady, latestMotion.animationsEnabled) {
-        if (!state.present) return@LaunchedEffect
-        if (state.consumeReset()) {
-            state.morphX.snapTo(0f)
-            state.morphY.snapTo(0f)
-        }
-        if (!state.closing) {
-            if (!targetReady) return@LaunchedEffect
-            if (!latestMotion.animationsEnabled) {
-                state.morphX.snapTo(1f)
-                state.morphY.snapTo(1f)
-            } else {
-                // Coupled liquid springs: width opens slightly ahead of height with a lush Q-弹 settle.
-                coroutineScope {
-                    launch {
-                        state.morphX.animateTo(
-                            targetValue = 1f,
-                            animationSpec = spring(
-                                dampingRatio = 0.68f,
-                                stiffness = 360f,
-                                visibilityThreshold = 0.0005f,
-                            ),
-                        )
-                    }
-                    launch {
-                        state.morphY.animateTo(
-                            targetValue = 1f,
-                            animationSpec = spring(
-                                dampingRatio = 0.72f,
-                                stiffness = 290f,
-                                visibilityThreshold = 0.0005f,
-                            ),
-                        )
-                    }
+    FluidAnchorGlassOverlayHost(
+        state = state,
+        host = host,
+        title = title,
+        cardTag = LyricsSettingsBody,
+        glassColor = glassColor,
+        sourceAnchor = sourceAnchor,
+        cardCornerDp = LyricsSettingsCardCornerDp,
+        cardElevationDp = LyricsSettingsElevationDp,
+        cardMaxHeight = 500.dp,
+        reopenContentDescription = "重新展开歌词设置",
+        reopenTestTag = LyricsSettingsReturn,
+        animateContentSize = true,
+        anchorSettledTopLeft = true,
+        requestInitialFocus = true,
+        outsideDismissOnDown = true,
+        reopenOutsideMotionScope = true,
+        glyphBoxSize = 48.dp,
+        rotateGlyph = true,
+        glyphContent = { livePose ->
+            Canvas(Modifier.fillMaxSize()) {
+                if (state.returnHandoff.sourceOwnsPixels) return@Canvas
+                val pose = livePose() ?: return@Canvas
+                if (pose.glyphAlpha <= 0.001f) return@Canvas
+                val foreground = state.sourceAnchor?.visual?.foreground
+                if (foreground == null || !foreground.available || foreground.layer.isReleased) {
+                    return@Canvas
                 }
+                val left = (size.width - foreground.layer.size.width) * 0.5f
+                val top = (size.height - foreground.layer.size.height) * 0.5f
+                translate(left, top) { drawLayer(foreground.layer) }
             }
-        } else {
-            // Absorb any active predictive-back pull into the live spring coordinates before collapsing.
-            val preview = state.previewExit
-            if (preview > 0f) {
-                val factor = 1f - 0.26f * preview
-                state.morphX.snapTo((state.morphX.value * factor).coerceAtLeast(0f))
-                state.morphY.snapTo((state.morphY.value * factor).coerceAtLeast(0f))
-                state.cancelPreview()
-            }
-            if (!latestMotion.animationsEnabled || !targetReady) {
-                state.morphX.snapTo(0f)
-                state.morphY.snapTo(0f)
-            } else {
-                // Height tucks up slightly ahead of width so the card flows seamlessly back into the gear drop.
-                coroutineScope {
-                    launch {
-                        state.morphY.animateTo(
-                            targetValue = 0f,
-                            animationSpec = spring(
-                                dampingRatio = 0.82f,
-                                stiffness = 460f,
-                                visibilityThreshold = 0.0005f,
-                            ),
-                        )
-                    }
-                    launch {
-                        state.morphX.animateTo(
-                            targetValue = 0f,
-                            animationSpec = spring(
-                                dampingRatio = 0.80f,
-                                stiffness = 390f,
-                                visibilityThreshold = 0.0005f,
-                            ),
-                        )
-                    }
-                }
-            }
-            if (state.closing && abs(state.morphX.value) <= 0.01f && abs(state.morphY.value) <= 0.01f) {
-                state.finishClosed()
-            }
-        }
-    }
-
-    val livePose by remember(state, density.density) {
-        derivedStateOf {
-            val source = state.sourceAnchor?.bounds ?: return@derivedStateOf null
-            val target = state.targetBounds ?: source
-            computeLyricsSettingsFluidPose(
-                source = source,
-                target = target,
-                morphX = state.morphX.value,
-                morphY = state.morphY.value,
-                velocityX = state.morphX.velocity,
-                velocityY = state.morphY.velocity,
-                closing = state.closing,
-                previewExit = state.previewExit,
-                density = density.density,
+        },
+        cardContent = { canEdit, requestClose ->
+            LyricsSettingsHeader(
+                title = title,
+                onClose = { requestClose(null) },
+                enabled = canEdit,
             )
-        }
-    }
-
-    // Conceal the header gear icon while the overlay owns its pixels, then hand back atomically.
-    val fullSource = state.sourceAnchor?.visual
-    val sourceToken = remember { Any() }
-    DisposableEffect(fullSource, state) {
-        val conceal = {
-            fullSource?.consumers?.set(sourceToken) { if (state.present) 1f else 0f }
-            Unit
-        }
-        conceal()
-        if (fullSource != null) {
-            state.returnHandoff.bind(
-                token = sourceToken,
-                release = {
-                    val painted = fullSource.awaitVisibleDraw(sourceToken)
-                    fullSource.consumers.remove(sourceToken)
-                    if (!fullSource.available || fullSource.replaced()) {
-                        fullSource.cancelVisibleDraw(sourceToken, painted)
-                        SourceReturnReceipt(null)
-                    } else {
-                        SourceReturnReceipt(painted) { fullSource.cancelVisibleDraw(sourceToken, painted) }
-                    }
-                },
-                conceal = conceal,
-            )
-        }
-        onDispose {
-            state.returnHandoff.unbind(sourceToken)
-            fullSource?.cancelVisibleDraw(sourceToken)
-            fullSource?.consumers?.remove(sourceToken)
-        }
-    }
-
-    val resolveBack = {
-        val revision = state.revision
-        GlassDialogBackTarget(
-            onStarted = { state.beginPreview() },
-            onProgressed = {
-                if (state.revision == revision && latestMotion.animationsEnabled) {
-                    state.setPreview(cardBackPreviewProgress(it))
-                }
-            },
-            onCancelled = { if (state.revision == revision) state.cancelPreview() },
-            onCommitted = { if (state.revision == revision) state.commitPreview() },
-            onCommitWithoutPreview = { if (state.revision == revision) state.close() },
-        )
-    }
-    val latestResolve by rememberUpdatedState(resolveBack)
-
-    Box(
-        Modifier.fillMaxSize().zIndex(105f).then(
-            if (state.present && !state.closing) {
-                Modifier.focusProperties { exit = { FocusRequester.Cancel } }
-                    .focusGroup()
-                    .focusRequester(focus)
-                    .focusable()
-            } else Modifier,
-        ),
-    ) {
-        key(state.session) {
-            val bodyLayer = rememberGraphicsLayer()
-            var recordedSize by remember { mutableStateOf(IntSize.Zero) }
-            var overlayOrigin by remember { mutableStateOf(Offset.Zero) }
-
-            CompositionLocalProvider(
-                LocalModalSheetBackWindow provides host.window,
-                LocalGlassComponent provides GlassComponent.OTHER,
-                LocalPlaybackGlassOptics provides false,
-                LocalGlassReveal provides { livePose?.glassPose?.opticalProgress ?: 0f },
-            ) {
-                ModalSheetBackInterceptor(
-                    onBack = { backLease.commit { latestResolve() } },
-                    onStarted = { backLease.start { latestResolve() } },
-                    onProgressed = { backLease.progress(it) },
-                    onCancelled = { backLease.cancel() },
-                )
-
-                ProvideFloatingGlassBackdrop {
-                    Box(
-                        Modifier.fillMaxSize()
-                            .motionFrameRate { state.motionActive }
-                            .onGloballyPositioned { overlayOrigin = it.localToScreen(Offset.Zero) },
-                    ) {
-                        // 1. Outside tap shield (active while open)
-                        if (!state.closing) {
-                            LyricsSettingsOutsideShield(
-                                cardBounds = { livePose?.glassPose?.bounds },
-                                onOutsideTap = state::close,
-                            )
-                        }
-
-                        // 2. Real Backdrop liquid glass carrier + scaled/blurred recorded card body
-                        val glassAnchorProvider = remember(state) {
-                            { state.sourceAnchor?.copy(embeddedIcon = false) }
-                        }
-                        val expansion = remember(state, density.density) {
-                            ButtonGlassExpansion(
-                                progress = { livePose?.glassPose?.opticalProgress ?: 0f },
-                                anchor = glassAnchorProvider,
-                                markDrawn = {},
-                                radius = with(density) { LyricsSettingsCardCornerDp.dp.toPx() },
-                                density = density.density,
-                                profile = ButtonGlassExpansionProfile.POPOVER,
-                                expandedElevationDp = LyricsSettingsElevationDp,
-                                velocity = { livePose?.glassPose?.opticalVelocity ?: 0f },
-                                returnHandoff = state.returnHandoff,
-                                poseProvider = { livePose?.glassPose },
-                                sourceIdentityEnabled = false,
-                                alignCarrierToOutline = true,
-                                accountFusionEnabled = true,
-                            )
-                        }
-                        val contentPaint = remember { Paint() }
-                        val aperturePath = remember { Path() }
-                        val contentBlur = remember(density.density) { sharedTravelContentBlur(density.density) }
-
-                        Layout(
-                            modifier = Modifier.fillMaxSize(),
-                            content = {
-                                Box(
-                                    Modifier.graphicsLayer {
-                                        val pose = livePose
-                                        scaleX = pose?.overshootScaleX ?: 1f
-                                        scaleY = pose?.overshootScaleY ?: 1f
-                                        clip = false
-                                    }.then(expansion.motionModifier(trackSource = false)).drawWithContent {
-                                        drawContent()
-                                        val pose = livePose ?: return@drawWithContent
-                                        val glass = pose.glassPose
-                                        val alpha = glass.contentAlpha
-                                        if (!bodyLayer.isReleased && recordedSize.width > 0 &&
-                                            recordedSize.height > 0 && alpha > 0.001f
-                                        ) {
-                                            val aperture = glass.bounds.translate(center - glass.shellBounds.center)
-                                            aperturePath.reset()
-                                            aperturePath.addRoundRect(
-                                                RoundRect(aperture, CornerRadius(glass.cornerRadiusPx)),
-                                            )
-                                            val blurIdx = (pose.contentBlur * (contentBlur.lastIndex.coerceAtMost(5)))
-                                                .roundToInt().coerceIn(0, contentBlur.lastIndex)
-                                            val blurEffect = contentBlur[blurIdx]
-                                            if (bodyLayer.renderEffect !== blurEffect) {
-                                                bodyLayer.renderEffect = blurEffect
-                                            }
-                                            clipPath(aperturePath) {
-                                                // Pure liquid glass without dark tint wash. While open and
-                                                // dynamically resizing (e.g. expanding the match picker),
-                                                // anchor bodyLayer to aperture.topLeft at 1:1 scale so the
-                                                // upper rows stay stationary with zero jump or flash.
-                                                val settledOpen = !state.closing && abs(glass.opticalProgress - 1f) < 0.015f
-                                                val scaleFactor = if (settledOpen) 1f else pose.contentScale.coerceAtLeast(0.01f)
-                                                val topLeft = if (settledOpen) {
-                                                    aperture.topLeft
-                                                } else {
-                                                    aperture.center - Offset(
-                                                        bodyLayer.size.width * scaleFactor * 0.5f,
-                                                        bodyLayer.size.height * scaleFactor * 0.5f,
-                                                    )
-                                                }
-                                                if (alpha < 0.999f) {
-                                                    contentPaint.alpha = alpha
-                                                    drawContext.canvas.saveLayer(aperture, contentPaint)
-                                                }
-                                                translate(topLeft.x, topLeft.y) {
-                                                    if (scaleFactor == 1f) drawLayer(bodyLayer)
-                                                    else scale(scaleFactor, scaleFactor, Offset.Zero) {
-                                                        drawLayer(bodyLayer)
-                                                    }
-                                                }
-                                                if (alpha < 0.999f) drawContext.canvas.restore()
-                                            }
-                                        }
-                                    },
-                                ) {
-                                    SettingsReferenceGlassBackground(
-                                        shape = RoundedCornerShape(LyricsSettingsCardCornerDp.dp),
-                                        modifier = Modifier.matchParentSize().then(expansion.carrierModifier()),
-                                        glassColor = glassColor,
-                                        expansion = expansion,
-                                        playbackMaterial = true,
-                                        settingsTransmission = true,
-                                    )
-                                }
-                            },
-                        ) { measurables, constraints ->
-                            val target = state.targetBounds ?: livePose?.glassPose?.bounds
-                            val w = target?.width?.roundToInt()?.coerceAtLeast(1) ?: 1
-                            val h = target?.height?.roundToInt()?.coerceAtLeast(1) ?: 1
-                            val child = measurables.single().measure(Constraints.fixed(w, h))
-                            if (target != null) expansion.updateDestination(target)
-                            layout(constraints.maxWidth, constraints.maxHeight) {
-                                if (target != null) {
-                                    child.place(
-                                        (target.left - overlayOrigin.x).roundToInt(),
-                                        (target.top - overlayOrigin.y).roundToInt(),
-                                    )
-                                }
-                            }
-                        }
-
-                        // 3. Interactive business body (records into bodyLayer; zero duplicate paint)
-                        CompositionLocalProvider(
-                            LocalGlassDarkInk provides true,
-                            LocalModalSheetBackWindow provides null,
-                        ) {
-                            GlassMaterialTheme(colorScheme = SettingsReferenceGlassColorScheme) {
-                                SettingsCardPlacement(
-                                    anchor = { state.sourceAnchor },
-                                    onPlaced = state::reportTarget,
-                                    placeContent = { !state.closing },
-                                    horizontalPadding = PageCardMetrics.HorizontalPadding,
-                                ) {
-                                    val morphClipShape = remember(state) {
-                                        object : Shape {
-                                            override fun createOutline(
-                                                size: Size,
-                                                layoutDirection: LayoutDirection,
-                                                density: Density,
-                                            ): Outline {
-                                                val live = livePose?.glassPose
-                                                    ?: return Outline.Rectangle(Rect(0f, 0f, size.width, size.height))
-                                                val left = (size.width - live.bounds.width) * 0.5f
-                                                val top = (size.height - live.bounds.height) * 0.5f
-                                                return Outline.Rounded(
-                                                    RoundRect(
-                                                        Rect(left, top, left + live.bounds.width, top + live.bounds.height),
-                                                        CornerRadius(live.cornerRadiusPx),
-                                                    ),
-                                                )
-                                            }
-                                        }
-                                    }
-                                    Column(
-                                        Modifier.fillMaxWidth()
-                                            .heightIn(max = 500.dp)
-                                            .animateContentSize(
-                                                animationSpec = spring(
-                                                    dampingRatio = 0.68f,
-                                                    stiffness = 340f,
-                                                ),
-                                            )
-                                            .graphicsLayer {
-                                                val live = livePose?.glassPose
-                                                val native = state.targetBounds
-                                                if (live == null || native == null) {
-                                                    alpha = 0f
-                                                } else {
-                                                    val offset = live.bounds.center - native.center
-                                                    translationX = offset.x
-                                                    translationY = offset.y
-                                                    alpha = 1f
-                                                    shape = morphClipShape
-                                                    clip = true
-                                                }
-                                            }
-                                            .pointerInput(state) {
-                                                awaitEachGesture {
-                                                    val down = awaitFirstDown(
-                                                        requireUnconsumed = false,
-                                                        pass = PointerEventPass.Initial,
-                                                    )
-                                                    val interactive = !state.closing &&
-                                                        (livePose?.glassPose?.contentAlpha ?: 0f) >= 0.45f
-                                                    if (!interactive) {
-                                                        down.consume()
-                                                        do {
-                                                            val event = awaitPointerEvent(PointerEventPass.Initial)
-                                                            event.changes.forEach { it.consume() }
-                                                        } while (event.changes.any { it.pressed })
-                                                    }
-                                                }
-                                            }
-                                            .drawWithContent {
-                                                bodyLayer.record { this@drawWithContent.drawContent() }
-                                                if (recordedSize != bodyLayer.size) recordedSize = bodyLayer.size
-                                            }
-                                            .then(if (!state.closing) Modifier else Modifier.clearAndSetSemantics {})
-                                            .testTag(LyricsSettingsBody)
-                                            .semantics { paneTitle = title },
-                                    ) {
-                                        LyricsSettingsHeader(
-                                            title = title,
-                                            onClose = state::close,
-                                            enabled = !state.closing && !state.backGestureActive,
-                                        )
-                                        HorizontalDivider(color = SettingsReferenceGlassInk.copy(alpha = .10f))
-                                        Box(Modifier.weight(1f, fill = false).verticalScroll(rememberScrollState())) {
-                                            fields()
-                                        }
-                                    }
-                                }
-                            }
-                        }
-
-                        // 4. Independent gear glyph overlay (glides & softly diffuses inside the liquid pearl!)
-                        Box(
-                            Modifier.size(48.dp)
-                                .zIndex(110f)
-                                .graphicsLayer {
-                                    val pose = livePose
-                                    if (state.returnHandoff.sourceOwnsPixels || pose == null || pose.glyphAlpha <= 0.001f) {
-                                        alpha = 0f
-                                        renderEffect = null
-                                    } else {
-                                        val localCenter = pose.glyphCenter - overlayOrigin
-                                        translationX = localCenter.x - size.width * 0.5f
-                                        translationY = localCenter.y - size.height * 0.5f
-                                        scaleX = pose.glyphScale.coerceAtLeast(0.01f)
-                                        scaleY = pose.glyphScale.coerceAtLeast(0.01f)
-                                        rotationZ = pose.glyphRotationDeg
-                                        alpha = pose.glyphAlpha
-                                        val blurIdx = (pose.glyphBlur * (contentBlur.lastIndex.coerceAtMost(4)))
-                                            .roundToInt().coerceIn(0, contentBlur.lastIndex)
-                                        renderEffect = contentBlur[blurIdx]
-                                    }
-                                },
-                        ) {
-                            Canvas(Modifier.fillMaxSize()) {
-                                if (state.returnHandoff.sourceOwnsPixels) return@Canvas
-                                val pose = livePose ?: return@Canvas
-                                if (pose.glyphAlpha <= 0.001f) return@Canvas
-                                val foreground = state.sourceAnchor?.visual?.foreground
-                                if (foreground == null || !foreground.available || foreground.layer.isReleased) {
-                                    return@Canvas
-                                }
-                                val left = (size.width - foreground.layer.size.width) * 0.5f
-                                val top = (size.height - foreground.layer.size.height) * 0.5f
-                                translate(left, top) { drawLayer(foreground.layer) }
-                            }
-                        }
-                    }
-                }
+            HorizontalDivider(color = SettingsReferenceGlassInk.copy(alpha = .10f))
+            Box(Modifier.weight(1f, fill = false).verticalScroll(rememberScrollState())) {
+                fields()
             }
-        }
-
-        // 5. Mid-close reopen target on the gear button (reverses collapse seamlessly in mid-air)
-        Box(Modifier.fillMaxSize().zIndex(120f)) {
-            SourceSurfaceReopenTarget(
-                enabled = state.closing,
-                sourceAnchor = { latestSource() },
-                movingCardBounds = { Rect.Zero },
-                keyboardSelectable = state.present,
-                onReopen = { state.reopen(latestSource()) },
-                sharedReopenOwner = true,
-                contentDescription = "重新展开歌词设置",
-                testTag = LyricsSettingsReturn,
-            )
-        }
-    }
-}
-
-@Composable
-private fun LyricsSettingsOutsideShield(
-    cardBounds: () -> Rect?,
-    onOutsideTap: () -> Unit,
-) {
-    val latestBounds by rememberUpdatedState(cardBounds)
-    val latestDismiss by rememberUpdatedState(onOutsideTap)
-    val coordinates = remember { arrayOfNulls<LayoutCoordinates>(1) }
-    Box(
-        Modifier.fillMaxSize()
-            .onGloballyPositioned { coordinates[0] = it }
-            .clearAndSetSemantics {}
-            .pointerInput(Unit) {
-                awaitEachGesture {
-                    val down = awaitFirstDown(requireUnconsumed = true, pass = PointerEventPass.Main)
-                    val screenPoint = coordinates[0]?.takeIf { it.isAttached }?.localToScreen(down.position)
-                    val bounds = latestBounds()
-                    val inside = screenPoint != null && bounds != null && bounds.contains(screenPoint)
-                    down.consume()
-                    if (!inside) latestDismiss()
-                    do {
-                        val event = awaitPointerEvent(PointerEventPass.Main)
-                        event.changes.forEach { it.consume() }
-                    } while (event.changes.any { it.pressed })
-                }
-            },
+        },
     )
 }
 
@@ -1217,6 +652,29 @@ private fun LyricsSettingsFields(
                 stringResource(R.string.lyrics_font_increase_glyph), stringResource(R.string.lyrics_font_increase),
                 "lyrics_font_increase", fontSizeSp < MAX_LYRICS_FONT_SIZE_SP,
             ) { onFontSizeChange(nextLyricsFontSize(fontSizeSp)) }
+        }
+        timing.onAcousticRefinementChange?.let { onToggleRefinement ->
+            HorizontalDivider(color = SettingsReferenceGlassInk.copy(alpha = .10f))
+            LyricsSettingsRow("声学精准校时") {
+                GlassSwitch(
+                    checked = timing.acousticRefinementEnabled,
+                    onCheckedChange = onToggleRefinement,
+                    settingsStyle = true,
+                    modifier = Modifier.testTag("lyrics_acoustic_refinement_switch")
+                        .semantics { contentDescription = "启用声学精准校时与拖音精修" },
+                )
+            }
+            val statusText = timing.acousticSummaryBadge?.takeIf { timing.acousticRefinementEnabled }
+            if (statusText != null) {
+                Text(
+                    text = statusText,
+                    modifier = Modifier.padding(bottom = 8.dp),
+                    color = SettingsReferenceGlassInk.copy(alpha = .68f),
+                    fontSize = 11.sp,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
         }
         LyricMatchField(matchControls)
         LyricAlignmentField(timing.canAlign, resources, importModel, pickerFailed)
@@ -1438,11 +896,22 @@ private fun LyricMatchField(matchControls: LyricMatchControls?) {
                             verticalAlignment = Alignment.CenterVertically,
                             horizontalArrangement = Arrangement.spacedBy(10.dp),
                         ) {
-                            cand.platformSource?.let { platform ->
+                            if (cand.platformSource != null) {
                                 MusicSourceMark(
-                                    selection = musicSourceMarkSelection(platform),
+                                    selection = musicSourceMarkSelection(cand.platformSource),
                                     modifier = Modifier.size(20.dp),
                                     transparentBackground = true,
+                                )
+                            } else {
+                                Text(
+                                    text = "TTML",
+                                    color = SettingsReferenceGlassInk.copy(alpha = .92f),
+                                    fontSize = 9.sp,
+                                    fontWeight = FontWeight.Bold,
+                                    modifier = Modifier
+                                        .clip(RoundedCornerShape(6.dp))
+                                        .background(SettingsReferenceGlassInk.copy(alpha = .14f))
+                                        .padding(horizontal = 4.dp, vertical = 2.dp),
                                 )
                             }
                             Column(Modifier.weight(1f)) {
@@ -1455,8 +924,11 @@ private fun LyricMatchField(matchControls: LyricMatchControls?) {
                                     overflow = TextOverflow.Ellipsis,
                                 )
                                 val badges = buildList {
+                                    if (cand.platformSource == null && cand.sourceLabel.isNotBlank()) add(cand.sourceLabel)
                                     if (cand.durationMs > 0L) add(formatLyricDurationCompact(cand.durationMs))
                                     if (cand.hasWords) add("逐字")
+                                    if (cand.hasBackingVocals) add("和声")
+                                    if (cand.hasDuetAgents) add("对唱")
                                     if (cand.hasTranslation) add("译")
                                     if (cand.hasRomanization) add("音")
                                 }.joinToString(" · ")
@@ -1517,49 +989,63 @@ private fun LyricAlignmentField(
     eligible: Boolean, resources: AlignmentResources, importModel: () -> Unit, pickerFailed: Boolean,
 ) {
     val state by resources.state.collectAsState()
+    val progress by resources.downloadProgress.collectAsState()
     val ready = state == AlignmentResources.State.READY || state == AlignmentResources.State.ACTIVE
     if (state == AlignmentResources.State.UNSUPPORTED || (!eligible && !ready &&
-        state != AlignmentResources.State.FAILED)) return
-    var confirm by remember(state) { mutableStateOf(false) }
+        state != AlignmentResources.State.COPYING && state != AlignmentResources.State.FAILED)
+    ) return
     HorizontalDivider(color = SettingsReferenceGlassInk.copy(alpha = .10f))
-    LyricsSettingsRow("普通话逐字实验") {
+    LyricsSettingsRow("普通话逐字对齐") {
         when (state) {
-            AlignmentResources.State.CHECKING, AlignmentResources.State.COPYING ->
-                Text("校验中", color = SettingsReferenceGlassInk, style = MaterialTheme.typography.bodySmall)
-            AlignmentResources.State.ABSENT, AlignmentResources.State.FAILED -> {
-                if (resources.downloadable) {
-                    Text("下载", Modifier.clickable { resources.download() }.padding(8.dp),
-                        color = SettingsReferenceGlassInk, style = MaterialTheme.typography.bodyMedium)
-                }
-                Text("导入 .sgal", Modifier.clickable(onClick = importModel)
-                    .padding(horizontal = 8.dp, vertical = 12.dp).testTag("lyrics_alignment_import"),
-                    color = SettingsReferenceGlassInk, style = MaterialTheme.typography.bodyMedium)
+            AlignmentResources.State.CHECKING -> {
+                Text(
+                    "校验中",
+                    color = SettingsReferenceGlassInk.copy(alpha = .76f),
+                    style = MaterialTheme.typography.bodySmall,
+                )
             }
-            AlignmentResources.State.ACTIVE, AlignmentResources.State.READY -> {
-                if (state == AlignmentResources.State.READY) {
-                    Text(if (confirm) "确认移除" else "移除", Modifier.clickable {
-                        if (confirm) resources.remove() else confirm = true
-                    }.padding(horizontal = 8.dp, vertical = 12.dp),
-                        color = SettingsReferenceGlassInk, style = MaterialTheme.typography.bodySmall)
-                }
-                GlassSwitch(checked = state == AlignmentResources.State.ACTIVE, settingsStyle = true,
-                    onCheckedChange = resources::enable, modifier = Modifier.testTag("lyrics_alignment_enable")
-                        .semantics { contentDescription = "启用本地普通话逐字实验" })
+            AlignmentResources.State.COPYING -> {
+                Text(
+                    if (progress in 0..100) "下载中 $progress%" else "下载中",
+                    modifier = Modifier
+                        .clickable { resources.cancelDownload() }
+                        .padding(horizontal = 6.dp, vertical = 10.dp),
+                    color = SettingsReferenceGlassInk.copy(alpha = .82f),
+                    style = MaterialTheme.typography.bodySmall,
+                )
+            }
+            AlignmentResources.State.ABSENT, AlignmentResources.State.FAILED,
+            AlignmentResources.State.READY, AlignmentResources.State.ACTIVE,
+            -> {
+                GlassSwitch(
+                    checked = state == AlignmentResources.State.ACTIVE,
+                    onCheckedChange = { wantOn ->
+                        if (wantOn && !ready) {
+                            resources.download(autoEnable = true)
+                        } else if (ready) {
+                            resources.enable(wantOn)
+                        }
+                    },
+                    settingsStyle = true,
+                    modifier = Modifier
+                        .testTag("lyrics_alignment_enable")
+                        .semantics { contentDescription = "启用本地普通话逐字对齐" },
+                )
             }
             AlignmentResources.State.UNSUPPORTED -> Unit
         }
     }
-    val explanation = when {
-        pickerFailed -> "未找到系统文件选择器"
-        state == AlignmentResources.State.FAILED -> "模型校验失败，请选择完整的松果中文模型包"
-        !eligible -> "本曲保留音源原有歌词"
-        ready -> "仅在本机分析可用音频。把握不足时保留整行歌词。"
-        else -> "需单独导入松果中文模型。导入后由你开启。"
+    if (state == AlignmentResources.State.FAILED || pickerFailed) {
+        val hint = if (pickerFailed) "未找到系统文件选择器" else "未下载模型，请在设置 → 音频过渡与解码中下载或导入"
+        Text(
+            text = hint,
+            modifier = Modifier.padding(bottom = 8.dp),
+            color = SettingsReferenceGlassInk.copy(alpha = .68f),
+            fontSize = 11.sp,
+            maxLines = 2,
+            overflow = TextOverflow.Ellipsis,
+        )
     }
-    val shadowPx = with(LocalDensity.current) { 2.dp.toPx() }
-    Text(explanation, Modifier.padding(bottom = 10.dp), style = MaterialTheme.typography.bodySmall.copy(
-        shadow = Shadow(Color.Black.copy(alpha = .58f), Offset(0f, shadowPx * .24f), shadowPx)),
-        color = SettingsReferenceGlassInk.copy(alpha = .88f))
 }
 
 @Composable

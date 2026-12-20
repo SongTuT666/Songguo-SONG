@@ -105,19 +105,21 @@ internal fun WordTimedLyricText(
                 val result = layout.value ?: return@LaunchedEffect
                 if (singStartMs - currentPosMs() < 55L || result.size.width.toLong() * result.size.height > 2_097_152L)
                     return@LaunchedEffect
+                val glowRadiusDp = if (line.isBackground) 2.6.dp else 4.0.dp
+                val maxLiftDp = if (line.isBackground) 1.6.dp else 3.2.dp
                 with(density) {
-                    holder.prepare(result, words, ink, 7.dp.toPx(), 3.dp.toPx(), 2.2.dp.toPx()) { layout.value === result }
+                    holder.prepare(result, words, ink, 11.5.dp.toPx(), glowRadiusDp.toPx(), maxLiftDp.toPx()) { layout.value === result }
                 }
             }
         }
         holder
     } else null
     val highlight = if (active && cache != null) {
-        remember(cache, singStartMs, singEndMs) {
+        remember(cache, singStartMs, singEndMs, line.isBackground) {
             Modifier.testTag("lyrics_word_timed_line").drawWithCache {
-                val featherPx = 7.dp.toPx()
-                val radiusPx = 3.dp.toPx()
-                val liftPx = 2.2.dp.toPx()
+                val featherPx = 11.5.dp.toPx()
+                val radiusPx = (if (line.isBackground) 2.6.dp else 4.0.dp).toPx()
+                val liftPx = (if (line.isBackground) 1.6.dp else 3.2.dp).toPx()
                 val cachedLayout = layout.value
                 val cachedRenderer = cachedLayout?.let { cache.renderer(it, words, ink, featherPx, radiusPx, liftPx) }
                 onDrawWithContent {
@@ -303,9 +305,9 @@ internal fun CoverSingleLineLyricPreview(
                 overflow = TextOverflow.Ellipsis,
                 onTextLayout = { result -> layoutHolder.value = result },
                 modifier = Modifier.drawWithCache {
-                    val featherPx = 14.dp.toPx().coerceAtLeast(1f)
-                    val dimInk = ink.copy(alpha = 0.48f)
-                    val brightInk = ink.copy(alpha = 0.94f)
+                    val featherPx = 15.dp.toPx().coerceAtLeast(1f)
+                    val dimInk = ink.copy(alpha = 0.44f)
+                    val brightInk = ink.copy(alpha = 1.00f)
                     // Reusable unit-width gradients scaled & translated via Matrix = 0 allocs/frame at 120Hz.
                     val ltrGradient = android.graphics.LinearGradient(
                         0f, 0f, 1f, 0f,
@@ -334,12 +336,14 @@ internal fun CoverSingleLineLyricPreview(
                         var litEdge = if (isRtl) lineRight else lineLeft
                         var anyStarted = false
                         var allDone = true
+                        var activeWordDurationMs = 300L
                         for (i in cues.indices) {
                             val cue = cues[i]
-                            val cov = cue.coverage(now)
+                            val cov = lyricWordExpressiveCoverage(cue.word, now, cue.onset)
                             if (cov < 1f) allDone = false
                             if (cov <= 0f) continue
                             anyStarted = true
+                            if (cov < 1f) activeWordDurationMs = cue.word.durationMs
                             val slice = cue.slices.firstOrNull { it.row == 0 } ?: continue
                             if (isRtl) {
                                 val edge = slice.right - slice.width * cov
@@ -349,6 +353,7 @@ internal fun CoverSingleLineLyricPreview(
                                 if (edge > litEdge) litEdge = edge
                             }
                         }
+                        val dynamicFeather = lyricWordDynamicFeather(featherPx, activeWordDurationMs)
                         if (!anyStarted) {
                             drawText(result, color = dimInk)
                         } else if (allDone) {
@@ -356,7 +361,7 @@ internal fun CoverSingleLineLyricPreview(
                         } else if (isRtl) {
                             val clampedEdge = litEdge.coerceIn(lineLeft, lineRight)
                             val rem = (clampedEdge - lineLeft).coerceAtLeast(0f)
-                            val activeFeather = minOf(featherPx, rem * 1.4f, (lineRight - clampedEdge).coerceAtLeast(0.5f))
+                            val activeFeather = minOf(dynamicFeather, rem * 1.4f, (lineRight - clampedEdge).coerceAtLeast(0.5f))
                             if (rem <= 0.5f) {
                                 drawText(result, color = brightInk)
                             } else {
@@ -370,7 +375,7 @@ internal fun CoverSingleLineLyricPreview(
                             val clampedEdge = litEdge.coerceIn(lineLeft, lineRight)
                             val rem = (lineRight - clampedEdge).coerceAtLeast(0f)
                             // Taper feather smoothly toward 0 near line end so final glyph never pops.
-                            val activeFeather = minOf(featherPx, rem * 1.4f, (clampedEdge - lineLeft).coerceAtLeast(0.5f))
+                            val activeFeather = minOf(dynamicFeather, rem * 1.4f, (clampedEdge - lineLeft).coerceAtLeast(0.5f))
                             if (rem <= 0.5f) {
                                 drawText(result, color = brightInk)
                             } else {

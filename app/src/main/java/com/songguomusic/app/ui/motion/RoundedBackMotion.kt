@@ -112,15 +112,6 @@ internal class RoundedBackState {
         return true
     }
 
-    fun attachSettle(token: Int, job: Job) {
-        if (!isCurrent(token)) {
-            job.cancel()
-            return
-        }
-        settling?.cancel()
-        settling = job
-    }
-
     /** Session intent owns reopening. Old preview frames cannot put its scale back afterwards. */
     fun resetForRevision(revision: Int) {
         if (revision == resetRevision) return

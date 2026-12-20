@@ -2,6 +2,8 @@ package com.songguomusic.app.ui.screens.settings
 
 import androidx.compose.ui.geometry.Rect
 import androidx.datastore.preferences.core.PreferenceDataStoreFactory
+import androidx.datastore.preferences.core.edit
+import androidx.datastore.preferences.core.stringPreferencesKey
 import com.songguomusic.app.R
 import com.songguomusic.app.data.prefs.DEFAULT_NEIGHBOR_PREFETCH_COUNT
 import com.songguomusic.app.data.prefs.DisplayRefreshRatePreference
@@ -29,6 +31,31 @@ import java.io.File
 
 class SettingsUiPolishTest {
     @get:Rule val folder = TemporaryFolder()
+
+    @Test
+    fun dailyShelfStyleDefaultsToPhotoAndPersistsAcrossReopens() = runBlocking {
+        assertEquals(SettingsCategory.APPEARANCE, SettingsCategory.forSection("daily-shelf-style"))
+        val path = File(folder.root, "daily_shelf.preferences_pb")
+        val expected = listOf(false, true, false)
+        for ((index, cd) in expected.withIndex()) {
+            val job = SupervisorJob()
+            val store = PreferenceDataStoreFactory.create(scope = CoroutineScope(Dispatchers.IO + job)) { path }
+            try {
+                val settings = SettingsRepository(store)
+                assertEquals(cd, settings.dailyCdShelfEnabled.first())
+                if (index == 0) {
+                    assertTrue(store.data.first().asMap().isEmpty())
+                    val wrongType = stringPreferencesKey("daily_cd_shelf_enabled_v1")
+                    store.edit { it[wrongType] = "unknown" }
+                    assertFalse(settings.dailyCdShelfEnabled.first())
+                    assertEquals("unknown", store.data.first()[wrongType])
+                }
+                expected.getOrNull(index + 1)?.let { settings.setDailyCdShelfEnabled(it) }
+            } finally {
+                job.cancelAndJoin()
+            }
+        }
+    }
 
     @Test
     fun defaultNeighborPrefetchIsOneTrack() = runBlocking {

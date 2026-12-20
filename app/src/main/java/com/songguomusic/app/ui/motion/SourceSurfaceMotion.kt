@@ -167,13 +167,6 @@ internal class SurfaceHandoff(private var onCovered: (() -> Unit)?, val entryAnc
         }
         complete()
     }
-    /** A reverse selection returns through the existing child, without creating a source cycle. */
-    fun requestReturnToSource(allowed: () -> Boolean): Boolean {
-        val owner = onCovered ?: return false
-        if (!allowed() || onCovered !== owner) return false
-        returnToSourceAllowed = allowed
-        return true
-    }
     fun cancelReturnToSource() { returnToSourceAllowed = null }
     /** Recheck Root ownership when the child has actually returned, not at the earlier tap. */
     fun consumeReturnToSource(): Boolean {
@@ -315,11 +308,6 @@ internal fun <T> sourceSurfaceSpec(
     kind: SourceSurfaceKind = SourceSurfaceKind.PAGE,
 ): DurationBasedAnimationSpec<T> =
     motion.response(if (opening) kind.openMillis else kind.closeMillis)
-
-/** Seekable surfaces carry geometry progress, not eased elapsed time. The owner applies the
- * curve once for button actions; predictive Back and velocity settling can then seek it directly. */
-internal fun <T> sourceSurfaceSeekSpec(motion: SongMotionScheme): DurationBasedAnimationSpec<T> =
-    if (!motion.animationsEnabled) snap() else tween(motion.durationMillis(1000), easing = LinearEasing)
 
 internal fun sourceSurfaceScale(progress: Float): Float = .12f + .88f * progress.coerceIn(0f, 1.02f)
 internal fun sourceSurfaceAlpha(progress: Float): Float {

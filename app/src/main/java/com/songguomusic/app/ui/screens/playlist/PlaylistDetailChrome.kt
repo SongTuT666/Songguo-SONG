@@ -93,7 +93,11 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusProperties
 import androidx.compose.ui.focus.focusRequester
+import androidx.compose.ui.focus.onFocusChanged
+import androidx.compose.ui.platform.LocalFocusManager
+import com.songguomusic.app.ui.LocalPlayerOverlayCoversContent
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Shape
 import androidx.compose.ui.graphics.graphicsLayer
@@ -279,20 +283,30 @@ internal fun PlaylistDetailTopBar(
     var overflowExpanded by remember { mutableStateOf(false) }
     val effectiveSearchActive = showSearch && searchActive
     val focusRequester = remember { FocusRequester() }
+    val focusManager = LocalFocusManager.current
     val pickerOwner = com.songguomusic.app.ui.screens.catalog.LocalArtistPickerPlaybackOwner.current
     val pickerOwnsSource = pickerOwner != null && pickerOwner == com.songguomusic.app.ui.motion.LocalSurfaceOwner.current
+    val playerCoversSource = LocalPlayerOverlayCoversContent.current
+    var fieldFocused by remember { mutableStateOf(false) }
     val keyboardController = LocalSoftwareKeyboardController.current
 
     BackHandler(enabled = effectiveSearchActive) {
         onSearchQueryChange("")
         onSearchActiveChange(false)
+        focusManager.clearFocus(force = true)
         keyboardController?.hide()
     }
 
     LaunchedEffect(searchActive, showSearch) {
-        // Restoring a covered source must not reclaim focus from its artist picker.
-        // Keep the key tied to search activation, so closing the picker does not reopen IME.
-        if (effectiveSearchActive && !pickerOwnsSource) focusRequester.requestFocus()
+        // Restoring a covered source must not reclaim focus from its artist picker or Full Player.
+        // Keep the key tied to search activation, so closing an overlay does not reopen IME.
+        if (effectiveSearchActive && !pickerOwnsSource && !playerCoversSource) focusRequester.requestFocus()
+    }
+    LaunchedEffect(playerCoversSource) {
+        if (playerCoversSource && fieldFocused) {
+            focusManager.clearFocus(force = true)
+            keyboardController?.hide()
+        }
     }
 
     val header = LocalPlaylistHeaderCollapse.current
@@ -334,7 +348,8 @@ internal fun PlaylistDetailTopBar(
             val fieldShape = RoundedCornerShape(20.dp)
             BasicTextField(
                 value = searchQuery,
-                onValueChange = onSearchQueryChange,
+                onValueChange = { if (!playerCoversSource) onSearchQueryChange(it) },
+                readOnly = playerCoversSource,
                 singleLine = true,
                 cursorBrush = SolidColor(MaterialTheme.colorScheme.onSurface),
                 textStyle = MaterialTheme.typography.bodyLarge.copy(
@@ -346,6 +361,8 @@ internal fun PlaylistDetailTopBar(
                     .weight(1f)
                     .height(40.dp)
                     .focusRequester(focusRequester)
+                    .onFocusChanged { fieldFocused = it.isFocused }
+                    .focusProperties { canFocus = !pickerOwnsSource && !playerCoversSource }
                     .clip(fieldShape)
                     .then(if (LocalLiquidGlassMaterialMode.current != null) Modifier.clearLiquidGlass(
                         fieldShape,
@@ -944,6 +961,8 @@ internal fun RemotePlaylistDetailScaffold(
 ) {
     val listState = rememberPlaylistSearchListState(searchQuery, searchActive)
     val controls = rememberPlaylistPlaybackControls(playback, songs, listState, searchActive, onPlayAll = onPlayAll)
+    val searchFocusManager = LocalFocusManager.current
+    val searchKeyboard = LocalSoftwareKeyboardController.current
     val prewarmContext = LocalContext.current.applicationContext
     val prewarmKeys = remember(songs) { songs.take(16).map { it.albumArtUri } }
     LaunchedEffect(prewarmKeys) {
@@ -1105,7 +1124,13 @@ internal fun RemotePlaylistDetailScaffold(
                                         selectionMode = selection.active,
                                         canStartPlayback = canStartPlayback,
                                         canRemoveFromCurrent = hero.canRemoveFromCurrent,
-                                        onPlay = { onPlaySong(originalIndex, song) },
+                                        onPlay = {
+                                            if (searchActive) {
+                                                searchFocusManager.clearFocus(force = true)
+                                                searchKeyboard?.hide()
+                                            }
+                                            onPlaySong(originalIndex, song)
+                                        },
                                         onPlayNext = { onPlayNextSong(song) },
                                         onToggleFavorite = { onToggleFavoriteSong(song) },
                                         onAddToPlaylist = { onAddSongToPlaylist(song) },

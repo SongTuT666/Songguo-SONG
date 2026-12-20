@@ -454,19 +454,6 @@ class PlaybackSessionRepository internal constructor(
         else prefs[PlaybackSessionKeys.STARTUP_SONG] = encodePlaybackStartupSong(json, song, index)
     }
 
-    /** Recent snapshots are cold writes and remain in the existing portable store. */
-    suspend fun recordSession(session: RecentSession) = PlaybackSessionStorage.mutex.withLock {
-        recordSessionUnlocked(session)
-    }
-
-    private suspend fun recordSessionUnlocked(session: RecentSession) {
-        store.edit { prefs ->
-            val list = updateRecentSessions(decodeRecent(prefs[PlaybackSessionKeys.RECENT].orEmpty()), session)
-            prefs[PlaybackSessionKeys.RECENT] = encodeRecentArchive(list, json, rowCache = recentRowJsonCache)
-        }
-        Unit
-    }
-
     private fun decodeRecent(raw: String): List<RecentSession> = recentDecoder.decode(raw)
 }
 

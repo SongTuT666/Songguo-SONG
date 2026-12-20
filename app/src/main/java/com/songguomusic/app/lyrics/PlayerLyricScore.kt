@@ -25,7 +25,6 @@ internal class PlayerLyricScore(val source: LyricDocument) {
     val timeline = LyricTimeline(document)
     val canAlign = document.canOfferMandarinAlignment()
     val hasTranslation = document.lines.any { !it.translation.isNullOrBlank() }
-    val timingCounts = document.lines.groupingBy { it.timingSource }.eachCount()
 
     fun usesRomanization(requested: Boolean) = document.hasRomanization && (requested || !hasTranslation)
 }

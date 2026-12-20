@@ -30,10 +30,6 @@ enum class MusicSource {
             BODIAN -> "波点音乐"
             PLUGIN -> "插件"
         }
-
-    companion object {
-        val onlineSearchSources = listOf(NETEASE, QQ, KUGOU, QISHUI, BODIAN, PLUGIN)
-    }
 }
 
 /** 单一写入路由规则：红心与歌单操作绝不跨平台回落。 */
@@ -166,7 +162,7 @@ data class LyricWord(
 )
 
 /** The provider's actual word-timed format, never inferred from evenly divided characters. */
-enum class LyricWordTimingFormat { YRC, QRC, KRC }
+enum class LyricWordTimingFormat { YRC, QRC, KRC, TTML }
 
 /** 演唱时间的证据来源。估算字词只留作旧版显示兼容，不能作为真实人声数据。 */
 enum class LyricTimingSource { NATIVE_WORD, AI_ALIGNED, VOCAL_GUIDED, ESTIMATED, LINE_ONLY }
@@ -217,14 +213,5 @@ data class LyricDocument(
             if (lines[mid].timeMs <= ms) lo = mid else hi = mid - 1
         }
         return lo
-    }
-
-    /** 当前行的演唱进度（0..1，用于卡拉OK渐变） */
-    fun progressAt(index: Int, ms: Long): Float {
-        if (index < 0 || index >= lines.size) return 0f
-        val start = lines[index].timeMs
-        val end = lines.getOrNull(index + 1)?.timeMs ?: (start + 4000)
-        if (end <= start) return 1f
-        return ((ms - start).toFloat() / (end - start).toFloat()).coerceIn(0f, 1f)
     }
 }

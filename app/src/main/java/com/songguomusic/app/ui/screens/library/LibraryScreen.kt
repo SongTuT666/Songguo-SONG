@@ -31,6 +31,8 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalFocusManager
+import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
@@ -177,9 +179,15 @@ fun LibraryScreen(
                         else -> "设备中已找不到这位歌手的歌曲"
                     })
                 } else {
+                    val searchFocusManager = LocalFocusManager.current
+                    val searchKeyboard = LocalSoftwareKeyboardController.current
                     LocalSongList(
                         songs = songs, query = searchQuery, listState = listState, favoriteIds = favoriteIds, palette = palette,
                         onPlay = { index ->
+                            if (searchActive) {
+                                searchFocusManager.clearFocus(force = true)
+                                searchKeyboard?.hide()
+                            }
                             viewModel.play(songs, index, title)
                             onOpenPlayer()
                         },

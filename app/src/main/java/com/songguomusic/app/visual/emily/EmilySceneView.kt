@@ -328,7 +328,6 @@ class EmilySceneView(
     private var settingsJson = "{}"
     private var lyricsKey = ""
     private var lyricsJson: String? = null
-    private val settingsInput = EmilyCanonicalObjectCache(::normalizeObject)
     private val lyricsInput = EmilyCanonicalObjectCache(::normalizeObject)
     // Last main-thread transport sample, retained while parked. Bridge threads
     // must never query ExoPlayer to reconstruct these diagnostic fields.

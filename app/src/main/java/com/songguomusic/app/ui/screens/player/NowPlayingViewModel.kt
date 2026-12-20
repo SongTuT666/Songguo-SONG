@@ -17,8 +17,10 @@ import com.songguomusic.app.data.repository.lyricsCacheKey
 import com.songguomusic.app.data.repository.PlaylistRepository
 import com.songguomusic.app.data.prefs.SettingsRepository
 import com.songguomusic.app.data.prefs.EmilyVisualSettings
+import com.songguomusic.app.data.remote.AmllTtmlLyricsSource
 import com.songguomusic.app.data.remote.CrossSourceLyricsEnricher
 import com.songguomusic.app.data.remote.LyricMatchCandidate
+import com.songguomusic.app.player.SystemLiveLyricsBridge
 import com.songguomusic.app.data.remote.NeteaseAccountRepository
 import com.songguomusic.app.data.remote.NeteaseCommentPage
 import com.songguomusic.app.data.remote.NeteaseCommentReply
@@ -114,6 +116,7 @@ class NowPlayingViewModel @Inject constructor(
     private val playerController: PlayerController,
     private val lyricsRepository: LyricsRepository,
     private val crossSourceLyricsEnricher: CrossSourceLyricsEnricher,
+    private val systemLiveLyricsBridge: SystemLiveLyricsBridge,
     private val playlistRepository: PlaylistRepository,
     private val neteaseAccountRepository: NeteaseAccountRepository,
     private val platformAccountRepository: PlatformAccountRepository,
@@ -128,7 +131,6 @@ class NowPlayingViewModel @Inject constructor(
     val positionMs = playerController.positionMs
     val mixStatus = playerController.mixStatus
     val durationMs = playerController.durationMs
-    val shuffleEnabled = playerController.shuffleEnabled
     val repeatMode = playerController.repeatMode
     val playMode = playerController.playMode
     val sleepTimerState = playerController.sleepTimerState
@@ -159,6 +161,8 @@ class NowPlayingViewModel @Inject constructor(
     private val commentLikeRequests = mutableSetOf<Pair<String, Long>>()
 
     val showLyricsTranslation: StateFlow<Boolean> = settingsRepository.showLyricsTranslation
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000L), true)
+    val acousticLyricRefinementEnabled: StateFlow<Boolean> = settingsRepository.acousticLyricRefinementEnabled
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000L), true)
     // The first sheet snapshot is a real saved (or pending) profile, so Compare and Undo
     // cannot accidentally target the defaults while DataStore is resuming.
@@ -284,6 +288,7 @@ class NowPlayingViewModel @Inject constructor(
                     }
                     val cachedEnriched = crossSourceLyricsEnricher.peekCached(song, document)
                     if (cachedEnriched != null) {
+                        systemLiveLyricsBridge.publishEnhancedLyrics(song.stableKey, cachedEnriched)
                         emit(PlayerScoreState(song.stableKey, playerScores.prepare(cachedEnriched)))
                         return@flow
                     }
@@ -296,12 +301,13 @@ class NowPlayingViewModel @Inject constructor(
                         return@flow
                     }
                     val needsWordEnrichment = CrossSourceWordTimingAligner.needsWordTimingEnrichment(document)
-                    val needsEnrichment = needsWordEnrichment || CrossSourceWordTimingAligner.needsAuxiliaryEnrichment(document)
+                    val needsEnrichment = crossSourceLyricsEnricher.needsEnrichmentFor(song, document)
                     val baseScore = playerScores.prepare(document)
                     emit(PlayerScoreState(song.stableKey, baseScore, enrichmentPending = needsWordEnrichment))
                     if (needsEnrichment) {
                         val enriched = crossSourceLyricsEnricher.enrich(song, document)
                         if (enriched != null) {
+                            systemLiveLyricsBridge.publishEnhancedLyrics(song.stableKey, enriched)
                             emit(PlayerScoreState(song.stableKey, playerScores.prepare(enriched), enrichmentPending = false))
                         } else {
                             emit(PlayerScoreState(song.stableKey, baseScore, enrichmentPending = false))
@@ -316,10 +322,13 @@ class NowPlayingViewModel @Inject constructor(
         currentSong,
         crossSourceLyricsEnricher.overrideRevision,
         lyricsState,
-    ) { song, _, _ ->
+    ) { song, _, state ->
         if (song == null) return@combine "自动"
+        val timingSource = state.score?.source?.metadata?.get("word_timing_source")
         when {
             crossSourceLyricsEnricher.isOriginalOnlyOverride(song) -> "原源"
+            timingSource == AmllTtmlLyricsSource.SOURCE_TAG_AMLL_TTML ||
+                timingSource == "${AmllTtmlLyricsSource.SOURCE_TAG_AMLL_TTML}_manual" -> "AMLL 音节"
             crossSourceLyricsEnricher.manualModeLabel(song) != null -> "已指定"
             else -> "自动"
         }
@@ -332,8 +341,14 @@ class NowPlayingViewModel @Inject constructor(
     ) { song, _, state ->
         if (song == null) return@combine null
         if (crossSourceLyricsEnricher.isOriginalOnlyOverride(song)) return@combine song.source
+        val timingSource = state.score?.source?.metadata?.get("word_timing_source")
+        if (timingSource == AmllTtmlLyricsSource.SOURCE_TAG_AMLL_TTML ||
+            timingSource == "${AmllTtmlLyricsSource.SOURCE_TAG_AMLL_TTML}_manual"
+        ) {
+            return@combine null
+        }
         crossSourceLyricsEnricher.manualModeSource(song)?.let { return@combine it }
-        when (state.score?.source?.metadata?.get("word_timing_source")) {
+        when (timingSource) {
             "cross_source_krc", "cross_source_krc_manual" -> MusicSource.KUGOU
             "cross_source_qrc", "cross_source_qrc_manual" -> MusicSource.QQ
             else -> song.source
@@ -394,15 +409,10 @@ class NowPlayingViewModel @Inject constructor(
     fun next() = playerController.next()
     fun previous() = playerController.previous()
     fun seekTo(ms: Long) = playerController.seekTo(ms)
-    internal fun currentLyricPlaybackPositionMs(songKey: String): Long? =
-        playerController.currentLyricPlaybackPositionMs(songKey)
-    internal fun currentLyricPlaybackClockSample(songKey: String): com.songguomusic.app.player.LyricPlaybackClockSample? =
-        playerController.currentLyricPlaybackClockSample(songKey)
     internal fun readLyricPlaybackClockSample(
         songKey: String,
         out: com.songguomusic.app.player.MutableLyricPlaybackClockSample,
     ): Boolean = playerController.readLyricPlaybackClockSample(songKey, out)
-    internal fun hasActiveVisualHandoff(): Boolean = playerController.hasActiveVisualHandoff()
     internal fun shouldSampleBridge(bridge: PlayerLyricBridge): Boolean =
         playerController.shouldSampleLyricBridge(bridge, queue.value)
     internal fun sampleBridge(bridge: PlayerLyricBridge, key: String, current: BridgeSong?, offset: Long, playing: Boolean) {
@@ -423,6 +433,14 @@ class NowPlayingViewModel @Inject constructor(
 
     fun setShowLyricsTranslation(enabled: Boolean) = viewModelScope.launch {
         settingsRepository.setShowLyricsTranslation(enabled)
+    }
+
+    fun setAcousticLyricRefinementEnabled(enabled: Boolean) = viewModelScope.launch {
+        settingsRepository.setAcousticLyricRefinementEnabled(enabled)
+    }
+
+    internal fun publishRefinedSystemLyrics(songKey: String, document: com.songguomusic.app.data.model.LyricDocument) {
+        systemLiveLyricsBridge.publishEnhancedLyrics(songKey, document)
     }
     fun setLyricsOffsetMs(offsetMs: Long) = viewModelScope.launch {
         settingsRepository.setLyricsOffsetMs(offsetMs)

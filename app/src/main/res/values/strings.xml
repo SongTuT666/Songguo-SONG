@@ -11,7 +11,6 @@
     <string name="lyrics_loading">歌词加载中…</string>
     <string name="no_lyrics_hint">没有找到这首歌的歌词\n已自动尝试可用的在线歌词源</string>
     <string name="lyrics_settings">歌词设置</string>
-    <string name="lyrics_timing">歌词同步</string>
     <string name="lyrics_font_size">歌词字号</string>
     <string name="lyrics_timing_fast_compact">快 %1$.2fs</string>
     <string name="lyrics_timing_slow_compact">慢 %1$.2fs</string>

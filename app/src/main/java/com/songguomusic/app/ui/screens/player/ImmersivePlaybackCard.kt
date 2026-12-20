@@ -116,9 +116,6 @@ internal fun ImmersivePlaybackCard(
     val sleepTimerState by viewModel.sleepTimerState.collectAsStateWithLifecycle()
     val qualitySwitching by viewModel.qualitySwitching.collectAsStateWithLifecycle()
     val neteaseSvipActive by viewModel.neteaseSvipActive.collectAsStateWithLifecycle()
-    val commentsUiState by viewModel.commentsUiState.collectAsStateWithLifecycle()
-    val neteaseLoggedIn by viewModel.neteaseLoggedIn.collectAsStateWithLifecycle()
-    val playlists by viewModel.playlists.collectAsStateWithLifecycle()
     var menuOpen by remember { mutableStateOf(false) }
     var qualityMenuOpen by remember { mutableStateOf(false) }
     var showTimerSheet by rememberSaveable { mutableStateOf(false) }
@@ -526,121 +523,20 @@ internal fun ImmersivePlaybackCard(
     }
 
     // Existing timer, comment and playlist dialogs are wired below.
-    if (showTimerSheet) {
-        SleepTimerSheet(
-            timerState = sleepTimerState,
-            glassColor = playerGlassColor,
-            activeTint = SoftLiquidActiveTint,
-            onSetTimer = { minutes, finishCurrentTrack ->
-                viewModel.setSleepTimer(minutes, finishCurrentTrack)
-            },
-            onCancelTimer = {
-                viewModel.setSleepTimer(null)
-            },
-            onFinishCurrentTrackChange = viewModel::setSleepTimerFinishCurrentTrack,
-            onDismiss = { showTimerSheet = false },
-        )
-    }
-
-    val commentsSong = song
-    if (showCommentsSheet && commentsSong?.source == MusicSource.QQ) {
-        QqSongCommentsSheet(
-            song = commentsSong,
-            glassColor = playerGlassColor,
-            isFavorite = favorite?.liked,
-            onDismiss = { showCommentsSheet = false },
-            onToggleFavorite = { viewModel.togglePlayerFavorite(commentsSong, favorite) },
-            viewModel = hiltViewModel(key = "immersive-qq-comments"),
-        )
-    } else if (showCommentsSheet && commentsSong?.source == MusicSource.KUGOU) {
-        KugouSongCommentsSheet(
-            song = commentsSong,
-            glassColor = playerGlassColor,
-            isFavorite = favorite?.liked,
-            onDismiss = { showCommentsSheet = false },
-            onToggleFavorite = { viewModel.togglePlayerFavorite(commentsSong, favorite) },
-            viewModel = hiltViewModel(key = "immersive-kugou-comments"),
-        )
-    } else if (showCommentsSheet && commentsSong?.source == MusicSource.QISHUI) {
-        QishuiSongCommentsSheet(
-            song = commentsSong,
-            glassColor = playerGlassColor,
-            isFavorite = favorite?.liked,
-            onDismiss = { showCommentsSheet = false },
-            onToggleFavorite = { viewModel.togglePlayerFavorite(commentsSong, favorite) },
-            viewModel = hiltViewModel(key = "immersive-qishui-comments"),
-        )
-    } else if (showCommentsSheet && commentsSong?.source == MusicSource.BODIAN) {
-        BodianSongCommentsSheet(
-            song = commentsSong,
-            glassColor = playerGlassColor,
-            isFavorite = favorite?.liked,
-            onDismiss = { showCommentsSheet = false },
-            onToggleFavorite = { viewModel.togglePlayerFavorite(commentsSong, favorite) },
-            viewModel = hiltViewModel(key = "immersive-bodian-comments"),
-        )
-    } else if (showCommentsSheet && commentsSong?.source == MusicSource.NETEASE) {
-        val stateMatchesSong = commentsUiState.songKey == commentsSong.stableKey
-        NeteaseCommentsSheet(
-            song = commentsSong,
-            lazyVoicePlayer = true,
-            comments = if (stateMatchesSong) commentsUiState.comments else emptyList(),
-            totalCount = if (stateMatchesSong) commentsUiState.totalCount else 0L,
-            sort = commentsUiState.sort,
-            initialLoading = !stateMatchesSong || commentsUiState.initialLoading,
-            loadingMore = stateMatchesSong && commentsUiState.loadingMore,
-            hasMore = stateMatchesSong && commentsUiState.hasMore,
-            posting = stateMatchesSong && commentsUiState.posting,
-            postedRevision = if (stateMatchesSong) commentsUiState.postedRevision else 0,
-            errorMessage = commentsUiState.errorMessage.takeIf { stateMatchesSong },
-            paginationErrorMessage = commentsUiState.paginationErrorMessage.takeIf { stateMatchesSong },
-            replyThreads = if (stateMatchesSong) commentsUiState.replyThreads else emptyMap(),
-            isLoggedIn = neteaseLoggedIn,
-            isFavorite = favorite?.liked,
-            glassColor = playerGlassColor,
-            onDismiss = { showCommentsSheet = false },
-            onSortSelected = { viewModel.selectCommentSort(commentsSong, it) },
-            onLoadMore = { viewModel.loadMoreComments(commentsSong) },
-            onSendComment = { content, replyToCommentId, replyThreadRootCommentId ->
-                viewModel.sendComment(
-                    song = commentsSong,
-                    content = content,
-                    replyToCommentId = replyToCommentId,
-                    replyThreadRootCommentId = replyThreadRootCommentId,
-                )
-            },
-            onToggleLike = { comment ->
-                if (neteaseLoggedIn) viewModel.toggleCommentLike(commentsSong, comment.id)
-            },
-            onLoadReplies = { commentId ->
-                viewModel.loadCommentReplies(commentsSong, commentId)
-            },
-            onLoadMoreReplies = { commentId ->
-                viewModel.loadMoreCommentReplies(commentsSong, commentId)
-            },
-            onToggleFavorite = { viewModel.togglePlayerFavorite(commentsSong, favorite) },
-        )
-    }
-
-    addTarget?.let { target ->
-        if (target.isLocal) {
-            AddToPlaylistDialog(
-                playlists = playlists,
-                onAddTo = { id -> viewModel.addToPlaylist(id, target.id); addTarget = null },
-                onCreateAndAdd = { name -> viewModel.createAndAdd(name, target.id); addTarget = null },
-                onDismiss = { addTarget = null },
-                song = target,
-                glassColor = playerGlassColor,
-            )
-        } else {
-            PlayerCloudPlaylistDialog(
-                song = target,
-                glassColor = playerGlassColor,
-                viewModel = viewModel,
-                onDismiss = { addTarget = null },
-            )
-        }
-    }
+    PlayerAuxiliarySheets(
+        song = song,
+        favorite = favorite,
+        sleepTimerState = sleepTimerState,
+        showTimerSheet = showTimerSheet,
+        showCommentsSheet = showCommentsSheet,
+        addTarget = addTarget,
+        glassColor = playerGlassColor,
+        viewModel = viewModel,
+        onDismissTimer = { showTimerSheet = false },
+        onDismissComments = { showCommentsSheet = false },
+        onDismissAddTarget = { addTarget = null },
+        commentsViewModelKeyPrefix = "immersive",
+    )
 
 }
 

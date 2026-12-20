@@ -4,7 +4,7 @@ Android 原生多音源音乐播放器，基于 Kotlin、Jetpack Compose、Backd
 
 [![License: GPL v3](https://img.shields.io/badge/License-GPLv3-blue.svg)](LICENSE)
 [![Android](https://img.shields.io/badge/Android-8.0%2B-3DDC84.svg)](#下载与安装)
-[![Release](https://img.shields.io/badge/Release-v1.0.43-FF6B4A.svg)](../../releases)
+[![Release](https://img.shields.io/badge/Release-v1.0.44-FF6B4A.svg)](../../releases)
 
 ---
 
@@ -25,7 +25,7 @@ Android 原生多音源音乐播放器，基于 Kotlin、Jetpack Compose、Backd
 - **实时液态玻璃界面**：底栏、迷你播放条、搜索胶囊、顶栏圆钮与歌曲菜单均采用实时折射玻璃效果，适配高刷屏滑动。
 - **四页导航 + 单账号切换圆钮**：底部为主页、音乐库、藏馆、设置四页，支持左右滑切；右侧单账号圆钮用于切换音源与登录，切换浏览音源时不会打断当前播放。
 - **智能混音与 AI 混音增强（实验性）**：默认过渡为「交叉」，AI 混音增强默认关闭，需在「设置 → 播放与搜索 → 音频与过渡」切换为「智能」后手动开启并获取端侧分轨模型。当前效果仍不理想且会额外占用性能与电量，仅供体验。
-- **每日推荐 3D CD 唱片架**：左右滑动翻阅 3D 专辑唱片，上滑查看歌曲列表。
+- **每日推荐「相纸歌片 / CD 唱片」双样式**：默认 3:4 压印相纸歌片（支持反光取色、双击镭射收藏、热评与歌词切换），可在设置中随时切回 3D CD 唱片架，上滑查看歌曲列表。
 - **歌单封面拼图背景**：歌单、榜单与歌手页顶部呈现封面拼图波浪入场，长列表滚动流畅。
 - **沉浸舞台与逐字歌词**：从播放页或星月入口进入，由本地 PCM 音频驱动粒子舞台与逐字歌词。
 - **时光藏馆**：本地记录的 10 周封面日历墙与聆听曲线，支持点击日期查看当天曲目及切换「分钟 / 首数」曲线。
@@ -37,7 +37,7 @@ Android 原生多音源音乐播放器，基于 Kotlin、Jetpack Compose、Backd
 
 ## 下载与安装
 
-前往本仓库 [Releases](../../releases) 页面下载最新正式安装包 `SONG-v1.0.43.apk` 安装即可（最低要求 Android 8.0 / API 26）。
+前往本仓库 [Releases](../../releases) 页面下载最新正式安装包 `SONG-v1.0.44.apk` 安装即可（最低要求 Android 8.0 / API 26）。
 
 - 公开安装包由正式证书签名，不含任何私有账号凭据、不预装第三方插件、不含广告或统计 SDK。
 - 软件内「设置 → 使用声明」与首次安装打开弹窗中均内置完整声明说明。

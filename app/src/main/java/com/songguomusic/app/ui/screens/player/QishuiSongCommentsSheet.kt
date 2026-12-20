@@ -41,52 +41,39 @@ internal fun QishuiSongCommentsSheet(
     onToggleFavorite: () -> Unit,
     viewModel: QishuiCommentsViewModel = hiltViewModel(),
 ) {
-    val songKey = song.platformRowKey()
-    DisposableEffect(viewModel, songKey) {
-        viewModel.open(song)
-        onDispose { viewModel.close(songKey) }
-    }
     val current by viewModel.state.collectAsStateWithLifecycle()
     val loggedIn by viewModel.loggedIn.collectAsStateWithLifecycle()
-    val state = current.takeIf { it.songKey == songKey }
+    val state = current.takeIf { it.songKey == song.platformRowKey() }
     val feed = state?.feed
-    key(songKey) {
-        NeteaseCommentsSheet(
-            song = song,
-            comments = feed?.comments.orEmpty(),
-            totalCount = feed?.total,
-            sort = NeteaseCommentSort.RECOMMENDED,
-            availableSorts = listOf(NeteaseCommentSort.RECOMMENDED),
-            initialLoading = feed == null && state?.loading != false,
-            loadingMore = feed != null && state?.loading == true,
-            hasMore = feed?.hasMore == true,
-            posting = state?.posting == true,
-            errorMessage = state?.error.takeIf { feed == null },
-            paginationErrorMessage = state?.error.takeIf { feed != null },
-            replyThreads = emptyMap(),
-            isLoggedIn = loggedIn,
-            isFavorite = isFavorite,
-            glassColor = glassColor,
-            onDismiss = onDismiss,
-            onSortSelected = {},
-            onLoadMore = { viewModel.load(song) },
-            onSendComment = { content, replyId, rootId ->
-                viewModel.post(song, content, replyId, rootId)
-            },
-            onToggleLike = { comment ->
-                if (loggedIn) viewModel.toggleLike(song, comment)
-                else AppNoticeCenter.post("请先登录汽水音乐再点赞评论", failure = true)
-            },
-            onLoadReplies = null,
-            onLoadMoreReplies = null,
-            onToggleFavorite = onToggleFavorite,
-            lazyVoicePlayer = true,
-            providerName = "汽水音乐",
-            onRetryInitial = { viewModel.retry(song) },
-            postedRevision = state?.postedRevision,
-            allowReply = false,
-        )
-    }
+    SimplePlatformCommentsSheet(
+        song = song,
+        ownerKey = viewModel,
+        providerName = "汽水音乐",
+        sort = NeteaseCommentSort.RECOMMENDED,
+        comments = feed?.comments.orEmpty(),
+        totalCount = feed?.total,
+        hasFeed = feed != null,
+        loading = if (feed == null) state?.loading != false else state?.loading == true,
+        hasMore = feed?.hasMore == true,
+        posting = state?.posting == true,
+        error = state?.error,
+        isLoggedIn = loggedIn,
+        isFavorite = isFavorite,
+        glassColor = glassColor,
+        onOpen = { viewModel.open(song) },
+        onClose = { viewModel.close(it) },
+        onDismiss = onDismiss,
+        onLoadMore = { viewModel.load(song) },
+        onRetryInitial = { viewModel.retry(song) },
+        onToggleFavorite = onToggleFavorite,
+        onSendComment = { content, replyId, rootId -> viewModel.post(song, content, replyId, rootId) },
+        onToggleLike = { comment ->
+            if (loggedIn) viewModel.toggleLike(song, comment)
+            else AppNoticeCenter.post("请先登录汽水音乐再点赞评论", failure = true)
+        },
+        postedRevision = state?.postedRevision,
+        allowReply = false,
+    )
 }
 
 internal data class QishuiCommentsUiState(

@@ -103,6 +103,10 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusProperties
+import androidx.compose.ui.platform.LocalFocusManager
+import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.platform.LocalWindowInfo
 import androidx.compose.ui.platform.LocalView
@@ -969,8 +973,19 @@ private fun AppRootContent(measureHomeStartup: Boolean, motionSettingsReady: Boo
 
     val openPixels = preparedPlayerCoverPixels(song?.albumArtUri)
     val preparedNow = rememberUpdatedState(openPixels)
+    val rootFocusManager = LocalFocusManager.current
+    val rootKeyboardController = LocalSoftwareKeyboardController.current
+
+    LaunchedEffect(playerOwnsInput, pendingSongPlayerOpen != null) {
+        if (playerOwnsInput || pendingSongPlayerOpen != null) {
+            rootFocusManager.clearFocus(force = true)
+            rootKeyboardController?.hide()
+        }
+    }
 
     fun openPlayer() {
+        rootFocusManager.clearFocus(force = true)
+        rootKeyboardController?.hide()
         // onStarted follows the controller update synchronously; Compose may still hold A.
         val actualSong = playerViewModel.song.value ?: return
         val pending = songPlayerOrigins.pending
@@ -1805,7 +1820,7 @@ private fun AppRootContent(measureHomeStartup: Boolean, motionSettingsReady: Boo
                     )
                     val postUpdateNotesBlocking = postUpdateNotesVisible ||
                         (shouldShowPostUpdateNotes && !statementDialogVisible)
-                    val seenOnboardingScenes by onboardingGuideViewModel.seenScenes.collectAsStateWithLifecycle()
+                    val seenOnboardingState by onboardingGuideViewModel.seenState.collectAsStateWithLifecycle()
                     val onboardingAnchors = LocalOnboardingAnchors.current
                     val accountSheetExpanded = onboardingAnchors.accountSheetExpanded.value
                     val playerActiveForOnboarding = playerOwnsInput && currentRoute != Routes.IMMERSIVE
@@ -1815,7 +1830,7 @@ private fun AppRootContent(measureHomeStartup: Boolean, motionSettingsReady: Boo
                         playerActiveForOnboarding -> OnboardingScene.PLAYER
                         accountActiveForOnboarding -> if (accountSheetExpanded) OnboardingScene.ACCOUNT_EXPANDED else OnboardingScene.ACCOUNT
                         currentRoute == Routes.DAILY_PATTERN || currentRoute == Routes.DAILY_COLLECTION_PATTERN ->
-                            OnboardingScene.DAILY_CD
+                            resolveDailyOnboardingScene(onboardingAnchors.dailyShelfMode.value)
                         currentRoute == Routes.PLAYLIST_PATTERN ||
                             currentRoute == Routes.NETEASE_PLAYLIST_PATTERN ||
                             currentRoute == Routes.PLATFORM_PLAYLIST_PATTERN || currentRoute == Routes.SEARCH_PLAYLIST_PATTERN -> OnboardingScene.PLAYLIST
@@ -1860,7 +1875,7 @@ private fun AppRootContent(measureHomeStartup: Boolean, motionSettingsReady: Boo
                     }
                     OnboardingGuideOverlay(
                         scene = activeOnboardingScene,
-                        seenScenes = seenOnboardingScenes,
+                        seenState = seenOnboardingState,
                         enabled = onboardingAllowed,
                         glassColor = miniBarColor,
                         onAcknowledge = onboardingGuideViewModel::markSeen,
@@ -2725,7 +2740,8 @@ private fun AppRootContent(measureHomeStartup: Boolean, motionSettingsReady: Boo
             val currentPlayerVisible = rememberUpdatedState<(String) -> Boolean> { owner -> playerSessions[owner]?.present == true }
             val stablePlayerVisible = remember { { owner: String -> currentPlayerVisible.value(owner) } }
             val currentPlayerInputActive = rememberUpdatedState<(String) -> Boolean> { owner ->
-                playerSessions[owner]?.let { it.present && !it.inputRetiring } == true
+                playerSessions[owner]?.let { it.present && !it.inputRetiring } == true ||
+                    pendingSongPlayerOpen?.owner == owner
             }
             val stablePlayerInputActive = remember { { owner: String -> currentPlayerInputActive.value(owner) } }
             val currentPlayerNavHost = rememberUpdatedState<(String) -> Boolean> { owner ->
@@ -4221,6 +4237,7 @@ private fun playerCoverPresentation(
 private val LocalPlayerSurfaceVisible = staticCompositionLocalOf<(String) -> Boolean> { { false } }
 private val LocalPlayerSurfaceInputActive = staticCompositionLocalOf<(String) -> Boolean> { { false } }
 private val LocalPlayerSurfaceNavigationHost = staticCompositionLocalOf<(String) -> Boolean> { { true } }
+internal val LocalPlayerOverlayCoversContent = staticCompositionLocalOf { false }
 @Composable
 private fun rememberChromeRouteProgressReporter(
     motion: SongChromeRouteMotion,
@@ -4301,10 +4318,18 @@ private fun NavigationDestinationSurface(
         backgroundContent = artworkBackground,
     ) {
         val pageContent: @Composable (Modifier) -> Unit = { capture ->
-            Box(Modifier.fillMaxSize().then(capture)
-                .then(if (drawBackground) Modifier.playbackPageBackground(cacheMapping = true) else Modifier)
-                .then(if (playerInputActive) Modifier.clearAndSetSemantics { } else Modifier)) {
-                if (ambientContent && LocalCoverAmbient.current != null) TintedGlassContent(content) else content()
+            CompositionLocalProvider(LocalPlayerOverlayCoversContent provides playerInputActive) {
+                Box(Modifier.fillMaxSize().then(capture)
+                    .then(if (drawBackground) Modifier.playbackPageBackground(cacheMapping = true) else Modifier)
+                    .focusProperties {
+                        if (playerInputActive) {
+                            canFocus = false
+                            enter = { FocusRequester.Cancel }
+                        }
+                    }
+                    .then(if (playerInputActive) Modifier.clearAndSetSemantics { } else Modifier)) {
+                    if (ambientContent && LocalCoverAmbient.current != null) TintedGlassContent(content) else content()
+                }
             }
         }
         // Every destination supplies its body to independent Popup windows. Keep playback bars,

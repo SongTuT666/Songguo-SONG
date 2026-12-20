@@ -65,11 +65,9 @@ internal class ArchiveWeekSwipeState internal constructor(
     // All covers share one live-page snapshot per native layout, or the same frozen return.
     // Attachment is observable because a not-yet-measured viewport uses the fallback below.
     private val presentation by derivedStateOf(structuralEqualityPolicy()) { frozenPages ?: livePages() }
-    private val participating by derivedStateOf { presentationPages().map { it.week }.toSet() }
     private val presentedPageIndices by derivedStateOf(structuralEqualityPolicy()) {
         presentationPages().map { it.index }.toSet()
     }
-    val participatingWeeks: Set<LocalDate> get() = participating
 
     private fun indexOf(week: LocalDate): Int =
         ChronoUnit.WEEKS.between(firstWeek, week).toInt()

@@ -604,14 +604,6 @@ internal class GlassViewport(val top: () -> Float, val edges: () -> Pair<Float?,
 internal val LocalGlassListGeometry = compositionLocalOf<GlassListGeometry?> { null }
 internal val LocalGlassListActive = compositionLocalOf { true }
 
-internal data class ScrollingGlassShape(private val bounds: GlassContentBounds, private val radius: Float, private val viewportHeight: Float) : Shape {
-    override fun createOutline(size: Size, layoutDirection: LayoutDirection, density: Density): Outline {
-        return Outline.Rounded(RoundRect(0f, bounds.top, size.width,
-            (bounds.bottom - (viewportHeight - size.height)).coerceAtLeast(bounds.top),
-            CornerRadius(radius), CornerRadius(radius), CornerRadius(radius), CornerRadius(radius)))
-    }
-}
-
 /** Keep the original upper rim while the list itself supplies the lower edge. */
 internal data class GlassListTopClip(private val shape: DemoContinuousShape) : Shape {
     override fun createOutline(size: Size, layoutDirection: LayoutDirection, density: Density): Outline {

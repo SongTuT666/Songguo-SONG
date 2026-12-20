@@ -18,6 +18,7 @@ import com.songguomusic.app.data.prefs.RecentSession
 import com.songguomusic.app.data.prefs.recentQueueSourceKey
 import com.songguomusic.app.data.prefs.RecommendationLayoutRepository
 import com.songguomusic.app.data.prefs.RecommendationProvider
+import com.songguomusic.app.data.prefs.SettingsRepository
 import com.songguomusic.app.data.remote.BodianDiscoveryMode
 import com.songguomusic.app.data.remote.BODIAN_MODE_PLAYLIST_PREFIX
 import com.songguomusic.app.data.remote.KugouBrushMode
@@ -37,7 +38,6 @@ import com.songguomusic.app.data.remote.RemoteMusicRepository
 import com.songguomusic.app.data.remote.DailyRecommendationRefresh
 import com.songguomusic.app.data.remote.NeteaseRecommendationRefresh
 import com.songguomusic.app.data.remote.RecommendationPreview
-import com.songguomusic.app.data.remote.PrivateRadarPreview
 import com.songguomusic.app.data.local.canResolveLocalSongIds
 import com.songguomusic.app.data.local.RestoredPlaybackQueue
 import com.songguomusic.app.data.local.resolveSavedPlaybackQueue
@@ -82,13 +82,6 @@ import kotlinx.coroutines.sync.withLock
 import java.time.Instant
 import java.time.LocalDate
 import javax.inject.Inject
-
-internal data class HomeRecentPlayback(
-    val session: RecentSession,
-    val artworkUri: Uri?,
-    val fallbackSeed: Any,
-    val sourceKey: String?,
-)
 
 internal data class HomeBrowsingSource(val key: String?)
 
@@ -146,9 +139,6 @@ internal fun recentWithSavedQueue(
     return if (alreadyRecorded) sessions else sessions + saved
 }
 
-internal fun recentSessionBelongsToCurrentAccount(session: RecentSession, ownerFor: (Song) -> String?): Boolean =
-    session.accountOwner == null || session.songs.firstOrNull()?.let(ownerFor) == session.accountOwner
-
 internal suspend fun restoreRecentPlayback(
     session: RecentSession,
     loadLocalSongs: suspend () -> List<Song>,
@@ -205,6 +195,8 @@ class HomeViewModel @Inject constructor(
     private val pluginAppRepository: PluginAppRepository,
     mineLayoutRepository: MineLayoutRepository,
     private val mainActivityStartState: com.songguomusic.app.MainActivityStartState,
+    private val dailyShelfSettings: dagger.Lazy<SettingsRepository>,
+    private val dailyPaperComments: dagger.Lazy<DailyPaperComments>,
 ) : ViewModel() {
 
     private val allSongs = MutableStateFlow<List<Song>?>(null)
@@ -341,8 +333,6 @@ class HomeViewModel @Inject constructor(
     val bodianLoggedIn = MutableStateFlow(false)
     val bodianDailyCount = MutableStateFlow<Int?>(null)
     val bodianDailySongs = MutableStateFlow<List<Song>>(emptyList())
-    internal val recommendationPlaying = MutableStateFlow<RecommendationProvider?>(null)
-    internal val recommendationPlaybackNotice = MutableStateFlow<String?>(null)
     private var recommendationPlayJob: Job? = null
     private var recommendationPlayGeneration = 0L
     internal val pluginRecommendationPlaying = MutableStateFlow<String?>(null)
@@ -394,51 +384,6 @@ class HomeViewModel @Inject constructor(
                     legacyRecentLookup = recent.any { s -> needsLocalHistorySongs(s.songIds, s.songs, s.index, s.playlistKey) }) }
             }
             .stateIn(viewModelScope, SharingStarted.Eagerly, null)
-
-    /** Playlist cards keep their own artwork while the queue's current track moves. */
-    internal val recentPlayback: StateFlow<List<HomeRecentPlayback>> =
-        combine(allSongs, recentSessions, lastSessionStructure,
-            neteaseAccountRepository.playlistCatalog, platformAccountRepository.playlistCatalog) { all, sessions, current, _, _ ->
-            val needsLegacy = sessions.orEmpty().any { s -> needsLocalHistorySongs(s.songIds, s.songs, s.index, s.playlistKey) }
-            if (!canPublishRecentProjection(sessions != null, needsLegacy, all != null)) return@combine null
-            val byId = all.orEmpty().associateBy { it.id }
-            recentWithSavedQueue(sessions.orEmpty(), current, pluginAppRepository::pluginIdForPlaylist).map { recent ->
-                val recovered = if (recent.songs.isEmpty() && recent.playlistKey?.startsWith("LOCAL:") == true) {
-                    val known = recent.songIds.mapNotNull(byId::get)
-                    if (known.size == recent.songIds.size) recent.copy(songs = known) else recent
-                } else recent
-                val session = recentPlaylistSession(recovered, current) { key ->
-                    if (recent.accountOwner != null && recentSessionBelongsToCurrentAccount(recovered, playerController::recentAccountOwner))
-                        cachedRecentPlaylistCover(key) else null
-                }
-                val playlistCover = session.playlistArtworkUrl?.takeIf(String::isNotBlank)
-                val representative = if (playlistCover != null) null else {
-                    val index = session.index.coerceIn(0, (session.songIds.size - 1).coerceAtLeast(0))
-                    session.songs.getOrNull(index) ?: session.songIds.getOrNull(index)
-                        ?.takeIf { canResolveLocalSongIds(session.playlistKey, session.songs) }?.let(byId::get)
-                }
-                HomeRecentPlayback(session,
-                    playlistCover?.toUri() ?: representative?.albumArtUri,
-                    session.playlistKey ?: representative?.albumId ?: 0,
-                    recentPlaybackSourceKey(session, pluginAppRepository::pluginIdForPlaylist),
-                )
-            }
-        }.filterNotNull().combine(playerController.recentAccountRevision) { entries, _ ->
-            entries.filter { recentSessionBelongsToCurrentAccount(it.session, playerController::recentAccountOwner) }
-        }
-            .onEach { contentLoaded(HomeContentPart.RECENT) }
-            .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000L), emptyList())
-
-    private fun cachedRecentPlaylistCover(key: String): String? {
-        val id = key.substringAfter(':', "").takeIf(String::isNotBlank) ?: return null
-        return when (val source = MusicSource.entries.firstOrNull { it.name == key.substringBefore(':') }) {
-            MusicSource.NETEASE -> id.toLongOrNull()?.let(neteaseAccountRepository::cachedPlaylist)?.coverUrl
-            MusicSource.KUGOU, MusicSource.QQ, MusicSource.QISHUI, MusicSource.BODIAN, MusicSource.PLUGIN ->
-                platformAccountRepository.cachedPlaylist(source, id)?.artworkUrl
-            else -> null
-        }?.takeIf(String::isNotBlank)
-    }
-
 
     internal fun setPluginHomeSurfaceActive(owner: Any, active: Boolean) {
         pluginHomeVisibility.setActive(owner, active)
@@ -545,7 +490,6 @@ class HomeViewModel @Inject constructor(
                 if (recommendationPlayJob?.isActive == true) {
                     recommendationPlayGeneration++
                     recommendationPlayJob?.cancel()
-                    recommendationPlaying.value = null
                     pluginRecommendationPlaying.value = null
                 }
             }
@@ -1289,6 +1233,24 @@ class HomeViewModel @Inject constructor(
             .matchesQqDailyBatch(identity.accountId, window, displayed)
     }
 
+    internal suspend fun prepareDailyCaption(source: MusicSource, identity: RecommendationMosaicIdentity) {
+        val owner = identity.accountId
+        if (owner.isBlank() || owner.startsWith("pending:") || source.name != identity.source) return
+        if (dailyShelfSettings.get().dailyCdShelfEnabled.first()) return
+        playerController.sessionMetadataReady.first { it }
+        val snapshot = recommendationMosaicSnapshots.value[source]?.takeIf { it.identity == identity } ?: return
+        if (identity.windowDate != DailyRecommendationRefresh.currentWindowDate()) return
+        playerController.currentSong
+            .map { initialDailyShelfPosition(snapshot.songs, it).toInt() }
+            .distinctUntilChanged()
+            .collect { index ->
+                val song = snapshot.songs.getOrNull(index)?.takeIf { it.source == source } ?: return@collect
+                dailyPaperComments.get().warm(viewModelScope, song, owner) {
+                    recommendationMosaicSnapshots.value[source]?.identity == identity
+                }
+            }
+    }
+
     private fun updateMosaicSnapshot(source: MusicSource, accountId: String, window: LocalDate,
         songs: List<Song>, preview: RecommendationPreview<Song>?) {
         val snapshot = preview?.takeIf { it.accountId == accountId && it.windowDate == window &&
@@ -1310,9 +1272,7 @@ class HomeViewModel @Inject constructor(
         val generation = ++recommendationPlayGeneration
         recommendationPlayJob?.cancel()
         recommendationPlayJob = currentCoroutineContext()[Job]
-        recommendationPlaying.value = null
         pluginRecommendationPlaying.value = card.playlist.id
-        recommendationPlaybackNotice.value = null
         val playerGuard = playerController.captureHistoryPlaybackGuard()
         fun stillCurrent(): Boolean {
             val current = activePluginSource.value ?: return false
@@ -1338,51 +1298,18 @@ class HomeViewModel @Inject constructor(
                         playlistKey = key, playlistArtworkUrl = card.playlist.artworkUrl)) {
                     error(resolution.message ?: "这首歌暂时无法播放")
                 }
-            } else if (playerController.playOnlineQueue(songs, index, playable, label,
-                    playlistKey = key, playlistArtworkUrl = card.playlist.artworkUrl)) {
-                recommendationPlaybackNotice.value = resolution.message
+            } else {
+                playerController.playOnlineQueue(songs, index, playable, label,
+                    playlistKey = key, playlistArtworkUrl = card.playlist.artworkUrl)
             }
         } catch (cancelled: CancellationException) {
             throw cancelled
         } catch (error: Exception) {
             currentCoroutineContext().ensureActive()
-            if (stillCurrent()) recommendationPlaybackNotice.value = error.message ?: "此推荐暂时无法播放，请稍后重试"
         } finally {
             if (generation == recommendationPlayGeneration) {
                 recommendationPlayJob = null
                 pluginRecommendationPlaying.value = null
-            }
-        }
-    }
-
-    suspend fun playSession(session: RecentSession, requestCurrent: () -> Boolean): Boolean {
-        val source = browsingSource.value ?: return false
-        if (source.key != null && recentPlaybackSourceKey(session, pluginAppRepository::pluginIdForPlaylist) != source.key) return false
-        val guard = playerController.captureHistoryPlaybackGuard()
-        val target = session.songs.getOrNull(session.index)
-        val requestedOwner = target?.let(playerController::recentAccountOwner)
-        val pluginAccountRevision = playerController.recentAccountRevision.value.takeIf { target?.source == MusicSource.PLUGIN }
-        val latestSession = lastSession.value
-        val effectivePositionMs = if (latestSession != null &&
-            latestSession.playlistKey == session.playlistKey &&
-            latestSession.source == session.source &&
-            latestSession.index == session.index &&
-            latestSession.songIds == session.songIds
-        ) latestSession.positionMs else session.positionMs
-        return restoreRecentPlayback(session, ::loadLocalHistorySongs, { remoteMusicRepository.resolvePlayback(it) },
-            stillCurrent = { requestCurrent() && browsingSource.value == source && playerController.isHistoryPlaybackGuardCurrent(guard) &&
-                (pluginAccountRevision == null || playerController.recentAccountRevision.value == pluginAccountRevision) &&
-                target?.let(playerController::recentAccountOwner) == requestedOwner &&
-                recentSessionBelongsToCurrentAccount(session, playerController::recentAccountOwner) },
-        ) { queue, playable ->
-            val label = session.source.ifBlank { "播放队列" }
-            if (playable != null) {
-                playerController.playOnlineQueue(queue.songs, queue.index, playable, source = label,
-                    startPositionMs = effectivePositionMs, playlistKey = session.playlistKey,
-                    playlistArtworkUrl = session.playlistArtworkUrl, restoringSavedQueue = true)
-            } else {
-                playerController.playQueue(queue.songs, queue.index, source = label, startPositionMs = effectivePositionMs,
-                    playlistKey = session.playlistKey, playlistArtworkUrl = session.playlistArtworkUrl, restoringSavedQueue = true)
             }
         }
     }

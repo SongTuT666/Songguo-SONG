@@ -1,6 +1,7 @@
 package com.songguomusic.app.ui.screens.settings
 
 import androidx.compose.animation.AnimatedVisibility
+import com.songguomusic.app.ui.components.SettingsLiquidGlassCircleButton
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.expandHorizontally
 import androidx.compose.animation.fadeIn
@@ -251,61 +252,20 @@ private fun FontColorResetCircleButton(
     ink: Color,
     onClick: () -> Unit,
 ) {
-    val motion = LocalSongMotion.current
-    val interactionSource = remember { MutableInteractionSource() }
-    val pressed by interactionSource.collectIsPressedAsState()
-    val indication = rememberGlassIconIndication(GlassPressKind.Icon)
-    val scale by animateFloatAsState(
-        targetValue = if (pressed && enabled) 0.90f else 1f,
-        animationSpec = motion.spatialSpring(dampingRatio = 0.58f, stiffness = 700f),
-        label = "fontColorResetScale",
-    )
-    Box(
-        modifier = Modifier
-            .size(48.dp)
-            .semantics {
-                contentDescription = "恢复自动字体颜色"
-                stateDescription = "恢复当前界面原有字体颜色"
-            }
-            .testTag("settings_font_color_auto")
-            .clickable(
-                interactionSource = interactionSource,
-                indication = null,
-                enabled = enabled,
-                role = Role.Button,
-                onClick = onClick,
-            ),
-        contentAlignment = Alignment.Center,
+    SettingsLiquidGlassCircleButton(
+        ink = ink,
+        contentDescription = "恢复自动字体颜色",
+        stateDescription = "恢复当前界面原有字体颜色",
+        testTag = "settings_font_color_auto",
+        onClick = onClick,
+        enabled = enabled,
     ) {
-        Box(
-            modifier = Modifier
-                .size(44.dp)
-                .graphicsLayer {
-                    scaleX = scale
-                    scaleY = scale
-                },
-            contentAlignment = Alignment.Center,
-        ) {
-            UpdateLiquidGlassButtonBackdrop(
-                shape = CircleShape,
-                ink = ink,
-                modifier = Modifier.matchParentSize(),
-            )
-            Box(
-                modifier = Modifier
-                    .matchParentSize()
-                    .clip(CircleShape)
-                    .indication(interactionSource, indication),
-                contentAlignment = Alignment.Center,
-            ) {
-                Icon(
-                    imageVector = Icons.Rounded.RestartAlt,
-                    contentDescription = null,
-                    tint = if (enabled) SoftLiquidPearlWhite else SoftLiquidPearlWhite.copy(alpha = 0.42f),
-                    modifier = Modifier.size(20.dp),
-                )
-            }
-        }
+        Icon(
+            imageVector = Icons.Rounded.RestartAlt,
+            contentDescription = null,
+            tint = if (enabled) SoftLiquidPearlWhite else SoftLiquidPearlWhite.copy(alpha = 0.42f),
+            modifier = Modifier.size(20.dp),
+        )
     }
 }
 
@@ -316,119 +276,67 @@ private fun FontColorOrbCircleButton(
     ink: Color,
     onClick: () -> Unit,
 ) {
-    val motion = LocalSongMotion.current
-    val surfaceSource = LocalSurfaceSource.current
-    val density = LocalDensity.current
-    val interactionSource = remember { MutableInteractionSource() }
-    val pressed by interactionSource.collectIsPressedAsState()
-    val indication = rememberGlassIconIndication(GlassPressKind.Icon)
-    val coordinates = remember { arrayOfNulls<LayoutCoordinates>(1) }
-    val anchorToken = remember { Any() }
-    val radiusPx = with(density) { 22.dp.toPx() }
-    DisposableEffect(surfaceSource, radiusPx) {
-        surfaceSource.registerAnchorTarget(anchorToken, FontColorSource) {
-            coordinates[0]?.visibleSurfaceAnchor(radiusPx)
-        }
-        onDispose { surfaceSource.unregisterReturnTarget(anchorToken) }
-    }
-    val scale by animateFloatAsState(
-        targetValue = if (pressed && enabled) 0.90f else 1f,
-        animationSpec = motion.spatialSpring(dampingRatio = 0.58f, stiffness = 700f),
-        label = "fontColorOrbScale",
-    )
-    Box(
-        modifier = Modifier
-            .size(48.dp)
-            .semantics {
-                contentDescription = "选择字体颜色"
-                stateDescription = preference.hexRgb?.let { "#$it" } ?: "自动"
-            }
-            .testTag("settings_font_color_custom")
-            .clickable(
-                interactionSource = interactionSource,
-                indication = null,
-                enabled = enabled,
-                role = Role.Button,
-                onClick = onClick,
-            ),
-        contentAlignment = Alignment.Center,
+    SettingsLiquidGlassCircleButton(
+        ink = ink,
+        contentDescription = "选择字体颜色",
+        stateDescription = preference.hexRgb?.let { "#$it" } ?: "自动",
+        testTag = "settings_font_color_custom",
+        onClick = onClick,
+        enabled = enabled,
+        anchorSourceKey = FontColorSource,
     ) {
-        Box(
+        // Sculpted 3D liquid glass color orb: pearlescent prism when Auto, solid glass bead when Custom.
+        Canvas(
             modifier = Modifier
-                .size(44.dp)
-                .onGloballyPositioned { coordinates[0] = it }
-                .graphicsLayer {
-                    scaleX = scale
-                    scaleY = scale
-                },
-            contentAlignment = Alignment.Center,
+                .size(23.dp)
+                .testTag("font_color_preview_swatch"),
         ) {
-            UpdateLiquidGlassButtonBackdrop(
-                shape = CircleShape,
-                ink = ink,
-                modifier = Modifier.matchParentSize(),
-            )
-            Box(
-                modifier = Modifier
-                    .matchParentSize()
-                    .clip(CircleShape)
-                    .indication(interactionSource, indication),
-                contentAlignment = Alignment.Center,
-            ) {
-                // Sculpted 3D liquid glass color orb: pearlescent prism when Auto, solid glass bead when Custom.
-                Canvas(
-                    modifier = Modifier
-                        .size(23.dp)
-                        .testTag("font_color_preview_swatch"),
-                ) {
-                    val radius = size.minDimension * 0.5f
-                    val customArgb = preference.argb
-                    if (customArgb == null) {
-                        drawCircle(
-                            brush = Brush.sweepGradient(
-                                colors = listOf(
-                                    Color(0xFFFDF3EC),
-                                    Color(0xFFF6BFD2),
-                                    Color(0xFFC5C8FA),
-                                    Color(0xFFB3E3FA),
-                                    Color(0xFFC0EED9),
-                                    Color(0xFFFCE2B6),
-                                    Color(0xFFFDF3EC),
-                                ),
-                                center = center,
-                            ),
-                            radius = radius,
-                        )
-                        drawCircle(
-                            brush = Brush.radialGradient(
-                                colors = listOf(Color.White.copy(alpha = 0.58f), Color.Transparent),
-                                center = Offset(size.width * 0.36f, size.height * 0.30f),
-                                radius = radius * 0.82f,
-                            ),
-                            radius = radius,
-                        )
-                    } else {
-                        drawCircle(color = Color(customArgb), radius = radius)
-                        drawCircle(
-                            brush = Brush.radialGradient(
-                                colors = listOf(Color.White.copy(alpha = 0.36f), Color.Transparent),
-                                center = Offset(size.width * 0.36f, size.height * 0.30f),
-                                radius = radius * 0.78f,
-                            ),
-                            radius = radius,
-                        )
-                    }
-                    val strokePx = 0.9.dp.toPx()
-                    drawCircle(
-                        brush = Brush.verticalGradient(
-                            0f to Color.White.copy(alpha = 0.78f),
-                            1f to Color.White.copy(alpha = 0.24f),
+            val radius = size.minDimension * 0.5f
+            val customArgb = preference.argb
+            if (customArgb == null) {
+                drawCircle(
+                    brush = Brush.sweepGradient(
+                        colors = listOf(
+                            Color(0xFFFDF3EC),
+                            Color(0xFFF6BFD2),
+                            Color(0xFFC5C8FA),
+                            Color(0xFFB3E3FA),
+                            Color(0xFFC0EED9),
+                            Color(0xFFFCE2B6),
+                            Color(0xFFFDF3EC),
                         ),
-                        radius = radius - strokePx * 0.5f,
-                        style = Stroke(width = strokePx),
-                    )
-                }
+                        center = center,
+                    ),
+                    radius = radius,
+                )
+                drawCircle(
+                    brush = Brush.radialGradient(
+                        colors = listOf(Color.White.copy(alpha = 0.58f), Color.Transparent),
+                        center = Offset(size.width * 0.36f, size.height * 0.30f),
+                        radius = radius * 0.82f,
+                    ),
+                    radius = radius,
+                )
+            } else {
+                drawCircle(color = Color(customArgb), radius = radius)
+                drawCircle(
+                    brush = Brush.radialGradient(
+                        colors = listOf(Color.White.copy(alpha = 0.36f), Color.Transparent),
+                        center = Offset(size.width * 0.36f, size.height * 0.30f),
+                        radius = radius * 0.78f,
+                    ),
+                    radius = radius,
+                )
             }
+            val strokePx = 0.9.dp.toPx()
+            drawCircle(
+                brush = Brush.verticalGradient(
+                    0f to Color.White.copy(alpha = 0.78f),
+                    1f to Color.White.copy(alpha = 0.24f),
+                ),
+                radius = radius - strokePx * 0.5f,
+                style = Stroke(width = strokePx),
+            )
         }
     }
 }

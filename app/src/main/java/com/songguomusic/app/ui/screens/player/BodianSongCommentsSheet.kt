@@ -40,50 +40,39 @@ internal fun BodianSongCommentsSheet(
     onToggleFavorite: () -> Unit,
     viewModel: BodianCommentsViewModel = hiltViewModel(),
 ) {
-    val songKey = song.platformRowKey()
-    DisposableEffect(viewModel, songKey) {
-        viewModel.open(song)
-        onDispose { viewModel.close(songKey) }
-    }
     val current by viewModel.state.collectAsStateWithLifecycle()
     val loggedIn by viewModel.loggedIn.collectAsStateWithLifecycle()
-    val state = current.takeIf { it.songKey == songKey }
+    val state = current.takeIf { it.songKey == song.platformRowKey() }
     val feed = state?.feed
-    key(songKey) {
-        NeteaseCommentsSheet(
-            song = song,
-            comments = feed?.comments.orEmpty(),
-            totalCount = feed?.total,
-            sort = NeteaseCommentSort.HOT,
-            availableSorts = listOf(NeteaseCommentSort.HOT),
-            initialLoading = feed == null && state?.loading != false,
-            loadingMore = feed != null && state?.loading == true,
-            hasMore = feed?.hasMore == true,
-            posting = state?.posting == true,
-            errorMessage = state?.error.takeIf { feed == null },
-            paginationErrorMessage = state?.error.takeIf { feed != null },
-            replyThreads = emptyMap(),
-            isLoggedIn = loggedIn,
-            isFavorite = isFavorite,
-            glassColor = glassColor,
-            onDismiss = onDismiss,
-            onSortSelected = {},
-            onLoadMore = { viewModel.load(song) },
-            onSendComment = { content, _, _ -> viewModel.post(song, content) },
-            onToggleLike = { comment ->
-                if (loggedIn) viewModel.toggleLike(song, comment)
-                else AppNoticeCenter.post("请先登录波点音乐再点赞评论", failure = true)
-            },
-            onLoadReplies = null,
-            onLoadMoreReplies = null,
-            onToggleFavorite = onToggleFavorite,
-            lazyVoicePlayer = true,
-            providerName = "波点音乐",
-            onRetryInitial = { viewModel.retry(song) },
-            postedRevision = state?.postedRevision,
-            allowReply = false,
-        )
-    }
+    SimplePlatformCommentsSheet(
+        song = song,
+        ownerKey = viewModel,
+        providerName = "波点音乐",
+        sort = NeteaseCommentSort.HOT,
+        comments = feed?.comments.orEmpty(),
+        totalCount = feed?.total,
+        hasFeed = feed != null,
+        loading = if (feed == null) state?.loading != false else state?.loading == true,
+        hasMore = feed?.hasMore == true,
+        posting = state?.posting == true,
+        error = state?.error,
+        isLoggedIn = loggedIn,
+        isFavorite = isFavorite,
+        glassColor = glassColor,
+        onOpen = { viewModel.open(song) },
+        onClose = { viewModel.close(it) },
+        onDismiss = onDismiss,
+        onLoadMore = { viewModel.load(song) },
+        onRetryInitial = { viewModel.retry(song) },
+        onToggleFavorite = onToggleFavorite,
+        onSendComment = { content, _, _ -> viewModel.post(song, content) },
+        onToggleLike = { comment ->
+            if (loggedIn) viewModel.toggleLike(song, comment)
+            else AppNoticeCenter.post("请先登录波点音乐再点赞评论", failure = true)
+        },
+        postedRevision = state?.postedRevision,
+        allowReply = false,
+    )
 }
 
 internal data class BodianCommentsUiState(

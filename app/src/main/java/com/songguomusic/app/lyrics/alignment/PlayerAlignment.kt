@@ -52,6 +52,9 @@ internal fun rememberAlignedPage(
     val service = remember(context) {
         EntryPointAccessors.fromApplication(context, VocalCurveEntryPoint::class.java).songVocalCurveService()
     }
+    val diskCache = remember(context) {
+        AlignmentResultDiskCache(java.io.File(context.cacheDir, "lyric-alignment-cache-v1"))
+    }
     val clock by rememberUpdatedState(positionMs)
     val session = remember(history, document, curve, token) {
         history.session?.takeIf { it.matches(document, curve, token, song.durationMs) }
@@ -67,7 +70,22 @@ internal fun rememberAlignedPage(
             if (session.displayFor(document) != null) Log.i(TAG, "resume=page")
             withContext(Dispatchers.Default) {
                 session.runExclusive { queue ->
-                    service.alignUpcoming(song, curve, resources, token, session, queue) { clock() }
+                    val cacheKey = diskCache.cacheKey(song.stableKey, document, song.durationMs)
+                    if (session.displayFor(document) == null) {
+                        val cachedRows = withContext(Dispatchers.IO) { diskCache.read(cacheKey, document) }
+                        if (cachedRows.isNotEmpty()) {
+                            val restored = queue.restoreCached(cachedRows)
+                            if (restored != null) {
+                                withContext(Dispatchers.Main.immediate) {
+                                    if (resources.isActive(token) && service.ownsCurve(song, curve)) {
+                                        session.publishRestored(restored)
+                                    }
+                                }
+                                Log.i(TAG, "cacheHit=${restored.changed.size}")
+                            }
+                        }
+                    }
+                    service.alignUpcoming(song, curve, resources, token, session, queue, diskCache, cacheKey) { clock() }
                 }
             }
         } catch (e: CancellationException) {
@@ -85,18 +103,30 @@ internal fun rememberAlignedPage(
  * compilation all run on the existing low-priority analysis executor. */
 private suspend fun SongVocalCurveService.alignUpcoming(
     song: Song, curve: SongVocalCurve, resources: AlignmentResources, token: Any,
-    overlay: AlignmentSession, queue: AlignmentQueue, positionMs: () -> Long,
+    overlay: AlignmentSession, queue: AlignmentQueue,
+    diskCache: AlignmentResultDiskCache, cacheKey: String, positionMs: () -> Long,
 ) {
     if (!queue.hasEligibleRows()) return
     val job = currentCoroutineContext()
     var accepted = 0
+    var savedCount = queue.acceptedLinesSnapshot().size
+    suspend fun persistIfGrown() {
+        val snapshot = queue.acceptedLinesSnapshot()
+        if (snapshot.size > savedCount) {
+            savedCount = snapshot.size
+            withContext(Dispatchers.IO) { diskCache.write(cacheKey, snapshot) }
+        }
+    }
     suspend fun commit(position: Long) {
         val proposal = queue.prepare(position) ?: return
+        var committed = false
         withContext(Dispatchers.Main.immediate) {
             if (resources.isActive(token) && ownsCurve(song, curve) && overlay.commit(proposal, positionMs())) {
                 accepted += proposal.changed.size
+                committed = true
             }
         }
+        if (committed) persistIfGrown()
     }
     suspend fun waitForClock(position: Long) {
         snapshotFlow { positionMs() / 320L }.first { it != position / 320L }

@@ -35,6 +35,11 @@ internal class AlignmentSession(
         return true
     }
 
+    /** Publishes an already-verified disk-cached alignment snapshot immediately on Main. */
+    fun publishRestored(page: AlignedPage) {
+        if (page.original === original) displayed = page
+    }
+
     /** A reloaded but identical sheet can own the same display-only overlay. */
     fun displayFor(document: LyricDocument): AlignedPage? {
         val page = displayed ?: return null

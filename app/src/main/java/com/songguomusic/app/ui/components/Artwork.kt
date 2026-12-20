@@ -2266,7 +2266,7 @@ internal fun boxBlurArgb(source: IntArray, width: Int, height: Int, radius: Int)
     return output
 }
 
-private fun boxBlurArgbInto(
+internal fun boxBlurArgbInto(
     source: IntArray,
     width: Int,
     height: Int,

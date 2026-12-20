@@ -3303,17 +3303,6 @@ class PlatformAccountRepository @Inject internal constructor(
         }
     }
 
-    fun peekCachedPlaylistSongs(source: MusicSource, playlistId: String): Pair<PlatformPlaylist, List<Song>>? {
-        val key = "${source.name}:$playlistId"
-        val cached = playlistSongsCache.get(key) ?: return null
-        if (source == MusicSource.PLUGIN) {
-            val owner = cachedPlaylist(source, playlistId)?.platformData?.get("pluginId")?.let(::pluginAccountOwner)
-                ?: pluginPlaylistOwners[playlistId]
-            return cached.takeIf { owner != null && it.accountId == owner }?.value
-        }
-        return cached.value
-    }
-
     fun cachedPlaylists(source: MusicSource): List<PlatformPlaylist> = playlistCache.value[source].orEmpty().filter { playlist ->
         source != MusicSource.PLUGIN || playlist.platformData["pluginId"]?.let { pluginId ->
             pluginPlaylistOwners[playlist.id] == pluginAccountOwner(pluginId)
@@ -7254,9 +7243,6 @@ class PlatformAccountRepository @Inject internal constructor(
         requestClient: OkHttpClient = client): JsonObject =
         requestClient.readKugouAccountJson(request, json, failureMessage)
 
-    private suspend fun getJson(url: String, cookie: String, referer: String): JsonObject =
-        executeJson(Request.Builder().url(url).get().header("Cookie", cookie).header("Referer", referer).build())
-
     private suspend fun executeJson(request: Request): JsonObject = withContext(Dispatchers.IO) {
         client.newCall(request).execute().use { response ->
             val raw = response.body?.string().orEmpty().trim()
@@ -8370,7 +8356,6 @@ class PlatformAccountRepository @Inject internal constructor(
     private fun JsonObject.obj(key: String) = this[key] as? JsonObject
     private fun JsonObject.array(key: String) = this[key] as? JsonArray
     private fun JsonObject.text(key: String) = (this[key] as? JsonPrimitive)?.contentOrNull
-    private fun JsonObject.number(key: String) = (this[key] as? JsonPrimitive)?.intOrNull ?: 0
     private fun JsonObject.numberOf(vararg keys: String) = keys.firstNotNullOfOrNull {
         (this[it] as? JsonPrimitive)?.intOrNull
     } ?: 0
@@ -8430,22 +8415,6 @@ class PlatformAccountRepository @Inject internal constructor(
         return values.maxOrNull()
     }
 
-    private fun jsonContainsExactText(element: JsonElement, target: String): Boolean {
-        if (target.isBlank()) return false
-        return when (element) {
-            is JsonPrimitive -> element.contentOrNull == target
-            is JsonObject -> element.entries.any { (key, value) -> key == target || jsonContainsExactText(value, target) }
-            is JsonArray -> element.any { jsonContainsExactText(it, target) }
-        }
-    }
-
-    private fun checkApiSuccess(root: JsonObject, message: String) {
-        val code = (root["code"] as? JsonPrimitive)?.longOrNull
-            ?: (root["status"] as? JsonPrimitive)?.longOrNull
-            ?: (root["status_code"] as? JsonPrimitive)?.longOrNull ?: 0L
-        check(code == 0L || code == 1L || code == 200L) { "$message（code=$code）" }
-    }
-
     private fun checkKugouApiSuccess(root: JsonObject, message: String) {
         val data = root.obj("data")
         val status = root.firstLong("status") ?: data?.firstLong("status")
@@ -8487,16 +8456,9 @@ class PlatformAccountRepository @Inject internal constructor(
         val JSON = "application/json; charset=utf-8".toMediaType()
         val FORM_TEXT = "application/x-www-form-urlencoded; charset=utf-8".toMediaType()
         val KUGOU_DELETE_RANDOM = SecureRandom()
-        val KUGOU_DELETE_PUBLIC_KEY by lazy {
-            val encoded = Base64.getDecoder().decode(KUGOU_LITE_RSA_PUBLIC_KEY)
-            KeyFactory.getInstance("RSA").generatePublic(X509EncodedKeySpec(encoded))
-        }
         const val KUGOU_CLOUD_PREFIX = "cloudlist:"
         const val PLAYLIST_CACHE_MS = 10 * 60_000L
         const val PLAYLIST_SONG_CACHE_MS = 10 * 60_000L
-        const val DAILY_SONG_CACHE_MS = 10 * 60_000L
-        const val KUGOU_LITE_RSA_PUBLIC_KEY =
-            "MIGfMA0GCSqGSIb3DQEBAQUAA4GNADCBiQKBgQDECi0Np2UR87scwrvTr72L6oO01rBbbBPriSDFPxr3Z5syug0O24QyQO8bg27+0+4kBzTBTBOZ/WWU0WryL1JSXRTXLgFVxtzIY41Pe7lPOgsfTCn5kZcvKhYKJesKnnJDNr5/abvTGf+rHG3YRwsCHcQ08/q6ifSioBszvb3QiwIDAQAB"
         const val KUGOU_ANDROID_UA = "Android15-1070-11083-46-0-DiscoveryDRADProtocol-wifi"
         const val KUGOU_PC_UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/134.0.0.0 Safari/537.36"
         const val QQ_PC_UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/136.0.0.0 Safari/537.36"

@@ -8,6 +8,7 @@ import com.songguomusic.app.data.model.MusicSource
 import com.songguomusic.app.data.model.Song
 import com.songguomusic.app.data.prefs.SettingsRepository
 import com.songguomusic.app.lyrics.CrossSourceWordTimingAligner
+import com.songguomusic.app.lyrics.LyricTimingQualityScorer
 import com.songguomusic.app.lyrics.WordTimedLyricsParser
 import dagger.hilt.android.qualifiers.ApplicationContext
 import java.io.File
@@ -60,6 +61,8 @@ data class LyricMatchCandidate(
     val hasWords: Boolean,
     val hasTranslation: Boolean,
     val hasRomanization: Boolean,
+    val hasBackingVocals: Boolean = false,
+    val hasDuetAgents: Boolean = false,
     val matchedLines: Int = 0,
     val eligibleLines: Int = 0,
     internal val format: LyricWordTimingFormat? = null,
@@ -152,6 +155,11 @@ class CrossSourceLyricsEnricher @Inject constructor(
         return null
     }
 
+    internal fun needsEnrichmentFor(song: Song, document: LyricDocument): Boolean =
+        CrossSourceWordTimingAligner.needsCrossSourceEnrichment(document) ||
+            (AmllTtmlLyricsSource.candidateRelativePaths(song).isNotEmpty() &&
+                LyricTimingQualityScorer.canBenefitFromAmllTtml(document))
+
     /** Zero-network check against manual pin, in-memory, or disk cache for instant word-by-word display. */
     internal suspend fun peekCached(song: Song, document: LyricDocument?): LyricDocument? {
         when (val manual = withContext(Dispatchers.IO) { readManualOverride(song) }) {
@@ -161,7 +169,7 @@ class CrossSourceLyricsEnricher @Inject constructor(
             }
             null -> Unit
         }
-        if (document == null || !CrossSourceWordTimingAligner.needsCrossSourceEnrichment(document)) return null
+        if (document == null || !needsEnrichmentFor(song, document)) return null
         val key = enrichmentKey(song, document)
         val cached = synchronized(memoryHits) { memoryHits[key] }
             ?: withContext(Dispatchers.IO) { readDiskCache(key) }?.also { rememberHit(key, it) }
@@ -172,8 +180,9 @@ class CrossSourceLyricsEnricher @Inject constructor(
     }
 
     /**
-     * Fetches and strictly aligns public KRC/QRC native word timings (plus missing translation/romanization)
-     * for [song]. Returns an enriched [LyricDocument] on verified match, or null when no reliable match exists.
+     * Fetches and strictly aligns public AMLL syllable TTML / Kugou KRC / QQ QRC native word timings
+     * (plus missing translation/romanization) for [song]. Returns the highest-quality verified
+     * [LyricDocument], or null when no reliable upgrade exists.
      */
     internal suspend fun enrich(song: Song, document: LyricDocument): LyricDocument? {
         when (val manual = withContext(Dispatchers.IO) { readManualOverride(song) }) {
@@ -183,7 +192,10 @@ class CrossSourceLyricsEnricher @Inject constructor(
             }
             null -> Unit
         }
-        if (!CrossSourceWordTimingAligner.needsCrossSourceEnrichment(document)) return null
+        val needsCrossSource = CrossSourceWordTimingAligner.needsCrossSourceEnrichment(document)
+        val canTryAmll = AmllTtmlLyricsSource.candidateRelativePaths(song).isNotEmpty() &&
+            (needsCrossSource || LyricTimingQualityScorer.canBenefitFromAmllTtml(document))
+        if (!needsCrossSource && !canTryAmll) return null
         val onlineEnabled = try {
             settingsRepository.onlineLyricsEnabled.first()
         } catch (cancelled: CancellationException) {
@@ -194,7 +206,7 @@ class CrossSourceLyricsEnricher @Inject constructor(
         if (!onlineEnabled) return null
 
         val cleanTitle = cleanQuerySegment(song.title)
-        if (cleanTitle.isBlank()) return null
+        if (cleanTitle.isBlank() && !canTryAmll) return null
         val cleanArtist = cleanQuerySegment(song.displayArtist)
         val key = enrichmentKey(song, document)
 
@@ -223,30 +235,67 @@ class CrossSourceLyricsEnricher @Inject constructor(
                 if (applied != null) return@withLock applied
             }
 
+            val baseQuality = LyricTimingQualityScorer.evaluate(document)
             val found = withContext(Dispatchers.IO) {
-                // Race Kugou KRC and QQ QRC concurrently when eligible, preserving Kugou-first preference
-                // and cancelling QQ immediately on a Kugou hit to halve fallback/miss latency.
+                // Race direct-ID AMLL syllable TTML alongside Kugou KRC and QQ QRC concurrently,
+                // then pick the highest musical quality verified candidate.
                 coroutineScope {
-                    val kugouJob = if (song.source != MusicSource.KUGOU) {
+                    val amllJob = if (canTryAmll) {
+                        async {
+                            withTimeoutOrNull(AMLL_LOOKUP_TIMEOUT_MS) {
+                                fetchAmllTtml(song, document)
+                            }
+                        }
+                    } else null
+                    val kugouJob = if (needsCrossSource && cleanTitle.isNotBlank() && song.source != MusicSource.KUGOU) {
                         async {
                             withTimeoutOrNull(KUGOU_LOOKUP_TIMEOUT_MS) {
                                 fetchBestKugouKrc(cleanTitle, cleanArtist, song.durationMs, document)
                             }
                         }
                     } else null
-                    val qqJob = if (song.source != MusicSource.QQ) {
+                    val qqJob = if (needsCrossSource && cleanTitle.isNotBlank() && song.source != MusicSource.QQ) {
                         async {
                             withTimeoutOrNull(QQ_LOOKUP_TIMEOUT_MS) {
                                 fetchBestQqQrc(cleanTitle, cleanArtist, song.durationMs, document)
                             }
                         }
                     } else null
+
+                    val amll = amllJob?.await()
+                    if (amll != null) {
+                        val amllQuality = LyricTimingQualityScorer.evaluate(amll.second)
+                        val improvesOverBase = needsCrossSource ||
+                            amllQuality.overallScore > baseQuality.overallScore + 0.06f
+                        if (improvesOverBase && amllQuality.coverage >= 0.72f) {
+                            kugouJob?.cancel()
+                            qqJob?.cancel()
+                            return@coroutineScope amll
+                        }
+                    }
                     val kugou = kugouJob?.await()
-                    if (kugou != null) {
-                        qqJob?.cancel()
-                        kugou
+                    val qq = if (kugou != null) {
+                        val kq = LyricTimingQualityScorer.evaluate(kugou.second)
+                        if (kq.coverage >= EARLY_ACCEPT_COVERAGE && kq.virtualTailRate < 0.15f) {
+                            qqJob?.cancel()
+                            null
+                        } else {
+                            qqJob?.await()
+                        }
                     } else {
                         qqJob?.await()
+                    }
+
+                    val candidates = listOfNotNull(
+                        amll?.takeIf { needsCrossSource || LyricTimingQualityScorer.evaluate(it.second).overallScore > baseQuality.overallScore + 0.06f },
+                        kugou,
+                        qq,
+                    )
+                    candidates.maxByOrNull { (_, doc) ->
+                        val q = LyricTimingQualityScorer.evaluate(doc)
+                        q.overallScore +
+                            (if (q.hasTranslation && !baseQuality.hasTranslation) 0.10f else 0f) +
+                            (if (q.hasRomanization && !baseQuality.hasRomanization) 0.06f else 0f)
                     }
                 }
             }
@@ -262,6 +311,63 @@ class CrossSourceLyricsEnricher @Inject constructor(
                 null
             }
         }
+    }
+
+    private suspend fun fetchAmllTtml(
+        song: Song,
+        document: LyricDocument?,
+    ): Pair<CachedEnrichment, LyricDocument>? {
+        val paths = AmllTtmlLyricsSource.candidateRelativePaths(song)
+        for (path in paths) {
+            val raw = downloadAmllTtml(path) ?: continue
+            val merged = AmllTtmlLyricsSource.verifyAndMerge(
+                rawTtml = raw,
+                primary = document,
+                sourceTag = AmllTtmlLyricsSource.SOURCE_TAG_AMLL_TTML,
+            ) ?: continue
+            val (doc, shiftMs) = merged
+            val q = LyricTimingQualityScorer.evaluate(doc)
+            Log.i(
+                TAG,
+                "Enriched '${song.title}' via AMLL TTML ($path): cov=${"%.2f".format(q.coverage)} " +
+                    "gran=${"%.2f".format(q.granularity)} shift=${shiftMs}ms bg=${q.hasBackingVocals} duet=${q.hasDuetAgents}",
+            )
+            return CachedEnrichment(
+                format = LyricWordTimingFormat.TTML,
+                sourceTag = AmllTtmlLyricsSource.SOURCE_TAG_AMLL_TTML,
+                rawWordLyrics = raw,
+            ) to doc
+        }
+        return null
+    }
+
+    private suspend fun downloadAmllTtml(relativePath: String): String? {
+        for (url in AmllTtmlLyricsSource.mirrorUrlsFor(relativePath)) {
+            val request = Request.Builder()
+                .url(url)
+                .header("User-Agent", WEB_USER_AGENT)
+                .header("Accept", "application/xml,text/xml,text/plain,*/*")
+                .get()
+                .build()
+            val result = try {
+                client.newCall(request).readCancellable { response ->
+                    when {
+                        response.code == 404 -> AMLL_NOT_FOUND_SENTINEL
+                        !response.isSuccessful -> null
+                        else -> response.body.string().takeIf { it.length in 64..MAX_CACHE_FILE_BYTES.toInt() }
+                    }
+                }
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (_: Exception) {
+                null
+            }
+            if (result === AMLL_NOT_FOUND_SENTINEL) return null
+            if (result != null && result.trimStart { it == '\uFEFF' || it.isWhitespace() }.startsWith('<')) {
+                return result
+            }
+        }
+        return null
     }
 
     private suspend fun fetchBestKugouKrc(
@@ -304,33 +410,21 @@ class CrossSourceLyricsEnricher @Inject constructor(
                 val content = downloadKugouKrc(candidate) ?: continue
                 val payload = decodeKugouKrcPayload(content, json) ?: continue
                 val rawKrc = payload.wordTimedLyrics ?: continue
-                val parsedLines = CrossSourceWordTimingAligner.attachAuxiliaryLrc(
-                    WordTimedLyricsParser.parse(rawKrc, LyricWordTimingFormat.KRC),
-                    payload.translationLrc,
-                    payload.romanizationLrc,
-                )
-                val aligned = CrossSourceWordTimingAligner.align(document, parsedLines, SOURCE_TAG_KRC)
-                    ?: continue
-                val auxBonus = (if (aligned.translationsAdded > 0) 0.15f else 0f) +
-                    (if (aligned.romanizationsAdded > 0) 0.10f else 0f)
-                val score = aligned.coverage + auxBonus
-                if (score > bestScore) {
-                    bestScore = score
-                    bestResult = CachedEnrichment(
-                        format = LyricWordTimingFormat.KRC,
-                        sourceTag = SOURCE_TAG_KRC,
-                        rawWordLyrics = rawKrc,
-                        translationLrc = payload.translationLrc,
-                        romanizationLrc = payload.romanizationLrc,
-                    ) to aligned.document
-                    Log.i(
-                        TAG,
-                        "Enriched '$title' via Kugou KRC: ${aligned.matchedLines}/${aligned.eligibleLines} lines " +
-                            "(shift=${aligned.globalShiftMs}ms, trans=${aligned.translationsAdded}, roma=${aligned.romanizationsAdded})",
-                    )
-                    val auxSatisfied = !wantsAux || aligned.translationsAdded > 0 || aligned.romanizationsAdded > 0
-                    if (aligned.coverage >= EARLY_ACCEPT_COVERAGE && auxSatisfied) return bestResult
-                }
+                val evaluated = evaluateAlignedCandidate(
+                    title = title,
+                    providerLabel = "Kugou KRC",
+                    format = LyricWordTimingFormat.KRC,
+                    sourceTag = SOURCE_TAG_KRC,
+                    rawLyrics = rawKrc,
+                    translationLrc = payload.translationLrc,
+                    romanizationLrc = payload.romanizationLrc,
+                    document = document,
+                    bestScore = bestScore,
+                    wantsAux = wantsAux,
+                ) ?: continue
+                bestScore = evaluated.first
+                bestResult = evaluated.second
+                if (evaluated.third) return bestResult
             }
             if (bestResult != null) return bestResult
         }
@@ -379,13 +473,45 @@ class CrossSourceLyricsEnricher @Inject constructor(
         return (root["content"] as? JsonPrimitive)?.contentOrNull
     }
 
-    private suspend fun fetchBestQqQrc(
+    private fun evaluateAlignedCandidate(
         title: String,
-        artist: String,
-        durationMs: Long,
+        providerLabel: String,
+        format: LyricWordTimingFormat,
+        sourceTag: String,
+        rawLyrics: String,
+        translationLrc: String?,
+        romanizationLrc: String?,
         document: LyricDocument,
-    ): Pair<CachedEnrichment, LyricDocument>? {
-        val query = if (artist.isNotBlank()) "$title $artist" else title
+        bestScore: Float,
+        wantsAux: Boolean,
+    ): Triple<Float, Pair<CachedEnrichment, LyricDocument>, Boolean>? {
+        val parsedLines = CrossSourceWordTimingAligner.attachAuxiliaryLrc(
+            WordTimedLyricsParser.parse(rawLyrics, format),
+            translationLrc,
+            romanizationLrc,
+        )
+        val aligned = CrossSourceWordTimingAligner.align(document, parsedLines, sourceTag) ?: return null
+        val auxBonus = (if (aligned.translationsAdded > 0) 0.15f else 0f) +
+            (if (aligned.romanizationsAdded > 0) 0.10f else 0f)
+        val score = aligned.coverage + auxBonus
+        if (score <= bestScore) return null
+        val result = CachedEnrichment(
+            format = format,
+            sourceTag = sourceTag,
+            rawWordLyrics = rawLyrics,
+            translationLrc = translationLrc,
+            romanizationLrc = romanizationLrc,
+        ) to aligned.document
+        Log.i(
+            TAG,
+            "Enriched '$title' via $providerLabel: ${aligned.matchedLines}/${aligned.eligibleLines} lines " +
+                "(shift=${aligned.globalShiftMs}ms, trans=${aligned.translationsAdded}, roma=${aligned.romanizationsAdded})",
+        )
+        val auxSatisfied = !wantsAux || aligned.translationsAdded > 0 || aligned.romanizationsAdded > 0
+        return Triple(score, result, aligned.coverage >= EARLY_ACCEPT_COVERAGE && auxSatisfied)
+    }
+
+    private suspend fun searchQqSongs(query: String): List<JsonObject> {
         val searchBody = buildJsonObject {
             put("comm", buildJsonObject {
                 put("ct", "19")
@@ -409,15 +535,61 @@ class CrossSourceLyricsEnricher @Inject constructor(
             .header("Referer", "https://y.qq.com/")
             .post(searchBody.toString().toRequestBody(JSON_MEDIA_TYPE))
             .build()
-        val searchRoot = executeJson(searchReq) ?: return null
+        val searchRoot = executeJson(searchReq) ?: return emptyList()
         val list = (((searchRoot["req"] as? JsonObject)
             ?.get("data") as? JsonObject)
             ?.get("body") as? JsonObject)
             ?.get("song")?.let { it as? JsonObject }
             ?.get("list") as? JsonArray
-            ?: return null
+            ?: return emptyList()
+        return list.mapNotNull { it as? JsonObject }
+    }
 
-        val candidates = list.mapNotNull { it as? JsonObject }
+    private suspend fun fetchQqLyricPayload(mid: String, songId: Long?): PlatformLyricsPayload? {
+        val lyricBody = buildJsonObject {
+            put("comm", buildJsonObject {
+                put("ct", 24)
+                put("cv", 4747474)
+                put("platform", "yqq.json")
+            })
+            put("lyric", buildJsonObject {
+                put("module", "music.musichallSong.PlayLyricInfo")
+                put("method", "GetPlayLyricInfo")
+                put("param", buildJsonObject {
+                    put("songMid", mid)
+                    songId?.let { put("songId", it) }
+                    put("type", 1)
+                    put("crypt", 1)
+                    put("qrc", 1)
+                    put("trans", 1)
+                    put("roma", 1)
+                })
+            })
+        }
+        val lyricReq = Request.Builder()
+            .url(QQ_MUSICU_URL)
+            .header("User-Agent", WEB_USER_AGENT)
+            .header("Referer", "https://y.qq.com/")
+            .post(lyricBody.toString().toRequestBody(JSON_MEDIA_TYPE))
+            .build()
+        val lyricRoot = executeJson(lyricReq) ?: return null
+        val data = (lyricRoot["lyric"] as? JsonObject)?.get("data") as? JsonObject ?: return null
+        return qqLyricPayload(
+            (data["lyric"] as? JsonPrimitive)?.contentOrNull,
+            (data["trans"] as? JsonPrimitive)?.contentOrNull,
+            (data["qrc"] as? JsonPrimitive)?.contentOrNull,
+            (data["roma"] as? JsonPrimitive)?.contentOrNull,
+        )
+    }
+
+    private suspend fun fetchBestQqQrc(
+        title: String,
+        artist: String,
+        durationMs: Long,
+        document: LyricDocument,
+    ): Pair<CachedEnrichment, LyricDocument>? {
+        val query = if (artist.isNotBlank()) "$title $artist" else title
+        val candidates = searchQqSongs(query)
             .filter { item ->
                 if (durationMs <= 0L) true else {
                     val intervalSec = (item["interval"] as? JsonPrimitive)?.longOrNull ?: return@filter true
@@ -425,6 +597,7 @@ class CrossSourceLyricsEnricher @Inject constructor(
                 }
             }
             .take(MAX_QQ_CANDIDATES)
+        if (candidates.isEmpty()) return null
 
         var bestResult: Pair<CachedEnrichment, LyricDocument>? = null
         var bestScore = -1f
@@ -433,72 +606,28 @@ class CrossSourceLyricsEnricher @Inject constructor(
         for (item in candidates) {
             val mid = (item["mid"] as? JsonPrimitive)?.contentOrNull?.takeIf(String::isNotBlank) ?: continue
             val songId = (item["id"] as? JsonPrimitive)?.longOrNull
-            val lyricBody = buildJsonObject {
-                put("comm", buildJsonObject {
-                    put("ct", 24)
-                    put("cv", 4747474)
-                    put("platform", "yqq.json")
-                })
-                put("lyric", buildJsonObject {
-                    put("module", "music.musichallSong.PlayLyricInfo")
-                    put("method", "GetPlayLyricInfo")
-                    put("param", buildJsonObject {
-                        put("songMid", mid)
-                        songId?.let { put("songId", it) }
-                        put("type", 1)
-                        put("crypt", 1)
-                        put("qrc", 1)
-                        put("trans", 1)
-                        put("roma", 1)
-                    })
-                })
-            }
-            val lyricReq = Request.Builder()
-                .url(QQ_MUSICU_URL)
-                .header("User-Agent", WEB_USER_AGENT)
-                .header("Referer", "https://y.qq.com/")
-                .post(lyricBody.toString().toRequestBody(JSON_MEDIA_TYPE))
-                .build()
-            val lyricRoot = executeJson(lyricReq) ?: continue
-            val data = (lyricRoot["lyric"] as? JsonObject)?.get("data") as? JsonObject ?: continue
-            val payload = qqLyricPayload(
-                (data["lyric"] as? JsonPrimitive)?.contentOrNull,
-                (data["trans"] as? JsonPrimitive)?.contentOrNull,
-                (data["qrc"] as? JsonPrimitive)?.contentOrNull,
-                (data["roma"] as? JsonPrimitive)?.contentOrNull,
-            ) ?: continue
+            val payload = fetchQqLyricPayload(mid, songId) ?: continue
             val rawQrc = payload.wordTimedLyrics ?: continue
-            val parsedLines = CrossSourceWordTimingAligner.attachAuxiliaryLrc(
-                WordTimedLyricsParser.parse(rawQrc, LyricWordTimingFormat.QRC),
-                payload.translationLrc,
-                payload.romanizationLrc,
-            )
-            val aligned = CrossSourceWordTimingAligner.align(document, parsedLines, SOURCE_TAG_QRC) ?: continue
-            val auxBonus = (if (aligned.translationsAdded > 0) 0.15f else 0f) +
-                (if (aligned.romanizationsAdded > 0) 0.10f else 0f)
-            val score = aligned.coverage + auxBonus
-            if (score > bestScore) {
-                bestScore = score
-                bestResult = CachedEnrichment(
-                    format = LyricWordTimingFormat.QRC,
-                    sourceTag = SOURCE_TAG_QRC,
-                    rawWordLyrics = rawQrc,
-                    translationLrc = payload.translationLrc,
-                    romanizationLrc = payload.romanizationLrc,
-                ) to aligned.document
-                Log.i(
-                    TAG,
-                    "Enriched '$title' via QQ QRC: ${aligned.matchedLines}/${aligned.eligibleLines} lines " +
-                        "(shift=${aligned.globalShiftMs}ms, trans=${aligned.translationsAdded}, roma=${aligned.romanizationsAdded})",
-                )
-                val auxSatisfied = !wantsAux || aligned.translationsAdded > 0 || aligned.romanizationsAdded > 0
-                if (aligned.coverage >= EARLY_ACCEPT_COVERAGE && auxSatisfied) return bestResult
-            }
+            val evaluated = evaluateAlignedCandidate(
+                title = title,
+                providerLabel = "QQ QRC",
+                format = LyricWordTimingFormat.QRC,
+                sourceTag = SOURCE_TAG_QRC,
+                rawLyrics = rawQrc,
+                translationLrc = payload.translationLrc,
+                romanizationLrc = payload.romanizationLrc,
+                document = document,
+                bestScore = bestScore,
+                wantsAux = wantsAux,
+            ) ?: continue
+            bestScore = evaluated.first
+            bestResult = evaluated.second
+            if (evaluated.third) return bestResult
         }
         return bestResult
     }
 
-    private fun applyCached(document: LyricDocument, cached: CachedEnrichment): LyricDocument? {
+    private fun parseCachedNonTtml(cached: CachedEnrichment): Triple<List<com.songguomusic.app.data.model.LyricLine>, String?, String?> {
         var transLrc = cached.translationLrc
         var romaLrc = cached.romanizationLrc
         // KRC files embed [language:...] directly; recover translation/romanization even from v1 cache files.
@@ -512,27 +641,36 @@ class CrossSourceLyricsEnricher @Inject constructor(
             transLrc,
             romaLrc,
         )
+        return Triple(parsed, transLrc, romaLrc)
+    }
+
+    private fun applyCached(document: LyricDocument, cached: CachedEnrichment): LyricDocument? {
+        if (cached.format == LyricWordTimingFormat.TTML) {
+            return AmllTtmlLyricsSource.verifyAndMerge(
+                rawTtml = cached.rawWordLyrics,
+                primary = document,
+                sourceTag = cached.sourceTag,
+            )?.first
+        }
+        val (parsed, _, _) = parseCachedNonTtml(cached)
         return CrossSourceWordTimingAligner.align(document, parsed, cached.sourceTag)?.document
     }
 
     /**
-     * Applies an explicitly user-pinned KRC/QRC candidate: prefers lossless projection onto the
-     * primary document when text aligns, and falls back to building a complete native word-timed
-     * document directly from the chosen KRC/QRC (e.g. for Live/Cover/missing-lyrics tracks).
+     * Applies an explicitly user-pinned AMLL TTML / KRC / QRC candidate: prefers lossless projection
+     * onto the primary document when text aligns, and falls back to building a complete native
+     * word-timed document directly from the chosen candidate.
      */
     private fun applyPinned(document: LyricDocument?, cached: CachedEnrichment): LyricDocument? {
-        var transLrc = cached.translationLrc
-        var romaLrc = cached.romanizationLrc
-        if (cached.format == LyricWordTimingFormat.KRC && (transLrc == null || romaLrc == null)) {
-            val krcMeta = parseKugouKrcText(cached.rawWordLyrics, json)
-            if (transLrc == null) transLrc = krcMeta?.translationLrc
-            if (romaLrc == null) romaLrc = krcMeta?.romanizationLrc
+        if (cached.format == LyricWordTimingFormat.TTML) {
+            return AmllTtmlLyricsSource.verifyAndMerge(
+                rawTtml = cached.rawWordLyrics,
+                primary = document,
+                sourceTag = "${cached.sourceTag}_manual",
+                allowUnverifiedDirect = true,
+            )?.first
         }
-        val parsed = CrossSourceWordTimingAligner.attachAuxiliaryLrc(
-            WordTimedLyricsParser.parse(cached.rawWordLyrics, cached.format),
-            transLrc,
-            romaLrc,
-        )
+        val (parsed, transLrc, romaLrc) = parseCachedNonTtml(cached)
         if (parsed.isEmpty()) return null
         if (document != null) {
             // Try clean alignment onto primary lyrics first when the track has line-level lyrics.
@@ -573,6 +711,33 @@ class CrossSourceLyricsEnricher @Inject constructor(
         val qqKeyword = if (cleanArtist.isNotBlank()) "$cleanTitle $cleanArtist" else cleanTitle
 
         coroutineScope {
+            val amllDeferred = if (rawQuery == null && AmllTtmlLyricsSource.candidateRelativePaths(song).isNotEmpty()) {
+                async {
+                    withTimeoutOrNull(AMLL_LOOKUP_TIMEOUT_MS) {
+                        val hit = fetchAmllTtml(song, document) ?: return@withTimeoutOrNull null
+                        val (cached, doc) = hit
+                        val q = LyricTimingQualityScorer.evaluate(doc)
+                        LyricMatchCandidate(
+                            id = "amll:${song.stableKey}",
+                            title = song.title,
+                            artist = song.displayArtist,
+                            durationMs = song.durationMs,
+                            sourceLabel = "AMLL 音节",
+                            platformSource = null,
+                            hasWords = true,
+                            hasTranslation = q.hasTranslation,
+                            hasRomanization = q.hasRomanization,
+                            hasBackingVocals = q.hasBackingVocals,
+                            hasDuetAgents = q.hasDuetAgents,
+                            matchedLines = doc.lines.count { !it.isBackground && it.words.isNotEmpty() },
+                            eligibleLines = doc.lines.count { !it.isBackground && it.text.isNotBlank() }.coerceAtLeast(1),
+                            format = LyricWordTimingFormat.TTML,
+                            sourceTag = AmllTtmlLyricsSource.SOURCE_TAG_AMLL_TTML,
+                            rawWordLyrics = cached.rawWordLyrics,
+                        )
+                    }
+                }
+            } else null
             val kugouDeferred = async {
                 withTimeoutOrNull(KUGOU_LOOKUP_TIMEOUT_MS) {
                     val items = searchKugouCandidates(kugouKeyword, if (rawQuery == null) song.durationMs else 0L)
@@ -626,80 +791,17 @@ class CrossSourceLyricsEnricher @Inject constructor(
             }
             val qqDeferred = async {
                 withTimeoutOrNull(QQ_LOOKUP_TIMEOUT_MS) {
-                    val searchBody = buildJsonObject {
-                        put("comm", buildJsonObject {
-                            put("ct", "19")
-                            put("cv", "1859")
-                            put("uin", "0")
-                        })
-                        put("req", buildJsonObject {
-                            put("module", "music.search.SearchCgiService")
-                            put("method", "DoSearchForQQMusicDesktop")
-                            put("param", buildJsonObject {
-                                put("query", qqKeyword)
-                                put("num_per_page", 5)
-                                put("page_num", 1)
-                                put("search_type", 0)
-                            })
-                        })
-                    }
-                    val searchReq = Request.Builder()
-                        .url(QQ_MUSICU_URL)
-                        .header("User-Agent", WEB_USER_AGENT)
-                        .header("Referer", "https://y.qq.com/")
-                        .post(searchBody.toString().toRequestBody(JSON_MEDIA_TYPE))
-                        .build()
-                    val searchRoot = executeJson(searchReq) ?: return@withTimeoutOrNull emptyList()
-                    val list = (((searchRoot["req"] as? JsonObject)
-                        ?.get("data") as? JsonObject)
-                        ?.get("body") as? JsonObject)
-                        ?.get("song")?.let { it as? JsonObject }
-                        ?.get("list") as? JsonArray
-                        ?: return@withTimeoutOrNull emptyList()
-
+                    val items = searchQqSongs(qqKeyword).take(4)
+                    if (items.isEmpty()) return@withTimeoutOrNull emptyList()
                     val sem = Semaphore(3)
                     coroutineScope {
-                        list.mapNotNull { it as? JsonObject }.take(4).map { item ->
+                        items.map { item ->
                             async {
                                 sem.withPermit {
                                     val mid = (item["mid"] as? JsonPrimitive)?.contentOrNull?.takeIf(String::isNotBlank)
                                         ?: return@withPermit null
                                     val songId = (item["id"] as? JsonPrimitive)?.longOrNull
-                                    val lyricBody = buildJsonObject {
-                                        put("comm", buildJsonObject {
-                                            put("ct", 24)
-                                            put("cv", 4747474)
-                                            put("platform", "yqq.json")
-                                        })
-                                        put("lyric", buildJsonObject {
-                                            put("module", "music.musichallSong.PlayLyricInfo")
-                                            put("method", "GetPlayLyricInfo")
-                                            put("param", buildJsonObject {
-                                                put("songMid", mid)
-                                                songId?.let { put("songId", it) }
-                                                put("type", 1)
-                                                put("crypt", 1)
-                                                put("qrc", 1)
-                                                put("trans", 1)
-                                                put("roma", 1)
-                                            })
-                                        })
-                                    }
-                                    val lyricReq = Request.Builder()
-                                        .url(QQ_MUSICU_URL)
-                                        .header("User-Agent", WEB_USER_AGENT)
-                                        .header("Referer", "https://y.qq.com/")
-                                        .post(lyricBody.toString().toRequestBody(JSON_MEDIA_TYPE))
-                                        .build()
-                                    val lyricRoot = executeJson(lyricReq) ?: return@withPermit null
-                                    val data = (lyricRoot["lyric"] as? JsonObject)?.get("data") as? JsonObject
-                                        ?: return@withPermit null
-                                    val payload = qqLyricPayload(
-                                        (data["lyric"] as? JsonPrimitive)?.contentOrNull,
-                                        (data["trans"] as? JsonPrimitive)?.contentOrNull,
-                                        (data["qrc"] as? JsonPrimitive)?.contentOrNull,
-                                        (data["roma"] as? JsonPrimitive)?.contentOrNull,
-                                    ) ?: return@withPermit null
+                                    val payload = fetchQqLyricPayload(mid, songId) ?: return@withPermit null
                                     val rawQrc = payload.wordTimedLyrics ?: return@withPermit null
                                     val parsed = CrossSourceWordTimingAligner.attachAuxiliaryLrc(
                                         WordTimedLyricsParser.parse(rawQrc, LyricWordTimingFormat.QRC),
@@ -738,7 +840,8 @@ class CrossSourceLyricsEnricher @Inject constructor(
                     }
                 }.orEmpty()
             }
-            (kugouDeferred.await() + qqDeferred.await())
+            val amllList = listOfNotNull(amllDeferred?.await())
+            val others = (kugouDeferred.await() + qqDeferred.await())
                 .sortedWith(
                     compareByDescending<LyricMatchCandidate> {
                         if (it.eligibleLines > 0) it.matchedLines.toFloat() / it.eligibleLines else 0f
@@ -746,6 +849,7 @@ class CrossSourceLyricsEnricher @Inject constructor(
                         if (song.durationMs > 0L && it.durationMs > 0L) abs(it.durationMs - song.durationMs) else Long.MAX_VALUE
                     },
                 )
+            amllList + others
         }
     }
 
@@ -959,6 +1063,7 @@ class CrossSourceLyricsEnricher @Inject constructor(
 
     private fun enrichmentKey(song: Song, document: LyricDocument): String {
         val digest = MessageDigest.getInstance("SHA-256")
+        digest.update("v2-amll:".toByteArray(Charsets.UTF_8))
         digest.update(song.stableKey.toByteArray(Charsets.UTF_8))
         digest.update(0)
         digest.update(song.durationMs.toString().toByteArray(Charsets.UTF_8))
@@ -1005,6 +1110,8 @@ class CrossSourceLyricsEnricher @Inject constructor(
         const val EARLY_ACCEPT_COVERAGE = 0.85f
         const val KUGOU_LOOKUP_TIMEOUT_MS = 4_500L
         const val QQ_LOOKUP_TIMEOUT_MS = 4_000L
+        const val AMLL_LOOKUP_TIMEOUT_MS = 3_000L
+        val AMLL_NOT_FOUND_SENTINEL = String(charArrayOf('\u0000'))
         const val MISS_COOLDOWN_MS = 5 * 60_000L
         const val DISK_TTL_MS = 30L * 24 * 3600_000L
         const val MAX_MEMORY_ENTRIES = 64

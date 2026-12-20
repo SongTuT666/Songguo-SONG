@@ -1,6 +1,7 @@
 package com.songguomusic.app.update
 
 import android.content.Intent
+import com.songguomusic.app.ui.components.SettingsLiquidGlassCircleButton
 import android.net.Uri
 import android.os.Build
 import android.provider.Settings
@@ -548,15 +549,6 @@ private fun UpdateRefreshButton(
     ink: Color,
     onClick: () -> Unit,
 ) {
-    val motion = LocalSongMotion.current
-    val interactionSource = remember { MutableInteractionSource() }
-    val pressed by interactionSource.collectIsPressedAsState()
-    val indication = rememberGlassIconIndication(GlassPressKind.Icon)
-    val scale by animateFloatAsState(
-        targetValue = if (pressed && enabled) 0.90f else 1f,
-        animationSpec = motion.spatialSpring(dampingRatio = 0.58f, stiffness = 700f),
-        label = "refreshButtonScale",
-    )
     val rotation = remember { Animatable(0f) }
     LaunchedEffect(checking) {
         if (checking) {
@@ -575,50 +567,21 @@ private fun UpdateRefreshButton(
             rotation.snapTo(0f)
         }
     }
-    Box(
-        modifier = Modifier
-            .size(48.dp)
-            .semantics { contentDescription = if (checking) "正在检查更新" else "检查更新" }
-            .testTag(UpdateDialogSourceKey)
-            .clickable(
-                interactionSource = interactionSource,
-                indication = null,
-                enabled = enabled && !checking,
-                role = Role.Button,
-                onClick = onClick,
-            ),
-        contentAlignment = Alignment.Center,
+    SettingsLiquidGlassCircleButton(
+        ink = ink,
+        contentDescription = if (checking) "正在检查更新" else "检查更新",
+        testTag = UpdateDialogSourceKey,
+        onClick = onClick,
+        enabled = enabled,
+        clickableEnabled = enabled && !checking,
     ) {
-        Box(
+        SoftLiquidIcon(
+            glyph = SoftLiquidGlyph.UPDATE_REFRESH,
+            tint = if (enabled) SoftLiquidPearlWhite else SoftLiquidPearlWhite.copy(alpha = 0.42f),
+            contentDescription = null,
             modifier = Modifier
-                .size(44.dp)
-                .graphicsLayer {
-                    scaleX = scale
-                    scaleY = scale
-                },
-            contentAlignment = Alignment.Center,
-        ) {
-            UpdateLiquidGlassButtonBackdrop(
-                shape = CircleShape,
-                ink = ink,
-                modifier = Modifier.matchParentSize(),
-            )
-            Box(
-                modifier = Modifier
-                    .matchParentSize()
-                    .clip(CircleShape)
-                    .indication(interactionSource, indication),
-                contentAlignment = Alignment.Center,
-            ) {
-                SoftLiquidIcon(
-                    glyph = SoftLiquidGlyph.UPDATE_REFRESH,
-                    tint = if (enabled) SoftLiquidPearlWhite else SoftLiquidPearlWhite.copy(alpha = 0.42f),
-                    contentDescription = null,
-                    modifier = Modifier
-                        .size(22.dp)
-                        .graphicsLayer { rotationZ = rotation.value },
-                )
-            }
-        }
+                .size(22.dp)
+                .graphicsLayer { rotationZ = rotation.value },
+        )
     }
 }

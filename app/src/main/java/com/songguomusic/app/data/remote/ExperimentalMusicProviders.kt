@@ -1334,10 +1334,50 @@ class ExperimentalMusicProviders @Inject internal constructor(
     }
 
     private fun JsonObject.obj(key: String): JsonObject? = this[key] as? JsonObject
-    private fun JsonObject.array(key: String): JsonArray? = this[key] as? JsonArray
     private fun JsonObject.string(key: String): String? = (this[key] as? JsonPrimitive)?.contentOrNull
     private fun JsonObject.long(key: String): Long? =
         (this[key] as? JsonPrimitive)?.longOrNull ?: (this[key] as? JsonPrimitive)?.contentOrNull?.toLongOrNull()
+
+    private fun Request.Builder.kugouMobileHeaders(
+        cookie: String,
+        dfid: String,
+        now: String,
+        mid: String,
+    ): Request.Builder = header("Cookie", kugouRequestCookie(cookie))
+        .header("User-Agent", KUGOU_UA)
+        .header("dfid", dfid)
+        .header("clienttime", now)
+        .header("mid", mid)
+        .header("kg-rc", "1")
+        .header("kg-thash", "5d816a0")
+        .header("kg-rec", "1")
+        .header("kg-rf", "B9EDA08A64250DEFFBCADDEE00F8F25F")
+
+    private fun buildKugouResolution(
+        song: Song,
+        root: JsonObject,
+        playbackUrl: String,
+        requestedQuality: PlaybackQuality,
+        candidate: KugouHashCandidate,
+    ): RemoteMusicRepository.PlaybackResolution {
+        val artwork = findString(root, setOf("img", "image", "album_img", "cover"))
+            ?.replace("{size}", "500")?.let(::https)
+        val isTrial = isKugouTrialResponse(root, song.durationMs)
+        val bitrate = kugouReportedBitrate(root)
+        val resolvedQuality = inferKugouReportedQuality(root, bitrate, candidate)
+        return RemoteMusicRepository.PlaybackResolution(
+            song.copy(
+                remoteStreamUrl = playbackUrl,
+                remoteArtworkUrl = artwork ?: song.remoteArtworkUrl,
+                isTrial = isTrial,
+            ).withPlaybackQuality(
+                requested = requestedQuality,
+                resolved = resolvedQuality,
+                bitrate = bitrate.takeIf { it > 0L } ?: resolvedQuality.nominalBitrate(),
+            ),
+            message = if (isTrial) "酷狗音乐当前提供试听片段" else null,
+        )
+    }
 
     private fun resolveKugouAuthenticated(
         song: Song,
@@ -1373,11 +1413,10 @@ class ExperimentalMusicProviders @Inject internal constructor(
         val endpoint = "https://gateway.kugou.com/v5/url".toHttpUrl().newBuilder().apply {
             params.forEach { (key, value) -> addQueryParameter(key, value) }
         }.build()
-        val request = Request.Builder().url(endpoint).get().header("Cookie", kugouRequestCookie(cookie))
-            .header("User-Agent", KUGOU_UA).header("x-router", "trackercdn.kugou.com")
-            .header("dfid", params["dfid"].orEmpty()).header("clienttime", now).header("mid", mid)
-            .header("kg-rc", "1").header("kg-thash", "5d816a0").header("kg-rec", "1")
-            .header("kg-rf", "B9EDA08A64250DEFFBCADDEE00F8F25F").build()
+        val request = Request.Builder().url(endpoint).get()
+            .header("x-router", "trackercdn.kugou.com")
+            .kugouMobileHeaders(cookie, params["dfid"].orEmpty(), now, mid)
+            .build()
         val root = executeJson(request, cancellationJob)
         val playbackUrl = findUrl(root)
         logKugouQuality(
@@ -1396,23 +1435,7 @@ class ExperimentalMusicProviders @Inject internal constructor(
             )
             return null
         }
-        val artwork = findString(root, setOf("img", "image", "album_img", "cover"))
-            ?.replace("{size}", "500")?.let(::https)
-        val isTrial = isKugouTrialResponse(root, song.durationMs)
-        val bitrate = kugouReportedBitrate(root)
-        val resolvedQuality = inferKugouReportedQuality(root, bitrate, candidate)
-        return RemoteMusicRepository.PlaybackResolution(
-            song.copy(
-                remoteStreamUrl = playbackUrl,
-                remoteArtworkUrl = artwork ?: song.remoteArtworkUrl,
-                isTrial = isTrial,
-            ).withPlaybackQuality(
-                requested = requestedQuality,
-                resolved = resolvedQuality,
-                bitrate = bitrate.takeIf { it > 0L } ?: resolvedQuality.nominalBitrate(),
-            ),
-            message = if (isTrial) "酷狗音乐当前提供试听片段" else null,
-        )
+        return buildKugouResolution(song, root, playbackUrl, requestedQuality, candidate)
     }
 
     /** Web/H5 tracker profile used by current Kugou clients when the Lite profile rejects a tier. */
@@ -1480,23 +1503,7 @@ class ExperimentalMusicProviders @Inject internal constructor(
             url = playbackUrl,
         )
         if (playbackUrl == null) return null
-        val artwork = findString(root, setOf("img", "image", "album_img", "cover"))
-            ?.replace("{size}", "500")?.let(::https)
-        val isTrial = isKugouTrialResponse(root, song.durationMs)
-        val bitrate = kugouReportedBitrate(root)
-        val resolvedQuality = inferKugouReportedQuality(root, bitrate, candidate)
-        return RemoteMusicRepository.PlaybackResolution(
-            song.copy(
-                remoteStreamUrl = playbackUrl,
-                remoteArtworkUrl = artwork ?: song.remoteArtworkUrl,
-                isTrial = isTrial,
-            ).withPlaybackQuality(
-                requested = requestedQuality,
-                resolved = resolvedQuality,
-                bitrate = bitrate.takeIf { it > 0L } ?: resolvedQuality.nominalBitrate(),
-            ),
-            message = if (isTrial) "酷狗音乐当前提供试听片段" else null,
-        )
+        return buildKugouResolution(song, root, playbackUrl, requestedQuality, candidate)
     }
 
     private fun resolveKugouPrivileged(
@@ -1557,10 +1564,8 @@ class ExperimentalMusicProviders @Inject internal constructor(
             params.forEach { (key, value) -> addQueryParameter(key, value) }
         }.build()
         val request = Request.Builder().url(endpoint).post(body.toString().toRequestBody(JSON_MEDIA_TYPE))
-            .header("Cookie", kugouRequestCookie(cookie)).header("User-Agent", KUGOU_UA).header("dfid", dfid)
-            .header("clienttime", now).header("mid", mid).header("kg-rc", "1")
-            .header("kg-thash", "5d816a0").header("kg-rec", "1")
-            .header("kg-rf", "B9EDA08A64250DEFFBCADDEE00F8F25F").build()
+            .kugouMobileHeaders(cookie, dfid, now, mid)
+            .build()
         val root = executeJson(request, cancellationJob)
         val statusOk = (root.long("status") ?: 1L) == 1L && (root.long("error_code") ?: root.long("errcode") ?: 0L) == 0L
         val playbackUrl = if (statusOk) findUrl(root) else null
@@ -1580,23 +1585,7 @@ class ExperimentalMusicProviders @Inject internal constructor(
             )
             return null
         }
-        val artwork = findString(root, setOf("img", "image", "album_img", "cover"))
-            ?.replace("{size}", "500")?.let(::https)
-        val isTrial = isKugouTrialResponse(root, song.durationMs)
-        val bitrate = kugouReportedBitrate(root)
-        val resolvedQuality = inferKugouReportedQuality(root, bitrate, candidate)
-        return RemoteMusicRepository.PlaybackResolution(
-            song.copy(
-                remoteStreamUrl = playbackUrl,
-                remoteArtworkUrl = artwork ?: song.remoteArtworkUrl,
-                isTrial = isTrial,
-            ).withPlaybackQuality(
-                requested = requestedQuality,
-                resolved = resolvedQuality,
-                bitrate = bitrate.takeIf { it > 0L } ?: resolvedQuality.nominalBitrate(),
-            ),
-            message = if (isTrial) "酷狗音乐当前提供试听片段" else null,
-        )
+        return buildKugouResolution(song, root, playbackUrl, requestedQuality, candidate)
     }
 
     /** Extracts playback URL from both v5/url (`data` object/root) and v6/priv_url (`data` array). */

@@ -213,10 +213,28 @@
     if (animationFrame) cancelAnimationFrame(animationFrame);
     animationFrame = 0;
     try {
-      renderer.render(latestScene);
+      renderer.render(visibleRackFrame(latestScene));
     } catch (_) {
       fail("draw");
     }
+  }
+
+  // A retained WebView can be resized after the native pose was calculated.
+  // Keep the selected item in the actual target on that frame. Both the CD and
+  // photo entrances wait for a real onPresented before advancing their clocks.
+  function visibleRackFrame(scene) {
+    if ((scene.displayShelf && !scene.photoCards) || !(scene.width > 0)) return scene;
+    const hero = scene.items.find(item => item.key === scene.selectedKey);
+    if (!hero || !(hero.x >= scene.width) || hero.extraction > 0) return scene;
+    const shift = hero.x - scene.width * .84;
+    return Object.assign({}, scene, {
+      items: scene.items.map(item => Object.assign({}, item, {
+        x: item.x - shift, rackSlotXPx: finite(item.rackSlotXPx, item.x) - shift
+      })),
+      selectionLight: scene.selectionLight && Object.assign({}, scene.selectionLight, {
+        xPx: scene.selectionLight.xPx - shift
+      })
+    });
   }
 
   function requestDraw() {
@@ -328,6 +346,17 @@
 
   function pick(x, y) {
     if (!Number.isFinite(x) || !Number.isFinite(y) || paused || contextLost || disposed) return null;
+    if (presented.photoCards) {
+      // Hit test the frontmost *presented* surface, even if another scene is queued.
+      for (let i = lastInstances.length - 1; i >= 0; i--) {
+        const it = lastInstances[i];
+        if (it.seal > .48 && Math.hypot(x - it.center[0], y - it.center[1]) <= it.hitRadius) {
+          return "@inlay:" + it.item.key;
+        }
+        if (insideHull(it.corners, x, y)) return it.item.key;
+      }
+      return null;
+    }
     let nearestKey = null;
     let nearestDepth = -Infinity;
     for (const instance of lastInstances) {
@@ -387,7 +416,7 @@
     };
   }
 
-  function makeProgram() {
+  function makeProgram(vertexText = vertexSource, fragmentText = fragmentSource) {
     function compile(type, source) {
       const shader = gl.createShader(type);
       gl.shaderSource(shader, source);
@@ -396,10 +425,10 @@
       return shader;
     }
     const program = gl.createProgram();
-    const vertex = compile(gl.VERTEX_SHADER, vertexSource);
+    const vertex = compile(gl.VERTEX_SHADER, vertexText);
     const derivatives = gl.getExtension("OES_standard_derivatives");
     const prefix = derivatives ? "#extension GL_OES_standard_derivatives : enable\n#define FILTER_TRACKS\n" : "";
-    const fragment = compile(gl.FRAGMENT_SHADER, prefix + fragmentSource);
+    const fragment = compile(gl.FRAGMENT_SHADER, prefix + fragmentText);
     gl.attachShader(program, vertex);
     gl.attachShader(program, fragment);
     gl.linkProgram(program);
@@ -407,6 +436,664 @@
     gl.deleteShader(fragment);
     if (!gl.getProgramParameter(program, gl.LINK_STATUS)) throw new Error("shader_link");
     return program;
+  }
+
+  // 3:4 photographic prints. All surfaces, including the inlaid transport, live in
+  // the same camera space. Native owns animation progress, playback and gestures.
+  function createPhotoPass(uploadTexture) {
+    const vertex = `
+      attribute vec3 shape;
+      attribute vec3 normal;
+      uniform vec2 screen;
+      uniform vec4 pose;
+      uniform mat3 axes;
+      uniform float pass;
+      varying vec3 n;
+      varying vec2 uv;
+      void main(){
+        n = axes * normal;
+        uv = vec2(shape.x + .5, shape.y * .75 + .5);
+        vec3 local=shape;
+        if (pass < 0.) {
+          local=vec3(shape.xy*vec2(.71,.92),0.);
+          uv=local.xy;
+        }
+        vec3 v = axes * local * pose.z;
+        float q = 1. - v.z / pose.w;
+        vec2 p = pose.xy * q + v.xy;
+        gl_Position = vec4((2.*p / screen - q)*vec2(1.,-1.), -v.z/pose.w, q);
+      }`;
+    const fragment = `
+      precision highp float;
+      uniform vec2 screen;
+      uniform vec4 pose, states, light, finish;
+      uniform vec3 tint;
+      uniform sampler2D art, labelMap, tailMap, playMap, pauseMap;
+      uniform float glyphsReady;
+      uniform vec2 marquee;
+      uniform float pass, unit, clockTime;
+      uniform vec2 coating;
+      uniform vec3 paperLight[4], rimLight;
+      varying vec3 n;
+      varying vec2 uv;
+      float bell(float x){ return exp(-x*x); }
+      float grain(vec2 p){
+        vec3 v=fract(vec3(p.xyx)*.1031);
+        v+=dot(v,v.yzx+33.33);
+        return fract((v.x+v.y)*v.z)-.5;
+      }
+      float edgeAt(vec2 p, vec2 size, float radius){
+        vec2 d=abs(p)-size+radius;
+        return radius-length(max(d,0.))-min(max(d.x,d.y),0.);
+      }
+      void main(){
+        // Both shadow and fibre texture travel with the print, not with the viewport.
+        if(pass < 0.){
+          float h=finish.y;
+          float offset=.027+.033*h;
+          float edge=edgeAt(uv-vec2(0.,offset),vec2(.477,.642),.035);
+          float soft=1.-smoothstep(-.138-.028*h,.082,-edge);
+          float contact=edgeAt(uv-vec2(0.,.014),vec2(.495,.66),.019);
+          float alpha=.29*soft+.23*smoothstep(-.032,.012,contact);
+          gl_FragColor=vec4(.049,.044,.032,alpha*finish.x);
+          return;
+        }
+        vec2 paper=vec2(uv.x,uv.y*1.33333333);
+        vec2 rel=paper-vec2(.5,.66666667);
+        float edge=edgeAt(rel,vec2(.5,.66666667),.015);
+        float px=.72/max(1.,pose.z);
+        vec3 N=normalize(n);
+        float live=states.x, waiting=states.y, seal=states.z;
+        float pulse=.5+.5*sin(clockTime*1.58);
+        float play=states.w;
+        float highlight=bell((.805*uv.x+.44*uv.y-light.z)*6.7);
+        float fiber=grain(floor(paper*833.))*.037+grain(floor(paper*1531.))*.019;
+        vec3 sheet=mix(vec3(1.,.994,.97),vec3(.956,.936,.894),.63*uv.y+.37*uv.x);
+        vec3 base=sheet+fiber;
+        float inset=edgeAt(paper-vec2(.5),vec2(.46666667),.004);
+        float foil=coating.x;
+        // Reflected light falls only on the surrounding matte stock. White
+        // uniforms are neutral when the actual cover has not arrived.
+        if(foil<1. && inset<px){
+          vec2 f=smoothstep(vec2(.05),vec2(.95),paper);
+          vec3 bounce=mix(mix(paperLight[0],paperLight[1],f.x),
+                          mix(paperLight[2],paperLight[3],f.x),f.y);
+          float spill=.086+.29*exp(9.*min(inset,0.));
+          base-=spill*(1.-bounce);
+        }
+        vec3 spectral=vec3(0.);
+        float gloss=0., glint=0., travel=0.;
+        if(foil>.001){
+          // The diffraction field is fixed to the print. It moves only with the
+          // actual view angle, even when the finger reverses at a card handoff.
+          float tilt=coating.y;
+          float axis=rel.x+(.36+.085*clamp(tilt,-1.,1.))*rel.y;
+          float drift=rimLight.z*(.096*sin(clockTime*.698)+.022*sin(clockTime*1.396));
+          float view=axis+tilt+.064*rel.y*rel.y+.028*rel.x*rel.y+drift;
+          float band=1.17*(fract((view-.035)/1.17+.5)-.5);
+          float aqua=bell((band+.15)*7.2);
+          float violet=bell((band-.083)*8.6);
+          float gold=bell((band-.318)*6.7);
+          spectral=vec3(.91,.858,.814)+aqua*vec3(-.55,.12,.135)
+              +violet*vec3(-.20,-.32,.21)+gold*vec3(.10,.008,-.313);
+          // A narrow specular ribbon and its faint diffracted image. The etched
+          // lines stay anchored in paper space and fade below the sampling limit.
+          float ruling=sin(436.*(rel.x+.302*rel.y+.085*rel.y*rel.y));
+          float grooves=(1.-smoothstep(.002,.004,px))*ruling;
+          float lobe=bell(band*5.25);
+          glint=bell((band+.013)*32.)+.34*bell((band+.074)*102.);
+          gloss=.035+.15*aqua+.165*violet+.062*gold+.064*lobe;
+          gloss*=1.+.095*grooves+fiber*3.;
+          travel=bell((.805*uv.x+.44*uv.y+.24-1.74*foil)*6.5)*sin(foil*3.14159265);
+          vec3 film=mix(vec3(.97,.957,.947),spectral,.51)
+                    +.19*glint+.057*lobe+grooves*(.008+.012*lobe)+fiber*1.33;
+          // Keep the fine champagne metal edge distinct from the foil stock.
+          float cut=.5+.5*cos(17.*view+.7);
+          vec3 metal=mix(vec3(.57,.361,.222),vec3(1.,.946,.764),cut);
+          metal+=.28*bell((edge-.010)*460.)+.28*glint;
+          float rim=1.-smoothstep(.008,.020,edge);
+          float pin=bell((edge-.021)*620.);
+          base=mix(base,mix(film,metal,rim+.79*pin)+.14*travel,foil);
+          if(rimLight.z>0. && edge<.034){
+            // The glint follows the rolled edge, never the centre of the photograph.
+            vec2 d=rel-rimLight.xy;
+            float corona=exp(-dot(d,d)*26.);
+            float spark=exp(-dot(d,d)*220.);
+            base+=foil*rimLight.z*vec3(1.,.965,.88)*(1.-smoothstep(.016,.034,edge))*
+                  (.21*corona+.54*spark+.16*pin*corona);
+          }
+        }
+        if(inset>-2.*px){
+          vec2 cover=(paper-vec2(.03333333))/.93333333;
+          vec3 pigment=texture2D(art,clamp(cover,0.,1.)).rgb;
+          pigment=mix(pigment,vec3(1.,.975,.92),.011)+fiber*.42;
+          base=mix(base,pigment,smoothstep(-px,px,inset)*light.w);
+          base-=vec3(.108,.115,.125)*bell(inset*435.);
+          vec3 printInk=base;
+          if(foil>.001){
+            // A face-on print catches the diffraction only at the lip. Use
+            // the same signed pose as the ribbon, with no second easing clock.
+            float tilt=smoothstep(0.,.26,abs(coating.y));
+            float reflectance=mix(.38*(1.-smoothstep(0.,.04,inset)),1.,tilt);
+            vec3 lightInk=mix(printInk,spectral,gloss*(.84+.30*dot(printInk,vec3(.299,.587,.114))));
+            lightInk+=glint*.151*(1.-.48*printInk);
+            vec3 coated=mix(printInk,lightInk,reflectance);
+            coated=mix(coated,vec3(1.,.85,.64),.87*bell(inset*500.));
+            base=mix(base,coated,foil)+travel*.165*vec3(1.,.94,.85)*(1.-.55*printInk);
+          }
+        } else if(paper.y>.96666667){
+          vec4 ink=texture2D(labelMap,vec2(uv.x,(paper.y-.96666667)/.36666667));
+          // The credit, seal and first line stay printed. Only the overlong second line moves.
+          vec2 line=paper*300.-vec2(17.,341.);
+          if(marquee.x>0. && line.x>=0. && line.x<195. && line.y>0. && line.y<24.){
+            float u=fract((line.x+marquee.y)/marquee.x);
+            ink=texture2D(tailMap,vec2(u,line.y/24.));
+            ink.a*=smoothstep(0.,5.,195.-line.x)*smoothstep(0.,min(4.,marquee.y)+.01,line.x);
+          }
+          if(paper.y<1.058){
+            float gild=bell((uv.x-.5-.63*sin(clockTime*1.24))*7.5);
+            ink.rgb+=vec3(.26,.19,.085)*highlight+vec3(.49,.36,.16)*gild*live;
+            ink.a=mix(ink.a,min(1.,ink.a*1.85),gild*live);
+            if(foil>.001){
+              // Clear a hairline-width opening in the rule for a stamped gold star.
+              vec2 q=abs(paper*300.-vec2(158.,308.4));
+              ink.a*=1.-foil*(1.-smoothstep(12.5,13.5,q.x));
+              vec2 a=q/vec2(5.,6.6);
+              float d=a.x+a.y+3.6*a.x*a.y;
+              float side=abs(q.x-9.)/1.46+q.y/1.95;
+              float star=1.-smoothstep(.83,1.17,min(d,side));
+              vec3 stamp=mix(vec3(.56,.267,.115),vec3(.94,.69,.31),
+                             bell((paper.y*300.-308.+.38*(paper.x*300.-158.))*.43));
+              base=mix(base,stamp+gild*live*.21,star*foil*finish.z);
+            }
+          }
+          base=mix(base,ink.rgb,ink.a*finish.z);
+        }
+        // A shallow relief in the same fibre stock. The larger native hit area stays unchanged.
+        vec2 key=paper-vec2(.86,1.19);
+        float r=length(key);
+        if(seal>.001 && r<.112){
+          float change=4.*play*(1.-play);
+          float press=clamp(finish.w+.24*change,0.,1.);
+          vec2 z=key*(1.+.060*press);
+          r=length(z);
+          float ang=atan(z.y,z.x+.00001);
+          float radius=.071667;
+          float lamp=dot(z,vec2(-.57,-.82));
+          float lit=clamp(.5+.5*lamp/max(r,.001),0.,1.);
+          float d=length(z-vec2(.004,.0065)*(1.-.82*press))-radius;
+          float shade=.155*bell(max(d,0.)*67.)+.105*bell(max(d,0.)*185.);
+          vec3 surround=base-vec3(.91,.94,.98)*shade*(1.-.66*press);
+          surround+=vec3(.11,.105,.09)*lit*bell((r-radius-.003)*285.);
+          vec3 disk=mix(vec3(.865,.808,.764),vec3(1.,.991,.965),clamp(.57+lamp*7.8,0.,1.));
+          disk+=fiber*.42+.027*highlight-.055*press;
+          disk+=.053*lit*bell((r-radius+.009)*155.);
+          disk+=vec3(.091,.088,.077)*(1.-lit)*bell((r-radius+.005)*350.);
+          vec3 edgeInk=mix(vec3(.785,.693,.586),vec3(1.,1.,.984),lit);
+          float gleam=pow(.5+.5*cos(ang+clockTime*1.43),12.);
+          edgeInk+=vec3(.32,.27,.18)*(gleam*live+.4*change);
+          disk=mix(disk,edgeInk,smoothstep(radius-.002-px,radius-.002+px,r));
+          float icon;
+          vec3 inkColor=vec3(.145,.235,.220);
+          if(glyphsReady>.5) {
+            // Register each half of the Soft Liquid triangle to its matching pause stroke.
+            // Stretch the tip up as the split opens, keeping the two outer edges aligned.
+            // At rest these maps reduce to the original unmodified artwork coordinates.
+            vec2 q=z-vec2(.00045,.001);
+            float side=q.x<0.?-1.:1.;
+            float startWidth=side<0.?.024:.0329;
+            float endWidth=side<0.?.024:.02354;
+            float slot=side<0.?.00593:.00524;
+            float gap=slot*smoothstep(.14,.93,play);
+            float u=(abs(q.x)-gap)/(mix(startWidth,endWidth,play)-gap);
+            float fromX=side*startWidth*u;
+            float toX=side*mix(slot,endWidth,u);
+            // The original triangle has a rounded tip and both strokes have rounded ends.
+            float x=clamp(u,0.,1.), cap=4.*x*(1.-x), x4=x*x*x*x;
+            float fromH=side<0.?.02845+.005*cap-.003*x4
+              :max(.004,.02845-.0213*x-.004*x4*x4*x4);
+            float toH=.020+.009*sqrt(cap);
+            float y=q.y/mix(fromH,toH,play);
+            vec2 uvPlay=.5+vec2(fromX-.00435,y*fromH)/.077;
+            vec2 uvPause=.5+vec2(toX,y*toH)/.067;
+            vec4 start=texture2D(playMap,clamp(uvPlay,0.,1.));
+            vec4 stop=texture2D(pauseMap,clamp(uvPause,0.,1.));
+            float blend=smoothstep(0.,1.,play);
+            float weight=mix(start.a,stop.a,blend);
+            icon=weight*smoothstep(gap-2.*px,gap,abs(q.x));
+            vec3 pearl=mix(start.rgb*start.a,stop.rgb*stop.a,blend)/max(.001,weight);
+            float lightness=dot(pearl,vec3(.30,.59,.11));
+            inkColor=vec3(.085,.159,.157)+vec3(.33,.347,.354)*smoothstep(.76,1.,lightness);
+            inkColor+=.09*bell((q.y+.017)*85.)*smoothstep(.83,.98,lightness);
+          } else {
+            // Round all three corners before separating the two strokes.
+            vec2 v=vec2(abs(z.y)-.025,z.x-.002+.025/1.73205);
+            if(v.x+1.73205*v.y>0.)v=.5*vec2(v.x-1.73205*v.y,-1.73205*v.x-v.y);
+            v.x-=clamp(v.x,-.05,0.);
+            float triangle=-length(v)*sign(v.y)-.0055;
+            float bars=length(vec2(abs(z.x)-.0125,max(0.,abs(z.y)-.018)))-.0065;
+            float gap=.006*play-.003*(1.-play)-abs(z.x);
+            icon=1.-smoothstep(-px,px,max(gap,mix(triangle,bars,play)));
+          }
+          // A pending request keeps its glyph. The fine ring recedes when audio starts.
+          float ring=bell((r-.051)*395.)*(.58+.42*cos(ang-clockTime*6.));
+          disk=mix(disk,vec3(.145,.235,.220),ring*waiting*.86);
+          disk=mix(disk,inkColor,icon*(1.-.35*waiting));
+          base=mix(base,mix(disk,surround,smoothstep(radius-px,radius+px,r)),seal);
+        }
+        float shine=.008+.115*finish.y+.062*light.y+.046*live*(.35+.65*pulse);
+        base+=highlight*shine+(.009*live*pulse+.008*light.y)*tint;
+        if(edge<.016){
+          float bevel=1.-smoothstep(.001,.007,edge);
+          float side=clamp(.54-.32*N.x-.54*N.y,0.,1.);
+          base=mix(base,mix(vec3(.627,.584,.498),vec3(1.,.99,.94),side),bevel);
+          base+=.043*bell((edge-.004)*530.);
+        }
+        gl_FragColor=vec4(base*light.x,finish.x);
+      }`;
+    const program = makeProgram(vertex, fragment);
+    const locations = {};
+    locations.paperLight=gl.getUniformLocation(program,"paperLight[0]");
+    locations.rimLight=gl.getUniformLocation(program,"rimLight");
+    for (const name of ["screen","pose","axes","states","light","finish","coating","tint","clockTime","unit","art","labelMap","tailMap","playMap","pauseMap","glyphsReady","marquee","pass"]) {
+      locations[name] = gl.getUniformLocation(program, name);
+    }
+    const attributes = ["shape","normal"].map(name => gl.getAttribLocation(program,name));
+    // Front, rolled edge and wall share one mesh. Separate depth bands preserve fan ordering.
+    const vertices = [-1,-1,0,0,0,1, 3,-1,0,0,0,1, -1,3,0,0,0,1];
+    function ring(inset, z, angle){
+      const points = [];
+      for(let j=0;j<4;j++) for(let i=0;i<=6;i++){
+        const t=(j-1+i/6)*Math.PI/2, c=Math.cos(t), s=Math.sin(t);
+        points.push([(j<2?1:-1)*.485+c*(.015-inset),
+          (j===0||j===3?-1:1)*(.66666667-.015)+s*(.015-inset),
+          z,c*Math.sin(angle),s*Math.sin(angle),Math.cos(angle)]);
+      }
+      return points;
+    }
+    const rings = [ring(.006,.0095,0),ring(.0015,.008,.88),ring(0,.005,1.47),ring(0,-.006,1.57),ring(.004,-.009,2.65)];
+    for(let i=0;i<rings[0].length;i++){
+      const j=(i+1)%rings[0].length;
+      vertices.push(0,0,.0095,0,0,1,...rings[0][i],...rings[0][j]);
+      for(let k=1;k<rings.length;k++){
+        const a=rings[k-1], b=rings[k];
+        vertices.push(...a[i],...b[i],...b[j],...a[i],...b[j],...a[j]);
+      }
+    }
+    const buffer=gl.createBuffer();
+    gl.bindBuffer(gl.ARRAY_BUFFER,buffer);
+    gl.bufferData(gl.ARRAY_BUFFER,new Float32Array(vertices),gl.STATIC_DRAW);
+    // Only the small caption strip is typeset here. Album pixels stay in the native cover cache.
+    const labels=new Map(), paper=document.createElement("canvas");
+    paper.width=1024;paper.height=376;
+    const ctx=paper.getContext("2d");
+    const strip=document.createElement("canvas");
+    const maxStrip=Math.min(8192,gl.getParameter(gl.MAX_TEXTURE_SIZE));
+    const segmenter=typeof Intl.Segmenter==="function" ? new Intl.Segmenter(undefined,{granularity:"grapheme"}) : null;
+    function disposeLabel(label){
+      gl.deleteTexture(label.texture);
+      if(label.tail)gl.deleteTexture(label.tail);
+    }
+    const stamp=new Image();
+    stamp.onload=requestDraw;
+    stamp.src="pinecone.png";
+    const sourceIcons=new Map();
+    function localImage(path){
+      if(!sourceIcons.has(path)){
+        const image=new Image();
+        image.onload=requestDraw;
+        image.src=path;
+        sourceIcons.set(path,image);
+      }
+      const image=sourceIcons.get(path);
+      return image.complete && image.naturalWidth>0 ? image : null;
+    }
+    let playGlyph=null,pauseGlyph=null;
+    localImage("play.webp");
+    localImage("pause.webp");
+    function label(item, motion){
+      const logo=stamp.complete && stamp.naturalWidth>0;
+      const markPath=/^mark\/[a-z_]+\.png$/.test(item.sourceMark) ? item.sourceMark : "";
+      const mark=markPath && localImage(markPath);
+      const id=JSON.stringify([item.key,item.index,item.name,item.artist,item.seconds,item.vip,item.locked,markPath,!!mark,logo,motion]);
+      const hit=labels.get(id);
+      if(hit){labels.delete(id);labels.set(id,hit);return hit;}
+      ctx.setTransform(1,0,0,1,0,0);
+      ctx.clearRect(0,0,paper.width,paper.height);
+      // Work in the reference print's 300-unit design coordinates.
+      ctx.scale(paper.width/300,paper.height/110);
+      ctx.translate(0,-290);
+      if(logo){
+        ctx.drawImage(stamp,16,301,15,15);
+        const foil=ctx.createLinearGradient(17,304,32,313);
+        foil.addColorStop(0,"#784a20");foil.addColorStop(.53,"#dbb268");foil.addColorStop(1,"#805020");
+        ctx.globalCompositeOperation="source-in";
+        ctx.fillStyle=foil;ctx.fillRect(15,299,19,19);
+        ctx.globalCompositeOperation="source-over";
+      }
+      ctx.textAlign="left";
+      ctx.fillStyle="#866337";ctx.font="bold 8.8px sans-serif";
+      let pos=logo?38:17;
+      for(const letter of "SONG"){
+        ctx.fillText(letter,pos,311.7);pos+=ctx.measureText(letter).width+2.1;
+      }
+      const number="No "+String(item.index+1).padStart(2,"0");
+      ctx.font="10.4px serif";
+      const right=282-ctx.measureText(number).width;
+      ctx.fillText(number,right,312);
+      ctx.fillStyle="rgba(165,120,57,.58)";
+      ctx.fillRect(pos+8,308.1,right-pos-18,.62);
+      function clean(v){return String(v||"").slice(0,240).replace(/\s+/g," ").trim();}
+      function length(v){return ctx.measureText(v).width;}
+      function trim(v,max){
+        if(length(v)<=max)return v;
+        const chars=Array.from(v);
+        let lo=0,hi=chars.length;
+        while(hi-lo>1){
+          const mid=(lo+hi)>>1;
+          if(length(chars.slice(0,mid).join("")+"…")<=max)lo=mid;else hi=mid;
+        }
+        return chars.slice(0,lo).join("")+"…";
+      }
+      const name=String(item.name||"").replace(/\s+/g," ").trim();
+      let tail=null, period=0;
+      const limit=195;
+      ctx.fillStyle="#1c2624";
+      ctx.font="25px serif";
+      const fitted=Math.min(25,25*limit/Math.max(1,length(name)) * 1.075);
+      if(fitted>=19.6){
+        ctx.font=fitted+"px serif";
+        ctx.fillText(name,17,350,limit);
+      }else{
+        // Try whole words at readable sizes before interrupting a word or scrolling.
+        const chars=segmenter ? Array.from(segmenter.segment(name),s=>s.segment) : Array.from(name);
+        let first,second,overflow=false;
+        for(let size=20;size>=17;size--){
+          ctx.font=size+"px serif";
+          let best=Infinity;
+          const total=length(name);
+          for(let j=1;j<chars.length;j++){
+            const left=chars.slice(0,j).join("").trim(), w=length(left);
+            if(w>limit)break;
+            const join=/[A-Za-z0-9]/.test(chars[j-1]) && /[A-Za-z0-9]/.test(chars[j]);
+            if(join && size>17)continue;
+            const right=chars.slice(j).join("").trim();
+            const rest=total>limit*2.2 ? total-w : length(right);
+            if(rest>limit && size>17)continue;
+            const cost=Math.abs(rest-w)+(join?500:0)+(rest>limit?1000:0);
+            if(cost<best){best=cost;first=left;second=right;}
+          }
+          if(first){overflow=length(second)>limit;break;}
+        }
+        if(overflow && !motion){
+          // Without movement, use the full height of the title area for three or four lines.
+          const rows=length(name)*14/17<limit*3 ? 3 : 4;
+          const step=46/rows;
+          ctx.font=(step-1)+"px serif";
+          for(let row=0;row<rows && chars.length;row++){
+            const remaining=rows-row;
+            let end=chars.length;
+            if(remaining>1){
+              const goal=length(chars.join(""))/remaining;
+              let best=Infinity;
+              for(let j=1;j<chars.length;j++){
+                const w=length(chars.slice(0,j).join(""));
+                const cut=/[A-Za-z0-9]/.test(chars[j-1]) && /[A-Za-z0-9]/.test(chars[j]);
+                const cost=Math.abs(w-goal)+(cut?24:0);
+                if(cost<best){best=cost;end=j;}
+                if(w>goal+25)break;
+              }
+            }
+            ctx.fillText(chars.splice(0,end).join("").trim(),17,316+step*(row+1),limit);
+          }
+        }else{
+          ctx.fillText(first,17,337,limit);
+          if(!overflow)ctx.fillText(second,17,358,limit);
+          else{
+            // Upload once, then scroll in texture space without repainting the caption.
+            period=Math.ceil(length(second))+32;
+            strip.width=Math.min(maxStrip,Math.ceil(period*paper.width/300));
+            strip.height=82;
+            const pen=strip.getContext("2d");
+            pen.scale(strip.width/period,strip.height/24);
+            pen.font=ctx.font;pen.fillStyle=ctx.fillStyle;
+            pen.fillText(second,0,17);
+            tail=uploadTexture(strip);
+          }
+        }
+      }
+      ctx.fillStyle="#666861";ctx.font="13px sans-serif";
+      const time=item.seconds>0?"  ·  "+Math.floor(item.seconds/60)+":"+("0"+(item.seconds%60)).slice(-2):"";
+      const available=limit-length(time)-(item.vip?30:0)-(item.locked?16:0)-(markPath?21:0);
+      const line=trim(clean(item.artist),available)+time;
+      const baseline=fitted>=19.6?374:381;
+      ctx.fillText(line,17,baseline);
+      let x=17+length(line)+6;
+      if(markPath){
+        if(mark)ctx.drawImage(mark,x,baseline-12.5,15,15);
+        x+=21;
+      }
+      if(item.vip){
+        ctx.lineWidth=.68;ctx.strokeStyle="#c6a879";ctx.fillStyle="#925e30";
+        ctx.strokeRect(x,baseline-10.2,21.5,11.8);
+        ctx.font="bold 8.2px sans-serif";ctx.fillText("VIP",x+4,baseline-1.4);
+        x+=28;
+      }
+      if(item.locked){
+        ctx.fillStyle="#766851";ctx.strokeStyle="#766851";ctx.lineWidth=1.3;
+        ctx.beginPath();ctx.arc(x+5,baseline-7,3,Math.PI,Math.PI*2);ctx.stroke();
+        ctx.fillRect(x,baseline-7,10,7);
+      }
+      const caption={texture:uploadTexture(paper),tail,period};
+      labels.set(id,caption);
+      if(labels.size>18){const oldest=labels.keys().next().value;disposeLabel(labels.get(oldest));labels.delete(oldest);}
+      return caption;
+    }
+
+    // A critically damped response keeps both value and velocity on a quick play/pause reversal.
+    function respond(state,target,rate,dt){
+      const delta=state.value-target, v=state.speed+rate*delta, decay=Math.exp(-rate*dt);
+      state.value=target+(delta+v*dt)*decay;
+      state.speed=(state.speed-rate*v*dt)*decay;
+      if(Math.abs(state.value-target)<.001 && Math.abs(state.speed)<.018){
+        state.value=target;state.speed=0;
+      }
+      return state.value;
+    }
+    // Reduce the already decoded image once. Four bright, local samples keep
+    // neighbouring covers independent and avoid reading any pixels during a swipe.
+    const neutral=new Float32Array(12).fill(1);
+    const probe=document.createElement("canvas");
+    probe.width=probe.height=16;
+    const sampler=probe.getContext("2d",{willReadFrequently:true});
+    function samplePaperLight(image){
+      if(!sampler)return neutral;
+      sampler.clearRect(0,0,16,16);
+      sampler.imageSmoothingQuality="high";
+      sampler.drawImage(image,0,0,16,16);
+      const data=sampler.getImageData(0,0,16,16).data;
+      const light=new Float32Array(12);
+      for(let q=0;q<4;q++){
+        let r=0,g=0,b=0,weight=0;
+        for(let y=0;y<11;y++)for(let x=0;x<12;x++){
+          const i=4*((q&1?15-x:x)+16*(q&2?15-y:y));
+          const red=data[i]/255,green=data[i+1]/255,blue=data[i+2]/255;
+          const value=Math.max(red,green,blue);
+          const chroma=value-Math.min(red,green,blue);
+          const w=data[i+3]*(.25+value)*(1.+3.*chroma)*(12-x)*(11-y);
+          r+=w*red;g+=w*green;b+=w*blue;weight+=w;
+        }
+        const peak=Math.max(r,g,b);
+        const scale=1.38/Math.max(peak,.21*weight,1);
+        const white=.92+.08*peak/Math.max(weight,1);
+        for(const [i,c] of [r,g,b].entries())light[q*3+i]=Math.max(.12,white-(peak-c)*scale);
+      }
+      return light;
+    }
+    let transport=null, reading=null;
+    const blank={texture:null,tail:null,period:0};
+    function draw(scene, width, height, records, fallback) {
+      const unit=scene.unit || 1, camera=width*(1450/390);
+      const time=scene.motion ? performance.now()*.001 : 0;
+      const lift=clamp(finite(scene.paperLift,scene.showcase||0),0,1);
+      const selected=scene.items.find(item=>item.key===scene.selectedKey);
+      const target=selected && selected.playing ? 1 : 0;
+      const pending=!!(selected && selected.connecting && !target);
+      if(!transport || transport.key!==scene.selectedKey || !scene.motion){
+        transport={key:scene.selectedKey,at:time,target,icon:{value:target,speed:0},paper:{value:target,speed:0},
+          waitAt:null,ring:{value:pending && !scene.motion?1:0,speed:0}};
+      }
+      const dt=Math.max(0,time-transport.at);
+      transport.at=time;
+      // Integrate the interval before the event against the previous target, even after a long idle.
+      const icon=respond(transport.icon,transport.target,16,dt);
+      const breath=respond(transport.paper,transport.target,10,dt);
+      // Do not flash a spinner for an already buffered track. Advance against the
+      // preceding state so a long idle never consumes the beginning of a transition.
+      const waitAt=transport.waitAt;
+      const show=waitAt!==null && time>=waitAt;
+      const ring=scene.motion ? respond(transport.ring,show?1:0,show?23:32,
+        show?Math.min(dt,time-waitAt):dt) : transport.ring.value;
+      transport.waitAt=pending ? (waitAt===null ? time+.105 : waitAt) : null;
+      transport.target=target;
+      const instances=[];
+      for(const item of scene.items){
+        const w=item.width;
+        if(w<1 || item.x < -.76*w || item.x > width+.76*w)continue;
+        const distance=Math.abs(item.index-scene.position);
+        if(distance>=2.83)continue;
+        const f=clamp((.50-distance)/.36,0,1);
+        const seal=item.key===scene.selectedKey ? f*f*(3-2*f):0;
+        const live=scene.motion ? seal*breath : 0;
+        const sway=lift*live;
+        const centerY=item.y-w*sway*(.0048+.0038*Math.sin(time*1.58));
+        const yaw=(item.yaw+.61*sway*Math.sin(time*1.24))*Math.PI/180;
+        const pitch=(item.pitch-.38*sway*Math.cos(time*1.58))*Math.PI/180;
+        const roll=item.roll*Math.PI/180;
+        const c=Math.cos(yaw),s=Math.sin(yaw),a=Math.cos(pitch),b=Math.sin(pitch);
+        const r=Math.cos(roll),t=Math.sin(roll);
+        const m=[r*c,t*c,-s,r*s*b-t*a,t*s*b+r*a,c*b,r*s*a+t*b,t*s*a-r*b,c*a];
+        function point(x,y){
+          const z=.0095;
+          const k=w/(1.-(m[2]*x+m[5]*y+m[8]*z)*w/camera);
+          return [item.x+k*(m[0]*x+m[3]*y+m[6]*z), centerY+k*(m[1]*x+m[4]*y+m[7]*z)];
+        }
+        const corners=[point(-.5,-2/3),point(.5,-2/3),point(.5,2/3),point(-.5,2/3)];
+        const bounds=pointBounds(corners);
+        if(bounds.right<0 || bounds.left>width)continue;
+        const cover=records.get(item.key);
+        instances.push({item, centerY, corners, bounds, axes:m, live, seal, distance, center:point(.36,.52333333),
+          hitRadius:Math.max(27*unit,w*.115), cover:cover && cover.ready ? cover:fallback});
+      }
+      instances.sort((a,b)=>a.item.depth-b.item.depth);
+      const focus=instances.find(it=>it.item.key===scene.selectedKey);
+      if(!focus)return instances;
+      const turn=Math.sin(lift*Math.PI);
+      gl.useProgram(program);
+      gl.activeTexture(gl.TEXTURE0);
+      gl.bindBuffer(gl.ARRAY_BUFFER,buffer);
+      attributes.forEach((at,i)=>{
+        gl.enableVertexAttribArray(at);
+        gl.vertexAttribPointer(at,3,gl.FLOAT,false,24,i*12);
+      });
+      gl.uniform2f(locations.screen,width,height);
+      gl.uniform1f(locations.unit,unit);
+
+      gl.uniform3fv(locations.tint,scene.accent);
+      gl.uniform1f(locations.clockTime,time);
+
+      gl.uniform1i(locations.art,0);
+      gl.uniform1i(locations.labelMap,1);
+      gl.uniform1i(locations.tailMap,2);
+      if(!playGlyph && localImage("play.webp"))playGlyph=uploadTexture(localImage("play.webp"));
+      if(!pauseGlyph && localImage("pause.webp"))pauseGlyph=uploadTexture(localImage("pause.webp"));
+      gl.uniform1f(locations.glyphsReady,playGlyph && pauseGlyph ? 1:0);
+      gl.uniform1i(locations.playMap,3);
+      gl.uniform1i(locations.pauseMap,4);
+      gl.activeTexture(gl.TEXTURE3);
+      gl.bindTexture(gl.TEXTURE_2D,playGlyph||fallback.texture);
+      gl.activeTexture(gl.TEXTURE4);
+      gl.bindTexture(gl.TEXTURE_2D,pauseGlyph||fallback.texture);
+      gl.activeTexture(gl.TEXTURE0);
+      gl.bindTexture(gl.TEXTURE_2D,fallback.texture);
+      gl.activeTexture(gl.TEXTURE1);
+      gl.bindTexture(gl.TEXTURE_2D,fallback.texture);
+      gl.disable(gl.CULL_FACE);
+      gl.disable(gl.DEPTH_TEST);
+      gl.enable(gl.BLEND);
+      gl.blendFuncSeparate(gl.SRC_ALPHA,gl.ONE_MINUS_SRC_ALPHA,gl.ONE,gl.ONE_MINUS_SRC_ALPHA);
+
+      for(const it of instances) it.caption=it.distance<=1.1 ? label(it.item,scene.motion) : blank;
+      const period=focus.caption.period;
+      if(period && scene.motion){
+        if(!reading || reading.caption!==focus.caption)reading={caption:focus.caption,at:time,elapsed:0};
+        if(scene.settled!==false && reading.at!==null)reading.elapsed+=time-reading.at;
+        reading.at=scene.settled===false ? null : time;
+        const travel=period/29, ramp=.42;
+        const elapsed=Math.max(0,reading.elapsed%(1.45+travel+ramp)-1.45);
+        const t=Math.min(elapsed,travel+ramp-elapsed);
+        const x=29*(t<ramp ? t*t/(2*ramp) : t-ramp*.5);
+        focus.offset=elapsed<=travel*.5+ramp*.5 ? x : period-x;
+      }else reading=null;
+      focus.fast=icon!==target || (pending ? show && ring!==1 : ring!==0);
+      const iridescent=scene.motion && focus.item.favorite;
+      focus.animate=focus.fast || breath!==target || target || pending || !!reading || iridescent;
+      const angle=time*(2*Math.PI/9);
+      const dx=Math.cos(angle),dy=Math.sin(angle),extent=Math.max(Math.abs(dx),Math.abs(dy));
+      // The depth bands keep each raised print independent from its neighbours.
+      gl.enable(gl.DEPTH_TEST);
+      gl.depthFunc(gl.LEQUAL);
+      function ease(x){x=clamp(x,0,1);return x*x*(3-2*x);}
+      for(let i=0;i<instances.length;i++){
+        const it=instances[i],p=it.item;
+        const opacity=1-ease((it.distance-2.03)/.8);
+        const printed=1-ease((it.distance-.41)/.51);
+        const tap=it.seal*finite(scene.keyPressure,0);
+        gl.uniform4f(locations.pose,p.x,it.centerY,p.width,camera);
+        gl.uniformMatrix3fv(locations.axes,false,it.axes);
+        gl.uniform4f(locations.states,it.live,ring,it.seal,icon);
+        const phase=-.37+1.49*lift+(p.index-scene.position)*1.21+it.live*(.46*Math.sin(time*1.24)+.56-1.49*lift);
+        gl.uniform4f(locations.light,p.light,scene.touch,phase,it.cover.ready?1:0);
+        gl.uniform4f(locations.finish,opacity,turn,printed,tap);
+        const amount=clamp(finite(p.favoriteAmount,p.favorite?1:0),0,1),tilt=finite(p.foilTilt,0);
+        const idle=scene.motion && it===focus ? (1-ease(Math.abs(tilt)/.18))*amount:0;
+        gl.uniform2f(locations.coating,amount,tilt);
+        gl.uniform3f(locations.rimLight,.49*dx/extent,.6567*dy/extent,idle);
+        gl.uniform3fv(locations.paperLight,it.cover.paperLight||neutral);
+        gl.activeTexture(gl.TEXTURE0);
+        gl.bindTexture(gl.TEXTURE_2D,it.cover.texture);
+        gl.activeTexture(gl.TEXTURE1);
+        gl.bindTexture(gl.TEXTURE_2D,it.caption.texture||fallback.texture);
+        gl.activeTexture(gl.TEXTURE2);
+        gl.bindTexture(gl.TEXTURE_2D,it.caption.tail||fallback.texture);
+        gl.uniform2f(locations.marquee,it.caption.period,it.offset||0);
+        gl.depthRange(1-(i+1)/instances.length,1-i/instances.length);
+        gl.depthMask(false);
+        gl.uniform1f(locations.pass,-1);
+        gl.drawArrays(gl.TRIANGLES,0,3);
+        gl.depthMask(true);
+        gl.uniform1f(locations.pass,0);
+        gl.drawArrays(gl.TRIANGLES,3,vertices.length/6-3);
+      }
+      gl.disable(gl.BLEND);
+      gl.depthRange(0,1);
+      gl.depthFunc(gl.LESS);
+      gl.enable(gl.CULL_FACE);
+      gl.activeTexture(gl.TEXTURE0);
+      for(const at of attributes)gl.disableVertexAttribArray(at);
+      return instances;
+    }
+    return {draw,samplePaperLight,dispose:function(){
+      stamp.onload=null;
+      sourceIcons.forEach(image=>image.onload=null);
+      sourceIcons.clear();
+      if(playGlyph)gl.deleteTexture(playGlyph);
+      if(pauseGlyph)gl.deleteTexture(pauseGlyph);
+      labels.forEach(disposeLabel);
+      labels.clear();
+      gl.deleteBuffer(buffer);
+      gl.deleteProgram(program);
+    }};
   }
 
   function createRenderer(data) {
@@ -423,6 +1110,9 @@
     let initialRackPresented = false;
     let initialRackDeadline = 0;
     let initialRackTimer = 0;
+    let photos = null;
+    let photoTimer = 0;
+    let acknowledgedPhotoRevision = -1;
     const attributes = {};
     const attributeNames = { POSITION: "position", NORMAL: "normal", TEXCOORD_0: "texcoord" };
     const sizes = { SCALAR: 1, VEC2: 2, VEC3: 3 };
@@ -521,7 +1211,7 @@
       return record;
     }
 
-    function uploadDecodedTextures() {
+    function uploadDecodedTextures(photoPass) {
       uploadedThisFrame = 0;
       const decoded = Array.from(textures.entries()).filter(function (entry) { return entry[1].decoded; });
       decoded.sort(function (first, second) {
@@ -538,6 +1228,10 @@
         }
         if (uploadedThisFrame >= 2) break;
         record.texture = uploadTexture(record.decoded);
+        if(photoPass && record.kind==="artwork"){
+          try { record.paperLight=photoPass.samplePaperLight(record.decoded); }
+          catch (_) { record.paperLight=null; }
+        }
         record.decoded = null;
         record.ready = true;
         record.uploadedFrame = renderedFrame;
@@ -931,6 +1625,50 @@
           artworkPriorities.set(item.key, priority);
           return { input: item, record: textureRecordFor(item, false, priority) };
         });
+        if (scene.photoCards) {
+          if (!photos) photos = createPhotoPass(uploadTexture);
+          const records = new Map(prewarmedArtwork.map(entry => [entry.input.key, entry.record]));
+          for (const item of scene.items) {
+            if (!records.has(item.key)) {
+              records.set(item.key, textureRecordFor(item, false, 100 + Math.abs(item.index - scene.position)));
+            }
+          }
+          uploadDecodedTextures(photos);
+          lastInstances = photos.draw(scene, width, height, records, fallback);
+          presented = {
+            photoCards: true, renderedRevision: scene.revision, position: scene.position,
+            selectedIndex: scene.selectedIndex, selectedKey: scene.selectedKey,
+            rackMode: scene.rackMode, showcase: scene.showcase,
+            items: lastInstances.map(it => ({
+              index: it.item.index, key: it.item.key, bounds: it.bounds, extraction: it.item.extraction,
+              textureKey: it.cover.key, textureLoaded: it.cover.ready, textureKind: it.cover.kind,
+              textureRevision: it.cover.revision, pickPoint: { x: it.item.x, y: it.item.y },
+              playPoint: it.seal > .48 ? { x: it.center[0], y: it.center[1] } : null
+            }))
+          };
+          trimTextures();
+          const selected = lastInstances.find(it => it.item.key === scene.selectedKey);
+          if (!selected) return;
+          if (!initialRackPresented) {
+            // Photo cards have no CD spines. Never gate the first frame on a spine texture.
+            if (!initialRackDeadline) {
+              initialRackDeadline = performance.now() + 135;
+              initialRackTimer = setTimeout(requestDraw, 140);
+            }
+            if (lastInstances.some(it => !it.cover.ready) && performance.now() < initialRackDeadline) return;
+            initialRackPresented = true;
+            clearTimeout(initialRackTimer);
+          }
+          if (acknowledgedPhotoRevision !== scene.revision) {
+            acknowledgedPhotoRevision = scene.revision;
+            notify("onPresented", scene.revision);
+          }
+          if (scene.motion && selected.animate && (selected.fast || scene.settled !== false)) {
+            if (selected.fast) requestDraw();
+            else if (!photoTimer) photoTimer = setTimeout(() => { photoTimer = 0; requestDraw(); }, 22);
+          }
+          return;
+        }
         const rack = makeRackLayout(scene, width, height);
         const light = scene.selectionLight;
         selectionLight = null;
@@ -1092,7 +1830,7 @@
           if (!initialRackDeadline) {
             const waitMs = 120;
             initialRackDeadline = performance.now() + waitMs;
-            initialRackTimer = setTimeout(requestDraw, waitMs);
+            initialRackTimer = setTimeout(requestDraw, waitMs + 10);
           }
           const visibleTexturesReady = presented.items.every(function (item) {
             const bounds = item.bounds;
@@ -1100,10 +1838,11 @@
               (item.textureLoaded && item.actualSpineLoaded);
           });
           if (!visibleTexturesReady && performance.now() < initialRackDeadline) return;
-          initialRackPresented = selectedReady;
+          initialRackPresented = selectedReady || performance.now() >= initialRackDeadline;
           if (initialRackPresented) clearTimeout(initialRackTimer);
         }
-        if (selectedReady) {
+        // A painted CD rack can accept a late spine texture after the grace period.
+        if (selectedReady || (initialRackPresented && selected && rack && scene.displayShelf !== true)) {
           notify("onPresented", presented.renderedRevision);
         }
       },
@@ -1128,7 +1867,7 @@
               };
             })
           },
-          items: presented.items.map(function (item, index) {
+          items: presented.photoCards ? presented.items : presented.items.map(function (item, index) {
             const instance = lastInstances[index];
             return Object.assign({}, item, {
               pickPoint: instance && instance.item.key === item.key ? visiblePickPoint(instance) : null
@@ -1138,6 +1877,8 @@
       },
       dispose: function () {
         clearTimeout(initialRackTimer);
+        clearTimeout(photoTimer);
+        if (photos) photos.dispose();
         for (const buffer of buffers.values()) gl.deleteBuffer(buffer);
         for (const record of textures.values()) if (record.texture) gl.deleteTexture(record.texture);
         gl.deleteTexture(fallback.texture);

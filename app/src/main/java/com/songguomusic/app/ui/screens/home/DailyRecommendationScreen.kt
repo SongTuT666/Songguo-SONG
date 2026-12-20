@@ -82,14 +82,21 @@ import com.songguomusic.app.data.model.MusicSource
 import com.songguomusic.app.data.model.Song
 import com.songguomusic.app.data.model.neteaseServiceId
 import com.songguomusic.app.data.model.platformRowKey
+import com.songguomusic.app.data.remote.BodianCommentsRepository
 import com.songguomusic.app.data.remote.DailyRecommendationRefresh
+import com.songguomusic.app.data.remote.KugouCommentsRepository
 import com.songguomusic.app.data.remote.NeteaseAccountRepository
+import com.songguomusic.app.data.remote.NeteaseCommentSort
+import com.songguomusic.app.data.remote.NeteaseSongComment
 import com.songguomusic.app.data.remote.NeteaseRecommendationRefresh
 import com.songguomusic.app.data.remote.PlatformAccountRepository
 import com.songguomusic.app.data.remote.PlatformPlaylist
+import com.songguomusic.app.data.remote.QishuiCommentsRepository
+import com.songguomusic.app.data.remote.QqCommentsRepository
 import com.songguomusic.app.data.remote.RemoteMusicRepository
 import com.songguomusic.app.data.remote.RemotePlaylist
 import com.songguomusic.app.data.remote.hasFreshNeteaseQualityCatalog
+import com.songguomusic.app.data.remote.supportsSongComments
 import com.songguomusic.app.data.remote.withNeteaseAvailabilityFrom
 import com.songguomusic.app.player.PlayerController
 import com.songguomusic.app.player.playbackResolutionFailureNotice
@@ -115,6 +122,7 @@ import com.songguomusic.app.ui.screens.playlist.songCollectionRowKeys
 import com.songguomusic.app.ui.screens.playlist.LocalPlaylistHeaderCollapse
 import com.songguomusic.app.ui.screens.playlist.PlaylistDetailScene
 import com.songguomusic.app.ui.screens.playlist.playlistWallHeaderCollapseSpace
+import com.songguomusic.app.ui.screens.playlist.playlistCurrentRow
 import com.songguomusic.app.ui.screens.playlist.PlaylistGlassListCard
 import com.songguomusic.app.ui.screens.playlist.PlaylistBatchBar
 import com.songguomusic.app.ui.screens.playlist.PlaylistBatchSelection
@@ -124,12 +132,21 @@ import com.songguomusic.app.ui.motion.LocalSongPlayerListScope
 import com.songguomusic.app.ui.motion.LocalSongMotion
 import com.songguomusic.app.ui.screens.playlist.PlaylistSongDivider
 import dagger.hilt.android.lifecycle.HiltViewModel
+import com.songguomusic.app.data.prefs.SettingsRepository
+import com.songguomusic.app.data.repository.LyricsRepository
+import com.songguomusic.app.data.remote.CrossSourceLyricsEnricher
+import com.songguomusic.app.player.MutableLyricPlaybackClockSample
+import kotlinx.coroutines.flow.combine
 import java.time.LocalDate
 import kotlin.math.roundToInt
 import javax.inject.Inject
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Deferred
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.async
 import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.currentCoroutineContext
@@ -149,6 +166,7 @@ import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.callbackFlow
 import kotlinx.coroutines.channels.awaitClose
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 
 enum class NeteaseRecommendationCollection(val title: String) {
@@ -175,6 +193,121 @@ internal fun recommendationPlayerScope(source: MusicSource, collection: NeteaseR
 internal fun Song.dailyUnavailableReason() = platformData["unplayable_reason"]
     ?.takeUnless { source == MusicSource.QQ || source == MusicSource.QISHUI }
 
+/** The mini player's track owns the entry position, including when paused. */
+internal fun initialDailyShelfPosition(songs: List<Song>, current: Song?): Float =
+    playlistCurrentRow(songs, current, preferred = -1).coerceAtLeast(0).toFloat()
+
+internal data class PaperComment(val text: String, val author: String)
+
+/** Keep only printable text in the daily page. Do not change the player's comment feed or cursor. */
+internal class PaperCommentPool(rows: List<NeteaseSongComment>, hotFeed: Boolean) {
+    private val choices: List<PaperComment>
+    private var last: PaperComment? = null
+
+    init {
+        val spaces = Regex("""\s+""")
+        val ranked = if (hotFeed) rows else rows.filter { it.likedCount > 0 }.sortedByDescending { it.likedCount }
+        val comments = ranked.mapNotNull { row ->
+            val text = row.content.trim().replace(spaces, " ")
+            if (text.none { it.isLetterOrDigit() } || text in setOf("[图片]", "[语音]", "[已删除]") ||
+                text.contains("://")) return@mapNotNull null
+            PaperComment(text, row.user.nickname.trim().replace(spaces, " "))
+        }.distinctBy { it.text }.take(if (hotFeed) 20 else 8)
+        // Prefer complete thoughts that fit the existing two-line print area.
+        val short = comments.filter { it.text.length <= 36 }
+        choices = if (short.size >= 2) short else comments.sortedBy { it.text.length }.take(5)
+    }
+
+    fun draw(): PaperComment? {
+        val candidates = when {
+            last == null && choices.count { it.text.length <= 36 } == 1 -> choices.take(1)
+            choices.size > 1 -> choices.filterNot { it == last }
+            else -> choices
+        }
+        return candidates.randomOrNull().also { last = it }
+    }
+}
+
+// The daily destination gets a new ViewModel on each visit. Keep only the small text pools,
+// scoped to the signed-in account and source. No artwork, sessions or responses are retained.
+internal data class PaperCommentKey(val source: MusicSource, val owner: String, val track: String)
+
+internal class PaperCommentCache(private val lifetimeMs: Long = 15 * 60_000L) {
+    private val entries = LinkedHashMap<PaperCommentKey, Pair<Long, PaperCommentPool>>(64, .75f, true)
+    fun read(key: PaperCommentKey, now: Long): PaperCommentPool? {
+        val (time, pool) = entries[key] ?: return null
+        if (now - time in 0 until lifetimeMs) return pool
+        entries.remove(key)
+        return null
+    }
+    fun put(key: PaperCommentKey, now: Long, pool: PaperCommentPool) {
+        entries[key] = now to pool
+        if (entries.size > 64) entries.remove(entries.keys.first())
+    }
+}
+
+/** Home and the daily destination share the first page, including an unfinished request.
+ * A prefetch never draws a comment, so it cannot advance the random selection. */
+@javax.inject.Singleton
+class DailyPaperComments @Inject internal constructor(
+    private val neteaseAccountRepository: NeteaseAccountRepository,
+    private val qqComments: dagger.Lazy<QqCommentsRepository>,
+    private val kugouComments: dagger.Lazy<KugouCommentsRepository>,
+    private val qishuiComments: dagger.Lazy<QishuiCommentsRepository>,
+    private val bodianComments: dagger.Lazy<BodianCommentsRepository>,
+) {
+    // Main-thread keyed access. The originating ViewModel owns IO even while the screen changes.
+    private val memory = PaperCommentCache()
+    private val reads = mutableMapOf<PaperCommentKey, Deferred<PaperCommentPool?>>()
+
+    internal fun cached(key: PaperCommentKey) = memory.read(key, android.os.SystemClock.elapsedRealtime())
+
+    internal fun warm(scope: CoroutineScope, song: Song, owner: String, stillCurrent: () -> Boolean) {
+        // At most the destination and two neighbours. A real on-screen read
+        // can always join an in-flight request or start without waiting for these.
+        if (reads.size >= 3 || !song.supportsSongComments() || owner.isBlank()) return
+        val key = PaperCommentKey(song.source, owner, song.platformRowKey())
+        if (cached(key) == null) read(scope, key, song, stillCurrent)
+    }
+
+    internal fun read(scope: CoroutineScope, key: PaperCommentKey, song: Song,
+        stillCurrent: () -> Boolean): Deferred<PaperCommentPool?> {
+        reads[key]?.takeIf { it.isActive }?.let { return it }
+        val read = scope.async(start = CoroutineStart.LAZY) {
+            try {
+                if (!stillCurrent()) return@async null
+                val pool = withTimeoutOrNull(8_000L) { fetch(song) } ?: return@async null
+                if (!stillCurrent()) return@async null
+                memory.put(key, android.os.SystemClock.elapsedRealtime(), pool)
+                pool
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (_: Exception) {
+                null
+            } finally {
+                if (reads[key] === currentCoroutineContext()[Job]) reads.remove(key)
+            }
+        }
+        reads[key] = read
+        read.start()
+        return read
+    }
+
+    private suspend fun fetch(song: Song) = withContext(Dispatchers.IO) {
+        val comments = when (song.source) {
+            MusicSource.NETEASE -> neteaseAccountRepository.loadSongComments(
+                song.neteaseServiceId() ?: return@withContext null, NeteaseCommentSort.HOT, pageNumber = 1,
+            ).comments
+            MusicSource.BODIAN -> bodianComments.get().load(song).comments
+            MusicSource.QQ -> qqComments.get().load(song).comments
+            MusicSource.KUGOU -> kugouComments.get().loadPage(song, 1).entries.map { it.comment }
+            MusicSource.QISHUI -> qishuiComments.get().load(song).comments
+            else -> return@withContext null
+        }
+        PaperCommentPool(comments, hotFeed = song.source == MusicSource.NETEASE || song.source == MusicSource.BODIAN)
+    }
+}
+
 /** Only for a replaced list or an interrupted landing. A normal tap owns its own spring. */
 internal fun restoredDailyShelfPosition(songs: List<Song>, position: Float, inspected: String?): Float {
     val bounded = clampDailyCoverShelfPosition(position, songs.size)
@@ -195,12 +328,16 @@ internal data class DailyRecommendationBatch(
 
 @HiltViewModel
 @SuppressLint("UnsafeOptInUsageError")
-class DailyRecommendationViewModel @Inject constructor(
+class DailyRecommendationViewModel @Inject internal constructor(
     savedStateHandle: SavedStateHandle,
     private val neteaseAccountRepository: NeteaseAccountRepository,
     private val platformAccountRepository: PlatformAccountRepository,
     private val remoteMusicRepository: RemoteMusicRepository,
     private val playerController: PlayerController,
+    private val paperLyricsRepository: dagger.Lazy<LyricsRepository>,
+    private val paperSettings: dagger.Lazy<SettingsRepository>,
+    private val paperEnricher: dagger.Lazy<CrossSourceLyricsEnricher>,
+    private val paperComments: DailyPaperComments,
 ) : ViewModel() {
     val source: MusicSource = runCatching {
         MusicSource.valueOf(savedStateHandle.get<String>("source").orEmpty())
@@ -222,7 +359,57 @@ class DailyRecommendationViewModel @Inject constructor(
     val loggedIn = MutableStateFlow(initialNeteaseAccountId != null)
     val songs = MutableStateFlow(initialCachedSongs)
     val currentSong: StateFlow<Song?> = playerController.currentSong
+    internal val sessionMetadataReady = playerController.sessionMetadataReady
     val isPlaying: StateFlow<Boolean> = playerController.isPlaying
+    internal val paperPosition get() = playerController.positionMs
+    internal val dailyCdShelfEnabled by lazy { paperSettings.get().dailyCdShelfEnabled }
+    internal val showPaperTranslation get() = paperSettings.get().showLyricsTranslation
+    internal fun paperOffset(key: String) = paperSettings.get().run {
+        combine(lyricsOffsetMs, trackLyricOffset(key)) { global, track -> global + track }
+    }
+    internal fun samplePaperClock(key: String, sample: MutableLyricPlaybackClockSample) =
+        playerController.readLyricPlaybackClockSample(key, sample)
+
+    internal suspend fun paperLyrics(song: Song): PaperLyrics? {
+        val repository = paperLyricsRepository.get()
+        val document = repository.peekCachedLyrics(song, includeWordTimings = true, preferNativeWordLines = true)
+            ?: repository.loadLyrics(song, includeWordTimings = true, preferNativeWordLines = true,
+                recordReadFailure = false, preferTtml = true)
+            ?: return null
+        val cached = paperEnricher.get().peekCached(song, document) ?: document
+        return PaperLyrics.from(cached)
+    }
+
+    private fun paperKey(song: Song, owner: String): PaperCommentKey? {
+        if (owner != accountId.value || song.source != source || !song.supportsSongComments()) return null
+        return PaperCommentKey(source, owner, song.platformRowKey())
+    }
+
+    internal fun cachedPaperComment(song: Song, owner: String): PaperComment? {
+        val key = paperKey(song, owner) ?: return null
+        return paperComments.cached(key)?.draw()
+    }
+
+    internal suspend fun paperComment(song: Song, owner: String): PaperComment? {
+        val key = paperKey(song, owner) ?: return null
+        suspend fun load() = paperComments.read(viewModelScope, key, song) { owner == accountId.value }.await()
+        val pool = paperComments.cached(key) ?: try {
+            load()
+        } catch (cancelled: CancellationException) {
+            // A shared home prefetch can lose its owner while the sheet is opening.
+            currentCoroutineContext().ensureActive()
+            if (owner != accountId.value) return null
+            load()
+        }
+        return if (owner == accountId.value) pool?.draw() else null
+    }
+
+    internal fun warmPaperComment(song: Song, owner: String) {
+        if (paperKey(song, owner) != null) {
+            paperComments.warm(viewModelScope, song, owner) { owner == accountId.value }
+        }
+    }
+
     val loading = MutableStateFlow(false)
 
     fun toggleCurrentPlayback() {
@@ -546,12 +733,12 @@ class DailyRecommendationViewModel @Inject constructor(
         }
     }
 
-    internal fun toggleFavorite(song: Song, displayed: CatalogSongFavorites) {
+    internal fun toggleFavorite(song: Song, displayed: CatalogSongFavorites): Boolean {
         val owner = displayed.owner
-        if (displayed.source != source || (source == MusicSource.QISHUI && displayed.credentialGeneration.isNullOrBlank())) return
+        if (displayed.source != source || (source == MusicSource.QISHUI && displayed.credentialGeneration.isNullOrBlank())) return false
         val songKey = song.platformRowKey()
         if (owner == null || owner != accountId.value || song.source != source || !loggedIn.value ||
-            batchBusy.value || songKey in favoritePendingKeys.value) return
+            batchBusy.value || songKey in favoritePendingKeys.value) return false
         favoritePendingKeys.value += songKey
         val job = viewModelScope.launch(start = CoroutineStart.LAZY) {
             try {
@@ -570,13 +757,11 @@ class DailyRecommendationViewModel @Inject constructor(
                     checkBatchOwner(owner)
                     notice.value = if (liked) "已从网易云我喜欢移除" else "已添加到网易云我喜欢"
                 } else {
+                    val expectedOwner = owner.takeUnless { it.startsWith("pending:") }
+                    val generation = owner.removePrefix("pending:").takeIf { owner.startsWith("pending:") }
+                        ?: displayed.credentialGeneration
                     val nowLiked = platformAccountRepository.toggleFavoriteFromUi(
-                        song,
-                        expectedOwner = owner.takeUnless { it.startsWith("pending:") },
-                        expectedCredentialGeneration = owner.removePrefix("pending:")
-                            .takeIf { owner.startsWith("pending:") }
-                            ?: displayed.credentialGeneration,
-                        displayedLiked = displayed.lookup(song),
+                        song, expectedOwner, generation, displayedLiked = displayed.lookup(song),
                     )
                     checkBatchOwner(owner)
                     notice.value = if (nowLiked) "已添加到${song.source.displayName}我喜欢" else "已从${song.source.displayName}我喜欢移除"
@@ -598,7 +783,7 @@ class DailyRecommendationViewModel @Inject constructor(
             }
         }
         favoriteJobs[songKey] = job
-        job.start()
+        return job.start()
     }
 
     private suspend fun resolvePlayback(song: Song, owner: String): RemoteMusicRepository.PlaybackResolution {
@@ -892,6 +1077,7 @@ fun DailyRecommendationScreen(
     val loggedIn by viewModel.loggedIn.collectAsStateWithLifecycle()
     val songs = viewModel.songs.collectAsStateWithLifecycle().value
     val currentSong by viewModel.currentSong.collectAsStateWithLifecycle()
+    val sessionReady by viewModel.sessionMetadataReady.collectAsStateWithLifecycle()
     val isPlaying by viewModel.isPlaying.collectAsStateWithLifecycle()
     val playingSongKey = if (isPlaying) currentSong?.stableKey else null
     val loading by viewModel.loading.collectAsStateWithLifecycle()
@@ -915,13 +1101,23 @@ fun DailyRecommendationScreen(
     val toggleFavorite: (Song) -> Unit = { song -> viewModel.toggleFavorite(song, favorites) }
     val batchAvailable = viewModel.supportsBatchActions
     val coverShelfEnabled = supportsDailyShelf(viewModel.source, viewModel.collection)
+    // Do not start a photo renderer or a comment fetch before the saved choice arrives.
+    val cdMode = if (coverShelfEnabled) {
+        viewModel.dailyCdShelfEnabled.collectAsStateWithLifecycle(initialValue = null).value ?: return
+    } else false
     val playerListScope = recommendationPlayerScope(viewModel.source, viewModel.collection)
-    val shelfPosition = rememberSaveable(accountId) { mutableFloatStateOf(0f) }
-    var openedCdSongKey by rememberSaveable(accountId) { mutableStateOf<String?>(null) }
-    var inspectedCdSongKey by rememberSaveable(accountId) { mutableStateOf<String?>(null) }
-    var showSongList by rememberSaveable(accountId) { mutableStateOf(false) }
-    var cdMoreExpanded by remember(accountId) { mutableStateOf(false) }
     val shelfAvailable = coverShelfEnabled && loggedIn && !accountId.isNullOrBlank() && songs.isNotEmpty()
+    // Seed the first drawable frame, including a list that arrived asynchronously.
+    // Once shown, neither a song change nor a refresh should take over browsing.
+    var shelfWasReady by rememberSaveable(accountId) { mutableStateOf(false) }
+    val canSeedShelf = shelfAvailable && (currentSong != null || sessionReady)
+    val shelfPosition = rememberSaveable(accountId, shelfWasReady || canSeedShelf) {
+        mutableFloatStateOf(if (canSeedShelf) initialDailyShelfPosition(songs, currentSong) else 0f)
+    }
+    var openedCdSongKey by rememberSaveable(accountId) { mutableStateOf<String?>(null) }
+    var cdMoreExpanded by remember(accountId, cdMode) { mutableStateOf(false) }
+    var inspectedCdSongKey by rememberSaveable(accountId, cdMode) { mutableStateOf<String?>(null) }
+    var showSongList by rememberSaveable(accountId) { mutableStateOf(false) }
     val palette = animateListeningCardPalette(
         remember(playbackGlassColor) { deriveAmbientCollectionPalette(playbackGlassColor) },
     )
@@ -982,11 +1178,18 @@ fun DailyRecommendationScreen(
     BackHandler(enabled = batchAvailable && selection.active, onBack = leaveSelection)
     BackHandler(enabled = shelfAvailable && showSongList && !selection.active) { showSongList = false }
     LaunchedEffect(showSongList) {
-        focusManager.clearFocus()
         cdMoreExpanded = false
+        focusManager.clearFocus()
     }
-    LaunchedEffect(songs, accountId, shelfAvailable) {
+    LaunchedEffect(songs, accountId, shelfAvailable, canSeedShelf, cdMode) {
         if (!shelfAvailable) return@LaunchedEffect
+        if (canSeedShelf && !shelfWasReady) {
+            shelfWasReady = true
+            // Start alongside the card surface, before navigation and the entrance spring finish.
+            if (!cdMode) songs.getOrNull(shelfPosition.floatValue.roundToInt())?.let {
+                viewModel.warmPaperComment(it, accountId.orEmpty())
+            }
+        }
         // A refresh can reorder the inspected record while the list hides the rack.
         shelfPosition.floatValue = restoredDailyShelfPosition(songs, shelfPosition.floatValue, inspectedCdSongKey)
         if (inspectedCdSongKey != null && songs.none { it.stableKey == inspectedCdSongKey }) inspectedCdSongKey = null
@@ -1009,6 +1212,27 @@ fun DailyRecommendationScreen(
     val pullRefreshState = rememberSongCollectionPullState()
     val shelfBackground = remember(viewModel, accountId) { mutableStateOf<DailyHeaderSource?>(null) }
     val listBackground = remember(viewModel, accountId) { mutableStateOf<DailyHeaderSource?>(null) }
+    val playFromShelf: (Int) -> Unit = { index ->
+        val requestedSong = songs.getOrNull(index)
+        if (requestedSong != null && viewModel.resolvingKey.value == null &&
+            !viewModel.batchBusy.value && accountId == viewModel.accountId.value &&
+            viewModel.songs.value.getOrNull(index)?.stableKey == requestedSong.stableKey
+        ) {
+            if (viewModel.currentSong.value?.stableKey == requestedSong.stableKey) {
+                // A paused track may belong to another queue. Resume it in place.
+                if (!viewModel.isPlaying.value) inspectedCdSongKey = requestedSong.stableKey
+                viewModel.toggleCurrentPlayback()
+            } else {
+                inspectedCdSongKey = requestedSong.stableKey
+                viewModel.play(index, songs, accountId, fromCd = true) {
+                    val startedKey = viewModel.currentSong.value?.stableKey
+                        ?.takeIf { key -> songs.any { it.stableKey == key } }
+                        ?: requestedSong.stableKey
+                    openedCdSongKey = startedKey
+                }
+            }
+        }
+    }
     val pageContent: @Composable (Boolean, Boolean, State<Float>?, () -> Float) -> Unit = { displayShelf, ownsInput, exposure, swipeProgress ->
         if (shelfAvailable && exposure != null) {
             // Input changes hands immediately. Keep each artwork producer for its full
@@ -1027,7 +1251,9 @@ fun DailyRecommendationScreen(
             contentWindowInsets = WindowInsets.safeDrawing.only(WindowInsetsSides.Top + WindowInsetsSides.Horizontal),
         ) { padding ->
             Column(Modifier.fillMaxSize().padding(padding)) {
-                if (shelfAvailable) Spacer(Modifier.height(RecommendationHeaderHeight))
+                // The paper lifts into the clear space under the header. The list keeps its full inset.
+                if (shelfAvailable) Spacer(Modifier.height(
+                    if (displayShelf && !cdMode) RecommendationHeaderHeight - 18.dp else RecommendationHeaderHeight))
                 else DailyRecommendationHeader(
                     source = viewModel.source,
                     collection = viewModel.collection,
@@ -1069,7 +1295,7 @@ fun DailyRecommendationScreen(
                             Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) { CircularProgressIndicator() }
                         }
                     }
-                    displayShelf -> DailyCoverShelf(
+                    displayShelf && cdMode -> DailyDiscShelf(
                         songs = songs,
                         badgeSongs = badgeSongs,
                         rendererOwnerKey = "${viewModel.source.name}:${viewModel.collection.name}:${accountId.orEmpty()}",
@@ -1083,18 +1309,7 @@ fun DailyRecommendationScreen(
                         favoritePendingKeys = favoritePendingKeys,
                         canStartPlayback = { viewModel.resolvingKey.value == null && !viewModel.batchBusy.value },
                         favoriteFor = favorites::lookup,
-                        onPlay = { index ->
-                            val requestedSong = songs.getOrNull(index)
-                            if (requestedSong != null) {
-                                inspectedCdSongKey = requestedSong.stableKey
-                                viewModel.play(index, songs, accountId, fromCd = true) {
-                                    val startedKey = viewModel.currentSong.value?.stableKey
-                                        ?.takeIf { key -> songs.any { it.stableKey == key } }
-                                        ?: requestedSong.stableKey
-                                    openedCdSongKey = startedKey
-                                }
-                            }
-                        },
+                        onPlay = playFromShelf,
                         onTogglePlaying = viewModel::toggleCurrentPlayback,
                         onToggleFavorite = toggleFavorite,
                         onShowList = { showSongList = true },
@@ -1102,6 +1317,42 @@ fun DailyRecommendationScreen(
                         onAddToPlaylist = addToPlaylist,
                         moreExpanded = cdMoreExpanded,
                         onMoreExpandedChange = { cdMoreExpanded = it },
+                        onboardingActive = ownsInput,
+                        modifier = Modifier.weight(1f),
+                        swipeProgress = swipeProgress,
+                    )
+                    displayShelf -> DailyCoverShelf(
+                        songs = songs,
+                        badgeSongs = badgeSongs,
+                        rendererOwnerKey = "${viewModel.source.name}:${viewModel.collection.name}:${accountId.orEmpty()}",
+                        positionState = shelfPosition,
+                        openedSongKey = if (playingSongKey != null && songs.any { it.stableKey == playingSongKey }) playingSongKey else openedCdSongKey,
+                        inspectedSongKey = inspectedCdSongKey,
+                        playingSongKey = playingSongKey,
+                        onInspect = { inspectedCdSongKey = it },
+                        favoriteFor = favorites::lookup,
+                        onHeart = { song ->
+                            if (accountId == viewModel.accountId.value && accountId == favorites.owner &&
+                                !batchBusy && viewModel.songs.value.any { it.platformRowKey() == song.platformRowKey() }) {
+                                viewModel.toggleFavorite(song, favorites)
+                            } else false
+                        },
+                        busy = batchBusy || (resolvingKey != null && playbackRequestKey == null),
+                        playbackRequestKey = playbackRequestKey,
+                        canStartPlayback = { viewModel.resolvingKey.value == null && !viewModel.batchBusy.value },
+                        warmComment = { song ->
+                            if (ownsInput && !showSongList) viewModel.warmPaperComment(song, accountId.orEmpty())
+                        },
+                        lyrics = { selectedSong, ready, entering, area ->
+                            DailyPaperCaption(
+                                song = selectedSong, viewModel = viewModel, owner = accountId.orEmpty(),
+                                currentSong = currentSong, isPlaying = isPlaying,
+                                ready = ready, entering = entering, modifier = area,
+                            )
+                        },
+                        onPlay = playFromShelf,
+                        onShowList = { showSongList = true },
+                        onboardingActive = ownsInput,
                         modifier = Modifier.weight(1f),
                         swipeProgress = swipeProgress,
                     )
@@ -1143,7 +1394,7 @@ fun DailyRecommendationScreen(
             }
         }
     }
-    val focusedShelfIndex by remember(songs) {
+    val focusedShelfIndex by remember(songs, shelfPosition) {
         derivedStateOf {
             if (songs.isEmpty()) 0
             else clampDailyCoverShelfPosition(shelfPosition.floatValue, songs.size).roundToInt().coerceIn(songs.indices)
@@ -1159,21 +1410,37 @@ fun DailyRecommendationScreen(
     )
     val sharedShelfDiffuse = rememberArtworkDiffusion(focusedShelfSong?.albumArtUri)
     val pageScene: @Composable (Boolean, Boolean, State<Float>?, () -> Float) -> Unit = { displayShelf, ownsInput, exposure, swipeProgress ->
-        if (displayShelf && shelfAvailable && focusedShelfSong != null) DailyCoverShelfScene(
-            song = focusedShelfSong,
-            playerListScope = playerListScope,
-            fallbackColor = playbackGlassColor,
-        ) {
-            SongCollectionPagePullRefresh(
-                refresh = SongCollectionRefresh(
-                    refreshing = refreshing && ownsInput,
-                    enabled = ownsInput && (refreshing || refreshAvailable && !loading),
-                    onRefresh = viewModel::refresh,
-                    state = if (ownsInput) pullRefreshState else null,
-                    showIndicator = false,
-                ),
-                needsVerticalGestureSource = true,
-            ) { pageContent(true, ownsInput, exposure, swipeProgress) }
+        if (displayShelf && shelfAvailable && focusedShelfSong != null) {
+            val shelfContent: @Composable () -> Unit = {
+                SongCollectionPagePullRefresh(
+                    refresh = SongCollectionRefresh(
+                        refreshing = refreshing && ownsInput,
+                        enabled = ownsInput && (refreshing || refreshAvailable && !loading),
+                        onRefresh = viewModel::refresh,
+                        state = if (ownsInput) pullRefreshState else null,
+                        showIndicator = false,
+                    ),
+                    needsVerticalGestureSource = true,
+                ) { pageContent(true, ownsInput, exposure, swipeProgress) }
+            }
+            if (cdMode) {
+                DailyShelfBackdrop(
+                    playerListScope = playerListScope,
+                    fallbackColor = playbackGlassColor,
+                    tint = { sharedShelfTint },
+                    diffuse = sharedShelfDiffuse,
+                    content = shelfContent,
+                )
+            } else {
+                DailyCoverShelfScene(
+                    songs = songs,
+                    position = shelfPosition,
+                    focus = focusedShelfIndex,
+                    playerListScope = playerListScope,
+                    fallbackColor = playbackGlassColor,
+                    content = shelfContent,
+                )
+            }
         }
         else PlaylistDetailScene(
             songs = songs,

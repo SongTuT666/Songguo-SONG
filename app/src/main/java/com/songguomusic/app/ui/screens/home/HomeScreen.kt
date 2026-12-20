@@ -720,6 +720,13 @@ fun HomeScreen(
                 }
                 provider != null -> {
                     val visual = content.recommendations.getValue(provider)
+                    val daily = visual.mosaicIdentity
+                    if (onHome && isPageActive && !lifted && !retiring && !editingCards &&
+                        daily != null && visual.collection == NeteaseRecommendationCollection.DAILY) {
+                        LaunchedEffect(viewModel, daily, visual.songs, playerIsPlaying) {
+                            viewModel.prepareDailyCaption(visual.musicSource, daily)
+                        }
+                    }
                     RecommendationStrip(
                         modifier = Modifier.fillMaxWidth().padding(horizontal = PageCardMetrics.HorizontalPadding)
                             .progressivePageItem().testTag("home_motion_recommendation_${provider.name}"),
@@ -735,116 +742,114 @@ fun HomeScreen(
                         },
                     )
                 }
-                module == HomeModule.NETEASE_ROAM -> {
-                    val live = onHome && !retiring
-                    HomeNeteaseRoamCard(
-                        coverUrl = neteaseRoamCoverUrl.takeIf { live },
-                        busy = neteaseRoamBusy && live,
-                        active = activeNeteaseMode == "FM" && live,
-                        playing = activeNeteaseMode == "FM" && playerIsPlaying && live,
-                        enabled = live && !lifted && !editingCards && !neteaseRoamBusy && !neteaseHeartbeatBusy &&
-                            content.discoveryModesSource == MusicSource.NETEASE,
-                        onClick = { if (canOpen() && acceptsHomePlayback) playbackRequest = HomePlaybackRequest.NeteaseRoam },
-                        modifier = Modifier.progressivePageItem(),
-                    )
-                }
-                module == HomeModule.NETEASE_HEARTBEAT -> {
-                    val live = onHome && !retiring
-                    HomeNeteaseHeartbeatCard(
-                        coverUrl = neteaseHeartbeatCoverUrl.takeIf { live },
-                        busy = neteaseHeartbeatBusy && live,
-                        active = activeNeteaseMode == "HEARTBEAT" && live,
-                        playing = activeNeteaseMode == "HEARTBEAT" && playerIsPlaying && live,
-                        enabled = live && !lifted && !editingCards && !neteaseRoamBusy && !neteaseHeartbeatBusy &&
-                            content.discoveryModesSource == MusicSource.NETEASE,
-                        onClick = { if (canOpen() && acceptsHomePlayback) playbackRequest = HomePlaybackRequest.NeteaseHeartbeat },
-                        modifier = Modifier.progressivePageItem(),
-                    )
-                }
-                module == HomeModule.KUGOU_BRUSH -> {
-                    val live = onHome && !retiring
-                    HomeKugouBrushCard(
-                        coverUrl = discoveryCoverUrls["kugou_brush"].takeIf { live },
-                        brushSelection = kugouBrushSelection,
-                        busy = kugouBrushBusy && live,
-                        active = activeDiscoveryModeKey == "KUGOU_BRUSH" && live,
-                        playing = activeDiscoveryModeKey == "KUGOU_BRUSH" && playerIsPlaying && live,
-                        enabled = live && !lifted && !editingCards && !kugouBrushBusy && !kugouGuessBusy,
-                        onStartBrush = { if (canOpen() && acceptsHomePlayback) playbackRequest = HomePlaybackRequest.KugouBrush },
-                        onOpenBrushPicker = {
-                            if (canOpen() && acceptsHomePlayback) {
-                                viewModel.ensureKugouScenes()
-                                showKugouBrushPicker = true
-                            }
-                        },
-                        modifier = Modifier.progressivePageItem(),
-                    )
-                }
-                module == HomeModule.KUGOU_GUESS -> {
-                    val live = onHome && !retiring
-                    HomeKugouGuessCard(
-                        coverUrl = discoveryCoverUrls["kugou_guess"].takeIf { live },
-                        busy = kugouGuessBusy && live,
-                        active = activeDiscoveryModeKey == "KUGOU_GUESS" && live,
-                        playing = activeDiscoveryModeKey == "KUGOU_GUESS" && playerIsPlaying && live,
-                        enabled = live && !lifted && !editingCards && !kugouBrushBusy && !kugouGuessBusy,
-                        onClick = { if (canOpen() && acceptsHomePlayback) playbackRequest = HomePlaybackRequest.KugouGuessLike },
-                        modifier = Modifier.progressivePageItem(),
-                    )
-                }
-                module == HomeModule.QQ_GUESS -> {
-                    val live = onHome && !retiring
-                    HomeQqGuessCard(
-                        coverUrl = discoveryCoverUrls["qq_guess"].takeIf { live },
-                        busy = qqGuessBusy && live,
-                        active = activeDiscoveryModeKey == "QQ_GUESS" && live,
-                        playing = activeDiscoveryModeKey == "QQ_GUESS" && playerIsPlaying && live,
-                        enabled = live && !lifted && !editingCards && !qqGuessBusy && !qqBrushBusy,
-                        onClick = { if (canOpen() && acceptsHomePlayback) playbackRequest = HomePlaybackRequest.QqGuessLike },
-                        modifier = Modifier.progressivePageItem(),
-                    )
-                }
-                module == HomeModule.QQ_BRUSH -> {
-                    val live = onHome && !retiring
-                    HomeQqBrushCard(
-                        coverUrl = discoveryCoverUrls["qq_brush"].takeIf { live },
-                        brushSelection = qqBrushSelection,
-                        busy = qqBrushBusy && live,
-                        active = activeDiscoveryModeKey == "QQ_BRUSH" && live,
-                        playing = activeDiscoveryModeKey == "QQ_BRUSH" && playerIsPlaying && live,
-                        enabled = live && !lifted && !editingCards && !qqGuessBusy && !qqBrushBusy,
-                        onStartBrush = { if (canOpen() && acceptsHomePlayback) playbackRequest = HomePlaybackRequest.QqBrush },
-                        onOpenBrushPicker = { if (canOpen() && acceptsHomePlayback) showQqBrushPicker = true },
-                        modifier = Modifier.progressivePageItem(),
-                    )
-                }
-                module == HomeModule.BODIAN_PRIVATE ||
+                module == HomeModule.NETEASE_ROAM ||
+                    module == HomeModule.NETEASE_HEARTBEAT ||
+                    module == HomeModule.KUGOU_BRUSH ||
+                    module == HomeModule.KUGOU_GUESS ||
+                    module == HomeModule.QQ_GUESS ||
+                    module == HomeModule.QQ_BRUSH ||
+                    module == HomeModule.BODIAN_PRIVATE ||
                     module == HomeModule.BODIAN_FRESH ||
                     module == HomeModule.BODIAN_FAMILIAR ||
                     module == HomeModule.BODIAN_AI_DJ -> {
                     val live = onHome && !retiring
-                    val mode = when (module) {
-                        HomeModule.BODIAN_PRIVATE -> com.songguomusic.app.data.remote.BodianDiscoveryMode.PRIVATE_RECOMMEND
-                        HomeModule.BODIAN_FRESH -> com.songguomusic.app.data.remote.BodianDiscoveryMode.FRESH_EXPLORE
-                        HomeModule.BODIAN_FAMILIAR -> com.songguomusic.app.data.remote.BodianDiscoveryMode.HOT_FAMILIAR
-                        else -> com.songguomusic.app.data.remote.BodianDiscoveryMode.AI_DJ
+                    val baseEnabled = live && !lifted && !editingCards
+                    fun triggerPlayback(req: HomePlaybackRequest) {
+                        if (canOpen() && acceptsHomePlayback) playbackRequest = req
                     }
-                    val activeBodian = com.songguomusic.app.data.remote.BodianDiscoveryMode
-                        .fromPlaylistKey(activeDiscoveryModeKey.takeIf { live })
-                    HomeBodianModeCard(
-                        mode = mode,
-                        coverUrl = discoveryCoverUrls["bodian_${mode.id}"].takeIf { live },
-                        busy = bodianBusyMode == mode && live,
-                        active = activeBodian == mode,
-                        playing = activeBodian == mode && playerIsPlaying,
-                        enabled = live && !lifted && !editingCards && bodianBusyMode == null,
-                        onClick = {
-                            if (canOpen() && acceptsHomePlayback) {
-                                playbackRequest = HomePlaybackRequest.BodianMode(mode)
+                    when (module) {
+                        HomeModule.NETEASE_ROAM -> HomePlatformModeCard(
+                            spec = HomePlatformModeSpec.NETEASE_ROAM,
+                            coverUrl = neteaseRoamCoverUrl.takeIf { live },
+                            busy = neteaseRoamBusy && live,
+                            active = activeNeteaseMode == "FM" && live,
+                            playing = activeNeteaseMode == "FM" && playerIsPlaying && live,
+                            enabled = baseEnabled && !neteaseRoamBusy && !neteaseHeartbeatBusy &&
+                                content.discoveryModesSource == MusicSource.NETEASE,
+                            onClick = { triggerPlayback(HomePlaybackRequest.NeteaseRoam) },
+                            modifier = Modifier.progressivePageItem(),
+                        )
+                        HomeModule.NETEASE_HEARTBEAT -> HomePlatformModeCard(
+                            spec = HomePlatformModeSpec.NETEASE_HEARTBEAT,
+                            coverUrl = neteaseHeartbeatCoverUrl.takeIf { live },
+                            busy = neteaseHeartbeatBusy && live,
+                            active = activeNeteaseMode == "HEARTBEAT" && live,
+                            playing = activeNeteaseMode == "HEARTBEAT" && playerIsPlaying && live,
+                            enabled = baseEnabled && !neteaseRoamBusy && !neteaseHeartbeatBusy &&
+                                content.discoveryModesSource == MusicSource.NETEASE,
+                            onClick = { triggerPlayback(HomePlaybackRequest.NeteaseHeartbeat) },
+                            modifier = Modifier.progressivePageItem(),
+                        )
+                        HomeModule.KUGOU_BRUSH -> HomePlatformModeCard(
+                            spec = HomePlatformModeSpec.KUGOU_BRUSH,
+                            coverUrl = discoveryCoverUrls["kugou_brush"].takeIf { live },
+                            busy = kugouBrushBusy && live,
+                            active = activeDiscoveryModeKey == "KUGOU_BRUSH" && live,
+                            playing = activeDiscoveryModeKey == "KUGOU_BRUSH" && playerIsPlaying && live,
+                            enabled = baseEnabled && !kugouBrushBusy && !kugouGuessBusy,
+                            onClick = { triggerPlayback(HomePlaybackRequest.KugouBrush) },
+                            modeChipLabel = kugouBrushSelection.displayLabel,
+                            onOpenModePicker = {
+                                if (canOpen() && acceptsHomePlayback) {
+                                    viewModel.ensureKugouScenes()
+                                    showKugouBrushPicker = true
+                                }
+                            },
+                            modifier = Modifier.progressivePageItem(),
+                        )
+                        HomeModule.KUGOU_GUESS -> HomePlatformModeCard(
+                            spec = HomePlatformModeSpec.KUGOU_GUESS,
+                            coverUrl = discoveryCoverUrls["kugou_guess"].takeIf { live },
+                            busy = kugouGuessBusy && live,
+                            active = activeDiscoveryModeKey == "KUGOU_GUESS" && live,
+                            playing = activeDiscoveryModeKey == "KUGOU_GUESS" && playerIsPlaying && live,
+                            enabled = baseEnabled && !kugouBrushBusy && !kugouGuessBusy,
+                            onClick = { triggerPlayback(HomePlaybackRequest.KugouGuessLike) },
+                            modifier = Modifier.progressivePageItem(),
+                        )
+                        HomeModule.QQ_GUESS -> HomePlatformModeCard(
+                            spec = HomePlatformModeSpec.QQ_GUESS,
+                            coverUrl = discoveryCoverUrls["qq_guess"].takeIf { live },
+                            busy = qqGuessBusy && live,
+                            active = activeDiscoveryModeKey == "QQ_GUESS" && live,
+                            playing = activeDiscoveryModeKey == "QQ_GUESS" && playerIsPlaying && live,
+                            enabled = baseEnabled && !qqGuessBusy && !qqBrushBusy,
+                            onClick = { triggerPlayback(HomePlaybackRequest.QqGuessLike) },
+                            modifier = Modifier.progressivePageItem(),
+                        )
+                        HomeModule.QQ_BRUSH -> HomePlatformModeCard(
+                            spec = HomePlatformModeSpec.QQ_BRUSH,
+                            coverUrl = discoveryCoverUrls["qq_brush"].takeIf { live },
+                            busy = qqBrushBusy && live,
+                            active = activeDiscoveryModeKey == "QQ_BRUSH" && live,
+                            playing = activeDiscoveryModeKey == "QQ_BRUSH" && playerIsPlaying && live,
+                            enabled = baseEnabled && !qqGuessBusy && !qqBrushBusy,
+                            onClick = { triggerPlayback(HomePlaybackRequest.QqBrush) },
+                            modeChipLabel = qqBrushSelection.label,
+                            onOpenModePicker = { if (canOpen() && acceptsHomePlayback) showQqBrushPicker = true },
+                            modifier = Modifier.progressivePageItem(),
+                        )
+                        else -> {
+                            val mode = when (module) {
+                                HomeModule.BODIAN_PRIVATE -> com.songguomusic.app.data.remote.BodianDiscoveryMode.PRIVATE_RECOMMEND
+                                HomeModule.BODIAN_FRESH -> com.songguomusic.app.data.remote.BodianDiscoveryMode.FRESH_EXPLORE
+                                HomeModule.BODIAN_FAMILIAR -> com.songguomusic.app.data.remote.BodianDiscoveryMode.HOT_FAMILIAR
+                                else -> com.songguomusic.app.data.remote.BodianDiscoveryMode.AI_DJ
                             }
-                        },
-                        modifier = Modifier.progressivePageItem(),
-                    )
+                            val activeBodian = com.songguomusic.app.data.remote.BodianDiscoveryMode
+                                .fromPlaylistKey(activeDiscoveryModeKey.takeIf { live })
+                            HomePlatformModeCard(
+                                spec = HomePlatformModeSpec.forBodian(mode),
+                                coverUrl = discoveryCoverUrls["bodian_${mode.id}"].takeIf { live },
+                                busy = bodianBusyMode == mode && live,
+                                active = activeBodian == mode,
+                                playing = activeBodian == mode && playerIsPlaying,
+                                enabled = baseEnabled && bodianBusyMode == null,
+                                onClick = { triggerPlayback(HomePlaybackRequest.BodianMode(mode)) },
+                                modifier = Modifier.progressivePageItem(),
+                            )
+                        }
+                    }
                 }
                 module == HomeModule.PLUGIN_RECOMMENDATIONS -> {
                     val plugin = content.plugin

@@ -142,3 +142,47 @@ internal fun lyricWordHaloStrength(word: LyricWord, positionMs: Double): Float {
     val release = smoothLight((length - dt) / minOf(300f, length * .38f))
     return attack * release * smoothLight((length - 160f) / 460f)
 }
+
+/**
+ * Apple Music-style rolling-wave post-release settle window (ms).
+ * Normal sung syllables get a graceful ~220 ms wave settle so adjacent words ripple continuously;
+ * sustained notes extend smoothly up to 420 ms, while ultra-rapid rap (<=105 ms) stays razor crisp.
+ */
+internal fun lyricWordTailMs(durationMs: Long): Float =
+    if (durationMs <= 105L) 0f else 190f + 230f * smoothLight((durationMs - 105f) / 515f)
+
+/** Dynamic sweep feather: crisp on rapid rap syllables, velvety Apple Music liquid sweep on sustains. */
+internal fun lyricWordDynamicFeather(baseFeatherPx: Float, durationMs: Long): Float =
+    baseFeatherPx * (0.52f + 0.82f * smoothLight((durationMs - 80f) / 400f))
+
+/**
+ * Faithful-tempo phrasing sweep shared by AGSL, Canvas fallback, and Cover single-line preview.
+ * Keeps a whisper margin-clear ease (~10% on single CJK sustains, ~5% on long multi-char words)
+ * so the advancing light wave tracks the exact real duration of every note.
+ */
+internal fun lyricWordExpressiveCoverage(
+    word: LyricWord,
+    positionMs: Double,
+    singleGlyphOnset: Int = 0,
+): Float {
+    val phase = lyricWordProgress(word, positionMs)
+    if (phase <= 0f || phase >= 1f) return phase
+    val attack = smoothLight((positionMs - word.timeMs).toFloat() / minOf(155f, word.durationMs * .28f))
+    val boost = if (singleGlyphOnset > 0) {
+        (singleGlyphOnset / 255f) * 0.28f
+    } else if (word.durationMs > 380L) {
+        0.055f * smoothLight((word.durationMs - 380f) / 520f)
+    } else {
+        0f
+    }
+    return if (boost <= 0f) phase else phase + (1f - phase) * boost * attack
+}
+
+/** Smooth cosine-damped post-release settle envelope after a syllable finishes singing (0..1). */
+internal fun lyricWordPostReleaseTail(word: LyricWord, positionMs: Double): Float {
+    val tail = lyricWordTailMs(word.durationMs)
+    if (tail <= 1f) return 0f
+    val over = (positionMs - (word.timeMs + word.durationMs)).toFloat()
+    if (over < 0f || over >= tail) return 0f
+    return (0.5 * (1.0 + kotlin.math.cos(Math.PI * (over / tail)))).toFloat().coerceIn(0f, 1f)
+}

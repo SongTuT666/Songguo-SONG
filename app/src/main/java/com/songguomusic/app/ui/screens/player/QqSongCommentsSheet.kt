@@ -34,44 +34,31 @@ internal fun QqSongCommentsSheet(
     onToggleFavorite: () -> Unit,
     viewModel: QqCommentsViewModel = hiltViewModel(),
 ) {
-    val songKey = song.platformRowKey()
-    DisposableEffect(viewModel, songKey) {
-        viewModel.open(song)
-        onDispose { viewModel.close(songKey) }
-    }
     val current by viewModel.state.collectAsStateWithLifecycle()
-    val state = current.takeIf { it.songKey == songKey }
+    val state = current.takeIf { it.songKey == song.platformRowKey() }
     val feed = state?.feed
-    key(songKey) {
-        NeteaseCommentsSheet(
-            song = song,
-            comments = feed?.comments.orEmpty(),
-            totalCount = feed?.total,
-            sort = NeteaseCommentSort.LATEST,
-            availableSorts = listOf(NeteaseCommentSort.LATEST),
-            initialLoading = feed == null && state?.loading != false,
-            loadingMore = feed != null && state?.loading == true,
-            hasMore = feed?.next != null,
-            posting = false,
-            errorMessage = state?.error.takeIf { feed == null },
-            paginationErrorMessage = state?.error.takeIf { feed != null },
-            replyThreads = emptyMap(),
-            isLoggedIn = false,
-            isFavorite = isFavorite,
-            glassColor = glassColor,
-            onDismiss = onDismiss,
-            onSortSelected = {},
-            onLoadMore = { viewModel.load(song) },
-            onSendComment = null,
-            onToggleLike = null,
-            onLoadReplies = null,
-            onLoadMoreReplies = null,
-            onToggleFavorite = onToggleFavorite,
-            lazyVoicePlayer = true,
-            providerName = "QQ 音乐",
-            onRetryInitial = { viewModel.load(song) },
-        )
-    }
+    SimplePlatformCommentsSheet(
+        song = song,
+        ownerKey = viewModel,
+        providerName = "QQ 音乐",
+        sort = NeteaseCommentSort.LATEST,
+        comments = feed?.comments.orEmpty(),
+        totalCount = feed?.total,
+        hasFeed = feed != null,
+        loading = if (feed == null) state?.loading != false else state?.loading == true,
+        hasMore = feed?.next != null,
+        posting = false,
+        error = state?.error,
+        isLoggedIn = false,
+        isFavorite = isFavorite,
+        glassColor = glassColor,
+        onOpen = { viewModel.open(song) },
+        onClose = { viewModel.close(it) },
+        onDismiss = onDismiss,
+        onLoadMore = { viewModel.load(song) },
+        onRetryInitial = { viewModel.load(song) },
+        onToggleFavorite = onToggleFavorite,
+    )
 }
 
 internal data class QqCommentsUiState(

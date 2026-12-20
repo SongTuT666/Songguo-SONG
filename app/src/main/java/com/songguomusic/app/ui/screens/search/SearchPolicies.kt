@@ -140,6 +140,60 @@ internal class SearchRequestDebouncer<K>(private val waitMs: Long = 350L) {
     }
 }
 
+internal data class SearchSourceOption(
+    val source: MusicSource,
+    val pluginId: String? = null,
+    val pluginName: String? = null,
+) {
+    val selectionKey: String
+        get() = if (source == MusicSource.PLUGIN && !pluginId.isNullOrBlank()) {
+            "plugin:$pluginId"
+        } else {
+            "builtin:${source.name}"
+        }
+
+    val displayName: String
+        get() = if (source == MusicSource.PLUGIN) pluginName ?: source.displayName else source.displayName
+}
+
+internal fun buildSearchSourceOptions(
+    onlyCurrentSource: Boolean,
+    browsingSelection: String?,
+    installedPlugins: List<InstalledMusicPlugin> = emptyList(),
+    searchablePlugins: List<InstalledMusicPlugin> = emptyList(),
+    fallbackSelection: String? = null,
+): List<SearchSourceOption> {
+    val allOptions = buildList {
+        for (source in searchSourceOptions) {
+            if (source == MusicSource.PLUGIN) continue
+            if (source == MusicSource.LOCAL) {
+                for (plugin in searchablePlugins.distinctBy { it.manifest.id }) {
+                    add(
+                        SearchSourceOption(
+                            source = MusicSource.PLUGIN,
+                            pluginId = plugin.manifest.id,
+                            pluginName = plugin.manifest.name,
+                        ),
+                    )
+                }
+            }
+            add(SearchSourceOption(source))
+        }
+    }
+    if (!onlyCurrentSource) return allOptions
+
+    val targetKey = browsingSelection ?: fallbackSelection
+    if (targetKey != null) {
+        allOptions.firstOrNull { it.selectionKey == targetKey }?.let { return listOf(it) }
+        val pluginId = targetKey.takeIf { it.startsWith("plugin:") }?.removePrefix("plugin:")
+        if (!pluginId.isNullOrBlank()) {
+            val pluginName = installedPlugins.firstOrNull { it.manifest.id == pluginId }?.manifest?.name
+            return listOf(SearchSourceOption(MusicSource.PLUGIN, pluginId, pluginName))
+        }
+    }
+    return listOf(allOptions.firstOrNull() ?: SearchSourceOption(MusicSource.NETEASE))
+}
+
 internal data class SearchSourceScope(
     val source: MusicSource,
     val browsingSelection: String? = null,
@@ -148,6 +202,13 @@ internal data class SearchSourceScope(
     val plugin: PluginAppSource? = null,
     val unavailableMessage: String? = null,
 ) {
+    val selectionKey: String
+        get() = if (source == MusicSource.PLUGIN && !pluginId.isNullOrBlank()) {
+            "plugin:$pluginId"
+        } else {
+            "builtin:${source.name}"
+        }
+
     val pluginScope: String?
         get() = plugin?.let { "${it.id}\u0000${it.scope}\u0000${it.contentHash}" }
 
@@ -159,18 +220,27 @@ internal data class SearchSourceScope(
 }
 
 internal fun resolveSearchSourceScope(
-    selection: String?,
-    remembered: MusicSource,
-    availableSources: List<MusicSource>,
+    selectedSearchSelection: String?,
+    browsingSelection: String?,
+    availableOptions: List<SearchSourceOption>,
     installedPlugins: List<InstalledMusicPlugin>,
     searchablePlugins: Set<String>,
-    activePlugin: PluginAppSource?,
+    pluginSnapshots: Map<String, PluginAppSource>,
 ): SearchSourceScope {
-    val pluginId = selection?.takeIf { it.startsWith("plugin:") }?.substringAfter(':')
-    if (pluginId != null) {
+    val chosen = selectedSearchSelection?.let { key ->
+        availableOptions.firstOrNull { it.selectionKey == key }
+    } ?: browsingSelection?.let { key ->
+        availableOptions.firstOrNull { it.selectionKey == key }
+    } ?: availableOptions.firstOrNull()
+        ?: SearchSourceOption(MusicSource.NETEASE)
+
+    if (chosen.source == MusicSource.PLUGIN && !chosen.pluginId.isNullOrBlank()) {
+        val pluginId = chosen.pluginId
         val installed = installedPlugins.firstOrNull { it.manifest.id == pluginId }
-        val name = installed?.manifest?.name ?: "此插件音源"
-        val target = activePlugin?.takeIf { it.id == pluginId && it.contentHash == installed?.contentHash }
+        val name = installed?.manifest?.name ?: chosen.pluginName ?: "此插件音源"
+        val target = pluginSnapshots[pluginId]?.takeIf {
+            it.id == pluginId && it.contentHash == installed?.contentHash
+        }
         val unavailable = when {
             installed == null -> "${name}暂不可用"
             !installed.enabled -> "${name}已停用，请在音源管理中开启"
@@ -179,22 +249,21 @@ internal fun resolveSearchSourceScope(
             target == null -> "正在准备${name}，请稍候"
             else -> null
         }
-        return SearchSourceScope(MusicSource.PLUGIN, selection, pluginId, name, target, unavailable)
-    }
-
-    val builtin = selection?.takeIf { it.startsWith("builtin:") }?.let { key ->
-        searchSourceOptions.firstOrNull { it != MusicSource.PLUGIN && it.name == key.substringAfter(':') }
-    }
-    return if (builtin == null) {
-        SearchSourceScope(fallbackSearchSource(remembered, availableSources))
-    } else {
-        SearchSourceScope(
-            source = builtin,
-            browsingSelection = selection,
-            unavailableMessage = if (builtin in availableSources) null
-                else "请先登录${builtin.displayName}后再搜索",
+        return SearchSourceScope(
+            source = MusicSource.PLUGIN,
+            browsingSelection = chosen.selectionKey,
+            pluginId = pluginId,
+            pluginName = name,
+            plugin = target,
+            unavailableMessage = unavailable,
         )
     }
+
+    return SearchSourceScope(
+        source = chosen.source,
+        browsingSelection = chosen.selectionKey,
+        unavailableMessage = null,
+    )
 }
 
 internal data class SearchSourceIconPose(val scaleX: Float, val scaleY: Float, val offsetYDp: Float)
@@ -209,6 +278,60 @@ internal fun searchSourceIconPose(progress: Float): SearchSourceIconPose {
         scaleX = size + .19f * rebound,
         scaleY = size + .15f * rebound,
         offsetYDp = 4f * (1f - arrival) - 1.5f * rebound,
+    )
+}
+
+internal data class SearchSourceTrayItemPose(
+    val translationXPx: Float,
+    val scaleX: Float,
+    val scaleY: Float,
+    val alpha: Float,
+)
+
+/**
+ * Smoothly fades out the left-side search icon and query/placeholder text early during the
+ * rightward-anchored source tray expansion so the popping icons never collide with text.
+ */
+internal fun searchSourceTrayLeftContentAlpha(expandProgress: Float): Float {
+    val t = (1f - (expandProgress.coerceIn(0f, 1f) / 0.42f)).coerceIn(0f, 1f)
+    return t * t * (3f - 2f * t)
+}
+
+/**
+ * Computes each platform mark's spring-driven leftward pop-out pose inside the search capsule.
+ * The active mark stays anchored on the right (`distanceFromRight == 0`) while other marks fan
+ * out leftward with elastic overshoot and settle cleanly back into their slots.
+ */
+internal fun searchSourceTrayItemPose(
+    expandProgress: Float,
+    distanceFromRight: Int,
+    slotStepPx: Float,
+): SearchSourceTrayItemPose {
+    if (distanceFromRight <= 0) {
+        val overshoot = (expandProgress - 1f).coerceAtLeast(0f)
+        val pulse = 1f + 0.55f * overshoot
+        return SearchSourceTrayItemPose(
+            translationXPx = 0f,
+            scaleX = pulse,
+            scaleY = 1f + 0.35f * overshoot,
+            alpha = 1f,
+        )
+    }
+    val leadDelay = ((distanceFromRight - 1).coerceAtLeast(0) * 0.032f).coerceAtMost(0.18f)
+    val clamped = expandProgress.coerceIn(0f, 1f)
+    val travel = ((clamped - leadDelay) / (1f - leadDelay)).coerceIn(0f, 1f)
+    // Preserve the spring's natural overshoot while gently damping far-left travel so the
+    // leftmost platform icon bounces visibly without colliding with the capsule's left edge.
+    val damping = 1f / (1f + 0.24f * distanceFromRight)
+    val overshoot = (expandProgress - 1f).coerceAtLeast(0f) * damping
+    val undershoot = expandProgress.coerceAtMost(0f) * damping
+    val effective = travel + overshoot + undershoot
+    val alpha = (travel / 0.34f).coerceIn(0f, 1f)
+    return SearchSourceTrayItemPose(
+        translationXPx = (1f - effective) * (distanceFromRight * slotStepPx),
+        scaleX = (0.44f + 0.56f * travel + 0.65f * overshoot).coerceAtLeast(0.35f),
+        scaleY = (0.44f + 0.56f * travel + 0.42f * overshoot).coerceAtLeast(0.35f),
+        alpha = alpha,
     )
 }
 

@@ -152,6 +152,7 @@ import com.songguomusic.app.data.model.playbackQualityCap
 import com.songguomusic.app.data.model.resolvedPlaybackQuality
 import com.songguomusic.app.data.model.supportsPlaybackQuality
 import com.songguomusic.app.data.model.unavailablePlaybackQualities
+import com.songguomusic.app.lyrics.AcousticLyricTimingRefiner
 import com.songguomusic.app.lyrics.CoverSingleLineLyricPreview
 import com.songguomusic.app.lyrics.LyricMatchControls
 import com.songguomusic.app.lyrics.LyricsStage
@@ -472,6 +473,7 @@ fun NowPlayingScreen(
     val lyricsLoading = lyricsSongKey != null && (!lyricsMatchSong || lyricsState.loading)
     val lyricsEnrichmentPending = lyricsMatchSong && lyricsState.enrichmentPending
     val showLyricsTranslation by viewModel.showLyricsTranslation.collectAsStateWithLifecycle()
+    val acousticLyricRefinementEnabled by viewModel.acousticLyricRefinementEnabled.collectAsStateWithLifecycle()
     val globalOffset by viewModel.lyricsOffsetMs.collectAsStateWithLifecycle()
     val trackTiming by viewModel.playerTiming.collectAsStateWithLifecycle()
     val trackOffset = if (trackTiming.first == lyricsSongKey) trackTiming.second else 0L
@@ -614,13 +616,16 @@ fun NowPlayingScreen(
     } else {
         0.68f
     }
-    val windowFocused = androidx.compose.ui.platform.LocalWindowInfo.current.isWindowFocused
     val lyricsLifecycle = LocalLifecycleOwner.current.lifecycle
     val lyricsLifecycleState by lyricsLifecycle.currentStateAsState()
-    val visibleLyrics = showLyrics && windowFocused && lyricsLifecycleState.isAtLeast(Lifecycle.State.RESUMED) &&
+    // Gate on Activity RESUMED lifecycle rather than transient LocalWindowInfo.isWindowFocused:
+    // system overlays like ColorOS screenshot preview, volume HUD, or notification pills steal
+    // window focus for 3-5 s while the lyrics page remains fully visible — previously dropping
+    // the 120 Hz lyric clock to 2 fps and resetting SongVocalCurve mid-song.
+    val lyricsResumed = lyricsLifecycleState.isAtLeast(Lifecycle.State.RESUMED)
+    val visibleLyrics = showLyrics && lyricsResumed &&
         !showCommentsSheet && !showTimerSheet && addTarget == null
-    val visibleCoverLyric = upperStage == PlayerUpperStage.ARTWORK && windowFocused &&
-        lyricsLifecycleState.isAtLeast(Lifecycle.State.RESUMED) &&
+    val visibleCoverLyric = upperStage == PlayerUpperStage.ARTWORK && lyricsResumed &&
         !showCommentsSheet && !showTimerSheet && addTarget == null &&
         !lyrics?.lines.isNullOrEmpty() && !lyricsLoading
     val bridgeScope = androidx.compose.runtime.rememberCoroutineScope()
@@ -630,8 +635,12 @@ fun NowPlayingScreen(
     val readCoverLyricFrames = visibleCoverLyric && isPlaying
     val readClockFrames = readLyricFrames || readCoverLyricFrames
     val canAlign = showLyrics && score?.canAlign == true
-    val lighting = rememberSongVocalCurve(song,
-        visibleLyrics && !lyrics?.lines.isNullOrEmpty(), canAlign, illumination = motion.spatialMotionEnabled)
+    val lighting = rememberSongVocalCurve(
+        song,
+        (visibleLyrics || visibleCoverLyric) && !lyrics?.lines.isNullOrEmpty(),
+        canAlign,
+        illumination = motion.spatialMotionEnabled || acousticLyricRefinementEnabled,
+    )
     val curveBlend = remember(lyricsSongKey) { Animatable(0f) }
     LaunchedEffect(lighting, curveBlend) {
         curveBlend.snapTo(0f)
@@ -677,19 +686,57 @@ fun NowPlayingScreen(
         canAlign && visibleLyrics && lyricsSongKey == song?.stableKey,
         allowNewWork = bridge.rows == null,
     )
-    // Tier-3 universal word-by-word fallback: once Tier-2 cross-source KRC/QRC lookup finishes,
-    // any remaining line-only / estimated lines receive 50Hz vocal-curve-guided rhythmic word
-    // timings without overwriting native or CTC-aligned lines.
-    val effectiveAlignment = remember(score, alignment, lighting?.curve, durationMs, song?.durationMs, lyricsEnrichmentPending) {
-        val doc = score?.document ?: return@remember alignment
-        if (lyricsEnrichmentPending) return@remember alignment
+    // Layer 2 (50 Hz Acoustic Refiner for native/CTC lyrics) + Layer 3 (Onset + Sustain DP fallback
+    // for remaining line-only / estimated lines), computed off the Main thread on Dispatchers.Default
+    // so 120 Hz singing frames never stutter when vocal telemetry arrives.
+    val acousticAndFallback by androidx.compose.runtime.produceState<
+        Pair<com.songguomusic.app.lyrics.alignment.AlignedPage?, Pair<com.songguomusic.app.lyrics.alignment.AlignedPage, com.songguomusic.app.lyrics.AcousticRefinementSummary>?>
+    >(
+        initialValue = alignment to null,
+        keys = arrayOf(score, alignment, lighting?.curve, durationMs, song?.durationMs, lyricsEnrichmentPending, acousticLyricRefinementEnabled),
+    ) {
+        val doc = score?.document
+        if (doc == null || lyricsEnrichmentPending) {
+            value = alignment to null
+            return@produceState
+        }
+        // Clear any stale overlay from a previous song/document immediately before background work.
+        if (value.first?.original !== doc) {
+            value = alignment to null
+        }
+        val trackDur = durationMs.takeIf { it > 0L } ?: song?.durationMs ?: 0L
+        val curve = lighting?.curve
         val baseDisplay = alignment?.takeIf { it.original === doc }?.display ?: doc
-        VocalGuidedWordTiming.buildOverlay(
-            original = doc,
-            baseDisplay = baseDisplay,
-            curve = lighting?.curve,
-            trackDurationMs = durationMs.takeIf { it > 0L } ?: song?.durationMs ?: 0L,
-        ) ?: alignment
+        val computed = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Default) {
+            val refinedPair = if (acousticLyricRefinementEnabled && curve != null) {
+                AcousticLyricTimingRefiner.buildOverlay(
+                    original = doc,
+                    baseDisplay = baseDisplay,
+                    curve = curve,
+                    trackDurationMs = trackDur,
+                )
+            } else null
+            val afterRefinePage = refinedPair?.first ?: alignment
+            val afterRefineDisplay = afterRefinePage?.takeIf { it.original === doc }?.display ?: doc
+            val fallbackPage = VocalGuidedWordTiming.buildOverlay(
+                original = doc,
+                baseDisplay = afterRefineDisplay,
+                curve = curve,
+                trackDurationMs = trackDur,
+            )
+            (fallbackPage ?: afterRefinePage) to refinedPair
+        }
+        value = computed
+    }
+    val effectiveAlignment = acousticAndFallback.first?.takeIf { it.original === score?.document } ?: alignment
+    val acousticRefinementPair = acousticAndFallback.second?.takeIf { it.first.original === score?.document }
+    val acousticSummaryBadge = acousticRefinementPair?.second?.compactBadge()
+    LaunchedEffect(lyricsSongKey, acousticRefinementPair) {
+        val key = lyricsSongKey ?: return@LaunchedEffect
+        val refinedDoc = acousticRefinementPair?.first?.display ?: return@LaunchedEffect
+        if (acousticRefinementPair.second.changed) {
+            viewModel.publishRefinedSystemLyrics(key, refinedDoc)
+        }
     }
     val bridgeSong = remember(score, trackOffset, trackTiming.first, lyricsSongKey, showLyrics, effectiveAlignment) {
         if (showLyrics && score != null && trackTiming.first == lyricsSongKey) {
@@ -1190,16 +1237,47 @@ fun NowPlayingScreen(
                                     if (live) lyricPositionMs() else sheet.lastPositionMs.toLong()
                                 }
                             }
-                            val timingControls = remember(globalOffset, live, canAlign, lyricsSongKey, viewModel) {
-                                PlayerTimingControls(globalOffset, live && canAlign) { global, delta ->
+                            val timingControls = remember(
+                                globalOffset, live, canAlign, lyricsSongKey, viewModel,
+                                acousticLyricRefinementEnabled, acousticSummaryBadge,
+                            ) {
+                                PlayerTimingControls(
+                                    globalMs = globalOffset,
+                                    canAlign = live && canAlign,
+                                    acousticRefinementEnabled = acousticLyricRefinementEnabled,
+                                    acousticSummaryBadge = if (live) acousticSummaryBadge else null,
+                                    onAcousticRefinementChange = viewModel::setAcousticLyricRefinementEnabled,
+                                ) { global, delta ->
                                     if (global) viewModel.adjustPlayerTiming(null, delta)
                                     else if (live && lyricsSongKey != null) viewModel.adjustPlayerTiming(lyricsSongKey, delta)
                                 }
                             }
-                            val vocalGainReader = remember(lighting, curveBlend, live, lyricOffsetMs) {
+                            // Lightweight real-time PCM vocal-energy breathing fallback while the separated
+                            // 50 Hz SongVocalCurve is still warming up; automatically unsubscribes once curve is ready.
+                            val livePcmVocalGain = remember(lyricsSongKey) { floatArrayOf(1f) }
+                            LaunchedEffect(visibleLyrics, isPlaying, lighting == null, lyricsSongKey) {
+                                if (!visibleLyrics || !isPlaying || lighting != null) {
+                                    livePcmVocalGain[0] = 1f
+                                    return@LaunchedEffect
+                                }
+                                viewModel.audioEnergyFeatures.collect { features ->
+                                    val e = features.energy.coerceIn(0f, 1f)
+                                    val target = 0.88f + 0.36f * e
+                                    livePcmVocalGain[0] += (target - livePcmVocalGain[0]) * 0.22f
+                                }
+                            }
+                            val vocalGainReader = remember(lighting, curveBlend, live, lyricOffsetMs, livePcmVocalGain) {
                                 { positionMs: Double ->
-                                    if (lighting == null || !live) 1f else
-                                        1f + (lighting.light(positionMs - lyricOffsetMs) - 1f) * curveBlend.value
+                                    if (!live) {
+                                        1f
+                                    } else if (lighting == null) {
+                                        livePcmVocalGain[0]
+                                    } else {
+                                        val blend = curveBlend.value.coerceIn(0f, 1f)
+                                        val fallback = livePcmVocalGain[0]
+                                        val stem = lighting.light(positionMs - lyricOffsetMs)
+                                        fallback + (stem - fallback) * blend
+                                    }
                                 }
                             }
                             val onLyricSeek = remember(sheet, lyricRequest, viewModel, lyricFramePositionExact, lyricFramePositionDiscrete, lyricClock) {
@@ -1443,146 +1521,19 @@ fun NowPlayingScreen(
     }
 
     }
-    if (showTimerSheet) {
-        SleepTimerSheet(
-            timerState = sleepTimerState,
-            glassColor = playerGlassColor,
-            activeTint = SoftLiquidActiveTint,
-            onSetTimer = { minutes, finishCurrentTrack ->
-                viewModel.setSleepTimer(minutes, finishCurrentTrack)
-            },
-            onCancelTimer = {
-                viewModel.setSleepTimer(null)
-            },
-            onFinishCurrentTrackChange = viewModel::setSleepTimerFinishCurrentTrack,
-            onDismiss = { showTimerSheet = false },
-        )
-    }
-
-    val commentsSong = song
-    if (showCommentsSheet && commentsSong?.source == MusicSource.QQ) {
-        QqSongCommentsSheet(
-            song = commentsSong,
-            glassColor = playerGlassColor,
-            isFavorite = favorite?.liked,
-            onDismiss = { showCommentsSheet = false },
-            onToggleFavorite = { viewModel.togglePlayerFavorite(commentsSong, favorite) },
-        )
-    } else if (showCommentsSheet && commentsSong?.source == MusicSource.KUGOU) {
-        KugouSongCommentsSheet(
-            song = commentsSong,
-            glassColor = playerGlassColor,
-            isFavorite = favorite?.liked,
-            onDismiss = { showCommentsSheet = false },
-            onToggleFavorite = { viewModel.togglePlayerFavorite(commentsSong, favorite) },
-            rasterizeRepliesBackdrop = true,
-        )
-    } else if (showCommentsSheet && commentsSong?.source == MusicSource.QISHUI) {
-        QishuiSongCommentsSheet(
-            song = commentsSong,
-            glassColor = playerGlassColor,
-            isFavorite = favorite?.liked,
-            onDismiss = { showCommentsSheet = false },
-            onToggleFavorite = { viewModel.togglePlayerFavorite(commentsSong, favorite) },
-        )
-    } else if (showCommentsSheet && commentsSong?.source == MusicSource.BODIAN) {
-        BodianSongCommentsSheet(
-            song = commentsSong,
-            glassColor = playerGlassColor,
-            isFavorite = favorite?.liked,
-            onDismiss = { showCommentsSheet = false },
-            onToggleFavorite = { viewModel.togglePlayerFavorite(commentsSong, favorite) },
-        )
-    } else if (showCommentsSheet && commentsSong?.source == MusicSource.NETEASE) {
-        val commentsUiState = viewModel.commentsUiState.collectAsStateWithLifecycle()
-        val neteaseLoggedIn = viewModel.neteaseLoggedIn.collectAsStateWithLifecycle()
-        NowPlayingNeteaseCommentStateReader(
-            commentsSong = commentsSong,
-            viewModel = viewModel,
-            commentState = commentsUiState,
-            loginState = neteaseLoggedIn,
-            isFavorite = favorite?.liked,
-            glassColor = playerGlassColor,
-            onDismiss = { showCommentsSheet = false },
-            onToggleFavorite = { viewModel.togglePlayerFavorite(commentsSong, favorite) },
-        )
-    }
-
-    addTarget?.let { target ->
-        if (target.isLocal) {
-            val playlists by viewModel.playlists.collectAsStateWithLifecycle()
-            AddToPlaylistDialog(
-                playlists = playlists,
-                onAddTo = { id -> viewModel.addToPlaylist(id, target.id); addTarget = null },
-                onCreateAndAdd = { name -> viewModel.createAndAdd(name, target.id); addTarget = null },
-                onDismiss = { addTarget = null },
-                song = target,
-                glassColor = playerGlassColor,
-            )
-        } else {
-            PlayerCloudPlaylistDialog(
-                song = target,
-                glassColor = playerGlassColor,
-                viewModel = viewModel,
-                onDismiss = { addTarget = null },
-            )
-        }
-    }
-}
-
-@Composable
-private fun NowPlayingNeteaseCommentStateReader(
-    commentsSong: Song,
-    viewModel: NowPlayingViewModel,
-    commentState: State<NeteaseCommentsUiState>,
-    loginState: State<Boolean>,
-    isFavorite: Boolean?,
-    glassColor: Color,
-    onDismiss: () -> Unit,
-    onToggleFavorite: () -> Unit,
-) {
-    val commentsUiState by commentState
-    val neteaseLoggedIn by loginState
-    val stateMatchesSong = commentsUiState.songKey == commentsSong.stableKey
-    NeteaseCommentsSheet(
-        song = commentsSong,
+    PlayerAuxiliarySheets(
+        song = song,
+        favorite = favorite,
+        sleepTimerState = sleepTimerState,
+        showTimerSheet = showTimerSheet,
+        showCommentsSheet = showCommentsSheet,
+        addTarget = addTarget,
+        glassColor = playerGlassColor,
+        viewModel = viewModel,
+        onDismissTimer = { showTimerSheet = false },
+        onDismissComments = { showCommentsSheet = false },
+        onDismissAddTarget = { addTarget = null },
         rasterizeRepliesBackdrop = true,
-        lazyVoicePlayer = true,
-        comments = if (stateMatchesSong) commentsUiState.comments else emptyList(),
-        totalCount = if (stateMatchesSong) commentsUiState.totalCount else 0L,
-        sort = commentsUiState.sort,
-        initialLoading = !stateMatchesSong || commentsUiState.initialLoading,
-        loadingMore = stateMatchesSong && commentsUiState.loadingMore,
-        hasMore = stateMatchesSong && commentsUiState.hasMore,
-        posting = stateMatchesSong && commentsUiState.posting,
-        postedRevision = if (stateMatchesSong) commentsUiState.postedRevision else 0,
-        errorMessage = commentsUiState.errorMessage.takeIf { stateMatchesSong },
-        paginationErrorMessage = commentsUiState.paginationErrorMessage.takeIf { stateMatchesSong },
-        replyThreads = if (stateMatchesSong) commentsUiState.replyThreads else emptyMap(),
-        isLoggedIn = neteaseLoggedIn,
-        isFavorite = isFavorite,
-        glassColor = glassColor,
-        onDismiss = onDismiss,
-        onSortSelected = { viewModel.selectCommentSort(commentsSong, it) },
-        onLoadMore = { viewModel.loadMoreComments(commentsSong) },
-        onSendComment = { content, replyToCommentId, replyThreadRootCommentId ->
-            viewModel.sendComment(
-                song = commentsSong,
-                content = content,
-                replyToCommentId = replyToCommentId,
-                replyThreadRootCommentId = replyThreadRootCommentId,
-            )
-        },
-        onToggleLike = { comment ->
-            if (neteaseLoggedIn) viewModel.toggleCommentLike(commentsSong, comment.id)
-        },
-        onLoadReplies = { commentId ->
-            viewModel.loadCommentReplies(commentsSong, commentId)
-        },
-        onLoadMoreReplies = { commentId ->
-            viewModel.loadMoreCommentReplies(commentsSong, commentId)
-        },
-        onToggleFavorite = onToggleFavorite,
     )
 }
 

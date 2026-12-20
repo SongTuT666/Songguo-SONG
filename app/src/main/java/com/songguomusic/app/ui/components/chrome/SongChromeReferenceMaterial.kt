@@ -592,280 +592,51 @@ half4 main(float2 coord) {
 }
 """
 
-/** Per-modifier-instance single-slot RenderEffect cache (main-thread draw confined). */
+/** Per-modifier-instance single-slot RenderEffect cache (main-thread draw confined, zero per-frame allocation). */
 private class ChromeReferenceEffectCache {
     private var effect: androidx.compose.ui.graphics.RenderEffect? = null
     private var baseEffect: androidx.compose.ui.graphics.RenderEffect? = null
-    private var blurRadius = Float.NaN
-    private var width = Float.NaN
-    private var height = Float.NaN
-    private var originX = Float.NaN
-    private var originY = Float.NaN
-    private var topLeft = Float.NaN
-    private var topRight = Float.NaN
-    private var bottomRight = Float.NaN
-    private var bottomLeft = Float.NaN
-    private var bevelPx = Float.NaN
-    private var refractionPx = Float.NaN
-    private var rimWidthX = Float.NaN
-    private var rimWidthY = Float.NaN
-    private var rimLightX = Float.NaN
-    private var rimLightY = Float.NaN
-    private var rimLightZ = Float.NaN
-    private var rimStrength = Float.NaN
-    private var magnification = Float.NaN
-    private var bulge = Float.NaN
-    private var dispersion = Float.NaN
-    private var dark = false
-    private var fixedAppearance = false
-    private var high = false
-    private var washLight = Float.NaN
-    private var washDark = Float.NaN
-    private var adaptation = Float.NaN
-    private var protectFg = false
     private var appearanceState: BitmapShader? = null
     private var stateGeneration = -1L
-    private var stateRow = Float.NaN
-    private var protEdgeX = Float.NaN
-    private var protEdgeY = Float.NaN
-    private var fusionEnabled = false
-    private var fusionAx = Float.NaN
-    private var fusionAy = Float.NaN
-    private var fusionAr = Float.NaN
-    private var fusionBx = Float.NaN
-    private var fusionBy = Float.NaN
-    private var fusionBr = Float.NaN
-    private var fusionSmooth = Float.NaN
-    private var accountFusionEnabled = false
-    private var accountBoxX = Float.NaN
-    private var accountBoxY = Float.NaN
-    private var accountBoxHalfW = Float.NaN
-    private var accountBoxHalfH = Float.NaN
-    private var accountCornerRadius = Float.NaN
-    private var accountCircleX = Float.NaN
-    private var accountCircleY = Float.NaN
-    private var accountCircleR = Float.NaN
-    private var accountSmooth = Float.NaN
+    private var flags = 0
+    private val stored = FloatArray(42) { Float.NaN }
+    val scratch = FloatArray(42)
+    private var pBase: androidx.compose.ui.graphics.RenderEffect? = null
+    private var pState: BitmapShader? = null
+    private var pGen = 0L
+    private var pFlags = 0
 
-    fun match(
+    fun matchPending(
         baseEffect: androidx.compose.ui.graphics.RenderEffect?,
-        blurRadius: Float,
-        width: Float,
-        height: Float,
-        originX: Float,
-        originY: Float,
-        topLeft: Float,
-        topRight: Float,
-        bottomRight: Float,
-        bottomLeft: Float,
-        bevelPx: Float,
-        refractionPx: Float,
-        rimWidthX: Float,
-        rimWidthY: Float,
-        rimLightX: Float,
-        rimLightY: Float,
-        rimLightZ: Float,
-        rimStrength: Float,
-        magnification: Float,
-        bulge: Float,
-        dispersion: Float,
-        dark: Boolean,
-        fixedAppearance: Boolean,
-        high: Boolean,
-        washLight: Float,
-        washDark: Float,
-        adaptation: Float,
-        protectFg: Boolean,
         appearanceState: BitmapShader?,
         stateGeneration: Long,
-        stateRow: Float,
-        protEdgeX: Float,
-        protEdgeY: Float,
+        flags: Int,
         fusionEnabled: Boolean,
-        fusionAx: Float,
-        fusionAy: Float,
-        fusionAr: Float,
-        fusionBx: Float,
-        fusionBy: Float,
-        fusionBr: Float,
-        fusionSmooth: Float,
         accountFusionEnabled: Boolean,
-        accountBoxX: Float,
-        accountBoxY: Float,
-        accountBoxHalfW: Float,
-        accountBoxHalfH: Float,
-        accountCornerRadius: Float,
-        accountCircleX: Float,
-        accountCircleY: Float,
-        accountCircleR: Float,
-        accountSmooth: Float,
     ): androidx.compose.ui.graphics.RenderEffect? {
+        pBase = baseEffect
+        pState = appearanceState
+        pGen = stateGeneration
+        pFlags = flags
         val current = effect ?: return null
         if (this.baseEffect !== baseEffect ||
-            this.blurRadius != blurRadius ||
-            this.width != width ||
-            this.height != height ||
-            this.originX != originX ||
-            this.originY != originY ||
-            this.topLeft != topLeft ||
-            this.topRight != topRight ||
-            this.bottomRight != bottomRight ||
-            this.bottomLeft != bottomLeft ||
-            this.bevelPx != bevelPx ||
-            this.refractionPx != refractionPx ||
-            this.rimWidthX != rimWidthX ||
-            this.rimWidthY != rimWidthY ||
-            this.rimLightX != rimLightX ||
-            this.rimLightY != rimLightY ||
-            this.rimLightZ != rimLightZ ||
-            this.rimStrength != rimStrength ||
-            this.magnification != magnification ||
-            this.bulge != bulge ||
-            this.dispersion != dispersion ||
-            this.dark != dark ||
-            this.fixedAppearance != fixedAppearance ||
-            this.high != high ||
-            this.washLight != washLight ||
-            this.washDark != washDark ||
-            this.adaptation != adaptation ||
-            this.protectFg != protectFg ||
             this.appearanceState !== appearanceState ||
             this.stateGeneration != stateGeneration ||
-            this.stateRow != stateRow ||
-            this.protEdgeX != protEdgeX ||
-            this.protEdgeY != protEdgeY ||
-            this.fusionEnabled != fusionEnabled ||
-            this.accountFusionEnabled != accountFusionEnabled
+            this.flags != flags
         ) return null
-        if (fusionEnabled && (
-            this.fusionAx != fusionAx ||
-            this.fusionAy != fusionAy ||
-            this.fusionAr != fusionAr ||
-            this.fusionBx != fusionBx ||
-            this.fusionBy != fusionBy ||
-            this.fusionBr != fusionBr ||
-            this.fusionSmooth != fusionSmooth
-        )) return null
-        if (accountFusionEnabled && (
-            this.accountBoxX != accountBoxX ||
-            this.accountBoxY != accountBoxY ||
-            this.accountBoxHalfW != accountBoxHalfW ||
-            this.accountBoxHalfH != accountBoxHalfH ||
-            this.accountCornerRadius != accountCornerRadius ||
-            this.accountCircleX != accountCircleX ||
-            this.accountCircleY != accountCircleY ||
-            this.accountCircleR != accountCircleR ||
-            this.accountSmooth != accountSmooth
-        )) return null
+        for (i in 0..25) if (stored[i] != scratch[i]) return null
+        if (fusionEnabled) for (i in 26..32) if (stored[i] != scratch[i]) return null
+        if (accountFusionEnabled) for (i in 33..41) if (stored[i] != scratch[i]) return null
         return current
     }
 
-    fun store(
-        built: androidx.compose.ui.graphics.RenderEffect,
-        baseEffect: androidx.compose.ui.graphics.RenderEffect?,
-        blurRadius: Float,
-        width: Float,
-        height: Float,
-        originX: Float,
-        originY: Float,
-        topLeft: Float,
-        topRight: Float,
-        bottomRight: Float,
-        bottomLeft: Float,
-        bevelPx: Float,
-        refractionPx: Float,
-        rimWidthX: Float,
-        rimWidthY: Float,
-        rimLightX: Float,
-        rimLightY: Float,
-        rimLightZ: Float,
-        rimStrength: Float,
-        magnification: Float,
-        bulge: Float,
-        dispersion: Float,
-        dark: Boolean,
-        fixedAppearance: Boolean,
-        high: Boolean,
-        washLight: Float,
-        washDark: Float,
-        adaptation: Float,
-        protectFg: Boolean,
-        appearanceState: BitmapShader?,
-        stateGeneration: Long,
-        stateRow: Float,
-        protEdgeX: Float,
-        protEdgeY: Float,
-        fusionEnabled: Boolean,
-        fusionAx: Float,
-        fusionAy: Float,
-        fusionAr: Float,
-        fusionBx: Float,
-        fusionBy: Float,
-        fusionBr: Float,
-        fusionSmooth: Float,
-        accountFusionEnabled: Boolean,
-        accountBoxX: Float,
-        accountBoxY: Float,
-        accountBoxHalfW: Float,
-        accountBoxHalfH: Float,
-        accountCornerRadius: Float,
-        accountCircleX: Float,
-        accountCircleY: Float,
-        accountCircleR: Float,
-        accountSmooth: Float,
-    ) {
-        this.effect = built
-        this.baseEffect = baseEffect
-        this.blurRadius = blurRadius
-        this.width = width
-        this.height = height
-        this.originX = originX
-        this.originY = originY
-        this.topLeft = topLeft
-        this.topRight = topRight
-        this.bottomRight = bottomRight
-        this.bottomLeft = bottomLeft
-        this.bevelPx = bevelPx
-        this.refractionPx = refractionPx
-        this.rimWidthX = rimWidthX
-        this.rimWidthY = rimWidthY
-        this.rimLightX = rimLightX
-        this.rimLightY = rimLightY
-        this.rimLightZ = rimLightZ
-        this.rimStrength = rimStrength
-        this.magnification = magnification
-        this.bulge = bulge
-        this.dispersion = dispersion
-        this.dark = dark
-        this.fixedAppearance = fixedAppearance
-        this.high = high
-        this.washLight = washLight
-        this.washDark = washDark
-        this.adaptation = adaptation
-        this.protectFg = protectFg
-        this.appearanceState = appearanceState
-        this.stateGeneration = stateGeneration
-        this.stateRow = stateRow
-        this.protEdgeX = protEdgeX
-        this.protEdgeY = protEdgeY
-        this.fusionEnabled = fusionEnabled
-        this.fusionAx = fusionAx
-        this.fusionAy = fusionAy
-        this.fusionAr = fusionAr
-        this.fusionBx = fusionBx
-        this.fusionBy = fusionBy
-        this.fusionBr = fusionBr
-        this.fusionSmooth = fusionSmooth
-        this.accountFusionEnabled = accountFusionEnabled
-        this.accountBoxX = accountBoxX
-        this.accountBoxY = accountBoxY
-        this.accountBoxHalfW = accountBoxHalfW
-        this.accountBoxHalfH = accountBoxHalfH
-        this.accountCornerRadius = accountCornerRadius
-        this.accountCircleX = accountCircleX
-        this.accountCircleY = accountCircleY
-        this.accountCircleR = accountCircleR
-        this.accountSmooth = accountSmooth
+    fun storePending(built: androidx.compose.ui.graphics.RenderEffect) {
+        effect = built
+        baseEffect = pBase
+        appearanceState = pState
+        stateGeneration = pGen
+        flags = pFlags
+        scratch.copyInto(stored)
     }
 }
 
@@ -1222,58 +993,36 @@ private class ChromeReferenceGlassNode(
                 val stateRowVal = 0f
                 val protEdgeX = .7.dp.toPx() * opticalScale
                 val protEdgeY = 3.dp.toPx() * opticalScale
-                val cached = effectCache.match(
+                val s = effectCache.scratch
+                s[0] = scaledBlurRadius; s[1] = surfaceW; s[2] = surfaceH; s[3] = originX; s[4] = originY
+                s[5] = topLeft; s[6] = topRight; s[7] = bottomRight; s[8] = bottomLeft
+                s[9] = bevelPx; s[10] = fieldRefractionPx; s[11] = rimWidthX; s[12] = rimWidthY
+                s[13] = rimLightX; s[14] = rimLightY; s[15] = rimLightZ; s[16] = rimStrengthVal
+                s[17] = magnificationVal; s[18] = bulgeVal; s[19] = dispersionVal
+                s[20] = washLight; s[21] = washDark; s[22] = adaptationVal
+                s[23] = stateRowVal; s[24] = protEdgeX; s[25] = protEdgeY
+                if (fusionEnabled) {
+                    s[26] = fusionAx; s[27] = fusionAy; s[28] = fusionAr
+                    s[29] = fusionBx; s[30] = fusionBy; s[31] = fusionBr; s[32] = fusionSmooth
+                }
+                if (accountFusionEnabled) {
+                    s[33] = accountBoxX; s[34] = accountBoxY; s[35] = accountBoxHalfW; s[36] = accountBoxHalfH
+                    s[37] = accountCornerRadius; s[38] = accountCircleX; s[39] = accountCircleY
+                    s[40] = accountCircleR; s[41] = accountSmooth
+                }
+                val flags = (if (current.dark) 1 else 0) or
+                    (if (fixedAppearance) 2 else 0) or
+                    (if (high) 4 else 0) or
+                    (if (protectFg) 8 else 0) or
+                    (if (fusionEnabled) 16 else 0) or
+                    (if (accountFusionEnabled) 32 else 0)
+                val cached = effectCache.matchPending(
                     baseEffect = baseEffect,
-                    blurRadius = scaledBlurRadius,
-                    width = surfaceW,
-                    height = surfaceH,
-                    originX = originX,
-                    originY = originY,
-                    topLeft = topLeft,
-                    topRight = topRight,
-                    bottomRight = bottomRight,
-                    bottomLeft = bottomLeft,
-                    bevelPx = bevelPx,
-                    refractionPx = fieldRefractionPx,
-                    rimWidthX = rimWidthX,
-                    rimWidthY = rimWidthY,
-                    rimLightX = rimLightX,
-                    rimLightY = rimLightY,
-                    rimLightZ = rimLightZ,
-                    rimStrength = rimStrengthVal,
-                    magnification = magnificationVal,
-                    bulge = bulgeVal,
-                    dispersion = dispersionVal,
-                    dark = current.dark,
-                    fixedAppearance = fixedAppearance,
-                    high = high,
-                    washLight = washLight,
-                    washDark = washDark,
-                    adaptation = adaptationVal,
-                    protectFg = protectFg,
                     appearanceState = commonState,
                     stateGeneration = stateGeneration,
-                    stateRow = stateRowVal,
-                    protEdgeX = protEdgeX,
-                    protEdgeY = protEdgeY,
+                    flags = flags,
                     fusionEnabled = fusionEnabled,
-                    fusionAx = fusionAx,
-                    fusionAy = fusionAy,
-                    fusionAr = fusionAr,
-                    fusionBx = fusionBx,
-                    fusionBy = fusionBy,
-                    fusionBr = fusionBr,
-                    fusionSmooth = fusionSmooth,
                     accountFusionEnabled = accountFusionEnabled,
-                    accountBoxX = accountBoxX,
-                    accountBoxY = accountBoxY,
-                    accountBoxHalfW = accountBoxHalfW,
-                    accountBoxHalfH = accountBoxHalfH,
-                    accountCornerRadius = accountCornerRadius,
-                    accountCircleX = accountCircleX,
-                    accountCircleY = accountCircleY,
-                    accountCircleR = accountCircleR,
-                    accountSmooth = accountSmooth,
                 )
                 if (cached != null) {
                     cached
@@ -1322,62 +1071,7 @@ private class ChromeReferenceGlassNode(
                             android.graphics.RenderEffect.createChainEffect(shaderEffect, currentBase)
                         } else shaderEffect).asComposeRenderEffect()
                     }.getOrElse { baseEffect }
-                    if (built != null) {
-                    effectCache.store(
-                        built = built,
-                        baseEffect = baseEffect,
-                        blurRadius = scaledBlurRadius,
-                        width = surfaceW,
-                        height = surfaceH,
-                        originX = originX,
-                        originY = originY,
-                        topLeft = topLeft,
-                        topRight = topRight,
-                        bottomRight = bottomRight,
-                        bottomLeft = bottomLeft,
-                        bevelPx = bevelPx,
-                        refractionPx = fieldRefractionPx,
-                        rimWidthX = rimWidthX,
-                        rimWidthY = rimWidthY,
-                        rimLightX = rimLightX,
-                        rimLightY = rimLightY,
-                        rimLightZ = rimLightZ,
-                        rimStrength = rimStrengthVal,
-                        magnification = magnificationVal,
-                        bulge = bulgeVal,
-                        dispersion = dispersionVal,
-                        dark = current.dark,
-                        fixedAppearance = fixedAppearance,
-                        high = high,
-                        washLight = washLight,
-                        washDark = washDark,
-                        adaptation = adaptationVal,
-                        protectFg = protectFg,
-                        appearanceState = commonState,
-                        stateGeneration = stateGeneration,
-                        stateRow = stateRowVal,
-                        protEdgeX = protEdgeX,
-                        protEdgeY = protEdgeY,
-                        fusionEnabled = fusionEnabled,
-                        fusionAx = fusionAx,
-                        fusionAy = fusionAy,
-                        fusionAr = fusionAr,
-                        fusionBx = fusionBx,
-                        fusionBy = fusionBy,
-                        fusionBr = fusionBr,
-                        fusionSmooth = fusionSmooth,
-                        accountFusionEnabled = accountFusionEnabled,
-                        accountBoxX = accountBoxX,
-                        accountBoxY = accountBoxY,
-                        accountBoxHalfW = accountBoxHalfW,
-                        accountBoxHalfH = accountBoxHalfH,
-                        accountCornerRadius = accountCornerRadius,
-                        accountCircleX = accountCircleX,
-                        accountCircleY = accountCircleY,
-                        accountCircleR = accountCircleR,
-                        accountSmooth = accountSmooth,
-                    )
-                    }
+                    if (built != null) effectCache.storePending(built)
                     built
                     }
                 }

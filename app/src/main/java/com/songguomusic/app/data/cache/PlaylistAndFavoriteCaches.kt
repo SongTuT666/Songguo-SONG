@@ -294,8 +294,6 @@ class PlaylistCatalogDiskCache @Inject constructor(
     private val neteaseSerializer = ListSerializer(RemotePlaylist.serializer())
     private val platformSerializer = ListSerializer(PlatformPlaylist.serializer())
 
-    suspend fun readNetease(accountId: String): List<RemotePlaylist>? = readNeteaseSnapshot(accountId)?.value
-
     suspend fun readNeteaseSnapshot(accountId: String): MetadataSnapshot<List<RemotePlaylist>>? =
         read(MusicSource.NETEASE, accountId, neteaseSerializer)
 
@@ -307,9 +305,6 @@ class PlaylistCatalogDiskCache @Inject constructor(
         isCurrent: suspend () -> Boolean = { true },
     ) = files.write(MusicSource.NETEASE.name, accountId, CATALOG_ID, playlists, neteaseSerializer, updatedAtMs,
         commit = commit, isCurrent = isCurrent)
-
-    suspend fun readPlatform(source: MusicSource, accountId: String): List<PlatformPlaylist>? =
-        readPlatformSnapshot(source, accountId)?.value
 
     suspend fun readPlatformSnapshot(source: MusicSource, accountId: String): MetadataSnapshot<List<PlatformPlaylist>>? =
         read(source, accountId, platformSerializer)

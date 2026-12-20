@@ -88,6 +88,8 @@ import com.songguomusic.app.followDisplayRefreshRate
 import com.songguomusic.app.ui.components.GlassBackgroundSurface
 import com.songguomusic.app.ui.components.GlassMaterialTheme
 import com.songguomusic.app.ui.components.GlassSwitch
+import com.songguomusic.app.ui.components.LiquidGlassLensSlider
+import com.songguomusic.app.ui.components.LiquidGlassLensSliderStyle
 import com.songguomusic.app.ui.components.LocalArtworkDiffusion
 import com.songguomusic.app.ui.components.LocalGlassBackgroundBackdrop
 import com.songguomusic.app.ui.components.LocalGlassDarkInk
@@ -231,9 +233,6 @@ internal enum class WidgetConfigureKind(val id: String, val title: String) {
 
     val isWallFamily: Boolean
         get() = this == LISTENING_WALL || this == LISTENING_WALL_LARGE
-
-    val isDiscoveryFamily: Boolean
-        get() = this == DISCOVERY || this == DISCOVERY_COMPACT
 
     fun gridSizeLabel(): String = when (this) {
         PLAYBACK -> "4 × 2"
@@ -2054,15 +2053,16 @@ private fun GlassConfigSectionCard(
 }
 
 @Composable
-private fun WidgetStyleConfigRow(
-    style: PlaybackWidgetStyle,
-    onStyleChange: (PlaybackWidgetStyle) -> Unit,
+private fun WidgetLensConfigRow(
+    title: String,
+    selectedIndex: Int,
+    items: List<GlassTabItem>,
+    onSelect: (Int) -> Unit,
+    itemTestTag: (Int) -> String,
+    maxLensWidth: Dp = 168.dp,
+    titleSpacing: Dp = 12.dp,
+    itemContent: @Composable (Int, Color) -> Unit,
 ) {
-    val styleOptions = PlaybackWidgetStyle.entries
-    val styleTabItems = remember {
-        styleOptions.map { GlassTabItem(it.shortOptionLabel(), SoftLiquidGlyph.APPEARANCE) }
-    }
-    val selectedIdx = styleOptions.indexOf(style).coerceAtLeast(0)
     Row(
         modifier = Modifier
             .fillMaxWidth()
@@ -2071,44 +2071,62 @@ private fun WidgetStyleConfigRow(
         verticalAlignment = Alignment.CenterVertically,
     ) {
         Text(
-            text = "材质风格",
+            text = title,
             color = Color.White,
             fontSize = 15.sp,
             fontWeight = FontWeight.Medium,
             maxLines = 1,
         )
-        Spacer(Modifier.width(12.dp))
+        Spacer(Modifier.width(titleSpacing))
         Box(
             modifier = Modifier.weight(1f),
             contentAlignment = Alignment.CenterEnd,
         ) {
             SongChromeNavigationLens(
-                selectedIndex = selectedIdx,
-                items = styleTabItems,
-                onSelect = { idx -> onStyleChange(styleOptions[idx]) },
+                selectedIndex = selectedIndex,
+                items = items,
+                onSelect = onSelect,
                 onReveal = {},
                 collapse = { 0f },
                 verticalCollapse = { 0f },
                 enabled = true,
-                navigationLabel = "材质风格",
-                itemTestTag = { "widget_style_${styleOptions[it].name.lowercase()}" },
+                navigationLabel = title,
+                itemTestTag = itemTestTag,
                 modifier = Modifier
-                    .widthIn(max = 168.dp)
+                    .widthIn(max = maxLensWidth)
                     .fillMaxWidth()
                     .height(38.dp),
-                itemContent = { idx, tint ->
-                    Text(
-                        text = styleOptions[idx].shortOptionLabel(),
-                        color = tint,
-                        fontSize = 13.5.sp,
-                        fontWeight = FontWeight.Medium,
-                        maxLines = 1,
-                        softWrap = false,
-                        overflow = TextOverflow.Ellipsis,
-                    )
-                },
+                itemContent = itemContent,
             )
         }
+    }
+}
+
+@Composable
+private fun WidgetStyleConfigRow(
+    style: PlaybackWidgetStyle,
+    onStyleChange: (PlaybackWidgetStyle) -> Unit,
+) {
+    val styleOptions = PlaybackWidgetStyle.entries
+    val styleTabItems = remember {
+        styleOptions.map { GlassTabItem(it.shortOptionLabel(), SoftLiquidGlyph.APPEARANCE) }
+    }
+    WidgetLensConfigRow(
+        title = "材质风格",
+        selectedIndex = styleOptions.indexOf(style).coerceAtLeast(0),
+        items = styleTabItems,
+        onSelect = { idx -> onStyleChange(styleOptions[idx]) },
+        itemTestTag = { "widget_style_${styleOptions[it].name.lowercase()}" },
+    ) { idx, tint ->
+        Text(
+            text = styleOptions[idx].shortOptionLabel(),
+            color = tint,
+            fontSize = 13.5.sp,
+            fontWeight = FontWeight.Medium,
+            maxLines = 1,
+            softWrap = false,
+            overflow = TextOverflow.Ellipsis,
+        )
     }
 }
 
@@ -2166,62 +2184,33 @@ private fun WidgetDiscoveryPlatformRow(
     val discoveryTabItems = remember {
         discoveryOptions.map { GlassTabItem(it.second, SoftLiquidGlyph.LIBRARY) }
     }
-    val selectedIdx = discoveryOptions.indexOfFirst { it.first == preferredSource }.coerceAtLeast(0)
-    Row(
-        modifier = Modifier
-            .fillMaxWidth()
-            .heightIn(min = 52.dp)
-            .padding(vertical = 4.dp),
-        verticalAlignment = Alignment.CenterVertically,
-    ) {
-        Text(
-            text = "发现平台",
-            color = Color.White,
-            fontSize = 15.sp,
-            fontWeight = FontWeight.Medium,
-            maxLines = 1,
-        )
-        Spacer(Modifier.width(10.dp))
-        Box(
-            modifier = Modifier.weight(1f),
-            contentAlignment = Alignment.CenterEnd,
-        ) {
-            SongChromeNavigationLens(
-                selectedIndex = selectedIdx,
-                items = discoveryTabItems,
-                onSelect = { idx -> onSourceChange(discoveryOptions[idx].first) },
-                onReveal = {},
-                collapse = { 0f },
-                verticalCollapse = { 0f },
-                enabled = true,
-                navigationLabel = "发现平台",
-                itemTestTag = { "widget_discovery_src_$it" },
+    WidgetLensConfigRow(
+        title = "发现平台",
+        selectedIndex = discoveryOptions.indexOfFirst { it.first == preferredSource }.coerceAtLeast(0),
+        items = discoveryTabItems,
+        onSelect = { idx -> onSourceChange(discoveryOptions[idx].first) },
+        itemTestTag = { "widget_discovery_src_$it" },
+        maxLensWidth = 216.dp,
+        titleSpacing = 10.dp,
+    ) { idx, tint ->
+        val source = discoveryOptions[idx].first
+        if (source == null) {
+            SoftLiquidWidgetDrawableIcon(
+                resId = R.drawable.soft_liquid_follow_source,
+                tint = tint,
+                modifier = Modifier.size(19.dp),
+            )
+        } else {
+            val markSize = if (source == MusicSource.QQ) 20.dp else 18.5.dp
+            val markOffsetX = if (source == MusicSource.KUGOU) (-1).dp else 0.dp
+            val iconAlpha = if (preservesSoftLiquidPearl(tint)) 0.78f else 1f
+            Image(
+                painter = painterResource(resolveWidgetSourceIconRes(source)),
+                contentDescription = null,
                 modifier = Modifier
-                    .widthIn(max = 216.dp)
-                    .fillMaxWidth()
-                    .height(38.dp),
-                itemContent = { idx, tint ->
-                    val source = discoveryOptions[idx].first
-                    if (source == null) {
-                        SoftLiquidWidgetDrawableIcon(
-                            resId = R.drawable.soft_liquid_follow_source,
-                            tint = tint,
-                            modifier = Modifier.size(19.dp),
-                        )
-                    } else {
-                        val markSize = if (source == MusicSource.QQ) 20.dp else 18.5.dp
-                        val markOffsetX = if (source == MusicSource.KUGOU) (-1).dp else 0.dp
-                        val iconAlpha = if (preservesSoftLiquidPearl(tint)) 0.78f else 1f
-                        Image(
-                            painter = painterResource(resolveWidgetSourceIconRes(source)),
-                            contentDescription = null,
-                            modifier = Modifier
-                                .offset(x = markOffsetX)
-                                .size(markSize)
-                                .alpha(iconAlpha),
-                        )
-                    }
-                },
+                    .offset(x = markOffsetX)
+                    .size(markSize)
+                    .alpha(iconAlpha),
             )
         }
     }
@@ -2236,54 +2225,23 @@ private fun WidgetToneConfigRow(
     val modeItems = remember {
         modes.map { GlassTabItem(it.label, SoftLiquidGlyph.APPEARANCE) }
     }
-    val selectedIdx = modes.indexOf(tone).coerceAtLeast(0)
-    Row(
-        modifier = Modifier
-            .fillMaxWidth()
-            .heightIn(min = 52.dp)
-            .padding(vertical = 4.dp),
-        verticalAlignment = Alignment.CenterVertically,
-    ) {
-        Text(
-            text = "卡片风格",
-            color = Color.White,
-            fontSize = 15.sp,
-            fontWeight = FontWeight.Medium,
-            maxLines = 1,
-        )
-        Spacer(Modifier.width(12.dp))
-        Box(
-            modifier = Modifier.weight(1f),
-            contentAlignment = Alignment.CenterEnd,
-        ) {
-            SongChromeNavigationLens(
-                selectedIndex = selectedIdx,
-                items = modeItems,
-                onSelect = { idx -> onToneChange(modes[idx]) },
-                onReveal = {},
-                collapse = { 0f },
-                verticalCollapse = { 0f },
-                enabled = true,
-                navigationLabel = "卡片风格",
-                itemTestTag = { "widget_tone_${modes[it].name.lowercase()}" },
-                modifier = Modifier
-                    .widthIn(max = 168.dp)
-                    .fillMaxWidth()
-                    .height(38.dp),
-                itemContent = { idx, tint ->
-                    val resId = when (modes[idx]) {
-                        WidgetToneMode.AUTO -> R.drawable.soft_liquid_tone_auto
-                        WidgetToneMode.LIGHT -> R.drawable.soft_liquid_tone_light
-                        WidgetToneMode.DARK -> R.drawable.soft_liquid_immersive
-                    }
-                    SoftLiquidWidgetDrawableIcon(
-                        resId = resId,
-                        tint = tint,
-                        modifier = Modifier.size(20.dp),
-                    )
-                },
-            )
+    WidgetLensConfigRow(
+        title = "卡片风格",
+        selectedIndex = modes.indexOf(tone).coerceAtLeast(0),
+        items = modeItems,
+        onSelect = { idx -> onToneChange(modes[idx]) },
+        itemTestTag = { "widget_tone_${modes[it].name.lowercase()}" },
+    ) { idx, tint ->
+        val resId = when (modes[idx]) {
+            WidgetToneMode.AUTO -> R.drawable.soft_liquid_tone_auto
+            WidgetToneMode.LIGHT -> R.drawable.soft_liquid_tone_light
+            WidgetToneMode.DARK -> R.drawable.soft_liquid_immersive
         }
+        SoftLiquidWidgetDrawableIcon(
+            resId = resId,
+            tint = tint,
+            modifier = Modifier.size(20.dp),
+        )
     }
 }
 
@@ -2329,51 +2287,18 @@ private fun WidgetTransparencyConfigRow(
     }
 }
 
-private val WidgetLensCapsule = RoundedCornerShape(percent = 50)
-private val WidgetLensRect = RoundedCornerShape(0.dp)
-
-private fun Modifier.readyWidgetGlassSource(source: Backdrop): Modifier = composed {
-    var coordinates by remember { mutableStateOf<LayoutCoordinates?>(null) }
-    onGloballyPositioned { coordinates = it }.drawWithContent {
-        if (coordinates?.isAttached == true && (source as? ChromeReadySource)?.isReady(coordinates) != false) {
-            drawContent()
-        }
-    }
-}
-
-/**
- * Real GPU backdrop-refracting Liquid Glass transparency slider (0%..100%), modeled after the
- * App's EmilyGlassSlider / Glass Island 1.4.0 optical lens slider with continuous 120Hz tracking,
- * magnifying glass droplet morph on touch, and rubber-band elastic edge stretch.
- */
 @Composable
 private fun WidgetLiquidGlassSlider(
     transparencyPercent: Int,
     onTransparencyChange: (Int) -> Unit,
     modifier: Modifier = Modifier,
 ) {
-    val density = LocalDensity.current
-    val scope = rememberCoroutineScope()
-    val policy = LocalSongMotion.current
     val view = LocalView.current
     val haptics = LocalHapticFeedback.current
-    val isLtr = LocalLayoutDirection.current == LayoutDirection.Ltr
-    val material = rememberSongChromeNavigationMaterial()
-    val reduced = !policy.spatialMotionEnabled || material?.quality == SongChromeQuality.Efficient
-    val motion = remember(scope, reduced, policy) { WidgetSliderPressure(scope, reduced, policy) }
-    val trackBackdrop = rememberLayerBackdrop()
-    val thumbBackdrop = material?.source?.let { rememberCombinedBackdrop(it, trackBackdrop) }
-    val opticalSize = remember { mutableStateOf(Size.Zero) }
-    val showGlass by remember(motion) { derivedStateOf { motion.pressure > 0.001f } }
-
     var dragging by remember { mutableStateOf(false) }
     var dragFraction by remember { mutableFloatStateOf((transparencyPercent / 100f).coerceIn(0f, 1f)) }
     val liveFraction = if (dragging) dragFraction else (transparencyPercent / 100f).coerceIn(0f, 1f)
-    val currentFraction by rememberUpdatedState(liveFraction)
-    val currentOnChange by rememberUpdatedState(onTransparencyChange)
     var lastHapticBucket by remember { mutableIntStateOf(transparencyPercent / 5) }
-
-    DisposableEffect(motion) { onDispose { motion.cancel() } }
 
     fun fireTick() {
         if (!view.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)) {
@@ -2381,309 +2306,27 @@ private fun WidgetLiquidGlassSlider(
         }
     }
 
-    BoxWithConstraints(
-        modifier = modifier
-            .fillMaxWidth()
-            .height(44.dp),
-        contentAlignment = Alignment.CenterStart,
-    ) {
-        val inset = with(density) { 16.dp.toPx() }.coerceAtMost(constraints.maxWidth / 3f)
-        val length = (constraints.maxWidth - inset * 2f).coerceAtLeast(1f)
-        val edgeExtent = with(density) { 22.dp.toPx() }
-        val grabRadius = with(density) { 26.dp.toPx() }
-        fun physicalFraction(): Float = if (isLtr) currentFraction else 1f - currentFraction
-        fun centerX(): Float = inset + physicalFraction() * length + motion.edgeOffset
-
-        // Track rendered into trackBackdrop so the magnifying Liquid Glass droplet refracts it live
-        Canvas(
-            Modifier
-                .fillMaxSize()
-                .then(
-                    if (showGlass && material != null && material.quality != SongChromeQuality.Efficient) {
-                        Modifier.layerBackdrop(trackBackdrop)
-                    } else Modifier,
-                ),
-        ) {
-            val y = size.height / 2f
-            val p = motion.pressure.coerceIn(0f, 1f)
-            val trackThickness = (5f + 1.8f * p).dp.toPx()
-            val end = inset + length
-            // Recessed glass track groove
-            drawLine(
-                color = Color.White.copy(alpha = 0.22f),
-                start = Offset(inset, y),
-                end = Offset(end, y),
-                strokeWidth = trackThickness,
-                cap = StrokeCap.Round,
-            )
-            val fillX = inset + physicalFraction() * length
-            if (isLtr) {
-                drawLine(
-                    color = Color.White.copy(alpha = 0.90f),
-                    start = Offset(inset, y),
-                    end = Offset(fillX, y),
-                    strokeWidth = trackThickness,
-                    cap = StrokeCap.Round,
-                )
-            } else {
-                drawLine(
-                    color = Color.White.copy(alpha = 0.90f),
-                    start = Offset(fillX, y),
-                    end = Offset(end, y),
-                    strokeWidth = trackThickness,
-                    cap = StrokeCap.Round,
-                )
+    LiquidGlassLensSlider(
+        value = { liveFraction },
+        onValueChange = { logical ->
+            dragFraction = logical
+            onTransparencyChange((logical * 100f).roundToInt().coerceIn(0, 100))
+        },
+        modifier = modifier,
+        tint = Color.White,
+        trackAlpha = 0.22f,
+        fillAlpha = 0.90f,
+        style = LiquidGlassLensSliderStyle.PearlCapsule,
+        onHorizontalDragChange = { dragging = it },
+        onValueStepHaptic = { logical, lastLogical ->
+            val percent = (logical * 100f).roundToInt().coerceIn(0, 100)
+            val hitEdge = (logical == 0f && lastLogical > 0f) || (logical == 1f && lastLogical < 1f)
+            val bucket = percent / 5
+            if (hitEdge || bucket != lastHapticBucket) {
+                lastHapticBucket = bucket
+                fireTick()
             }
-        }
-
-        // Stable full-track pointer surface (never steals vertical page scroll; silky 120Hz horizontal scrub)
-        Box(
-            Modifier
-                .fillMaxSize()
-                .pointerInput(isLtr, length, inset, motion) {
-                    awaitEachGesture {
-                        val down = awaitFirstDown(requireUnconsumed = false, pass = PointerEventPass.Main)
-                        val visualCenter = centerX()
-                        val grabOffset = if (abs(down.position.x - visualCenter) <= grabRadius) {
-                            down.position.x - visualCenter
-                        } else 0f
-                        val tracker = VelocityTracker()
-                        tracker.addPosition(down.uptimeMillis, down.position)
-                        val touchSlop = viewConfiguration.touchSlop
-                        var horizontalOwner = false
-                        var lastLogical = currentFraction
-                        motion.press()
-                        try {
-                            fun applyX(x: Float) {
-                                val physical = x - inset - grabOffset
-                                val bounded = physical.coerceIn(0f, length)
-                                motion.dragEdge(physical - bounded, edgeExtent)
-                                val logical = (if (isLtr) bounded / length else 1f - bounded / length).coerceIn(0f, 1f)
-                                dragFraction = logical
-                                val percent = (logical * 100f).roundToInt().coerceIn(0, 100)
-                                val hitEdge = (logical == 0f && lastLogical > 0f) || (logical == 1f && lastLogical < 1f)
-                                val bucket = percent / 5
-                                if (hitEdge || bucket != lastHapticBucket) {
-                                    lastHapticBucket = bucket
-                                    fireTick()
-                                }
-                                lastLogical = logical
-                                currentOnChange(percent)
-                            }
-                            motion.updateTouch(down.position.x - centerX(), down.position.y - size.height / 2f)
-                            while (true) {
-                                val change = awaitPointerEvent(PointerEventPass.Main).changes.firstOrNull {
-                                    it.id == down.id
-                                } ?: break
-                                tracker.addPosition(change.uptimeMillis, change.position)
-                                if (change.isConsumed) break
-                                val dx = abs(change.position.x - down.position.x)
-                                val dy = abs(change.position.y - down.position.y)
-                                if (!horizontalOwner) {
-                                    if (dy >= touchSlop && dy >= dx) break
-                                    if (dx >= touchSlop && dx > dy) {
-                                        horizontalOwner = true
-                                        dragging = true
-                                        fireTick()
-                                    }
-                                }
-                                if (horizontalOwner) {
-                                    applyX(change.position.x)
-                                    motion.updateTouch(change.position.x - centerX(), change.position.y - size.height / 2f)
-                                    change.consume()
-                                } else if (!change.pressed) {
-                                    applyX(change.position.x)
-                                    fireTick()
-                                    change.consume()
-                                }
-                                if (!change.pressed) break
-                            }
-                        } finally {
-                            dragging = false
-                            motion.release(if (horizontalOwner) tracker.calculateVelocity().x else 0f)
-                        }
-                    }
-                },
-        )
-
-        // Liquid Glass magnifying droplet thumb (26x16dp pearl glass capsule at rest -> 44x28dp refracting lens on touch)
-        Layout(
-            modifier = Modifier
-                .offset {
-                    val p = motion.pressure.coerceIn(0f, 1f)
-                    val width = with(density) { lerp(26f, 44f, p).dp.toPx() }
-                    val logicalX = inset + currentFraction * length +
-                        (if (isLtr) motion.edgeOffset else -motion.edgeOffset)
-                    IntOffset((logicalX - width / 2f).roundToInt(), 0)
-                }
-                .layout { measurable, _ ->
-                    val p = motion.pressure.coerceIn(0f, 1f)
-                    val width = with(density) { lerp(26f, 44f, p).dp.roundToPx() }.coerceAtLeast(1)
-                    val height = with(density) { lerp(16f, 28f, p).dp.roundToPx() }.coerceAtLeast(1)
-                    val child = measurable.measure(Constraints.fixed(width, height))
-                    layout(width, height) { child.place(0, 0) }
-                }
-                .graphicsLayer { shape = WidgetLensCapsule; clip = true },
-            content = {
-                Box(
-                    Modifier
-                        .fillMaxSize()
-                        .then(
-                            if (showGlass && material != null && thumbBackdrop != null) {
-                                Modifier
-                                    .readyWidgetGlassSource(material.source)
-                                    .chromeReferenceGlass(
-                                        backdrop = thumbBackdrop,
-                                        quality = material.quality,
-                                        dark = true,
-                                        shape = WidgetLensRect,
-                                        role = ChromeMaterialRole.Lens,
-                                        thickness = { 1f + 0.34f * motion.pressure.coerceIn(0f, 1f) },
-                                        opticalSize = { opticalSize.value },
-                                        opticalShape = { WidgetLensCapsule },
-                                    )
-                            } else if (showGlass) {
-                                Modifier
-                                    .clearLiquidGlass(WidgetLensCapsule)
-                                    .background(Color.White.copy(alpha = 0.22f), WidgetLensCapsule)
-                            } else Modifier,
-                        )
-                        .drawWithCache {
-                            val maxRadius = size.maxDimension.coerceAtLeast(1f)
-                            val glowBrush = Brush.radialGradient(
-                                listOf(Color.White.copy(alpha = 0.30f), Color.Transparent),
-                                center = Offset.Zero,
-                                radius = maxRadius,
-                            )
-                            val calmFill = Brush.verticalGradient(
-                                listOf(Color(0xFFFFFFFF), Color(0xFFF5F3EE), Color(0xFFE3DFD7)),
-                            )
-                            val clipRoundPath = Path()
-                            onDrawWithContent {
-                                drawContent()
-                                val p = motion.pressure.coerceIn(0f, 1f)
-                                val actual = opticalSize.value
-                                if (actual.width <= 0f || actual.height <= 0f) return@onDrawWithContent
-                                val radius = CornerRadius(actual.minDimension / 2f)
-                                // Calm state shows crisp pearlescent glass capsule; pressing dissolves solid fill
-                                // to reveal live refracted track inside the clear Liquid Glass droplet.
-                                if (p < 1f) {
-                                    drawRoundRect(
-                                        brush = calmFill,
-                                        size = actual,
-                                        cornerRadius = radius,
-                                        alpha = 1f - p,
-                                    )
-                                }
-                                if (p > 0.001f) {
-                                    clipRoundPath.reset()
-                                    clipRoundPath.addRoundRect(
-                                        RoundRect(0f, 0f, actual.width, actual.height, radius),
-                                    )
-                                    val cx = (actual.width / 2f + motion.touchX).coerceIn(0f, actual.width)
-                                    val cy = (actual.height / 2f + motion.touchY).coerceIn(0f, actual.height)
-                                    clipPath(clipRoundPath) {
-                                        translate(cx, cy) {
-                                            drawCircle(glowBrush, radius = actual.maxDimension, center = Offset.Zero, alpha = p)
-                                        }
-                                    }
-                                }
-                                // Crisp specular glass edge across both calm & pressurized droplet states
-                                drawRoundRect(
-                                    color = Color.White.copy(alpha = lerp(0.84f, 0.56f, p)),
-                                    size = actual,
-                                    cornerRadius = radius,
-                                    style = Stroke(width = 0.85.dp.toPx()),
-                                )
-                            }
-                        },
-                )
-            },
-        ) { children, parentConstraints ->
-            opticalSize.value = Size(parentConstraints.maxWidth.toFloat(), parentConstraints.maxHeight.toFloat())
-            val child = children.single().measure(
-                Constraints.fixed(
-                    with(density) { 44.dp.roundToPx() },
-                    with(density) { 28.dp.roundToPx() },
-                ),
-            )
-            layout(parentConstraints.maxWidth, parentConstraints.maxHeight) { child.place(0, 0) }
-        }
-    }
-}
-
-@Stable
-private class WidgetSliderPressure(
-    private val scope: CoroutineScope,
-    private val reduced: Boolean,
-    private val policy: SongMotionScheme,
-) {
-    private val press = Animatable(0f)
-    private val edge = Animatable(0f)
-    private var pressJob: Job? = null
-    private var edgeJob: Job? = null
-    private var directEdge by mutableFloatStateOf(Float.NaN)
-    private var edgeDerivative = 1f
-    var touchX by mutableFloatStateOf(0f)
-        private set
-    var touchY by mutableFloatStateOf(0f)
-        private set
-    val pressure: Float get() = press.value
-    val edgeOffset: Float get() = if (directEdge.isNaN()) edge.value else directEdge
-
-    fun updateTouch(x: Float, y: Float) {
-        touchX = x
-        touchY = y
-    }
-
-    fun press() {
-        edgeJob?.cancel()
-        directEdge = edgeOffset
-        animatePressure(1f)
-    }
-
-    fun dragEdge(overrun: Float, extent: Float) {
-        val ratio = abs(overrun) / extent.coerceAtLeast(1f)
-        directEdge = if (reduced) 0f else sign(overrun) * extent * 0.35f * ratio / (1f + ratio)
-        edgeDerivative = if (reduced) 0f else 0.35f / ((1f + ratio) * (1f + ratio))
-    }
-
-    fun release(velocity: Float) {
-        animatePressure(0f)
-        val shown = edgeOffset
-        val speed = if (abs(shown) > 0.01f) velocity * edgeDerivative else 0f
-        edgeJob?.cancel()
-        edgeJob = scope.launch {
-            edge.snapTo(shown)
-            directEdge = Float.NaN
-            if (reduced) edge.snapTo(0f)
-            else edge.animateTo(
-                0f,
-                policy.spatialSpring(1f, 480f, 0.01f),
-                initialVelocity = speed.coerceIn(-1600f, 1600f),
-            )
-        }
-    }
-
-    private fun animatePressure(target: Float) {
-        val velocity = press.velocity
-        pressJob?.cancel()
-        pressJob = scope.launch {
-            if (reduced) press.snapTo(target)
-            else press.animateTo(
-                target,
-                policy.spatialSpring(
-                    if (target > 0f) 0.92f else 0.84f,
-                    if (target > 0f) 1050f else 500f,
-                    0.001f,
-                ),
-                initialVelocity = velocity,
-            )
-        }
-    }
-
-    fun cancel() {
-        pressJob?.cancel()
-        edgeJob?.cancel()
-    }
+        },
+        onDragOrTapHaptic = ::fireTick,
+    )
 }

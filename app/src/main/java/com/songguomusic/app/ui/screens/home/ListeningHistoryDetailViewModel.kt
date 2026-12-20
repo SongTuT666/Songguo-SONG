@@ -94,13 +94,6 @@ class ListeningHistoryDetailViewModel @Inject constructor(
         open(null, query)
     }
 
-    fun returnToSearch(): Boolean {
-        val query = searchReturn ?: return false
-        searchReturn = null
-        open(null, query)
-        return true
-    }
-
     fun refresh() {
         val current = mutableState.value
         open(current.date, current.query)

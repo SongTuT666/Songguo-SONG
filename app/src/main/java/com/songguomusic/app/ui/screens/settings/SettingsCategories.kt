@@ -42,7 +42,7 @@ internal enum class SettingsCategory(
         description = "音频过渡、解码、后台与搜索",
         sectionKeys = setOf(
             "audio-fade", "audio-crossfade-duration", "ai-stems", "fusion-cache-limit", "fusion-cache-clear",
-            "audio-decoder", "auto-adapt-quality",
+            "audio-decoder", "auto-adapt-quality", "lyric-alignment-model",
             "auto-play-on-launch", "resume-after-interruption", "concurrent-playback", "background-playback",
             "neighbor-prefetch", "auto-skip-unavailable-songs",
             "logged-in-sources", "private-playback",
@@ -51,7 +51,7 @@ internal enum class SettingsCategory(
     APPEARANCE(
         title = "外观与动效",
         description = "背景配色、帧率与 AI 舞台",
-        sectionKeys = setOf("home-background", "font-color", "refresh-rate", "animation-speed", "ai-stage"),
+        sectionKeys = setOf("daily-shelf-style", "home-background", "font-color", "refresh-rate", "animation-speed", "ai-stage"),
     ),
     SYSTEM_LIVE(
         title = "桌面与实况",
@@ -100,7 +100,7 @@ internal enum class SettingsSubpage(
     PLAYBACK_AUDIO(
         parent = SettingsCategory.PLAYBACK,
         title = "音频过渡与解码",
-        description = "过渡模式、AI 混音缓存、音频解码与自适应音质",
+        description = "过渡模式、AI 混音、逐字模型与音频解码",
         glyph = SoftLiquidGlyph.PLAYBACK_SEARCH,
     ),
     PLAYBACK_BEHAVIOR(

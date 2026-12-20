@@ -824,10 +824,34 @@ class SongWidgetUpdater @Inject constructor(
         todayMinutes: Long,
         isSystemDark: Boolean,
     ): RemoteViews {
-        val compact4x2 = kind == WidgetConfigureKind.LISTENING_WALL
         val today = LocalDate.now()
-        val (cw, ch) = computeListeningWallCanvasSize(compact4x2, context.resources.displayMetrics.density)
-        val clipAndDrawRim = !usesSystemWidgetOutline()
+        return buildListeningWallRemoteViews(
+            compact4x2 = kind == WidgetConfigureKind.LISTENING_WALL,
+            today = today,
+            covers = covers,
+            config = config,
+            isSystemDark = isSystemDark,
+            todayLabel = today.format(MONTH_DAY_FORMATTER),
+            compactPrimaryStat = "$todaySongs 首",
+            compactSecondaryStat = "$todayMinutes 分钟",
+            calendarRightStat = "$todaySongs 首  $todayMinutes 分钟",
+        )
+    }
+
+    private fun buildListeningWallRemoteViews(
+        compact4x2: Boolean,
+        today: LocalDate,
+        covers: Map<LocalDate, Bitmap>,
+        config: ListeningWallWidgetConfig,
+        isSystemDark: Boolean,
+        todayLabel: String,
+        compactPrimaryStat: String,
+        compactSecondaryStat: String,
+        calendarRightStat: String,
+        displayDensity: Float = context.resources.displayMetrics.density,
+        clipAndDrawRim: Boolean = !usesSystemWidgetOutline(),
+    ): RemoteViews {
+        val (cw, ch) = computeListeningWallCanvasSize(compact4x2, displayDensity)
         val surface = WidgetCanvasRenderer.renderListeningWallCard(
             widthPx = cw,
             heightPx = ch,
@@ -846,16 +870,15 @@ class SongWidgetUpdater @Inject constructor(
         )
         views.setImageViewBitmap(R.id.widget_wall_canvas, surface.bitmap)
         applySystemWidgetRim(views, surface.useLightInk, config.opacityPercent)
-        val todayLabel = today.format(MONTH_DAY_FORMATTER)
         views.setTextViewText(R.id.widget_wall_date, todayLabel)
         views.setTextColor(R.id.widget_wall_date, surface.primaryTextColor)
         if (compact4x2) {
-            views.setTextViewText(R.id.widget_wall_primary_stat, "$todaySongs 首")
+            views.setTextViewText(R.id.widget_wall_primary_stat, compactPrimaryStat)
             views.setTextColor(R.id.widget_wall_primary_stat, surface.primaryTextColor)
-            views.setTextViewText(R.id.widget_wall_secondary_stat, "$todayMinutes 分钟")
+            views.setTextViewText(R.id.widget_wall_secondary_stat, compactSecondaryStat)
             views.setTextColor(R.id.widget_wall_secondary_stat, surface.secondaryTextColor)
         } else {
-            views.setTextViewText(R.id.widget_wall_primary_stat, "$todaySongs 首  $todayMinutes 分钟")
+            views.setTextViewText(R.id.widget_wall_primary_stat, calendarRightStat)
             views.setTextColor(R.id.widget_wall_primary_stat, surface.secondaryTextColor)
         }
         return views
@@ -870,23 +893,41 @@ class SongWidgetUpdater @Inject constructor(
         config: DiscoveryWidgetConfig,
         coverBitmap: Bitmap?,
         isSystemDark: Boolean,
+    ): RemoteViews = buildDiscoveryRemoteViews(
+        compact2x2 = kind == WidgetConfigureKind.DISCOVERY_COMPACT,
+        labels = resolveDiscoveryModeLabels(config.preferredSource),
+        config = config,
+        isSystemDark = isSystemDark,
+        backdropCover = coverBitmap,
+        headerText = "发现音乐",
+    )
+
+    private fun buildDiscoveryRemoteViews(
+        compact2x2: Boolean,
+        labels: DiscoveryModeLabels,
+        config: DiscoveryWidgetConfig,
+        isSystemDark: Boolean,
+        backdropCover: Bitmap?,
+        dailyCover: Bitmap? = null,
+        roamCover: Bitmap? = null,
+        heartCover: Bitmap? = null,
+        roamActive: Boolean = false,
+        heartActive: Boolean = false,
+        headerText: String,
     ): RemoteViews {
-        val compact2x2 = kind == WidgetConfigureKind.DISCOVERY_COMPACT
-        val labels = resolveDiscoveryModeLabels(config.preferredSource)
-        val clipAndDrawRim = !usesSystemWidgetOutline()
         val cardSurface = WidgetCanvasRenderer.renderPlaybackCardBackdrop(
             widthPx = if (compact2x2) 480 else 640,
             heightPx = if (compact2x2) 480 else 320,
             cornerRadiusPx = 56f,
             style = PlaybackWidgetStyle.FROSTED_GLASS,
-            coverBitmap = coverBitmap,
+            coverBitmap = backdropCover,
             opacityPercent = config.opacityPercent,
             isSystemDark = isSystemDark,
             tone = config.tone,
-            clipAndDrawRim = clipAndDrawRim,
+            clipAndDrawRim = !usesSystemWidgetOutline(),
         )
         val tileDailyBmp = WidgetCanvasRenderer.renderDiscoveryTileBackdrop(
-            coverBitmap = null,
+            coverBitmap = dailyCover,
             widthPx = if (compact2x2) 360 else 220,
             heightPx = if (compact2x2) 168 else 240,
             cornerRadiusPx = 36f,
@@ -895,22 +936,22 @@ class SongWidgetUpdater @Inject constructor(
             activeHighlight = false,
         )
         val tileRoamBmp = WidgetCanvasRenderer.renderDiscoveryTileBackdrop(
-            coverBitmap = null,
+            coverBitmap = roamCover,
             widthPx = if (compact2x2) 176 else 220,
             heightPx = if (compact2x2) 168 else 240,
             cornerRadiusPx = 36f,
             startColor = 0xFF2A6274.toInt(),
             endColor = 0xFF1A3A47.toInt(),
-            activeHighlight = false,
+            activeHighlight = roamActive,
         )
         val tileHeartBmp = WidgetCanvasRenderer.renderDiscoveryTileBackdrop(
-            coverBitmap = null,
+            coverBitmap = heartCover,
             widthPx = if (compact2x2) 176 else 220,
             heightPx = if (compact2x2) 168 else 240,
             cornerRadiusPx = 36f,
             startColor = 0xFF7B3552.toInt(),
             endColor = 0xFF471F31.toInt(),
-            activeHighlight = false,
+            activeHighlight = heartActive,
         )
         val views = RemoteViews(
             context.packageName,
@@ -922,7 +963,7 @@ class SongWidgetUpdater @Inject constructor(
         views.setImageViewBitmap(R.id.widget_tile_roam_bg, tileRoamBmp)
         views.setImageViewBitmap(R.id.widget_tile_heartbeat_bg, tileHeartBmp)
         views.setImageViewResource(R.id.widget_disc_source_icon, resolveWidgetSourceIconRes(labels.source))
-        views.setTextViewText(R.id.widget_disc_header, "发现音乐")
+        views.setTextViewText(R.id.widget_disc_header, headerText)
         views.setTextColor(R.id.widget_disc_header, cardSurface.primaryTextColor)
         if (compact2x2) {
             views.setTextViewText(R.id.widget_tile_daily_title, labels.dailyTitle)
@@ -932,9 +973,9 @@ class SongWidgetUpdater @Inject constructor(
             views.setTextViewText(R.id.widget_tile_daily_title, labels.dailyTitle)
             views.setTextViewText(R.id.widget_tile_daily_sub, labels.dailySub)
             views.setTextViewText(R.id.widget_tile_roam_title, labels.roamTitle)
-            views.setTextViewText(R.id.widget_tile_roam_sub, labels.roamSub)
+            views.setTextViewText(R.id.widget_tile_roam_sub, if (roamActive) "播放中" else labels.roamSub)
             views.setTextViewText(R.id.widget_tile_heartbeat_title, labels.heartbeatTitle)
-            views.setTextViewText(R.id.widget_tile_heartbeat_sub, labels.heartbeatSub)
+            views.setTextViewText(R.id.widget_tile_heartbeat_sub, if (heartActive) "播放中" else labels.heartbeatSub)
         }
         return views
     }
@@ -1146,37 +1187,19 @@ class SongWidgetUpdater @Inject constructor(
         for (appWidgetId in targetIds) {
             val config = WidgetConfigStore.loadListeningWallConfig(context, appWidgetId)
             val layoutMode = resolveListeningWallLayoutModeForWidget(manager, appWidgetId)
-            val compact4x2 = layoutMode == ListeningWallLayoutMode.COMPACT_4X2
-            val (cw, ch) = computeListeningWallCanvasSize(compact4x2, displayDensity)
-            val surface = WidgetCanvasRenderer.renderListeningWallCard(
-                widthPx = cw,
-                heightPx = ch,
-                cornerRadiusPx = if (compact4x2) cw * 0.072f else cw * 0.074f,
-                compact4x2 = compact4x2,
+            val views = buildListeningWallRemoteViews(
+                compact4x2 = layoutMode == ListeningWallLayoutMode.COMPACT_4X2,
                 today = today,
-                dayCovers = loadedBitmaps,
-                opacityPercent = config.opacityPercent,
+                covers = loadedBitmaps,
+                config = config,
                 isSystemDark = isSystemDark,
-                tone = config.tone,
+                todayLabel = todayLabel,
+                compactPrimaryStat = compactPrimaryStat,
+                compactSecondaryStat = compactSecondaryStat,
+                calendarRightStat = calendarRightStat,
+                displayDensity = displayDensity,
                 clipAndDrawRim = clipAndDrawRim,
             )
-            val views = RemoteViews(
-                context.packageName,
-                if (compact4x2) R.layout.widget_listening_wall_4x2 else R.layout.widget_listening_wall_4x4,
-            )
-            views.setImageViewBitmap(R.id.widget_wall_canvas, surface.bitmap)
-            applySystemWidgetRim(views, surface.useLightInk, config.opacityPercent)
-            views.setTextViewText(R.id.widget_wall_date, todayLabel)
-            views.setTextColor(R.id.widget_wall_date, surface.primaryTextColor)
-            if (compact4x2) {
-                views.setTextViewText(R.id.widget_wall_primary_stat, compactPrimaryStat)
-                views.setTextColor(R.id.widget_wall_primary_stat, surface.primaryTextColor)
-                views.setTextViewText(R.id.widget_wall_secondary_stat, compactSecondaryStat)
-                views.setTextColor(R.id.widget_wall_secondary_stat, surface.secondaryTextColor)
-            } else {
-                views.setTextViewText(R.id.widget_wall_primary_stat, calendarRightStat)
-                views.setTextColor(R.id.widget_wall_primary_stat, surface.secondaryTextColor)
-            }
             views.setOnClickPendingIntent(
                 R.id.widget_wall_click,
                 WidgetPendingIntents.activityDestination(context, WIDGET_DEST_ARCHIVE, 4200 + appWidgetId),
@@ -1224,19 +1247,6 @@ class SongWidgetUpdater @Inject constructor(
             val dailyBmp = dailyUrl?.let { loadCachedArtwork("d2_daily_${it.hashCode()}", Uri.parse(it), 224, coverCache) }
             val roamBmp = roamUrl?.let { loadCachedArtwork("d2_roam_${it.hashCode()}", Uri.parse(it), 224, coverCache) }
             val heartBmp = heartUrl?.let { loadCachedArtwork("d2_heart_${it.hashCode()}", Uri.parse(it), 224, coverCache) }
-            val clipAndDrawRim = !usesSystemWidgetOutline()
-
-            val cardSurface = WidgetCanvasRenderer.renderPlaybackCardBackdrop(
-                widthPx = if (compact2x2) 480 else 640,
-                heightPx = if (compact2x2) 480 else 320,
-                cornerRadiusPx = 56f,
-                style = PlaybackWidgetStyle.FROSTED_GLASS,
-                coverBitmap = dailyBmp ?: roamBmp ?: heartBmp,
-                opacityPercent = config.opacityPercent,
-                isSystemDark = isSystemDark,
-                tone = config.tone,
-                clipAndDrawRim = clipAndDrawRim,
-            )
 
             val roamActive = when (labels.source) {
                 MusicSource.NETEASE -> activePlaylistKey == NETEASE_PERSONAL_FM_PLAYLIST_KEY
@@ -1253,61 +1263,19 @@ class SongWidgetUpdater @Inject constructor(
                 else -> false
             }
 
-            val tileDailyBmp = WidgetCanvasRenderer.renderDiscoveryTileBackdrop(
-                coverBitmap = dailyBmp,
-                widthPx = if (compact2x2) 360 else 220,
-                heightPx = if (compact2x2) 168 else 240,
-                cornerRadiusPx = 36f,
-                startColor = 0xFF3A5B86.toInt(),
-                endColor = 0xFF21314B.toInt(),
-                activeHighlight = false,
+            val views = buildDiscoveryRemoteViews(
+                compact2x2 = compact2x2,
+                labels = labels,
+                config = config,
+                isSystemDark = isSystemDark,
+                backdropCover = dailyBmp ?: roamBmp ?: heartBmp,
+                dailyCover = dailyBmp,
+                roamCover = roamBmp,
+                heartCover = heartBmp,
+                roamActive = roamActive,
+                heartActive = heartActive,
+                headerText = if (compact2x2) "发现" else "发现好音乐",
             )
-            val tileRoamBmp = WidgetCanvasRenderer.renderDiscoveryTileBackdrop(
-                coverBitmap = roamBmp,
-                widthPx = if (compact2x2) 176 else 220,
-                heightPx = if (compact2x2) 168 else 240,
-                cornerRadiusPx = 36f,
-                startColor = 0xFF2A6274.toInt(),
-                endColor = 0xFF1A3A47.toInt(),
-                activeHighlight = roamActive,
-            )
-            val tileHeartBmp = WidgetCanvasRenderer.renderDiscoveryTileBackdrop(
-                coverBitmap = heartBmp,
-                widthPx = if (compact2x2) 176 else 220,
-                heightPx = if (compact2x2) 168 else 240,
-                cornerRadiusPx = 36f,
-                startColor = 0xFF7B3552.toInt(),
-                endColor = 0xFF471F31.toInt(),
-                activeHighlight = heartActive,
-            )
-
-            val views = RemoteViews(
-                context.packageName,
-                if (compact2x2) R.layout.widget_discovery_2x2 else R.layout.widget_discovery_4x2,
-            )
-            views.setImageViewBitmap(R.id.widget_backdrop, cardSurface.bitmap)
-            applySystemWidgetRim(views, cardSurface.useLightInk, config.opacityPercent)
-            views.setImageViewBitmap(R.id.widget_tile_daily_bg, tileDailyBmp)
-            views.setImageViewBitmap(R.id.widget_tile_roam_bg, tileRoamBmp)
-            views.setImageViewBitmap(R.id.widget_tile_heartbeat_bg, tileHeartBmp)
-            views.setImageViewResource(R.id.widget_disc_source_icon, resolveWidgetSourceIconRes(labels.source))
-
-            if (compact2x2) {
-                views.setTextViewText(R.id.widget_disc_header, "发现")
-                views.setTextColor(R.id.widget_disc_header, cardSurface.primaryTextColor)
-                views.setTextViewText(R.id.widget_tile_daily_title, labels.dailyTitle)
-                views.setTextViewText(R.id.widget_tile_roam_title, labels.roamShortTitle)
-                views.setTextViewText(R.id.widget_tile_heartbeat_title, labels.heartbeatShortTitle)
-            } else {
-                views.setTextViewText(R.id.widget_disc_header, "发现好音乐")
-                views.setTextColor(R.id.widget_disc_header, cardSurface.primaryTextColor)
-                views.setTextViewText(R.id.widget_tile_daily_title, labels.dailyTitle)
-                views.setTextViewText(R.id.widget_tile_daily_sub, labels.dailySub)
-                views.setTextViewText(R.id.widget_tile_roam_title, labels.roamTitle)
-                views.setTextViewText(R.id.widget_tile_roam_sub, if (roamActive) "播放中" else labels.roamSub)
-                views.setTextViewText(R.id.widget_tile_heartbeat_title, labels.heartbeatTitle)
-                views.setTextViewText(R.id.widget_tile_heartbeat_sub, if (heartActive) "播放中" else labels.heartbeatSub)
-            }
 
             views.setOnClickPendingIntent(
                 R.id.widget_tile_daily,

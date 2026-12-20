@@ -101,9 +101,6 @@ internal suspend fun <T> observeQqDailyPreview(
 
 internal enum class HomeContentPart { SESSION, RECENT, ORDER, NETEASE, NETEASE_RADAR, QQ, KUGOU, QISHUI, BODIAN }
 
-internal fun canPublishRecentProjection(recentRead: Boolean, needsLegacyLookup: Boolean, localSongsRead: Boolean): Boolean =
-    recentRead && (!needsLegacyLookup || localSongsRead)
-
 internal fun HomeContentReadiness.canPresentHomeSource(
     requested: HomeBrowsingSource?,
     pluginReady: Boolean,

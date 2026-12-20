@@ -2,6 +2,13 @@ package com.songguomusic.app.ui.screens.home
 
 import com.songguomusic.app.data.model.MusicSource
 import com.songguomusic.app.data.model.Song
+import com.songguomusic.app.data.model.LyricDocument
+import com.songguomusic.app.data.model.LyricLine
+import com.songguomusic.app.data.remote.NeteaseCommentUser
+import com.songguomusic.app.data.remote.NeteaseSongComment
+import androidx.compose.ui.geometry.Offset
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
@@ -11,6 +18,55 @@ import org.junit.Test
 class DailyRecommendationShelfTest {
     private val daily = NeteaseRecommendationCollection.DAILY
     private val radar = NeteaseRecommendationCollection.RADAR
+
+    @Test fun paperVerseIgnoresCreditsAndChoosesTheFocusedSongAtThePlaybackClock() {
+        val score = requireNotNull(PaperLyrics.from(LyricDocument(listOf(
+            LyricLine(0, "作词：词作者"), LyricLine(120, " "),
+            LyricLine(230, "指挥家 : 演职人员"), LyricLine(300, "Conductor: Orchestra"),
+            LyricLine(1000, "first", translation = "第一句"),
+            LyricLine(1300, "backing", isBackground = true), LyricLine(3000, "second"),
+        ))))
+        assertEquals(2, score.lines.size)
+        assertEquals(0, score.indexAt(0L))
+        assertEquals(0, score.indexAt(2999L))
+        assertEquals(1, score.indexAt(3000L))
+        assertEquals("第一句", score.lines[score.indexAt(1200L)].translation)
+    }
+
+    @Test fun paperVerseKeepsSilenceWhenThereAreNoLeadPhrases() {
+        assertNull(PaperLyrics.from(LyricDocument(emptyList())))
+        assertNull(PaperLyrics.from(LyricDocument(listOf(LyricLine(0, "//"), LyricLine(100, " ")))))
+        assertNull(PaperLyrics.from(LyricDocument(listOf(LyricLine(0, "纯音乐，请欣赏")))))
+    }
+
+    @Test fun paperBackgroundUsesTheActualFractionOnBothSidesOfTheSelectionThreshold() {
+        for (step in (0..128) + (128 downTo 0)) {
+            val t = step / 128f
+            val sample = dailyPaperSpan(14f + t, 32)
+            assertEquals(14f + t, sample.left + sample.fraction, .00001f)
+            assertEquals(sample.left + 1, sample.right)
+        }
+        assertEquals(DailyPaperSpan(14, 15, .5f), dailyPaperSpan(14.5f, 32))
+        assertEquals(DailyPaperSpan(15, 16, 0f), dailyPaperSpan(15f, 32))
+    }
+
+    @Test fun backgroundStaysBoundedAtTheEndsAndOnSingleSongShelves() {
+        assertEquals(DailyPaperSpan(0, 1, 0f), dailyPaperSpan(-.1f, 32))
+        assertEquals(DailyPaperSpan(31, 31, 0f), dailyPaperSpan(31.1f, 32))
+        assertEquals(DailyPaperSpan(0, 0, 0f), dailyPaperSpan(.7f, 1))
+        assertEquals(DailyPaperSpan(0, 0, 0f), dailyPaperSpan(Float.NaN, 0))
+    }
+
+    @Test fun artworkOpacityStaysConstantThroughTheWholeSwipe() {
+        for (step in 0..100) {
+            val t = step / 100f
+            val top = DailyPaperInk * t
+            val bottom = dailyPaperFirstAlpha(t) * (1f - top)
+            assertEquals(.42f, bottom + top, .00001f)
+            assertEquals(.42f * (1f - t), bottom, .00001f)
+            assertEquals(dailyPaperFirstAlpha(1f - t) * (1f - .42f * (1f - t)), top, .00001f)
+        }
+    }
 
     @Test fun headerKeepsTheVisibleListWhenTheShelfTakesInputAndOnlyGraduallyReturns() {
         assertEquals(1f, dailyHeaderListWeight(0f, 1f), 0f)
@@ -57,6 +113,111 @@ class DailyRecommendationShelfTest {
         assertNull(song.copy(source = MusicSource.QISHUI).dailyUnavailableReason())
     }
 
+    @Test fun entryUsesTheMiniPlayerTrackButOnlyThePlayingCardShowsLyrics() {
+        val first = Song(1, "同名", "歌手", "专辑", 1, 180_000, null, 0, 1, MusicSource.NETEASE, remoteId = "1")
+        val current = first.copy(id = 2, remoteId = "2", track = 2)
+        val songs = listOf(first, current)
+        assertEquals(1f, initialDailyShelfPosition(songs, current.copy(title = "播放版本")), 0f)
+        assertEquals(1f, initialDailyShelfPosition(songs, current), 0f)
+        assertEquals(0f, initialDailyShelfPosition(songs, current.copy(source = MusicSource.QQ)), 0f)
+        assertEquals(0f, initialDailyShelfPosition(songs, current.copy(remoteId = "3")), 0f)
+        assertEquals(0f, initialDailyShelfPosition(songs, null), 0f)
+        assertEquals(0f, initialDailyShelfPosition(emptyList(), current), 0f)
+        assertNull(paperLyricKey(current, current, false))
+        assertNull(paperLyricKey(first, current, true))
+        assertNull(paperLyricKey(first, null, false))
+        assertEquals(current.stableKey, paperLyricKey(current, current, true))
+    }
+
+    private fun comment(text: String, likes: Long = 0) = NeteaseSongComment(
+        1, text, NeteaseCommentUser(1, "听众", ""), likes, false, 0,
+    )
+
+    @Test fun hotFeedUsesRealTextAndAvoidsAnImmediateRepeat() {
+        val pool = PaperCommentPool(listOf(comment("  清风\n拂面 "), comment("晚霞"), comment("晚霞"),
+            comment("[图片]"), comment("  "), comment("https://example.org")), hotFeed = true)
+        val pair = setOf(PaperComment("清风 拂面", "听众"), PaperComment("晚霞", "听众"))
+        repeat(12) { assertEquals(pair, setOf(pool.draw(), pool.draw())) }
+    }
+
+    @Test fun ordinaryFeedRequiresLikesAndUsesOnlyItsMostLikedComments() {
+        assertNull(PaperCommentPool(listOf(comment("最新")), hotFeed = false).draw())
+        val pool = PaperCommentPool((0L..12L).map { comment("评论$it", it) }, hotFeed = false)
+        repeat(16) { assertTrue(requireNotNull(pool.draw()).text.removePrefix("评论").toInt() in 5..12) }
+    }
+
+    @Test fun singleShortCommentBeatsTruncationAndEmptyFeedStaysEmpty() {
+        val pool = PaperCommentPool(listOf(comment("长".repeat(200)), comment("短评")), true)
+        assertEquals("短评", pool.draw()?.text)
+        assertEquals("长".repeat(200), pool.draw()?.text)
+        assertEquals("短评", pool.draw()?.text)
+        assertNull(PaperCommentPool(emptyList(), true).draw())
+    }
+
+    @Test fun cachedCommentsAreBoundToOwnerSourceTrackAndTime() {
+        val key = PaperCommentKey(MusicSource.NETEASE, "A", "1")
+        val cache = PaperCommentCache(lifetimeMs = 1000)
+        val pool = PaperCommentPool(listOf(comment("第一条"), comment("第二条")), true)
+        cache.put(key, 100, pool)
+        assertNull(cache.read(key.copy(owner = "B"), 101))
+        assertNull(cache.read(key.copy(source = MusicSource.QQ), 101))
+        assertNull(cache.read(key.copy(track = "2"), 101))
+        assertEquals(pool, cache.read(key, 1099))
+        assertNull(cache.read(key, 1100))
+    }
+
+    @Test fun commentCanJoinTheLandingButDoesNotConsumeQuotesMidJump() {
+        assertTrue(dailyPaperCommentEntering(2f, 2, 0, false, false))
+        assertFalse(dailyPaperCommentEntering(4.01f, 4, 7, false, true))
+        assertFalse(dailyPaperCommentEntering(6.54f, 7, 7, false, true))
+        assertTrue(dailyPaperCommentEntering(6.76f, 7, 7, false, true))
+        assertTrue(dailyPaperCommentEntering(7.21f, 7, 7, false, true))
+        assertFalse(dailyPaperCommentEntering(7.02f, 7, 7, true, false))
+    }
+
+    @Test fun successiveDoubleTapsCanRemoveAndRestoreTheSameFavoriteWithoutOpening() = runBlocking {
+        val gate = DailyPaperTaps(this, 30f)
+        val states = mutableListOf<Boolean>()
+        var favorite = true
+        repeat(4) {
+            gate.down(Offset.Zero)
+            gate.tap("track", Offset.Zero, { error("single tap escaped") }) {
+                favorite = !favorite
+                states += favorite
+            }
+        }
+        assertEquals(listOf(false, true), states)
+    }
+
+    @Test fun doubleTapHeartsOnlyTheSamePaperAndCancelsItsSingleTap() = runBlocking {
+        val actions = mutableListOf<String>()
+        val gate = DailyPaperTaps(this, 30f)
+        fun tap(key: String, point: Offset) {
+            gate.down(point)
+            gate.tap(key, point, { actions += "open $key" }, { actions += "heart $key" })
+        }
+        tap("1", Offset.Zero)
+        tap("1", Offset(8f, 8f))
+        assertEquals(listOf("heart 1"), actions)
+        tap("2", Offset.Zero)
+        tap("3", Offset.Zero)
+        tap("3", Offset(80f, 0f))
+        gate.clear() // play button, drag or exit
+        tap("4", Offset.Zero)
+        delay(290)
+        assertEquals(listOf("heart 1", "open 4"), actions)
+    }
+
+    @Test fun newShelfRecognizesQqAliasesAndRejectsContradictoryTrackIds() {
+        val song = Song(2, "标题", "歌手", "专辑", 1, 180_000, null, 0, 2, MusicSource.QQ,
+            remoteId = "trackMid", platformData = mapOf("songid" to "2"))
+        val songs = listOf(song.copy(id = 1, remoteId = "1", platformData = emptyMap()), song)
+        val playing = song.copy(remoteId = "2", platformData = emptyMap())
+        assertEquals(1f, initialDailyShelfPosition(songs, playing), 0f)
+        assertEquals(playing.stableKey, paperLyricKey(song, playing, true))
+        assertEquals(0f, initialDailyShelfPosition(songs, playing.copy(platformData = mapOf("mid" to "otherMid"))), 0f)
+    }
+
     @Test fun refreshedShelfFollowsTheInspectedRecordAndBoundsMissingOrUnselectedPositions() {
         val first = Song(1, "第一首", "歌手", "专辑", 1, 180_000, null, 0, 1, MusicSource.QQ, remoteId = "1")
         val second = first.copy(id = 2, remoteId = "2", track = 2)
@@ -98,5 +259,120 @@ class DailyRecommendationShelfTest {
         assertEquals(0f, dailyShelfChromeStageProgress(0f, 0), 1e-4f)
         assertEquals(1f, dailyShelfChromeStageProgress(1f, 2), 1e-4f)
         assertTrue(dailyShelfChromeStageProgress(0.35f, 0) > dailyShelfChromeStageProgress(0.35f, 2))
+    }
+
+    @Test fun cdEntranceIncludesAllOfTheStaggerInTheVisibilityLimit() {
+        for (width in listOf(320f, 1080f, 1312f, 1440f)) {
+            for (slot in 0..15) {
+                for (center in listOf(.15f, .50f, .69f, .83f, .93f)) {
+                    val rest = center * width
+                    val trail = minOf(slot, 10) * 18f * 4f
+                    val total = dailyCdRackRightSlideDistance(width, rest, trail)
+                    assertTrue(total >= 0f)
+                    assertTrue(rest + total <= maxOf(rest, width * .84f) + .01f)
+                }
+            }
+        }
+    }
+
+    @Test fun unchangedExtractedCdSceneAfterParkAndNewLeaseReceivesAcceptedRevision() {
+        val tracker = DailyCdSceneLeaseTracker()
+        tracker.resetWebView()
+        tracker.beginUiLease()
+        tracker.onSceneSubmitted(changed = true)
+        assertTrue(tracker.ensureRevisionForFrame())
+        val firstLeaseRev = tracker.revision
+        tracker.markSent(firstLeaseRev)
+        assertTrue(tracker.shouldAcceptPresented(firstLeaseRev, tracker.uiEpoch))
+        tracker.markPresented(firstLeaseRev, tracker.uiEpoch)
+
+        // User extracts a CD, swipes up to song list (park), then returns (new lease, identical scene).
+        tracker.parkForReuse()
+        tracker.beginUiLease()
+        val returnEpoch = tracker.uiEpoch
+        val returnBoundary = tracker.leaseStartRevision
+
+        // Before the new lease submits its scene, no frame may be submitted or retained-presented.
+        assertFalse(tracker.ensureRevisionForFrame())
+        assertFalse(tracker.canPresentRetained(firstLeaseRev, hasInFlightSubmissions = false))
+
+        // Returning with an extracted CD skips spatial entrance, so the submitted scene matches previousInput.
+        tracker.onSceneSubmitted(changed = false)
+        assertTrue(tracker.ensureRevisionForFrame())
+        val returnRev = tracker.revision
+        assertTrue("return revision $returnRev must exceed boundary $returnBoundary", returnRev > returnBoundary)
+        tracker.markSent(returnRev)
+
+        // Stale frames from before the lease boundary must still be rejected.
+        assertFalse(tracker.shouldAcceptPresented(firstLeaseRev, returnEpoch))
+        assertFalse(tracker.shouldAcceptPresented(returnBoundary, returnEpoch))
+        // The new lease's frame must be accepted and mark the epoch presented.
+        assertTrue(tracker.shouldAcceptPresented(returnRev, returnEpoch))
+        tracker.markPresented(returnRev, returnEpoch)
+        assertEquals(returnEpoch, tracker.presentedUiEpoch)
+        assertEquals(returnRev, tracker.lastPresentedRevision)
+    }
+
+    @Test fun retainedPresentationFastPathAndFollowUpResumeStaySynchronized() {
+        val tracker = DailyCdSceneLeaseTracker()
+        tracker.resetWebView()
+        tracker.beginUiLease()
+        tracker.onSceneSubmitted(changed = true)
+        tracker.ensureRevisionForFrame()
+        val rev1 = tracker.revision
+        tracker.markSent(rev1)
+        tracker.markPresented(rev1, tracker.uiEpoch)
+
+        // Second round-trip: retained scene matches rev1 and has no in-flight submissions.
+        tracker.parkForReuse()
+        tracker.beginUiLease()
+        val epoch2 = tracker.uiEpoch
+        tracker.onSceneSubmitted(changed = false)
+        assertTrue(tracker.canPresentRetained(rev1, hasInFlightSubmissions = false))
+        assertFalse(tracker.canPresentRetained(rev1, hasInFlightSubmissions = true))
+        tracker.markRetainedPresented()
+        assertEquals(epoch2, tracker.presentedUiEpoch)
+        assertFalse(tracker.canPresentRetained(rev1, hasInFlightSubmissions = false))
+
+        // Follow-up resume frame still advances revision cleanly and updates lastPresentedRevision.
+        assertTrue(tracker.ensureRevisionForFrame())
+        val rev2 = tracker.revision
+        assertTrue(rev2 > tracker.leaseStartRevision)
+        tracker.markSent(rev2)
+        assertTrue(tracker.shouldAcceptPresented(rev2, epoch2))
+        tracker.markPresented(rev2, epoch2)
+        assertEquals(rev2, tracker.lastSentRevision)
+        assertEquals(rev2, tracker.lastPresentedRevision)
+    }
+
+    @Test fun visibilityResizeAndWebViewRecoveryRepaintSubmittedSceneWithoutNewSubmit() {
+        val tracker = DailyCdSceneLeaseTracker()
+        tracker.resetWebView()
+        tracker.beginUiLease()
+        tracker.onSceneSubmitted(changed = true)
+        tracker.ensureRevisionForFrame()
+        val initialRev = tracker.revision
+        tracker.markSent(initialRev)
+        tracker.markPresented(initialRev, tracker.uiEpoch)
+
+        // Background/foreground or resize invalidates retained presentation without a new submitScene().
+        tracker.invalidateRetainedPresentation()
+        assertTrue(tracker.sceneSubmittedForLease)
+        assertFalse(tracker.shouldAcceptPresented(initialRev, tracker.uiEpoch))
+        assertTrue(tracker.ensureRevisionForFrame())
+        val repaintedRev = tracker.revision
+        assertTrue(repaintedRev > tracker.leaseStartRevision)
+        tracker.markSent(repaintedRev)
+        assertTrue(tracker.shouldAcceptPresented(repaintedRev, tracker.uiEpoch))
+        tracker.markPresented(repaintedRev, tracker.uiEpoch)
+
+        // Render-process recovery resets WebView revisions while keeping the active lease's scene.
+        tracker.resetWebView()
+        assertTrue(tracker.sceneSubmittedForLease)
+        assertTrue(tracker.ensureRevisionForFrame())
+        val recoveredRev = tracker.revision
+        assertTrue(recoveredRev > tracker.leaseStartRevision)
+        tracker.markSent(recoveredRev)
+        assertTrue(tracker.shouldAcceptPresented(recoveredRev, tracker.uiEpoch))
     }
 }

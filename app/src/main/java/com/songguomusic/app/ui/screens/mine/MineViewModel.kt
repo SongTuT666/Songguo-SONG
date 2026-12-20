@@ -543,12 +543,6 @@ class MineViewModel @Inject constructor(
         }
     }
 
-    fun reportPlaylistCreationUnavailable(source: MusicSource) {
-        val message = "${source.displayName}暂不支持在应用内创建歌单"
-        notice.value = message
-        AppNoticeCenter.post(message, failure = true)
-    }
-
     fun renamePlaylist(id: Long, name: String) {
         viewModelScope.launch { playlistRepository.renamePlaylist(id, name) }
     }

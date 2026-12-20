@@ -104,11 +104,13 @@ internal fun dailyCdRackEntranceProgress(entrance: Float, orderFromLead: Int): F
     return dailyCdRackSmoothStep(normalized)
 }
 
-/** Right-side entrance travel for the lead CD, capped inside the viewport so GL never culls it. */
-internal fun dailyCdRackRightSlideDistance(viewportWidth: Float, heroRestX: Float): Float {
+/** Bound the entire entrance, including the per-slot trail. The focus must be drawn
+ * before its presentation callback can advance the entrance animation. */
+internal fun dailyCdRackRightSlideDistance(viewportWidth: Float, heroRestX: Float, trailPx: Float = 0f): Float {
     if (!viewportWidth.isFinite() || viewportWidth <= 0f || !heroRestX.isFinite()) return 0f
     val maxSafeRight = (viewportWidth * 0.84f - heroRestX).coerceAtLeast(0f)
-    return minOf(viewportWidth * 0.44f, maxSafeRight)
+    val trail = if (trailPx.isFinite()) trailPx.coerceAtLeast(0f) else 0f
+    return minOf(viewportWidth * 0.44f + trail, maxSafeRight)
 }
 
 /** Staggered entrance progress for shelf metadata (0), ruler (1), and glass controls (2). */
@@ -127,6 +129,22 @@ internal fun clampDailyCoverShelfPosition(position: Float, itemCount: Int): Floa
     val lastIndex = (itemCount.toLong() - 1L).coerceAtLeast(0L).toFloat()
     return if (position.isFinite()) position.coerceIn(0f, lastIndex) else 0f
 }
+
+/** The shelf already owns the drag, inertia and spring. Never ease that position a second time. */
+internal data class DailyPaperSpan(val left: Int, val right: Int, val fraction: Float)
+
+internal fun dailyPaperSpan(position: Float, count: Int): DailyPaperSpan {
+    val bounded = clampDailyCoverShelfPosition(position, count)
+    val left = bounded.toInt()
+    return DailyPaperSpan(left, minOf(left + 1, (count - 1).coerceAtLeast(0)), bounded - left)
+}
+
+internal const val DailyPaperInk = .42f
+
+// Source-over attenuates the first bitmap by (1 - secondAlpha). Compensate so the
+// two images together always cover exactly 42% of the ground, including halfway.
+internal fun dailyPaperFirstAlpha(fraction: Float): Float =
+    DailyPaperInk * (1f - fraction) / (1f - DailyPaperInk * fraction)
 
 /** A grab near the thumb preserves the finger's contact point on that thumb. */
 internal fun dailyRulerGrabOffset(

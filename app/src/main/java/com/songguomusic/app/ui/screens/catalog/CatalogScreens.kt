@@ -61,6 +61,8 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.rememberUpdatedState
+import androidx.compose.ui.platform.LocalFocusManager
+import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
@@ -301,6 +303,8 @@ internal fun CatalogSongSection(
         states.collectAsStateWithLifecycle(initialValue = CatalogSongFavorites(source)).value
     }
     val scroll = rememberLazyListState()
+    val searchFocusManager = LocalFocusManager.current
+    val searchKeyboard = LocalSoftwareKeyboardController.current
     val query = searchQuery.takeIf { searchActive }.orEmpty()
     val searching = query.isNotBlank()
     val visible = remember(state.items, query) { filterCatalogSongs(state.items, query) }
@@ -334,7 +338,13 @@ internal fun CatalogSongSection(
                             busy = song.platformRowKey() in busy,
                             canStartPlayback = { !viewModel.playbackBusy.value },
                             canRemoveFromCurrent = false,
-                            onPlay = { viewModel.play(song, onOpenPlayer) },
+                            onPlay = {
+                                if (searchActive) {
+                                    searchFocusManager.clearFocus(force = true)
+                                    searchKeyboard?.hide()
+                                }
+                                viewModel.play(song, onOpenPlayer)
+                            },
                             onPlayNext = { viewModel.playNext(song) },
                             onToggleFavorite = { viewModel.toggleFavorite(song, favorites) },
                             onAddToPlaylist = { onAddToPlaylist(song) },

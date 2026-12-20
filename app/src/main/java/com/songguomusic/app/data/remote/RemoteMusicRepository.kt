@@ -78,12 +78,6 @@ class RemoteMusicRepository @Inject constructor(
         val failureKind: PlaybackFailureKind? = null,
     )
 
-    data class QueuePlaybackResolution(
-        val songs: List<Song>,
-        val startIndex: Int = 0,
-        val message: String? = null,
-    )
-
     internal suspend fun searchSongPage(source: MusicSource, query: String, limit: Int = 20, offset: Int = 0): CatalogPage<Song> {
         val keyword = query.trim()
         if (keyword.isEmpty()) return CatalogPage(emptyList())

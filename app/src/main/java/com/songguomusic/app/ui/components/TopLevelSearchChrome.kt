@@ -307,7 +307,7 @@ internal fun TopLevelSearchChrome(
                             Icon(Icons.Filled.Search, null, tint = secondaryInk, modifier = Modifier.size(PageHeaderMetrics.IconSize))
                             Spacer(Modifier.width(PageHeaderMetrics.ButtonContentGap))
                             Text(
-                                text = searchPlaceholder(sourceScope.source, sourceScope.pluginName),
+                                text = searchPlaceholder(sourceScope),
                                 style = MaterialTheme.typography.bodyMedium.copy(
                                     fontSize = PageHeaderMetrics.ButtonLabelSize,
                                     lineHeight = PageHeaderMetrics.ButtonLabelLineHeight,

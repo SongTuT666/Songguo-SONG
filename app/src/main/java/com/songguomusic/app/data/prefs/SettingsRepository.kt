@@ -50,6 +50,7 @@ internal const val MAX_CROSSFADE_DURATION_SECONDS = 12
 internal const val DEFAULT_FUSION_CACHE_LIMIT_MB = 128
 internal val FUSION_CACHE_LIMITS_MB = listOf(0, 32, 64, 128, 256, 512)
 internal const val ONBOARDING_SKIP_ALL_TOKEN = "*"
+internal const val DAILY_PAPER_ONBOARDING_SCENE_ID = "daily_paper"
 
 internal fun decodeSeenOnboardingScenes(stored: String?): Set<String> =
     stored.orEmpty().split(',').map(String::trim).filter(String::isNotEmpty).toSet()
@@ -156,6 +157,7 @@ class SettingsRepository internal constructor(
         val NEIGHBOR_PREFETCH_COUNT = intPreferencesKey("neighbor_prefetch_count_v1")
         val IMMERSIVE_SHELF_OPEN = booleanPreferencesKey("immersive_shelf_open")
         val SHOW_LYRICS_TRANSLATION = booleanPreferencesKey("show_lyrics_translation")
+        val ACOUSTIC_LYRIC_REFINEMENT_ENABLED = booleanPreferencesKey("acoustic_lyric_refinement_v1")
         val SYSTEM_LIVE_LYRICS_ENABLED = booleanPreferencesKey("system_live_lyrics_enabled_v1")
         val LIVE_LYRICS_COLOROS_ENABLED = booleanPreferencesKey("live_lyrics_coloros_enabled_v1")
         val LIVE_LYRICS_STANDARD_ENABLED = booleanPreferencesKey("live_lyrics_standard_enabled_v1")
@@ -184,6 +186,7 @@ class SettingsRepository internal constructor(
         val LAST_UPDATE_CHECK_MS = longPreferencesKey("last_update_check_ms")
         val GLASS_TUNING_DOCUMENT = stringPreferencesKey("liquid_glass_configuration_v1")
         val ANIMATION_SPEED = stringPreferencesKey("animation_speed_v1")
+        val DAILY_CD_SHELF_ENABLED = booleanPreferencesKey("daily_cd_shelf_enabled_v1")
         val DISPLAY_REFRESH_RATE = stringPreferencesKey("display_refresh_rate_v1")
         val EMILY_VISUAL_SETTINGS = stringPreferencesKey("emily_visual_settings_v1")
         val FONT_COLOR = longPreferencesKey("font_color_argb_v1")
@@ -193,6 +196,7 @@ class SettingsRepository internal constructor(
         val APP_STATEMENT_ACKNOWLEDGED = booleanPreferencesKey("app_statement_acknowledged_v1")
         val LAST_SEEN_RELEASE_NOTES_VERSION_CODE = intPreferencesKey("last_seen_release_notes_version_code_v1")
         val SEEN_ONBOARDING_SCENES = stringPreferencesKey("seen_onboarding_scenes_v1")
+        val DAILY_PAPER_ONBOARDING_SEEN = booleanPreferencesKey("daily_paper_onboarding_seen_v1")
     }
 
     val autoPlayOnLaunch: Flow<Boolean> = store.data.map { preferences ->
@@ -250,9 +254,16 @@ class SettingsRepository internal constructor(
         decodeSeenOnboardingScenes(preferences.asMap()[Keys.SEEN_ONBOARDING_SCENES] as? String)
     }.distinctUntilChanged()
 
+    val dailyPaperOnboardingSeen: Flow<Boolean> = store.data.map { preferences ->
+        preferences.asMap()[Keys.DAILY_PAPER_ONBOARDING_SEEN] as? Boolean ?: false
+    }.distinctUntilChanged()
+
     suspend fun markOnboardingSceneSeen(sceneId: String) {
         if (sceneId.isBlank()) return
         store.edit { preferences ->
+            if (sceneId == DAILY_PAPER_ONBOARDING_SCENE_ID) {
+                preferences[Keys.DAILY_PAPER_ONBOARDING_SEEN] = true
+            }
             val current = decodeSeenOnboardingScenes(preferences.asMap()[Keys.SEEN_ONBOARDING_SCENES] as? String)
             if (ONBOARDING_SKIP_ALL_TOKEN in current || sceneId in current) return@edit
             preferences[Keys.SEEN_ONBOARDING_SCENES] = encodeSeenOnboardingScenes(current + sceneId)
@@ -260,11 +271,17 @@ class SettingsRepository internal constructor(
     }
 
     suspend fun skipAllOnboardingScenes() {
-        store.edit { it[Keys.SEEN_ONBOARDING_SCENES] = ONBOARDING_SKIP_ALL_TOKEN }
+        store.edit {
+            it[Keys.SEEN_ONBOARDING_SCENES] = ONBOARDING_SKIP_ALL_TOKEN
+            it[Keys.DAILY_PAPER_ONBOARDING_SEEN] = true
+        }
     }
 
     suspend fun resetOnboardingScenes() {
-        store.edit { it.remove(Keys.SEEN_ONBOARDING_SCENES) }
+        store.edit {
+            it.remove(Keys.SEEN_ONBOARDING_SCENES)
+            it.remove(Keys.DAILY_PAPER_ONBOARDING_SEEN)
+        }
     }
 
     val autoAdaptQualityByNetwork: Flow<Boolean> = store.data.map { preferences ->
@@ -333,10 +350,6 @@ class SettingsRepository internal constructor(
         .map { it != AudioTransitionMode.OFF }
         .distinctUntilChanged()
 
-    suspend fun setAudioFadeEnabled(enabled: Boolean) {
-        setAudioTransitionMode(if (enabled) AudioTransitionMode.CROSSFADE else AudioTransitionMode.OFF)
-    }
-
     val autoSkipUnavailableSongs: Flow<Boolean> = store.data.map { preferences ->
         preferences.asMap()[Keys.AUTO_SKIP_UNAVAILABLE_SONGS] as? Boolean ?: true
     }.distinctUntilChanged()
@@ -363,6 +376,16 @@ class SettingsRepository internal constructor(
 
     suspend fun setAnimationSpeed(speed: AnimationSpeed) {
         store.edit { it[Keys.ANIMATION_SPEED] = speed.storedValue }
+    }
+
+    val dailyCdShelfEnabled: Flow<Boolean> = store.data.map { preferences ->
+        preferences.asMap()[Keys.DAILY_CD_SHELF_ENABLED] as? Boolean ?: false
+    }.catch { error ->
+        if (error is java.io.IOException) emit(false) else throw error
+    }.distinctUntilChanged()
+
+    suspend fun setDailyCdShelfEnabled(enabled: Boolean) {
+        store.edit { it[Keys.DAILY_CD_SHELF_ENABLED] = enabled }
     }
 
     internal val displayRefreshRatePreference: Flow<DisplayRefreshRatePreference> = store.data.map { preferences ->
@@ -501,7 +524,7 @@ class SettingsRepository internal constructor(
     /** 多平台在线搜索始终启用；旧版本保存的关闭状态不再生效。 */
     val onlineSourceEnabled: Flow<Boolean> = flowOf(true)
 
-    /** 开启后，搜索源选择器只保留已登录的平台；本地音乐不依赖账号，始终可用。 */
+    /** 开启后，搜索栏仅显示当前浏览音源；关闭后可在搜索栏内自由切换全部搜索源。 */
     val onlyLoggedInSearchSources: Flow<Boolean> = store.data
         .map { it.asMap()[Keys.ONLY_LOGGED_IN_SEARCH_SOURCES] as? Boolean ?: false }
         .distinctUntilChanged()
@@ -560,6 +583,11 @@ class SettingsRepository internal constructor(
     /** 歌词页是否展示 Provider 已经随歌词缓存的翻译；切换时不重新请求网络。 */
     val showLyricsTranslation: Flow<Boolean> = store.data
         .map { it.asMap()[Keys.SHOW_LYRICS_TRANSLATION] as? Boolean ?: true }
+        .distinctUntilChanged()
+
+    /** 是否启用 50 Hz 声学真值校时（自动校偏 + 句尾虚长拖音裁切 + 句内换气分离）。 */
+    val acousticLyricRefinementEnabled: Flow<Boolean> = store.data
+        .map { it.asMap()[Keys.ACOUSTIC_LYRIC_REFINEMENT_ENABLED] as? Boolean ?: true }
         .distinctUntilChanged()
 
     /** 是否向 ColorOS 流体云、HyperOS、vivo 原子岛、Flyme 状态栏及车机同步实时歌词与控制能力。 */
@@ -698,6 +726,10 @@ class SettingsRepository internal constructor(
 
     suspend fun setShowLyricsTranslation(enabled: Boolean) {
         store.edit { it[Keys.SHOW_LYRICS_TRANSLATION] = enabled }
+    }
+
+    suspend fun setAcousticLyricRefinementEnabled(enabled: Boolean) {
+        store.edit { it[Keys.ACOUSTIC_LYRIC_REFINEMENT_ENABLED] = enabled }
     }
 
     suspend fun setSystemLiveLyricsEnabled(enabled: Boolean) {

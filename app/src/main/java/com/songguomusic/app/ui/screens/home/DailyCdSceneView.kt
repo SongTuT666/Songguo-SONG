@@ -59,6 +59,99 @@ internal data class DailyCdArtworkInput(
     val coverPriority: Int = 0,
 )
 
+internal class DailyCdSceneLeaseTracker {
+    @Volatile var uiEpoch: Long = 0L
+        private set
+    var revision: Long = 0L
+        private set
+    var leaseStartRevision: Long = 0L
+        private set
+    var lastSentRevision: Long = 0L
+        private set
+    var lastPresentedRevision: Long = 0L
+        private set
+    var presentedUiEpoch: Long = -1L
+        private set
+    var sceneSubmittedForLease: Boolean = false
+        private set
+
+    fun beginUiLease() {
+        uiEpoch++
+        revision = nextBoundaryRevision()
+        leaseStartRevision = revision
+        sceneSubmittedForLease = false
+    }
+
+    fun parkForReuse() {
+        uiEpoch++
+        revision = nextBoundaryRevision()
+        leaseStartRevision = revision
+        sceneSubmittedForLease = false
+    }
+
+    fun invalidateRetainedPresentation() {
+        presentedUiEpoch = -1L
+        uiEpoch++
+        revision = nextBoundaryRevision()
+        leaseStartRevision = revision
+    }
+
+    fun resetWebView() {
+        lastSentRevision = 0L
+        lastPresentedRevision = 0L
+        revision = maxOf(revision, leaseStartRevision) + 1L
+        leaseStartRevision = revision
+        presentedUiEpoch = -1L
+    }
+
+    fun onSceneSubmitted(changed: Boolean) {
+        sceneSubmittedForLease = true
+        if (changed) revision = nextRevisionAboveFloor()
+    }
+
+    fun onTextureUpdated() {
+        revision = nextRevisionAboveFloor()
+    }
+
+    fun ensureRevisionForFrame(): Boolean {
+        if (!sceneSubmittedForLease) return false
+        val floor = maxOf(leaseStartRevision, lastPresentedRevision)
+        if (revision <= floor) revision = floor + 1L
+        return true
+    }
+
+    fun markSent(sentRevision: Long) {
+        lastSentRevision = sentRevision
+    }
+
+    fun canPresentRetained(presentedRevision: Long, hasInFlightSubmissions: Boolean): Boolean =
+        sceneSubmittedForLease &&
+            presentedUiEpoch != uiEpoch &&
+            presentedRevision == lastPresentedRevision &&
+            lastSentRevision == lastPresentedRevision &&
+            !hasInFlightSubmissions
+
+    fun markRetainedPresented() {
+        presentedUiEpoch = uiEpoch
+    }
+
+    fun shouldAcceptPresented(paintedRevision: Long, expectedUiEpoch: Long): Boolean =
+        uiEpoch == expectedUiEpoch &&
+            paintedRevision > leaseStartRevision &&
+            paintedRevision > lastPresentedRevision
+
+    fun markPresented(paintedRevision: Long, expectedUiEpoch: Long) {
+        lastPresentedRevision = paintedRevision
+        presentedUiEpoch = expectedUiEpoch
+    }
+
+    private fun nextBoundaryRevision(): Long =
+        maxOf(revision, lastSentRevision, lastPresentedRevision) + 1L
+
+    private fun nextRevisionAboveFloor(): Long =
+        maxOf(revision, leaseStartRevision, lastPresentedRevision) + 1L
+}
+
 /** A route-owned drawing surface. Compose retains every gesture and playback action. */
 internal class DailyCdSceneView(context: Context, private val ownerKey: String) : FrameLayout(context) {
     var onPresented: (Long) -> Unit = {}
@@ -72,6 +165,7 @@ internal class DailyCdSceneView(context: Context, private val ownerKey: String) 
     private val covers = LinkedHashMap<String, Cover>()
     private val spines = LinkedHashMap<String, Spine>()
     private val resources = ConcurrentHashMap<String, ByteArray>()
+    private val photoMarkPngs = ConcurrentHashMap<DailyPhotoSourceMark, ByteArray>()
     private val placeholder = paperPlaceholder()
     private var latestScene: JSONObject? = null
     private class SceneInput(val scene: JSONObject, val artwork: List<DailyCdArtworkInput>) {
@@ -94,13 +188,9 @@ internal class DailyCdSceneView(context: Context, private val ownerKey: String) 
     private var web: WebView? = null
     @Volatile private var generation = 0L
     @Volatile private var artworkEpoch = 0L
+    private val lease = DailyCdSceneLeaseTracker()
     private var catalog: String? = null
-    private var revision = 0L
-    private var leaseStartRevision = 0L
     private var textureSerial = 0L
-    private var lastSentRevision = 0L
-    private var lastPresentedRevision = 0L
-    private var presentedUiEpoch = -1L
     private var posted = false
     private var frameRequested = false
     private var submissionSerial = 0L
@@ -114,16 +204,13 @@ internal class DailyCdSceneView(context: Context, private val ownerKey: String) 
     private var recoveries = 0
     private var initializationTimeout: Runnable? = null
     private var updatingCoverQueue = false
-    @Volatile private var uiEpoch = 0L
 
     val canReuse: Boolean get() = !disposed && web != null
 
     /** Admit a new UI owner only after its own scene has reached the compositor. */
     fun beginUiLease() {
         if (disposed) return
-        uiEpoch++
-        revision++
-        leaseStartRevision = revision
+        lease.beginUiLease()
         clearSubmissionTimeout()
         web?.alpha = 0f
     }
@@ -132,9 +219,7 @@ internal class DailyCdSceneView(context: Context, private val ownerKey: String) 
     fun parkForReuse() {
         if (disposed) return
         requestedActive = false
-        uiEpoch++
-        revision++
-        leaseStartRevision = revision
+        lease.parkForReuse()
         onPresented = {}
         onError = {}
         pauseScene()
@@ -163,19 +248,21 @@ internal class DailyCdSceneView(context: Context, private val ownerKey: String) 
     private val submitFrame = Runnable {
         posted = false
         val target = web
-        if (!disposed && running && ready && target != null && (frameRequested || revision != lastSentRevision)) {
+        if (!disposed && running && ready && target != null && lease.sceneSubmittedForLease &&
+            (frameRequested || lease.revision != lease.lastSentRevision)) {
             if (inFlightSubmissions.size >= MAX_IN_FLIGHT_SCENES) {
                 watchSubmissionBacklog()
                 return@Runnable
             }
             clearSubmissionTimeout()
+            if (!lease.ensureRevisionForFrame()) return@Runnable
             val payload = scenePayload()
             if (payload != null) {
-                val sentRevision = revision
+                val sentRevision = lease.revision
                 val expectedGeneration = generation
-                val expectedUiEpoch = uiEpoch
+                val expectedUiEpoch = lease.uiEpoch
                 val serial = ++submissionSerial
-                lastSentRevision = sentRevision
+                lease.markSent(sentRevision)
                 frameRequested = false
                 inFlightSubmissions.add(serial)
                 val displayFrame = !resumePending
@@ -185,8 +272,8 @@ internal class DailyCdSceneView(context: Context, private val ownerKey: String) 
                     if (!inFlightSubmissions.remove(serial)) return@evaluateJavascript
                     clearSubmissionTimeout()
                     if (!disposed && running && ready && web === target && generation == expectedGeneration) {
-                        if (uiEpoch == expectedUiEpoch) target.postInvalidateOnAnimation()
-                        if (frameRequested || revision != lastSentRevision) scheduleFrame()
+                        if (lease.uiEpoch == expectedUiEpoch) target.postInvalidateOnAnimation()
+                        if (frameRequested || lease.revision != lease.lastSentRevision) scheduleFrame()
                     }
                 }
             }
@@ -205,7 +292,12 @@ internal class DailyCdSceneView(context: Context, private val ownerKey: String) 
         if (disposed) return
         val previousInput = sceneInput
         if (previousInput != null && previousInput.matches(scene, artwork)) {
+            lease.onSceneSubmitted(changed = false)
             tryPresentRetainedScene()
+            if (lease.presentedUiEpoch != lease.uiEpoch) {
+                lease.ensureRevisionForFrame()
+                requestFrame()
+            }
             return
         }
         val nextInput = SceneInput(scene, artwork.toList())
@@ -298,7 +390,7 @@ internal class DailyCdSceneView(context: Context, private val ownerKey: String) 
         }
         scheduleCovers()
         sceneInput = nextInput
-        revision++
+        lease.onSceneSubmitted(changed = true)
         requestFrame()
     }
 
@@ -316,9 +408,9 @@ internal class DailyCdSceneView(context: Context, private val ownerKey: String) 
         }
         val expectedGeneration = generation
         val expectedArtworkEpoch = artworkEpoch
-        val expectedUiEpoch = uiEpoch
+        val expectedUiEpoch = lease.uiEpoch
         target.evaluateJavascript("window.SongDailyCD?window.SongDailyCD.pick($x,$y):null") { value ->
-            if (!disposed && generation == expectedGeneration && artworkEpoch == expectedArtworkEpoch && uiEpoch == expectedUiEpoch) {
+            if (!disposed && generation == expectedGeneration && artworkEpoch == expectedArtworkEpoch && lease.uiEpoch == expectedUiEpoch) {
                 val key = runCatching { JSONTokener(value).nextValue() as? String }.getOrNull()
                 onPicked(key)
             }
@@ -331,9 +423,9 @@ internal class DailyCdSceneView(context: Context, private val ownerKey: String) 
         if (disposed || !ready || target == null) { onSnapshot("{}"); return }
         val expectedGeneration = generation
         val expectedArtworkEpoch = artworkEpoch
-        val expectedUiEpoch = uiEpoch
+        val expectedUiEpoch = lease.uiEpoch
         target.evaluateJavascript("window.SongDailyCD?JSON.stringify(window.SongDailyCD.snapshot()):'{}'") { value ->
-            if (!disposed && generation == expectedGeneration && artworkEpoch == expectedArtworkEpoch && uiEpoch == expectedUiEpoch) {
+            if (!disposed && generation == expectedGeneration && artworkEpoch == expectedArtworkEpoch && lease.uiEpoch == expectedUiEpoch) {
                 onSnapshot(runCatching { JSONTokener(value).nextValue() as? String }.getOrNull() ?: "{}")
             }
         }
@@ -379,6 +471,7 @@ internal class DailyCdSceneView(context: Context, private val ownerKey: String) 
         covers.clear()
         spines.clear()
         resources.clear()
+        photoMarkPngs.clear()
         destroyWebView()
         latestScene = null
         sceneInput = null
@@ -451,7 +544,7 @@ internal class DailyCdSceneView(context: Context, private val ownerKey: String) 
                     } else {
                         cover.needsLoad = false
                         publishCover(cover, bytes)
-                        revision++
+                        lease.onTextureUpdated()
                         requestFrame()
                     }
                 }
@@ -491,7 +584,7 @@ internal class DailyCdSceneView(context: Context, private val ownerKey: String) 
                 spine.kind = if (bytes != null) "song-title" else "fallback"
                 spine.textureRevision = ++textureSerial
                 resources[spine.token] = pixels
-                revision++
+                lease.onTextureUpdated()
                 requestFrame()
             }
         }
@@ -536,7 +629,7 @@ internal class DailyCdSceneView(context: Context, private val ownerKey: String) 
         }
         stringer.key("width").value(width)
         stringer.key("height").value(height)
-        stringer.key("revision").value(revision)
+        stringer.key("revision").value(lease.revision)
         stringer.key("items").array()
         for (index in 0 until items.length()) {
             val item = items.optJSONObject(index)
@@ -611,11 +704,11 @@ internal class DailyCdSceneView(context: Context, private val ownerKey: String) 
     private fun watchSubmissionBacklog() {
         if (submissionTimeout != null) return
         val expectedGeneration = generation
-        val expectedUiEpoch = uiEpoch
+        val expectedUiEpoch = lease.uiEpoch
         val oldestSubmission = inFlightSubmissions.firstOrNull() ?: return
         submissionTimeout = Runnable {
             submissionTimeout = null
-            if (!disposed && running && ready && generation == expectedGeneration && uiEpoch == expectedUiEpoch &&
+            if (!disposed && running && ready && generation == expectedGeneration && lease.uiEpoch == expectedUiEpoch &&
                 frameRequested && inFlightSubmissions.size >= MAX_IN_FLIGHT_SCENES &&
                 inFlightSubmissions.firstOrNull() == oldestSubmission) {
                 fail("submission_timeout", expectedGeneration)
@@ -644,24 +737,22 @@ internal class DailyCdSceneView(context: Context, private val ownerKey: String) 
 
     private fun invalidateRetainedPresentation() {
         presentedScene = null
-        presentedUiEpoch = -1L
-        uiEpoch++
-        revision++
-        leaseStartRevision = revision
+        lease.invalidateRetainedPresentation()
         web?.alpha = 0f
     }
 
     private fun tryPresentRetainedScene() {
-        if (disposed || !running || !ready || presentedUiEpoch == uiEpoch ||
+        if (disposed || !running || !ready ||
             !isAttachedToWindow || windowVisibility != View.VISIBLE || !isShown) return
         val target = web ?: return
         val previous = presentedScene ?: return
-        if (!sceneMatchesPresentation(previous) || previous.revision != lastPresentedRevision ||
-            lastSentRevision != lastPresentedRevision ||
-            inFlightSubmissions.isNotEmpty()) return
-        presentedUiEpoch = uiEpoch
+        if (!sceneMatchesPresentation(previous) ||
+            !lease.canPresentRetained(previous.revision, inFlightSubmissions.isNotEmpty())) return
+        lease.markRetainedPresented()
         target.alpha = 1f
-        onPresented.invoke(lastPresentedRevision)
+        target.postInvalidateOnAnimation()
+        invalidate()
+        onPresented.invoke(lease.lastPresentedRevision)
     }
 
     private fun sceneMatchesPresentation(previous: PresentedScene): Boolean =
@@ -698,10 +789,7 @@ internal class DailyCdSceneView(context: Context, private val ownerKey: String) 
         resumePending = true
         inFlightSubmissions.clear()
         clearSubmissionTimeout()
-        lastSentRevision = 0L
-        lastPresentedRevision = 0L
-        leaseStartRevision = revision
-        presentedUiEpoch = -1L
+        lease.resetWebView()
         view.alpha = 0f
         view.setBackgroundColor(Color.TRANSPARENT)
         view.setLayerType(View.LAYER_TYPE_HARDWARE, null)
@@ -769,18 +857,19 @@ internal class DailyCdSceneView(context: Context, private val ownerKey: String) 
         }
 
         @JavascriptInterface fun onPresented(paintedRevision: Long) {
-            val expectedUiEpoch = uiEpoch
+            val expectedUiEpoch = lease.uiEpoch
             main.post {
                 if (disposed || !running || !isAttachedToWindow || windowVisibility != View.VISIBLE || !isShown ||
-                    generation != expectedGeneration || uiEpoch != expectedUiEpoch ||
-                    paintedRevision <= leaseStartRevision ||
-                    paintedRevision <= lastPresentedRevision) return@post
+                    generation != expectedGeneration ||
+                    !lease.shouldAcceptPresented(paintedRevision, expectedUiEpoch)) return@post
                 val target = web ?: return@post
-                if (presentedUiEpoch == expectedUiEpoch && target.alpha == 1f) {
-                    lastPresentedRevision = paintedRevision
+                if (lease.presentedUiEpoch == expectedUiEpoch && target.alpha == 1f) {
+                    lease.markPresented(paintedRevision, expectedUiEpoch)
                     val previous = presentedScene
                     if (previous != null && sceneMatchesPresentation(previous)) {
                         presentedScene = previous.copy(revision = paintedRevision)
+                    } else {
+                        presentedScene = null
                     }
                     this@DailyCdSceneView.onPresented.invoke(paintedRevision)
                     return@post
@@ -788,15 +877,17 @@ internal class DailyCdSceneView(context: Context, private val ownerKey: String) 
                 target.postVisualStateCallback(paintedRevision, object : WebView.VisualStateCallback() {
                     override fun onComplete(requestId: Long) {
                         if (!disposed && running && isAttachedToWindow && windowVisibility == View.VISIBLE && isShown &&
-                            web === target && generation == expectedGeneration && uiEpoch == expectedUiEpoch &&
-                            paintedRevision > leaseStartRevision &&
-                            paintedRevision > lastPresentedRevision) {
-                            lastPresentedRevision = paintedRevision
-                            if (paintedRevision == revision && paintedRevision == lastSentRevision) {
+                            web === target && generation == expectedGeneration &&
+                            lease.shouldAcceptPresented(paintedRevision, expectedUiEpoch)) {
+                            lease.markPresented(paintedRevision, expectedUiEpoch)
+                            if (paintedRevision == lease.revision && paintedRevision == lease.lastSentRevision) {
                                 rememberPresentedScene(paintedRevision)
+                            } else {
+                                presentedScene = null
                             }
-                            presentedUiEpoch = expectedUiEpoch
                             target.alpha = 1f
+                            target.postInvalidateOnAnimation()
+                            invalidate()
                             this@DailyCdSceneView.onPresented.invoke(paintedRevision)
                         }
                     }
@@ -850,6 +941,22 @@ internal class DailyCdSceneView(context: Context, private val ownerKey: String) 
             when (path) {
                 "/daily_cd/index.html" -> response("text/html", context.assets.open("daily_cd/index.html"))
                 "/daily_cd/renderer.js" -> response("application/javascript", context.assets.open("daily_cd/renderer.js"))
+                "/daily_cd/pinecone.png" -> response("image/png",
+                    context.resources.openRawResource(com.songguomusic.app.R.drawable.song_widget_pinecone_mark))
+                "/daily_cd/play.webp" -> response("image/webp",
+                    context.resources.openRawResource(com.songguomusic.app.R.drawable.soft_liquid_play))
+                "/daily_cd/pause.webp" -> response("image/webp",
+                    context.resources.openRawResource(com.songguomusic.app.R.drawable.soft_liquid_pause))
+                in DailyPhotoSourceMark.routes -> {
+                    val mark = DailyPhotoSourceMark.routes.getValue(path)
+                    val bytes = photoMarkPngs.computeIfAbsent(mark) { source ->
+                        ByteArrayOutputStream().use { output ->
+                            check(source.bitmap(context.resources).compress(Bitmap.CompressFormat.PNG, 100, output))
+                            output.toByteArray()
+                        }
+                    }
+                    response("image/png", ByteArrayInputStream(bytes))
+                }
                 "/daily_cd/model.glb" -> response("model/gltf-binary", context.assets.open("daily_cd/model.glb"))
                 "/daily_cd/placeholder.png" -> response("image/png", ByteArrayInputStream(placeholder))
                 else -> {

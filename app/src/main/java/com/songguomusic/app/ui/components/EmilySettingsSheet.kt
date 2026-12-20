@@ -616,27 +616,18 @@ private fun EmilyGlassSlider(
     modifier: Modifier = Modifier,
     onInteractionChange: (Boolean) -> Unit = {},
 ) {
-    val density = LocalDensity.current
-    val scope = rememberCoroutineScope()
-    val material = rememberSongChromeNavigationMaterial()
-    val policy = LocalSongMotion.current
-    val reduced = !policy.spatialMotionEnabled || material?.quality == SongChromeQuality.Efficient
-    val motion = remember(scope, reduced, policy) { EmilySliderPressure(scope, reduced, policy) }
     val currentValue by rememberUpdatedState(value)
     val currentChange by rememberUpdatedState(onValue)
-    val currentInteraction by rememberUpdatedState(onInteractionChange)
-    val haptics = LocalHapticFeedback.current
     val isLtr = LocalLayoutDirection.current == LayoutDirection.Ltr
-    val trackBackdrop = rememberLayerBackdrop()
-    val thumbBackdrop = material?.source?.let { rememberCombinedBackdrop(it, trackBackdrop) }
-    val capsule = remember { RoundedCornerShape(50) }
-    val rectangle = remember { RoundedCornerShape(0.dp) }
-    val opticalSize = remember { mutableStateOf(Size.Zero) }
-    val showGlass by remember(motion) { derivedStateOf { motion.pressure > .001f } }
-    DisposableEffect(motion) { onDispose { currentInteraction(false); motion.cancel() } }
-
-    BoxWithConstraints(
-        modifier.fillMaxWidth().height(48.dp)
+    LiquidGlassLensSlider(
+        value = value,
+        onValueChange = onValue,
+        tint = tint,
+        enabled = enabled,
+        guideFraction = dial.position(dial.home),
+        style = LiquidGlassLensSliderStyle.CompactDot,
+        onInteractionChange = onInteractionChange,
+        modifier = modifier
             .semantics {
                 val shown = currentValue().coerceIn(0f, 1f)
                 contentDescription = dial.label
@@ -657,220 +648,7 @@ private fun EmilyGlassSlider(
                     else -> false
                 }
             },
-        contentAlignment = Alignment.CenterStart,
-    ) {
-        val inset = with(density) { 14.dp.toPx() }.coerceAtMost(constraints.maxWidth / 3f)
-        val length = (constraints.maxWidth - inset * 2f).coerceAtLeast(1f)
-        val edgeExtent = with(density) { 24.dp.toPx() }
-        val grabRadius = with(density) { 24.dp.toPx() }
-        fun physicalFraction(): Float = if (isLtr) currentValue().coerceIn(0f, 1f) else 1f - currentValue().coerceIn(0f, 1f)
-        fun centerX(): Float = inset + physicalFraction() * length + motion.edgeOffset
-
-        Canvas(Modifier.fillMaxSize().then(
-            if (showGlass && material != null && material.quality != SongChromeQuality.Efficient) Modifier.layerBackdrop(trackBackdrop) else Modifier,
-        )) {
-            val y = size.height / 2f
-            val p = motion.pressure.coerceIn(0f, 1f)
-            val width = (4f + 1.5f * p).dp.toPx()
-            val end = inset + length
-            drawLine(tint.copy(alpha = if (enabled) .24f else .10f), Offset(inset, y), Offset(end, y), width, StrokeCap.Round)
-            val base = dial.position(dial.home)
-            val guide = inset + (if (isLtr) base else 1f - base) * length
-            val fill = inset + physicalFraction() * length
-            if (isLtr) drawLine(tint.copy(alpha = if (enabled) .90f else .30f), Offset(inset, y), Offset(fill, y), width, StrokeCap.Round)
-            else drawLine(tint.copy(alpha = if (enabled) .90f else .30f), Offset(fill, y), Offset(end, y), width, StrokeCap.Round)
-            if (enabled) {
-                drawCircle(Color.Black.copy(alpha = .34f), 3.25.dp.toPx(), Offset(guide, y))
-                drawCircle(Color.White.copy(alpha = .96f), 2.dp.toPx(), Offset(guide, y))
-            }
-        }
-
-        // The pointer owner spans the complete 48dp track, not the moving lens.
-        // Local touch coordinates therefore stay stable while the thumb grows.
-        Box(Modifier.fillMaxSize().pointerInput(enabled, isLtr, length, inset, motion) {
-            if (!enabled) return@pointerInput
-            awaitEachGesture {
-                val down = awaitFirstDown(requireUnconsumed = false, pass = PointerEventPass.Main)
-                val visualCenter = centerX()
-                val grabOffset = if (abs(down.position.x - visualCenter) <= grabRadius) down.position.x - visualCenter else 0f
-                val tracker = VelocityTracker()
-                tracker.addPosition(down.uptimeMillis, down.position)
-                val touchSlop = viewConfiguration.touchSlop
-                var horizontalOwner = false
-                currentInteraction(true)
-                try {
-                    // Pressure responds immediately; the stable track does not take the scroll
-                    // gesture or change settings until horizontal intent (or a released tap).
-                    motion.press()
-                    var lastLogical = currentValue().coerceIn(0f, 1f)
-                    fun dragTo(x: Float) {
-                        val physical = x - inset - grabOffset
-                        val bounded = physical.coerceIn(0f, length)
-                        motion.dragEdge(physical - bounded, edgeExtent)
-                        val logical = (if (isLtr) bounded / length else 1f - bounded / length).coerceIn(0f, 1f)
-                        if ((logical == 0f && lastLogical > 0f) || (logical == 1f && lastLogical < 1f)) {
-                            haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                        }
-                        lastLogical = logical
-                        currentChange(logical)
-                    }
-                    motion.updateTouch(down.position.x - centerX(), down.position.y - size.height / 2f)
-                    while (true) {
-                        val change = awaitPointerEvent(PointerEventPass.Main).changes.firstOrNull { it.id == down.id } ?: break
-                        tracker.addPosition(change.uptimeMillis, change.position)
-                        // A parent which already claimed this pointer owns its cancellation.
-                        if (change.isConsumed) break
-                        val dx = abs(change.position.x - down.position.x)
-                        val dy = abs(change.position.y - down.position.y)
-                        if (!horizontalOwner) {
-                            if (dy >= touchSlop && dy >= dx) break
-                            if (dx >= touchSlop && dx > dy) {
-                                horizontalOwner = true
-                                haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                            }
-                        }
-                        if (horizontalOwner) {
-                            dragTo(change.position.x)
-                            motion.updateTouch(change.position.x - centerX(), change.position.y - size.height / 2f)
-                            change.consume()
-                        } else if (!change.pressed) {
-                            // A stationary released tap commits once. Cancellation and vertical
-                            // scroll never write the tentative DOWN coordinate into preferences.
-                            dragTo(change.position.x)
-                            haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                            change.consume()
-                        }
-                        if (!change.pressed) break
-                    }
-                } finally {
-                    try { motion.release(if (horizontalOwner) tracker.calculateVelocity().x else 0f) }
-                    finally { currentInteraction(false) }
-                }
-            }
-        })
-
-        Layout(
-            modifier = Modifier
-                .offset {
-                    val p = motion.pressure.coerceIn(0f, 1f)
-                    val width = with(density) { (8f + 32f * p).dp.toPx() }
-                    val logicalX = inset + currentValue().coerceIn(0f, 1f) * length +
-                        (if (isLtr) motion.edgeOffset else -motion.edgeOffset)
-                    IntOffset((logicalX - width / 2f).roundToInt(), 0)
-                }
-                .layout { measurable, _ ->
-                    val p = motion.pressure.coerceIn(0f, 1f)
-                    val width = with(density) { (8f + 32f * p).dp.roundToPx() }.coerceAtLeast(1)
-                    val height = with(density) { (8f + 20f * p).dp.roundToPx() }.coerceAtLeast(1)
-                    val child = measurable.measure(Constraints.fixed(width, height))
-                    layout(width, height) { child.place(0, 0) }
-                }
-                .graphicsLayer { shape = capsule; clip = true },
-            content = {
-                Box(Modifier.fillMaxSize()
-                    .then(if (showGlass && material != null && thumbBackdrop != null) Modifier.readyEmilySource(material.source).chromeReferenceGlass(
-                        backdrop = thumbBackdrop, quality = material.quality, dark = material.dark,
-                        shape = rectangle, role = ChromeMaterialRole.Lens,
-                        thickness = { 1f + .32f * motion.pressure.coerceIn(0f, 1f) },
-                        opticalSize = { opticalSize.value }, opticalShape = { capsule },
-                    ) else if (showGlass) Modifier.clearLiquidGlass(capsule)
-                        .background(Color.White.copy(alpha = .18f), capsule) else Modifier)
-                    .drawWithCache {
-                        val maxRadius = size.maxDimension.coerceAtLeast(1f)
-                        val glowBrush = Brush.radialGradient(
-                            listOf(Color.White.copy(alpha = .27f), Color.Transparent),
-                            center = Offset.Zero,
-                            radius = maxRadius,
-                        )
-                        val clipRoundPath = androidx.compose.ui.graphics.Path()
-                        onDrawWithContent {
-                            drawContent()
-                            val p = motion.pressure.coerceIn(0f, 1f)
-                            val actual = opticalSize.value
-                            val radius = CornerRadius(actual.minDimension / 2f)
-                            // Calm thumb is an unfiltered small dot. Pressure
-                            // removes the solid body and reveals transmitted track.
-                            if (p < 1f) drawRoundRect(tint.copy(alpha = (1f - p) * if (enabled) 1f else .35f), size = actual, cornerRadius = radius)
-                            if (p > .001f && actual.width > 0f && actual.height > 0f) {
-                                clipRoundPath.reset()
-                                clipRoundPath.addRoundRect(androidx.compose.ui.geometry.RoundRect(0f, 0f, actual.width, actual.height, radius))
-                                val cx = (actual.width / 2f + motion.touchX).coerceIn(0f, actual.width)
-                                val cy = (actual.height / 2f + motion.touchY).coerceIn(0f, actual.height)
-                                clipPath(clipRoundPath) {
-                                    translate(cx, cy) {
-                                        drawCircle(glowBrush, radius = actual.maxDimension, center = Offset.Zero, alpha = p)
-                                    }
-                                }
-                            }
-                        }
-                    })
-            },
-        ) { children, parentConstraints ->
-            opticalSize.value = Size(parentConstraints.maxWidth.toFloat(), parentConstraints.maxHeight.toFloat())
-            // Fixed maximum-size allocation throughout the short pressure
-            // animation; live clipping and optical geometry stay exact.
-            val child = children.single().measure(Constraints.fixed(
-                with(density) { 40.dp.roundToPx() }, with(density) { 28.dp.roundToPx() },
-            ))
-            layout(parentConstraints.maxWidth, parentConstraints.maxHeight) { child.place(0, 0) }
-        }
-    }
-}
-
-@Stable
-private class EmilySliderPressure(private val scope: CoroutineScope, private val reduced: Boolean,
-    private val policy: SongMotionScheme) {
-    private val press = Animatable(0f)
-    private val edge = Animatable(0f)
-    private var pressJob: Job? = null
-    private var edgeJob: Job? = null
-    private var directEdge by mutableFloatStateOf(Float.NaN)
-    private var edgeDerivative = 1f
-    var touchX by mutableFloatStateOf(0f)
-        private set
-    var touchY by mutableFloatStateOf(0f)
-        private set
-    val pressure: Float get() = press.value
-    val edgeOffset: Float get() = if (directEdge.isNaN()) edge.value else directEdge
-
-    fun updateTouch(x: Float, y: Float) { touchX = x; touchY = y }
-
-    fun press() {
-        edgeJob?.cancel()
-        directEdge = edgeOffset
-        animatePressure(1f)
-    }
-
-    fun dragEdge(overrun: Float, extent: Float) {
-        val ratio = abs(overrun) / extent.coerceAtLeast(1f)
-        directEdge = if (reduced) 0f else sign(overrun) * extent * .35f * ratio / (1f + ratio)
-        edgeDerivative = if (reduced) 0f else .35f / ((1f + ratio) * (1f + ratio))
-    }
-
-    fun release(velocity: Float) {
-        animatePressure(0f)
-        val shown = edgeOffset
-        val speed = if (abs(shown) > .01f) velocity * edgeDerivative else 0f
-        edgeJob?.cancel()
-        edgeJob = scope.launch {
-            edge.snapTo(shown)
-            directEdge = Float.NaN
-            if (reduced) edge.snapTo(0f)
-            else edge.animateTo(0f, policy.spatialSpring(1f, 480f, .01f), initialVelocity = speed.coerceIn(-1600f, 1600f))
-        }
-    }
-
-    private fun animatePressure(target: Float) {
-        val velocity = press.velocity
-        pressJob?.cancel()
-        pressJob = scope.launch {
-            if (reduced) press.snapTo(target)
-            else press.animateTo(target, policy.spatialSpring(if (target > 0f) .92f else .84f,
-                if (target > 0f) 1050f else 500f, .001f), initialVelocity = velocity)
-        }
-    }
-
-    fun cancel() { pressJob?.cancel(); edgeJob?.cancel() }
+    )
 }
 
 private val EmilyCapsule = RoundedCornerShape(percent = 50)
@@ -1255,12 +1033,4 @@ private fun EmilyGlassSwitch(
 private fun emilyGlassSurface(shape: RoundedCornerShape, thickness: () -> Float = { 1f }): Modifier =
     if (rememberSongChromeNavigationMaterial() != null) Modifier.songChromePlaybackMaterial(shape, thickness = thickness)
     else Modifier.clearLiquidGlass(shape)
-
-/** Skip unready recordings rather than briefly drawing an unrelated/grey optical input. */
-private fun Modifier.readyEmilySource(source: Backdrop): Modifier = composed {
-    var coordinates by remember { mutableStateOf<LayoutCoordinates?>(null) }
-    onGloballyPositioned { coordinates = it }.drawWithContent {
-        if (coordinates?.isAttached == true && (source as? ChromeReadySource)?.isReady(coordinates) != false) drawContent()
-    }
-}
 

@@ -77,6 +77,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
+import androidx.compose.ui.composed
 import com.songguomusic.app.data.remote.BodianDiscoveryMode
 import com.songguomusic.app.data.remote.KugouBrushMode
 import com.songguomusic.app.data.remote.KugouBrushScene
@@ -90,243 +91,66 @@ import com.songguomusic.app.ui.glass.GlassRenderRole
 import com.songguomusic.app.ui.motion.LocalSongMotion
 import com.songguomusic.app.ui.theme.SongText as Text
 
-/** 网易云独立小卡：私人漫游 */
-@Composable
-internal fun HomeNeteaseRoamCard(
-    coverUrl: String?,
-    busy: Boolean,
-    active: Boolean,
-    playing: Boolean,
-    enabled: Boolean,
-    onClick: () -> Unit,
-    modifier: Modifier = Modifier,
-) {
-    PlatformModeGlassCard(
-        title = "私人漫游",
-        coverUrl = coverUrl,
-        glyph = SoftLiquidGlyph.NETEASE_ROAM,
-        accent = Color(0xFFFF6A4D),
-        secondaryAccent = Color(0xFFFFA05C),
-        active = active,
-        playing = playing,
-        busy = busy,
-        enabled = enabled,
-        onClick = onClick,
-        modifier = modifier
-            .fillMaxWidth()
-            .testTag("home_netease_roam_card"),
-    )
-}
-
-/** 网易云独立小卡：心动模式 */
-@Composable
-internal fun HomeNeteaseHeartbeatCard(
-    coverUrl: String?,
-    busy: Boolean,
-    active: Boolean,
-    playing: Boolean,
-    enabled: Boolean,
-    onClick: () -> Unit,
-    modifier: Modifier = Modifier,
-) {
-    PlatformModeGlassCard(
-        title = "心动模式",
-        coverUrl = coverUrl,
-        glyph = SoftLiquidGlyph.NETEASE_HEARTBEAT,
-        accent = Color(0xFFFF3B6B),
-        secondaryAccent = Color(0xFFFF7A96),
-        active = active,
-        playing = playing,
-        busy = busy,
-        enabled = enabled,
-        onClick = onClick,
-        modifier = modifier
-            .fillMaxWidth()
-            .testTag("home_netease_heartbeat_card"),
-    )
-}
-
-/** 酷狗独立小卡：刷歌（支持模式与场景切换，切换后需轻点卡片开始播放） */
-@Composable
-internal fun HomeKugouBrushCard(
-    coverUrl: String?,
-    brushSelection: KugouBrushSelection,
-    busy: Boolean,
-    active: Boolean,
-    playing: Boolean,
-    enabled: Boolean,
-    onStartBrush: () -> Unit,
-    onOpenBrushPicker: () -> Unit,
-    modifier: Modifier = Modifier,
-) {
-    PlatformModeGlassCard(
-        title = "刷歌",
-        coverUrl = coverUrl,
-        glyph = SoftLiquidGlyph.NETEASE_ROAM,
-        accent = Color(0xFF2F8CFF),
-        secondaryAccent = Color(0xFF5FC3FF),
-        active = active,
-        playing = playing,
-        busy = busy,
-        enabled = enabled,
-        onClick = onStartBrush,
-        modeChipLabel = brushSelection.displayLabel,
-        onOpenModePicker = onOpenBrushPicker,
-        modifier = modifier
-            .fillMaxWidth()
-            .testTag("home_kugou_brush_card"),
-    )
-}
-
-/** 酷狗独立小卡：猜你喜欢 */
-@Composable
-internal fun HomeKugouGuessCard(
-    coverUrl: String?,
-    busy: Boolean,
-    active: Boolean,
-    playing: Boolean,
-    enabled: Boolean,
-    onClick: () -> Unit,
-    modifier: Modifier = Modifier,
-) {
-    PlatformModeGlassCard(
-        title = "猜你喜欢",
-        coverUrl = coverUrl,
-        glyph = SoftLiquidGlyph.NETEASE_HEARTBEAT,
-        accent = Color(0xFFFF5A79),
-        secondaryAccent = Color(0xFFFF98A6),
-        active = active,
-        playing = playing,
-        busy = busy,
-        enabled = enabled,
-        onClick = onClick,
-        modifier = modifier
-            .fillMaxWidth()
-            .testTag("home_kugou_guess_card"),
-    )
-}
-
-/** QQ 音乐独立小卡：猜你喜欢 */
-@Composable
-internal fun HomeQqGuessCard(
-    coverUrl: String?,
-    busy: Boolean,
-    active: Boolean,
-    playing: Boolean,
-    enabled: Boolean,
-    onClick: () -> Unit,
-    modifier: Modifier = Modifier,
-) {
-    PlatformModeGlassCard(
-        title = "猜你喜欢",
-        coverUrl = coverUrl,
-        glyph = SoftLiquidGlyph.NETEASE_HEARTBEAT,
-        accent = Color(0xFF22C97D),
-        secondaryAccent = Color(0xFF6BE8AA),
-        active = active,
-        playing = playing,
-        busy = busy,
-        enabled = enabled,
-        onClick = onClick,
-        modifier = modifier
-            .fillMaxWidth()
-            .testTag("home_qq_guess_card"),
-    )
-}
-
-/** QQ 音乐独立小卡：刷歌（支持模式、音乐风格与生活场景切换，切换后需轻点卡片开始播放） */
-@Composable
-internal fun HomeQqBrushCard(
-    coverUrl: String?,
-    brushSelection: QqBrushSelection,
-    busy: Boolean,
-    active: Boolean,
-    playing: Boolean,
-    enabled: Boolean,
-    onStartBrush: () -> Unit,
-    onOpenBrushPicker: () -> Unit,
-    modifier: Modifier = Modifier,
-) {
-    PlatformModeGlassCard(
-        title = "刷歌",
-        coverUrl = coverUrl,
-        glyph = SoftLiquidGlyph.NETEASE_ROAM,
-        accent = Color(0xFF19B69A),
-        secondaryAccent = Color(0xFF6ADCC6),
-        active = active,
-        playing = playing,
-        busy = busy,
-        enabled = enabled,
-        onClick = onStartBrush,
-        modeChipLabel = brushSelection.label,
-        onOpenModePicker = onOpenBrushPicker,
-        modifier = modifier
-            .fillMaxWidth()
-            .testTag("home_qq_brush_card"),
-    )
-}
-
-/** 波点音乐独立发现小卡：私人推荐、新鲜探索、热歌熟悉、AI DJ */
-@Composable
-internal fun HomeBodianModeCard(
-    mode: BodianDiscoveryMode,
-    coverUrl: String?,
-    busy: Boolean,
-    active: Boolean,
-    playing: Boolean,
-    enabled: Boolean,
-    onClick: () -> Unit,
-    modifier: Modifier = Modifier,
-) {
-    val (glyph, accent, secondaryAccent, tag) = when (mode) {
-        BodianDiscoveryMode.PRIVATE_RECOMMEND -> QuadStyle(
-            SoftLiquidGlyph.NETEASE_HEARTBEAT,
-            Color(0xFFFF6D5A),
-            Color(0xFFFFA585),
-            "home_bodian_private_card",
-        )
-        BodianDiscoveryMode.FRESH_EXPLORE -> QuadStyle(
-            SoftLiquidGlyph.NETEASE_ROAM,
-            Color(0xFF4F8DFF),
-            Color(0xFF8AB8FF),
-            "home_bodian_fresh_card",
-        )
-        BodianDiscoveryMode.HOT_FAMILIAR -> QuadStyle(
-            SoftLiquidGlyph.ALBUM,
-            Color(0xFFF5A623),
-            Color(0xFFFFCF75),
-            "home_bodian_familiar_card",
-        )
-        BodianDiscoveryMode.AI_DJ -> QuadStyle(
-            SoftLiquidGlyph.BODIAN_AI_DJ,
-            Color(0xFF9E6BFF),
-            Color(0xFFC59BFF),
-            "home_bodian_aidj_card",
-        )
-    }
-    PlatformModeGlassCard(
-        title = mode.title,
-        coverUrl = coverUrl,
-        glyph = glyph,
-        accent = accent,
-        secondaryAccent = secondaryAccent,
-        active = active,
-        playing = playing,
-        busy = busy,
-        enabled = enabled,
-        onClick = onClick,
-        modifier = modifier
-            .fillMaxWidth()
-            .testTag(tag),
-    )
-}
-
-private data class QuadStyle(
+internal enum class HomePlatformModeSpec(
+    val title: String,
     val glyph: SoftLiquidGlyph,
     val accent: Color,
     val secondaryAccent: Color,
-    val tag: String,
-)
+    val testTag: String,
+) {
+    NETEASE_ROAM("私人漫游", SoftLiquidGlyph.NETEASE_ROAM, Color(0xFFFF6A4D), Color(0xFFFFA05C), "home_netease_roam_card"),
+    NETEASE_HEARTBEAT("心动模式", SoftLiquidGlyph.NETEASE_HEARTBEAT, Color(0xFFFF3B6B), Color(0xFFFF7A96), "home_netease_heartbeat_card"),
+    KUGOU_BRUSH("刷歌", SoftLiquidGlyph.NETEASE_ROAM, Color(0xFF2F8CFF), Color(0xFF5FC3FF), "home_kugou_brush_card"),
+    KUGOU_GUESS("猜你喜欢", SoftLiquidGlyph.NETEASE_HEARTBEAT, Color(0xFFFF5A79), Color(0xFFFF98A6), "home_kugou_guess_card"),
+    QQ_GUESS("猜你喜欢", SoftLiquidGlyph.NETEASE_HEARTBEAT, Color(0xFF22C97D), Color(0xFF6BE8AA), "home_qq_guess_card"),
+    QQ_BRUSH("刷歌", SoftLiquidGlyph.NETEASE_ROAM, Color(0xFF19B69A), Color(0xFF6ADCC6), "home_qq_brush_card"),
+    BODIAN_PRIVATE(BodianDiscoveryMode.PRIVATE_RECOMMEND.title, SoftLiquidGlyph.NETEASE_HEARTBEAT, Color(0xFFFF6D5A), Color(0xFFFFA585), "home_bodian_private_card"),
+    BODIAN_FRESH(BodianDiscoveryMode.FRESH_EXPLORE.title, SoftLiquidGlyph.NETEASE_ROAM, Color(0xFF4F8DFF), Color(0xFF8AB8FF), "home_bodian_fresh_card"),
+    BODIAN_FAMILIAR(BodianDiscoveryMode.HOT_FAMILIAR.title, SoftLiquidGlyph.ALBUM, Color(0xFFF5A623), Color(0xFFFFCF75), "home_bodian_familiar_card"),
+    BODIAN_AI_DJ(BodianDiscoveryMode.AI_DJ.title, SoftLiquidGlyph.BODIAN_AI_DJ, Color(0xFF9E6BFF), Color(0xFFC59BFF), "home_bodian_aidj_card");
+
+    companion object {
+        fun forBodian(mode: BodianDiscoveryMode): HomePlatformModeSpec = when (mode) {
+            BodianDiscoveryMode.PRIVATE_RECOMMEND -> BODIAN_PRIVATE
+            BodianDiscoveryMode.FRESH_EXPLORE -> BODIAN_FRESH
+            BodianDiscoveryMode.HOT_FAMILIAR -> BODIAN_FAMILIAR
+            BodianDiscoveryMode.AI_DJ -> BODIAN_AI_DJ
+        }
+    }
+}
+
+/** 通用首页发现模式独立玻璃小卡（网易云 / 酷狗 / QQ / 波点共用）。 */
+@Composable
+internal fun HomePlatformModeCard(
+    spec: HomePlatformModeSpec,
+    coverUrl: String?,
+    busy: Boolean,
+    active: Boolean,
+    playing: Boolean,
+    enabled: Boolean,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier,
+    modeChipLabel: String? = null,
+    onOpenModePicker: (() -> Unit)? = null,
+) {
+    PlatformModeGlassCard(
+        title = spec.title,
+        coverUrl = coverUrl,
+        glyph = spec.glyph,
+        accent = spec.accent,
+        secondaryAccent = spec.secondaryAccent,
+        active = active,
+        playing = playing,
+        busy = busy,
+        enabled = enabled,
+        onClick = onClick,
+        modeChipLabel = modeChipLabel,
+        onOpenModePicker = onOpenModePicker,
+        modifier = modifier
+            .fillMaxWidth()
+            .testTag(spec.testTag),
+    )
+}
 
 @Composable
 internal fun KugouBrushPickerDialog(
@@ -584,52 +408,76 @@ private fun PickerSegmentedModeBar(
     }
 }
 
-@Composable
-private fun PickerModeSegmentItem(
-    item: BrushModeSegment,
-    accentColor: Color,
-    modifier: Modifier = Modifier,
-) {
+private fun Modifier.pickerGlassSelectable(
+    selected: Boolean,
+    selectedBackground: Color,
+    unselectedBackground: Color,
+    selectedBorder: Color,
+    unselectedBorder: Color,
+    pressedScale: Float,
+    pressDamping: Float,
+    pressStiffness: Float,
+    onClick: () -> Unit,
+): Modifier = composed {
     val motion = LocalSongMotion.current
     val haptics = LocalHapticFeedback.current
     val view = LocalView.current
     val interactionSource = remember { MutableInteractionSource() }
     val pressed by interactionSource.collectIsPressedAsState()
     val scale by animateFloatAsState(
-        targetValue = if (pressed) 0.94f else 1f,
-        animationSpec = motion.spatialSpring(dampingRatio = 0.55f, stiffness = 560f),
-        label = "modeSegmentScale",
+        targetValue = if (pressed) pressedScale else 1f,
+        animationSpec = motion.spatialSpring(dampingRatio = pressDamping, stiffness = pressStiffness),
+        label = "pickerGlassScale",
     )
     val bg by animateColorAsState(
-        targetValue = if (item.selected) accentColor.copy(alpha = 0.42f) else Color.Transparent,
+        targetValue = if (selected) selectedBackground else unselectedBackground,
         animationSpec = motion.color(),
-        label = "modeSegmentBg",
+        label = "pickerGlassBg",
     )
     val border by animateColorAsState(
-        targetValue = if (item.selected) Color.White.copy(alpha = 0.56f) else Color.Transparent,
+        targetValue = if (selected) selectedBorder else unselectedBorder,
         animationSpec = motion.color(),
-        label = "modeSegmentBorder",
+        label = "pickerGlassBorder",
     )
     val shape = RoundedCornerShape(14.dp)
+    graphicsLayer {
+        scaleX = scale
+        scaleY = scale
+    }
+        .clip(shape)
+        .background(bg)
+        .border(0.75.dp, border, shape)
+        .clickable(
+            interactionSource = interactionSource,
+            indication = null,
+            role = Role.Button,
+        ) {
+            if (!view.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)) {
+                haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+            }
+            onClick()
+        }
+}
+
+@Composable
+private fun PickerModeSegmentItem(
+    item: BrushModeSegment,
+    accentColor: Color,
+    modifier: Modifier = Modifier,
+) {
     Row(
         modifier = modifier
-            .graphicsLayer {
-                scaleX = scale
-                scaleY = scale
-            }
-            .clip(shape)
-            .background(bg)
-            .border(0.75.dp, border, shape)
-            .clickable(
-                interactionSource = interactionSource,
-                indication = null,
-                role = Role.Button,
-            ) {
-                if (!view.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)) {
-                    haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                }
-                item.onClick()
-            }
+            .pickerGlassSelectable(
+                selected = item.selected,
+                selectedBackground = accentColor.copy(alpha = 0.42f),
+                unselectedBackground = Color.Transparent,
+                selectedBorder = Color.White.copy(alpha = 0.56f),
+                unselectedBorder = Color.Transparent,
+                pressedScale = 0.94f,
+                pressDamping = 0.55f,
+                pressStiffness = 560f,
+                onClick = item.onClick,
+            )
             .padding(horizontal = 6.dp, vertical = 10.dp),
         horizontalArrangement = Arrangement.spacedBy(5.dp, Alignment.CenterHorizontally),
         verticalAlignment = Alignment.CenterVertically,
@@ -694,46 +542,19 @@ private fun PickerIconTile(
     accentColor: Color,
     modifier: Modifier = Modifier,
 ) {
-    val motion = LocalSongMotion.current
-    val haptics = LocalHapticFeedback.current
-    val view = LocalView.current
-    val interactionSource = remember { MutableInteractionSource() }
-    val pressed by interactionSource.collectIsPressedAsState()
-    val scale by animateFloatAsState(
-        targetValue = if (pressed) 0.93f else 1f,
-        animationSpec = motion.spatialSpring(dampingRatio = 0.56f, stiffness = 580f),
-        label = "brushTileScale",
-    )
-    val bg by animateColorAsState(
-        targetValue = if (tile.selected) accentColor.copy(alpha = 0.34f) else Color.White.copy(alpha = 0.04f),
-        animationSpec = motion.color(),
-        label = "brushTileBg",
-    )
-    val border by animateColorAsState(
-        targetValue = if (tile.selected) Color.White.copy(alpha = 0.54f) else Color.White.copy(alpha = 0.08f),
-        animationSpec = motion.color(),
-        label = "brushTileBorder",
-    )
-    val shape = RoundedCornerShape(14.dp)
     Column(
         modifier = modifier
-            .graphicsLayer {
-                scaleX = scale
-                scaleY = scale
-            }
-            .clip(shape)
-            .background(bg)
-            .border(0.75.dp, border, shape)
-            .clickable(
-                interactionSource = interactionSource,
-                indication = null,
-                role = Role.Button,
-            ) {
-                if (!view.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)) {
-                    haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                }
-                tile.onClick()
-            }
+            .pickerGlassSelectable(
+                selected = tile.selected,
+                selectedBackground = accentColor.copy(alpha = 0.34f),
+                unselectedBackground = Color.White.copy(alpha = 0.04f),
+                selectedBorder = Color.White.copy(alpha = 0.54f),
+                unselectedBorder = Color.White.copy(alpha = 0.08f),
+                pressedScale = 0.93f,
+                pressDamping = 0.56f,
+                pressStiffness = 580f,
+                onClick = tile.onClick,
+            )
             .padding(horizontal = 4.dp, vertical = 10.dp),
         horizontalAlignment = Alignment.CenterHorizontally,
         verticalArrangement = Arrangement.spacedBy(5.dp),

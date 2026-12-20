@@ -30,15 +30,6 @@ internal class SettingsLiquidLight {
     val pressure: Float
         get() = if (!enabled || pressureCleared) 0f else pressureAmount.value.coerceIn(-.12f, 1.06f)
 
-    /** Both glass lenses share the carrier's existing pressure envelope, without a new clock. */
-    val materialPressure: Float
-        get() {
-            if (!enabled) return 0f
-            val value = binding?.progress?.invoke() ?: return 0f
-            val p = if (value.isFinite()) value.coerceIn(0f, 1f) else 0f
-            return smooth(p / .20f) * (1f - smooth((p - .58f) / .42f))
-        }
-
     /** A small source-side stretch follows the existing, reversible panel clock. */
     val surfaceFlow: Float
         get() {

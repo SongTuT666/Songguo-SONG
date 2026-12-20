@@ -131,8 +131,10 @@ private fun lyricInkMask(
     ) {
         drawText(layout, color = Color.White)
     }
-    val needsGlow = cues.any { it.word.durationMs > 160L }
-    val maxWordEndMs = cues.maxOfOrNull { (it.word.timeMs + it.word.durationMs).toDouble() } ?: 0.0
+    val needsGlow = cues.isNotEmpty()
+    val maxWordEndMs = cues.maxOfOrNull {
+        it.word.timeMs.toDouble() + it.word.durationMs.toDouble() + lyricWordTailMs(it.word.durationMs).toDouble()
+    } ?: 0.0
     val coversAllInk = wordsCoverAllInk(layout.layoutInput.text.text, words)
     return {
         val glow: Bitmap?
@@ -319,11 +321,11 @@ private class CanvasLyricInk(
     private fun drawLocal(canvas: Canvas, now: Double, gain: Float, enhanced: Boolean) {
         paint.shader = null
         if (masks.coversAllInk && now >= masks.maxWordEndMs) {
-            paint.alpha = (alpha * .96f).roundToInt().coerceIn(0, 255)
+            paint.alpha = (alpha * 1.00f).roundToInt().coerceIn(0, 255)
             canvas.drawBitmap(masks.face, 0f, 0f, paint)
             return
         }
-        paint.alpha = (alpha * .56f).roundToInt()
+        paint.alpha = (alpha * .42f).roundToInt()
         canvas.drawBitmap(masks.face, 0f, 0f, paint)
         var row = -1
         var left = 0f
@@ -332,9 +334,10 @@ private class CanvasLyricInk(
             val run = runs[i]
             val slice = run.slice
             val cue = run.cue
-            val sung = cue.coverage(now) * cue.width
+            val sung = lyricWordExpressiveCoverage(cue.word, now, cue.onset) * cue.width
             val halo = if (enhanced) lyricWordHaloStrength(cue.word, now) else 0f
-            val steady = sung >= cue.width
+            val tail = if (enhanced) lyricWordPostReleaseTail(cue.word, now) else 0f
+            val steady = sung >= cue.width && tail <= 0.001f
             if (row >= 0 && (row != slice.row || !steady)) {
                 paintCompleted(canvas, row, left, right)
                 row = -1
@@ -345,6 +348,8 @@ private class CanvasLyricInk(
                     left = slice.left
                 }
                 right = slice.right
+            } else if (sung >= cue.width && tail > 0.001f) {
+                paintSettling(canvas, run, gain, tail)
             } else if (sung > run.offset) {
                 paintFront(canvas, run, sung, gain, halo)
             }
@@ -355,7 +360,30 @@ private class CanvasLyricInk(
     private fun paintCompleted(canvas: Canvas, row: Int, left: Float, right: Float) {
         val checkpoint = canvas.save()
         canvas.clipRect(left - masks.left, masks.edges[row].toFloat(), right - masks.left, masks.edges[row + 1].toFloat())
-        paint.alpha = (alpha * .91f).roundToInt()
+        paint.alpha = (alpha * 1.00f).roundToInt().coerceIn(0, 255)
+        canvas.drawBitmap(masks.face, 0f, 0f, paint)
+        canvas.restoreToCount(checkpoint)
+    }
+
+    private fun paintSettling(canvas: Canvas, run: CanvasRun, gain: Float, tail: Float) {
+        val s = run.slice
+        val glow = masks.glow
+        val dst = glowRect
+        if (glow != null && dst != null) {
+            val haloSave = canvas.save()
+            canvas.clipRect(
+                s.left - masks.left - glowPad, masks.edges[s.row] - glowPad,
+                s.right - masks.left + glowPad, masks.edges[s.row + 1] + glowPad,
+            )
+            paint.shader = null
+            paint.alpha = (alpha * .26f * tail * gain).roundToInt().coerceIn(0, 255)
+            canvas.drawBitmap(glow, null, dst, paint)
+            canvas.restoreToCount(haloSave)
+        }
+        val checkpoint = canvas.save()
+        canvas.clipRect(s.left - masks.left, masks.edges[s.row].toFloat(), s.right - masks.left, masks.edges[s.row + 1].toFloat())
+        paint.shader = null
+        paint.alpha = (alpha * 1.00f).roundToInt().coerceIn(0, 255)
         canvas.drawBitmap(masks.face, 0f, 0f, paint)
         canvas.restoreToCount(checkpoint)
     }
@@ -365,7 +393,8 @@ private class CanvasLyricInk(
         val edge = if (s.rtl) s.right - (sung - run.offset) else s.left + sung - run.offset
         val left = if (s.rtl) maxOf(edge, s.left) else s.left
         val right = if (s.rtl) s.right else minOf(edge, s.right)
-        val width = lyricWordFeatherWidth(run.cue.width, sung, featherPx)
+        val dynamicFeather = lyricWordDynamicFeather(featherPx, run.cue.word.durationMs)
+        val width = lyricWordFeatherWidth(run.cue.width, sung, dynamicFeather)
         val span = if (s.rtl) -width else width
         val checkpoint = canvas.save()
         if (abs(span) > .001f) {

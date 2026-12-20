@@ -133,6 +133,9 @@ class PluginAppRepository @Inject constructor(
         return snapshot(installed)
     }
 
+    internal fun snapshotForPlugin(id: String): PluginAppSource? =
+        plugins.store.plugins.value.firstOrNull { it.manifest.id == id && it.enabled }?.let(::snapshot)
+
     private fun snapshot(plugin: InstalledMusicPlugin): PluginAppSource {
         val account = plugins.accountSnapshot(plugin.manifest.id)
         return PluginAppSource(plugin.manifest.id, plugin.manifest.name, account?.text("id"),

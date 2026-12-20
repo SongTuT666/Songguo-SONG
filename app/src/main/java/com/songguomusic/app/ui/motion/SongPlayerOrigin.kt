@@ -71,12 +71,6 @@ internal class SongPlayerOrigins {
         }
     }
 
-    fun returnOrigin(launch: SongPlayerLaunch, currentSongKey: String?, currentUri: String?): SongPlayerOrigin? =
-        launchOrigin(launch, currentSongKey, currentUri) ?: entries.values.asSequence().mapNotNull { it() }.lastOrNull {
-            it.owner == launch.owner && it.scope == launch.scope && it.songKey == currentSongKey &&
-                it.uri == currentUri && valid(it)
-        }
-
     private fun valid(origin: SongPlayerOrigin): Boolean =
         usablePlayerCoverSource(origin.source, origin.owner, origin.uri) != null
 }

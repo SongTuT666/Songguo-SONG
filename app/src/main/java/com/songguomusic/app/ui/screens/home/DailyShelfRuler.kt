@@ -53,6 +53,7 @@ internal fun DailyShelfRuler(
     count: Int,
     title: String,
     modifier: Modifier = Modifier,
+    disc: Boolean = false,
     onBegin: () -> Unit,
     onDrag: (Float) -> Unit,
     onFinish: (Int?, Float) -> Unit,
@@ -66,7 +67,7 @@ internal fun DailyShelfRuler(
     val haptics by rememberUpdatedState(LocalHapticFeedback.current)
     val density = LocalDensity.current
     BoxWithConstraints(modifier.fillMaxWidth()
-        .padding(horizontal = RecommendationHorizontalPadding - 8.dp).height(56.dp)
+        .padding(horizontal = if (disc) RecommendationHorizontalPadding - 8.dp else 4.dp).height(56.dp)
         .testTag("daily_shelf_ruler")
         .semantics {
             contentDescription = "推荐唱片位置"
@@ -170,14 +171,14 @@ internal fun DailyShelfRuler(
         val indicatorX = insetPx + if (count == 1) trackWidthPx * .5f else fraction * trackWidthPx
         Canvas(Modifier.fillMaxSize()) {
             val baseline = size.height - 6.dp.toPx()
-            val peakWidth = 20.dp.toPx()
+            val peakWidth = if (disc) 20.dp.toPx() else maxOf(12.dp.toPx(), trackWidthPx / (count - 1).coerceAtLeast(1) * 1.85f)
             ticks.forEachIndexed { index, offset ->
                 val x = insetPx + offset * density.density
                 val distance = (x - indicatorX) / peakWidth
-                val strength = exp(-.5f * distance * distance)
-                val major = index % 5 == 0
-                val height = ((if (major) 10.5f else 7f) + 17f * strength).dp.toPx()
-                val alpha = (if (major) .78f else .62f) + .22f * strength
+                val strength = if (disc) exp(-.5f * distance * distance) else exp(-kotlin.math.abs(distance))
+                val major = disc && index % 5 == 0
+                val height = ((if (major) 10.5f else 7f) + (if (disc) 17f else 26f) * strength).dp.toPx()
+                val alpha = if (disc) (if (major) .78f else .62f) + .22f * strength else .43f + .51f * strength
                 drawLine(Color.White.copy(alpha = alpha.coerceAtMost(1f)),
                     Offset(x, baseline - height), Offset(x, baseline),
                     1.dp.toPx(), cap = StrokeCap.Round)
@@ -188,11 +189,12 @@ internal fun DailyShelfRuler(
         }.size(16.dp, 56.dp).testTag("daily_ruler_thumb").drawWithCache {
             val baseline = size.height - 6.dp.toPx()
             val centerX = size.width * .5f
-            val tip = Offset(centerX, baseline - 32.dp.toPx())
+            val tip = Offset(centerX, baseline - (if (disc) 32.dp else 35.dp).toPx())
+            val accent = if (disc) Color.White else Color(0xFFFFE5AC)
             val foot = Offset(centerX, baseline)
             val haloRadius = 8.dp.toPx()
             val haloBrush = Brush.radialGradient(
-                listOf(Color.White.copy(alpha = .40f), Color.White.copy(alpha = .10f), Color.Transparent),
+                listOf(accent.copy(alpha = .40f), accent.copy(alpha = .10f), Color.Transparent),
                 center = tip,
                 radius = haloRadius,
             )
@@ -202,10 +204,10 @@ internal fun DailyShelfRuler(
             val tipRadius = 1.8.dp.toPx()
             onDrawBehind {
                 drawCircle(haloBrush, radius = haloRadius, center = tip)
-                drawLine(Color.White.copy(alpha = .08f), tip, foot, glowStroke, cap = StrokeCap.Round)
-                drawLine(Color.White.copy(alpha = .18f), tip, foot, midStroke, cap = StrokeCap.Round)
-                drawLine(Color.White.copy(alpha = .98f), tip, foot, coreStroke, cap = StrokeCap.Round)
-                drawCircle(Color.White, radius = tipRadius, center = tip)
+                drawLine(accent.copy(alpha = .08f), tip, foot, glowStroke, cap = StrokeCap.Round)
+                drawLine(accent.copy(alpha = .18f), tip, foot, midStroke, cap = StrokeCap.Round)
+                drawLine(accent.copy(alpha = .98f), tip, foot, coreStroke, cap = StrokeCap.Round)
+                drawCircle(if (disc) Color.White else Color(0xFFFFF3D6), radius = tipRadius, center = tip)
             }
         })
     }

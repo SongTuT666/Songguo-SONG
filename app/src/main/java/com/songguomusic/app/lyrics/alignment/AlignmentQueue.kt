@@ -116,6 +116,40 @@ internal class AlignmentQueue(private val source: LyricDocument, durationMs: Lon
 
     fun hasEligibleRows() = windows.any { it != null }
 
+    /**
+     * Seeds previously persisted `AI_ALIGNED` rows before audio decoding begins so cached lines
+     * are presented at 0 ms and skipped by ONNX inference.
+     */
+    fun restoreCached(cached: Map<Int, LyricLine>): AlignedPage? {
+        if (cached.isEmpty()) return null
+        val newRows = shown.lines.toMutableList()
+        val edits = ArrayList<Int>(cached.size)
+        for ((index, line) in cached) {
+            val window = windows.getOrNull(index) ?: continue
+            if (checked[index] || line.text != window.line.text || line.timeMs != window.line.timeMs) continue
+            checked[index] = true
+            pending[index] = null
+            newRows[index] = line
+            edits += index
+        }
+        if (edits.isEmpty()) return null
+        val display = shown.copy(lines = newRows)
+        shown = display
+        return AlignedPage(source, display, LyricTimeline(display), Long.MAX_VALUE, edits.toIntArray())
+    }
+
+    /** Returns all lines currently accepted as `AI_ALIGNED` for incremental disk persistence. */
+    fun acceptedLinesSnapshot(): Map<Int, LyricLine> {
+        val out = LinkedHashMap<Int, LyricLine>()
+        for (i in shown.lines.indices) {
+            val row = shown.lines[i]
+            if (row.timingSource == LyricTimingSource.AI_ALIGNED && row.words.isNotEmpty()) {
+                out[i] = row
+            }
+        }
+        return out
+    }
+
     /** Pre-fetch four source rows, without jumping over a block of native word timing. */
     fun next(positionMs: Long): AlignmentWindow? {
         for (index in upcoming(positionMs)) {

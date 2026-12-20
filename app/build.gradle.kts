@@ -115,9 +115,9 @@ android {
 
         targetSdk = 34
 
-        versionCode = 47
+        versionCode = 48
 
-        versionName = "1.0.43"
+        versionName = "1.0.44"
 
         buildConfigField("boolean", "SONG_RENDER_OBSERVATION",
             providers.gradleProperty("song.renderTracing")
@@ -333,6 +333,13 @@ tasks.matching { it.name == "mergeReleaseAssets" || it.name == "mergeBenchmarkAs
                 }
                 val cdRenderer = outDir.resolve("daily_cd/renderer.js")
                 if (cdRenderer.isFile) add(cdRenderer)
+                listOf(
+                    "music_plugins_runtime/host.js",
+                    "qishui_verification/verify.js",
+                ).forEach { rel ->
+                    val file = outDir.resolve(rel)
+                    if (file.isFile) add(file)
+                }
             }
             jsTargets.forEach { jsFile ->
                 val raw = jsFile.readText(Charsets.UTF_8)

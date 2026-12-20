@@ -1,6 +1,7 @@
 package com.songguomusic.app.ui.screens.settings
 
 import android.app.Activity
+import com.songguomusic.app.ui.components.SettingsLiquidGlassCircleButton
 import android.content.ActivityNotFoundException
 import android.content.Context
 import android.content.ContextWrapper
@@ -131,10 +132,8 @@ import com.songguomusic.app.data.backup.LocalBackup
 import com.songguomusic.app.data.backup.LocalBackupRepository
 import com.songguomusic.app.lyrics.computeLyricsSettingsFluidPose
 import com.songguomusic.app.player.PlayerController
-import com.songguomusic.app.ui.components.ButtonGlassExpansion
-import com.songguomusic.app.ui.components.ButtonGlassExpansionProfile
-import com.songguomusic.app.ui.components.GlassDialogBackLease
-import com.songguomusic.app.ui.components.GlassDialogBackTarget
+import com.songguomusic.app.ui.components.FluidAnchorGlassCardState
+import com.songguomusic.app.ui.components.FluidAnchorGlassOverlayHost
 import com.songguomusic.app.ui.components.GlassDialogSiblingOverlay
 import com.songguomusic.app.ui.components.GlassDialogSiblingOverlayHost
 import com.songguomusic.app.ui.components.GlassIconButton
@@ -298,132 +297,6 @@ private enum class BackupFluidCardKind {
     RESTORE_PREVIEW,
 }
 
-@Stable
-private class BackupFluidCardState {
-    var present by mutableStateOf(false)
-        private set
-    var kind by mutableStateOf(BackupFluidCardKind.EXPORT_PASSWORD)
-        private set
-    var closing by mutableStateOf(false)
-        private set
-    var session by mutableIntStateOf(0)
-        private set
-    var revision by mutableIntStateOf(0)
-        private set
-    var sourceAnchor by mutableStateOf<SurfaceAnchor?>(null)
-        private set
-    var targetBounds by mutableStateOf<Rect?>(null)
-        private set
-    var previewExit by mutableFloatStateOf(0f)
-        private set
-    var backGestureActive by mutableStateOf(false)
-    private var needsReset = false
-    private var pendingCommitAction: (() -> Unit)? = null
-
-    val morphX = Animatable(0f)
-    val morphY = Animatable(0f)
-    val returnHandoff = SourceReturnHandoff()
-
-    val motionActive: Boolean
-        get() = present && (morphX.isRunning || morphY.isRunning || previewExit > 0f)
-
-    fun consumeReset(): Boolean {
-        if (!needsReset) return false
-        needsReset = false
-        return true
-    }
-
-    fun open(nextKind: BackupFluidCardKind, anchor: SurfaceAnchor?) {
-        if (anchor == null) return
-        val sameCardReopen = present && kind == nextKind
-        kind = nextKind
-        sourceAnchor = anchor
-        pendingCommitAction = null
-        returnHandoff.reclaim()
-        previewExit = 0f
-        backGestureActive = false
-        closing = false
-        revision++
-        if (!sameCardReopen) {
-            session++
-            needsReset = true
-            targetBounds = null
-            present = true
-        }
-    }
-
-    fun reopen(anchor: SurfaceAnchor?) {
-        if (anchor != null) sourceAnchor = anchor
-        pendingCommitAction = null
-        returnHandoff.reclaim()
-        previewExit = 0f
-        backGestureActive = false
-        closing = false
-        revision++
-    }
-
-    fun updateAnchor(anchor: SurfaceAnchor?) {
-        if (anchor != null) sourceAnchor = anchor
-    }
-
-    fun reportTarget(bounds: Rect) {
-        if (bounds.width > 0f && bounds.height > 0f && targetBounds != bounds) {
-            targetBounds = bounds
-        }
-    }
-
-    fun close(afterClose: (() -> Unit)? = null) {
-        if (!present || closing) return
-        backGestureActive = false
-        pendingCommitAction = afterClose
-        closing = true
-        revision++
-    }
-
-    fun beginPreview() {
-        if (!present || closing) return
-        backGestureActive = true
-    }
-
-    fun setPreview(progress: Float) {
-        if (!present || closing) return
-        previewExit = progress.coerceIn(0f, 1f)
-    }
-
-    fun cancelPreview() {
-        backGestureActive = false
-        previewExit = 0f
-    }
-
-    fun commitPreview() {
-        backGestureActive = false
-        close()
-    }
-
-    suspend fun finishClosed(onDismissed: (BackupFluidCardKind) -> Unit) {
-        if (!closing) return
-        returnHandoff.handBack()
-        if (!closing) return
-        val finishedKind = kind
-        val commit = pendingCommitAction
-        pendingCommitAction = null
-        present = false
-        closing = false
-        previewExit = 0f
-        targetBounds = null
-        if (commit != null) commit() else onDismissed(finishedKind)
-    }
-
-    fun finishImmediately() {
-        pendingCommitAction = null
-        present = false
-        closing = false
-        previewExit = 0f
-        backGestureActive = false
-        targetBounds = null
-    }
-}
-
 /** Result callbacks and fluid password/restore cards outlive the lazy card's composition. */
 @Composable
 internal fun rememberDataBackupSectionContent(
@@ -436,7 +309,7 @@ internal fun rememberDataBackupSectionContent(
     val surfaceSource = LocalSurfaceSource.current
     val hostCandidate = if (Build.VERSION.SDK_INT >= 33) rememberGlassDialogSiblingOverlayHost() else null
     val host = remember(hostCandidate) { hostCandidate?.takeIf { it.canAttach() } }
-    val fluidCard = remember { BackupFluidCardState() }
+    val fluidCard = remember { FluidAnchorGlassCardState(BackupFluidCardKind.EXPORT_PASSWORD) }
     var fallbackPasswordAction by remember { mutableStateOf<String?>(null) }
     var restoreUri by remember { mutableStateOf<Uri?>(null) }
     val create = rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("application/vnd.song.songbackup"), viewModel::export)
@@ -1005,10 +878,9 @@ private fun BackupGlassPillAction(
     }
 }
 
-@OptIn(androidx.compose.ui.ExperimentalComposeUiApi::class)
 @Composable
 private fun BackupFluidCardOverlayHost(
-    state: BackupFluidCardState,
+    state: FluidAnchorGlassCardState<BackupFluidCardKind>,
     host: GlassDialogSiblingOverlayHost,
     title: String,
     cardTag: String,
@@ -1019,507 +891,69 @@ private fun BackupFluidCardOverlayHost(
     onDismissed: (BackupFluidCardKind) -> Unit,
     body: @Composable ColumnScope.(canEdit: Boolean, requestClose: ((() -> Unit)?) -> Unit) -> Unit,
 ) {
-    val latestSource by rememberUpdatedState(sourceAnchor)
-    val latestMotion by rememberUpdatedState(LocalSongMotion.current)
-    val latestDismissed by rememberUpdatedState(onDismissed)
-    val latestDismissEnabled by rememberUpdatedState(dismissEnabled)
-    val density = LocalDensity.current
-    val focusManager = LocalFocusManager.current
-    val keyboard = LocalSoftwareKeyboardController.current
-    val backLease = remember(state) { GlassDialogBackLease() }
-
-    SideEffect { state.updateAnchor(latestSource()) }
-    DisposableEffect(state) {
-        onDispose {
-            backLease.dispose()
-            state.backGestureActive = false
-        }
-    }
-
-    val closeWithKeyboardCleanup: ((() -> Unit)?) -> Unit = { afterClose ->
-        keyboard?.hide()
-        focusManager.clearFocus(force = true)
-        state.close(afterClose)
-    }
-
-    LaunchedEffect(state.present, state.closing) {
-        if (state.closing) {
-            keyboard?.hide()
-            focusManager.clearFocus(force = true)
-            host.ownerView.requestFocus()
-        }
-    }
-
-    val targetReady = state.targetBounds != null
-    LaunchedEffect(state.session, state.closing, targetReady, latestMotion.animationsEnabled) {
-        if (!state.present) return@LaunchedEffect
-        if (state.consumeReset()) {
-            state.morphX.snapTo(0f)
-            state.morphY.snapTo(0f)
-        }
-        if (!state.closing) {
-            if (!targetReady) return@LaunchedEffect
-            if (!latestMotion.animationsEnabled) {
-                state.morphX.snapTo(1f)
-                state.morphY.snapTo(1f)
-            } else {
-                // Coupled liquid springs pouring directly out of the circular backup/restore button.
-                coroutineScope {
-                    launch {
-                        state.morphX.animateTo(
-                            targetValue = 1f,
-                            animationSpec = spring(
-                                dampingRatio = 0.68f,
-                                stiffness = 360f,
-                                visibilityThreshold = 0.0005f,
-                            ),
-                        )
-                    }
-                    launch {
-                        state.morphY.animateTo(
-                            targetValue = 1f,
-                            animationSpec = spring(
-                                dampingRatio = 0.72f,
-                                stiffness = 290f,
-                                visibilityThreshold = 0.0005f,
-                            ),
-                        )
-                    }
-                }
-            }
-        } else {
-            val preview = state.previewExit
-            if (preview > 0f) {
-                val factor = 1f - 0.26f * preview
-                state.morphX.snapTo((state.morphX.value * factor).coerceAtLeast(0f))
-                state.morphY.snapTo((state.morphY.value * factor).coerceAtLeast(0f))
-                state.cancelPreview()
-            }
-            if (!latestMotion.animationsEnabled || !targetReady) {
-                state.morphX.snapTo(0f)
-                state.morphY.snapTo(0f)
-            } else {
-                coroutineScope {
-                    launch {
-                        state.morphY.animateTo(
-                            targetValue = 0f,
-                            animationSpec = spring(
-                                dampingRatio = 0.82f,
-                                stiffness = 460f,
-                                visibilityThreshold = 0.0005f,
-                            ),
-                        )
-                    }
-                    launch {
-                        state.morphX.animateTo(
-                            targetValue = 0f,
-                            animationSpec = spring(
-                                dampingRatio = 0.80f,
-                                stiffness = 390f,
-                                visibilityThreshold = 0.0005f,
-                            ),
-                        )
-                    }
-                }
-            }
-            if (state.closing && abs(state.morphX.value) <= 0.01f && abs(state.morphY.value) <= 0.01f) {
-                state.finishClosed(latestDismissed)
-            }
-        }
-    }
-
-    val livePose by remember(state, density.density) {
-        derivedStateOf {
-            val source = state.sourceAnchor?.bounds ?: return@derivedStateOf null
-            val target = state.targetBounds ?: source
-            computeLyricsSettingsFluidPose(
-                source = source,
-                target = target,
-                morphX = state.morphX.value,
-                morphY = state.morphY.value,
-                velocityX = state.morphX.velocity,
-                velocityY = state.morphY.velocity,
-                closing = state.closing,
-                previewExit = state.previewExit,
-                density = density.density,
+    FluidAnchorGlassOverlayHost(
+        state = state,
+        host = host,
+        title = title,
+        cardTag = cardTag,
+        glassColor = glassColor,
+        sourceAnchor = sourceAnchor,
+        cardCornerDp = BackupFluidCardCornerDp,
+        cardElevationDp = BackupFluidCardElevationDp,
+        cardMaxHeight = 460.dp,
+        reopenContentDescription = "重新展开$title",
+        reopenTestTag = "${cardTag}_reopen",
+        dismissEnabled = dismissEnabled,
+        glyphBoxSize = 44.dp,
+        onDismissed = onDismissed,
+        glyphContent = {
+            SoftLiquidIcon(
+                glyph = sourceGlyph,
+                tint = SoftLiquidPearlWhite,
+                contentDescription = null,
+                modifier = Modifier.size(22.dp),
             )
-        }
-    }
-
-    // Atomically conceal the original 44dp liquid-glass button while the overlay owns its pixels.
-    val fullSource = state.sourceAnchor?.visual
-    val sourceToken = remember { Any() }
-    DisposableEffect(fullSource, state) {
-        val conceal = {
-            fullSource?.consumers?.set(sourceToken) { if (state.present) 1f else 0f }
-            Unit
-        }
-        conceal()
-        if (fullSource != null) {
-            state.returnHandoff.bind(
-                token = sourceToken,
-                release = {
-                    val painted = fullSource.awaitVisibleDraw(sourceToken)
-                    fullSource.consumers.remove(sourceToken)
-                    if (!fullSource.available || fullSource.replaced()) {
-                        fullSource.cancelVisibleDraw(sourceToken, painted)
-                        SourceReturnReceipt(null)
-                    } else {
-                        SourceReturnReceipt(painted) { fullSource.cancelVisibleDraw(sourceToken, painted) }
-                    }
-                },
-                conceal = conceal,
-            )
-        }
-        onDispose {
-            state.returnHandoff.unbind(sourceToken)
-            fullSource?.cancelVisibleDraw(sourceToken)
-            fullSource?.consumers?.remove(sourceToken)
-        }
-    }
-
-    val resolveBack = {
-        val revision = state.revision
-        GlassDialogBackTarget(
-            onStarted = {
-                if (latestDismissEnabled) {
-                    keyboard?.hide()
-                    state.beginPreview()
-                }
-            },
-            onProgressed = {
-                if (latestDismissEnabled && state.revision == revision && latestMotion.animationsEnabled) {
-                    state.setPreview(cardBackPreviewProgress(it))
-                }
-            },
-            onCancelled = { if (state.revision == revision) state.cancelPreview() },
-            onCommitted = {
-                if (latestDismissEnabled && state.revision == revision) {
-                    focusManager.clearFocus(force = true)
-                    state.commitPreview()
-                }
-            },
-            onCommitWithoutPreview = {
-                if (latestDismissEnabled && state.revision == revision) closeWithKeyboardCleanup(null)
-            },
-        )
-    }
-    val latestResolve by rememberUpdatedState(resolveBack)
-
-    Box(Modifier.fillMaxSize().zIndex(105f).then(if (state.present && !state.closing) Modifier.focusGroup() else Modifier)) {
-        key(state.session) {
-            val bodyLayer = rememberGraphicsLayer()
-            var recordedSize by remember { mutableStateOf(IntSize.Zero) }
-            var overlayOrigin by remember { mutableStateOf(Offset.Zero) }
-
-            CompositionLocalProvider(
-                LocalModalSheetBackWindow provides host.window,
-                LocalGlassComponent provides GlassComponent.OTHER,
-                LocalPlaybackGlassOptics provides false,
-                LocalGlassReveal provides { livePose?.glassPose?.opticalProgress ?: 0f },
+        },
+        cardContent = { canEdit, requestClose ->
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(start = 20.dp, end = 9.dp, top = 9.dp, bottom = 5.dp),
+                verticalAlignment = Alignment.CenterVertically,
             ) {
-                ModalSheetBackInterceptor(
-                    onBack = { backLease.commit { latestResolve() } },
-                    onStarted = { backLease.start { latestResolve() } },
-                    onProgressed = { backLease.progress(it) },
-                    onCancelled = { backLease.cancel() },
+                Text(
+                    text = title,
+                    modifier = Modifier.weight(1f),
+                    style = MaterialTheme.typography.titleMedium,
+                    fontWeight = FontWeight.SemiBold,
+                    color = SettingsReferenceGlassInk,
                 )
-
-                ProvideFloatingGlassBackdrop {
-                    Box(
-                        Modifier.fillMaxSize()
-                            .motionFrameRate { state.motionActive }
-                            .onGloballyPositioned { overlayOrigin = it.localToScreen(Offset.Zero) },
-                    ) {
-                        // 1. Outside tap shield
-                        if (!state.closing && dismissEnabled) {
-                            BackupFluidOutsideShield(
-                                cardBounds = { livePose?.glassPose?.bounds },
-                                onOutsideTap = { closeWithKeyboardCleanup(null) },
-                            )
-                        }
-
-                        // 2. Real Backdrop GPU SDF liquid-glass carrier + live card body projection
-                        val glassAnchorProvider = remember(state) {
-                            { state.sourceAnchor?.copy(embeddedIcon = false) }
-                        }
-                        val expansion = remember(state, density.density) {
-                            ButtonGlassExpansion(
-                                progress = { livePose?.glassPose?.opticalProgress ?: 0f },
-                                anchor = glassAnchorProvider,
-                                markDrawn = {},
-                                radius = with(density) { BackupFluidCardCornerDp.dp.toPx() },
-                                density = density.density,
-                                profile = ButtonGlassExpansionProfile.POPOVER,
-                                expandedElevationDp = BackupFluidCardElevationDp,
-                                velocity = { livePose?.glassPose?.opticalVelocity ?: 0f },
-                                returnHandoff = state.returnHandoff,
-                                poseProvider = { livePose?.glassPose },
-                                sourceIdentityEnabled = false,
-                                alignCarrierToOutline = true,
-                                accountFusionEnabled = true,
-                            )
-                        }
-                        val contentPaint = remember { Paint() }
-                        val aperturePath = remember { Path() }
-                        val contentBlur = remember(density.density) { sharedTravelContentBlur(density.density) }
-
-                        Layout(
-                            modifier = Modifier.fillMaxSize(),
-                            content = {
-                                Box(
-                                    Modifier.graphicsLayer {
-                                        val pose = livePose
-                                        scaleX = pose?.overshootScaleX ?: 1f
-                                        scaleY = pose?.overshootScaleY ?: 1f
-                                        clip = false
-                                    }.then(expansion.motionModifier(trackSource = false)).drawWithContent {
-                                        drawContent()
-                                        val pose = livePose ?: return@drawWithContent
-                                        val glass = pose.glassPose
-                                        val alpha = glass.contentAlpha
-                                        if (!bodyLayer.isReleased && recordedSize.width > 0 &&
-                                            recordedSize.height > 0 && alpha > 0.001f
-                                        ) {
-                                            val aperture = glass.bounds.translate(center - glass.shellBounds.center)
-                                            aperturePath.reset()
-                                            aperturePath.addRoundRect(
-                                                RoundRect(aperture, CornerRadius(glass.cornerRadiusPx)),
-                                            )
-                                            val blurIdx = (pose.contentBlur * (contentBlur.lastIndex.coerceAtMost(5)))
-                                                .roundToInt().coerceIn(0, contentBlur.lastIndex)
-                                            val blurEffect = contentBlur[blurIdx]
-                                            if (bodyLayer.renderEffect !== blurEffect) {
-                                                bodyLayer.renderEffect = blurEffect
-                                            }
-                                            clipPath(aperturePath) {
-                                                val scaleFactor = pose.contentScale.coerceAtLeast(0.01f)
-                                                val topLeft = aperture.center - Offset(
-                                                    bodyLayer.size.width * scaleFactor * 0.5f,
-                                                    bodyLayer.size.height * scaleFactor * 0.5f,
-                                                )
-                                                if (alpha < 0.999f) {
-                                                    contentPaint.alpha = alpha
-                                                    drawContext.canvas.saveLayer(aperture, contentPaint)
-                                                }
-                                                translate(topLeft.x, topLeft.y) {
-                                                    if (scaleFactor == 1f) drawLayer(bodyLayer)
-                                                    else scale(scaleFactor, scaleFactor, Offset.Zero) {
-                                                        drawLayer(bodyLayer)
-                                                    }
-                                                }
-                                                if (alpha < 0.999f) drawContext.canvas.restore()
-                                            }
-                                        }
-                                    },
-                                ) {
-                                    SettingsReferenceGlassBackground(
-                                        shape = RoundedCornerShape(BackupFluidCardCornerDp.dp),
-                                        modifier = Modifier.matchParentSize().then(expansion.carrierModifier()),
-                                        glassColor = glassColor,
-                                        expansion = expansion,
-                                        playbackMaterial = true,
-                                        settingsTransmission = true,
-                                    )
-                                }
-                            },
-                        ) { measurables, constraints ->
-                            val target = state.targetBounds ?: livePose?.glassPose?.bounds
-                            val w = target?.width?.roundToInt()?.coerceAtLeast(1) ?: 1
-                            val h = target?.height?.roundToInt()?.coerceAtLeast(1) ?: 1
-                            val child = measurables.single().measure(Constraints.fixed(w, h))
-                            if (target != null) expansion.updateDestination(target)
-                            layout(constraints.maxWidth, constraints.maxHeight) {
-                                if (target != null) {
-                                    child.place(
-                                        (target.left - overlayOrigin.x).roundToInt(),
-                                        (target.top - overlayOrigin.y).roundToInt(),
-                                    )
-                                }
-                            }
-                        }
-
-                        // 3. Source-anchored interactive card body (anchored right at the button's original Y!)
-                        CompositionLocalProvider(
-                            LocalGlassDarkInk provides true,
-                            LocalModalSheetBackWindow provides null,
-                        ) {
-                            GlassMaterialTheme(colorScheme = SettingsReferenceGlassColorScheme) {
-                                SettingsCardPlacement(
-                                    anchor = { state.sourceAnchor },
-                                    onPlaced = state::reportTarget,
-                                    placeContent = { !state.closing },
-                                    horizontalPadding = PageCardMetrics.HorizontalPadding,
-                                ) {
-                                    val canEdit = !state.closing && !state.backGestureActive
-                                    Column(
-                                        Modifier.fillMaxWidth()
-                                            .heightIn(max = 460.dp)
-                                            .graphicsLayer {
-                                                val live = livePose?.glassPose
-                                                val native = state.targetBounds
-                                                if (live == null || native == null) {
-                                                    alpha = 0f
-                                                } else {
-                                                    val offset = live.bounds.center - native.center
-                                                    translationX = offset.x
-                                                    translationY = offset.y
-                                                    alpha = 1f
-                                                    shape = object : Shape {
-                                                        override fun createOutline(
-                                                            size: Size,
-                                                            layoutDirection: LayoutDirection,
-                                                            density: Density,
-                                                        ): Outline {
-                                                            val left = (size.width - live.bounds.width) * 0.5f
-                                                            val top = (size.height - live.bounds.height) * 0.5f
-                                                            return Outline.Rounded(
-                                                                RoundRect(
-                                                                    Rect(left, top, left + live.bounds.width, top + live.bounds.height),
-                                                                    CornerRadius(live.cornerRadiusPx),
-                                                                ),
-                                                            )
-                                                        }
-                                                    }
-                                                    clip = true
-                                                }
-                                            }
-                                            .pointerInput(state) {
-                                                awaitEachGesture {
-                                                    val down = awaitFirstDown(
-                                                        requireUnconsumed = false,
-                                                        pass = PointerEventPass.Initial,
-                                                    )
-                                                    val interactive = !state.closing &&
-                                                        (livePose?.glassPose?.contentAlpha ?: 0f) >= 0.45f
-                                                    if (!interactive) {
-                                                        down.consume()
-                                                        do {
-                                                            val event = awaitPointerEvent(PointerEventPass.Initial)
-                                                            event.changes.forEach { it.consume() }
-                                                        } while (event.changes.any { it.pressed })
-                                                    }
-                                                }
-                                            }
-                                            .drawWithContent {
-                                                bodyLayer.record { this@drawWithContent.drawContent() }
-                                                if (recordedSize != bodyLayer.size) recordedSize = bodyLayer.size
-                                            }
-                                            .then(if (!state.closing) Modifier else Modifier.clearAndSetSemantics {})
-                                            .testTag(cardTag)
-                                            .semantics { paneTitle = title },
-                                    ) {
-                                        Row(
-                                            modifier = Modifier
-                                                .fillMaxWidth()
-                                                .padding(start = 20.dp, end = 9.dp, top = 9.dp, bottom = 5.dp),
-                                            verticalAlignment = Alignment.CenterVertically,
-                                        ) {
-                                            Text(
-                                                text = title,
-                                                modifier = Modifier.weight(1f),
-                                                style = MaterialTheme.typography.titleMedium,
-                                                fontWeight = FontWeight.SemiBold,
-                                                color = SettingsReferenceGlassInk,
-                                            )
-                                            GlassIconButton(
-                                                onClick = { closeWithKeyboardCleanup(null) },
-                                                enabled = dismissEnabled && canEdit,
-                                                modifier = Modifier.testTag("${cardTag}_close"),
-                                                trackSource = false,
-                                                elasticTap = true,
-                                            ) {
-                                                Icon(
-                                                    imageVector = Icons.Filled.Close,
-                                                    contentDescription = "关闭",
-                                                    tint = SettingsReferenceGlassInk,
-                                                )
-                                            }
-                                        }
-                                        HorizontalDivider(color = SettingsReferenceGlassInk.copy(alpha = 0.09f))
-                                        Column(
-                                            modifier = Modifier
-                                                .weight(1f, fill = false)
-                                                .fillMaxWidth()
-                                                .verticalScroll(rememberScrollState())
-                                                .padding(horizontal = 18.dp, vertical = 14.dp),
-                                            verticalArrangement = Arrangement.spacedBy(12.dp),
-                                        ) {
-                                            body(canEdit, closeWithKeyboardCleanup)
-                                        }
-                                    }
-                                }
-                            }
-                        }
-
-                        // 4. Independent travelling Soft Liquid backup/restore icon inside the liquid pearl
-                        Box(
-                            modifier = Modifier
-                                .size(44.dp)
-                                .zIndex(110f)
-                                .graphicsLayer {
-                                    val pose = livePose
-                                    if (state.returnHandoff.sourceOwnsPixels || pose == null || pose.glyphAlpha <= 0.001f) {
-                                        alpha = 0f
-                                        renderEffect = null
-                                    } else {
-                                        val localCenter = pose.glyphCenter - overlayOrigin
-                                        translationX = localCenter.x - size.width * 0.5f
-                                        translationY = localCenter.y - size.height * 0.5f
-                                        scaleX = pose.glyphScale.coerceAtLeast(0.01f)
-                                        scaleY = pose.glyphScale.coerceAtLeast(0.01f)
-                                        alpha = pose.glyphAlpha
-                                        val blurIdx = (pose.glyphBlur * (contentBlur.lastIndex.coerceAtMost(4)))
-                                            .roundToInt().coerceIn(0, contentBlur.lastIndex)
-                                        renderEffect = contentBlur[blurIdx]
-                                    }
-                                },
-                            contentAlignment = Alignment.Center,
-                        ) {
-                            SoftLiquidIcon(
-                                glyph = sourceGlyph,
-                                tint = SoftLiquidPearlWhite,
-                                contentDescription = null,
-                                modifier = Modifier.size(22.dp),
-                            )
-                        }
-
-                        // 5. Reopen target over the source icon while closing
-                        SourceSurfaceReopenTarget(
-                            enabled = state.closing,
-                            sourceAnchor = latestSource,
-                            movingCardBounds = { livePose?.glassPose?.bounds ?: Rect.Zero },
-                            keyboardSelectable = false,
-                            contentDescription = "重新展开$title",
-                            testTag = "${cardTag}_reopen",
-                            onReopen = { state.reopen(latestSource()) },
-                        )
-                    }
+                GlassIconButton(
+                    onClick = { requestClose(null) },
+                    enabled = dismissEnabled && canEdit,
+                    modifier = Modifier.testTag("${cardTag}_close"),
+                    trackSource = false,
+                    elasticTap = true,
+                ) {
+                    Icon(
+                        imageVector = Icons.Filled.Close,
+                        contentDescription = "关闭",
+                        tint = SettingsReferenceGlassInk,
+                    )
                 }
             }
-        }
-    }
-}
-
-@Composable
-private fun BackupFluidOutsideShield(
-    cardBounds: () -> Rect?,
-    onOutsideTap: () -> Unit,
-) {
-    val latestBounds by rememberUpdatedState(cardBounds)
-    val latestTap by rememberUpdatedState(onOutsideTap)
-    var hostCoordinates by remember { mutableStateOf<LayoutCoordinates?>(null) }
-    Box(
-        Modifier.fillMaxSize()
-            .onGloballyPositioned { hostCoordinates = it }
-            .pointerInput(Unit) {
-                detectTapGestures { offset ->
-                    val screenPoint = hostCoordinates?.takeIf { it.isAttached }?.localToScreen(offset)
-                        ?: return@detectTapGestures
-                    val bounds = latestBounds()
-                    if (bounds == null || !bounds.contains(screenPoint)) latestTap()
-                }
-            },
+            HorizontalDivider(color = SettingsReferenceGlassInk.copy(alpha = 0.09f))
+            Column(
+                modifier = Modifier
+                    .weight(1f, fill = false)
+                    .fillMaxWidth()
+                    .verticalScroll(rememberScrollState())
+                    .padding(horizontal = 18.dp, vertical = 14.dp),
+                verticalArrangement = Arrangement.spacedBy(12.dp),
+            ) {
+                body(canEdit, requestClose)
+            }
+        },
     )
 }
 
@@ -1613,76 +1047,21 @@ private fun BackupLiquidGlassIconButton(
     ink: Color,
     onClick: () -> Unit,
 ) {
-    val motion = LocalSongMotion.current
-    val surfaceSource = LocalSurfaceSource.current
-    val density = LocalDensity.current
-    val interactionSource = remember { MutableInteractionSource() }
-    val pressed by interactionSource.collectIsPressedAsState()
-    val indication = rememberGlassIconIndication(GlassPressKind.Icon)
-    val visual = rememberSurfaceVisual(recordOnDemand = true)
-    val coordinates = remember { arrayOfNulls<LayoutCoordinates>(1) }
-    val anchorToken = remember { Any() }
-    val radiusPx = with(density) { 22.dp.toPx() }
-    DisposableEffect(surfaceSource, sourceKey, visual, radiusPx) {
-        surfaceSource.registerAnchorTarget(anchorToken, sourceKey) {
-            coordinates[0]?.visibleSurfaceAnchor(radiusPx)?.copy(visual = visual, embeddedIcon = false)
-        }
-        onDispose { surfaceSource.unregisterReturnTarget(anchorToken) }
-    }
-    val scale by animateFloatAsState(
-        targetValue = if (pressed && enabled) 0.90f else 1f,
-        animationSpec = motion.spatialSpring(dampingRatio = 0.58f, stiffness = 700f),
-        label = "backupGlassIconScale",
-    )
-    Box(
-        modifier = Modifier
-            .size(48.dp)
-            .semantics { this.contentDescription = contentDescription }
-            .testTag(sourceKey)
-            .clickable(
-                interactionSource = interactionSource,
-                indication = null,
-                enabled = enabled,
-                role = Role.Button,
-                onClick = onClick,
-            ),
-        contentAlignment = Alignment.Center,
+    SettingsLiquidGlassCircleButton(
+        ink = ink,
+        contentDescription = contentDescription,
+        testTag = sourceKey,
+        onClick = onClick,
+        enabled = enabled,
+        anchorSourceKey = sourceKey,
+        useAtomicVisualConcealment = true,
     ) {
-        Box(
-            modifier = Modifier
-                .size(44.dp)
-                .onGloballyPositioned { coordinates[0] = it }
-                .drawWithContent {
-                    drawContent()
-                    if (!visual.replaced()) visual.markVisibleDraw()
-                }
-                .graphicsLayer {
-                    alpha = if (visual.replaced()) 0f else 1f
-                    scaleX = scale
-                    scaleY = scale
-                },
-            contentAlignment = Alignment.Center,
-        ) {
-            UpdateLiquidGlassButtonBackdrop(
-                shape = CircleShape,
-                ink = ink,
-                modifier = Modifier.matchParentSize(),
-            )
-            Box(
-                modifier = Modifier
-                    .matchParentSize()
-                    .clip(CircleShape)
-                    .indication(interactionSource, indication),
-                contentAlignment = Alignment.Center,
-            ) {
-                SoftLiquidIcon(
-                    glyph = glyph,
-                    tint = if (enabled) SoftLiquidPearlWhite else SoftLiquidPearlWhite.copy(alpha = 0.42f),
-                    contentDescription = null,
-                    modifier = Modifier.size(22.dp),
-                )
-            }
-        }
+        SoftLiquidIcon(
+            glyph = glyph,
+            tint = if (enabled) SoftLiquidPearlWhite else SoftLiquidPearlWhite.copy(alpha = 0.42f),
+            contentDescription = null,
+            modifier = Modifier.size(22.dp),
+        )
     }
 }
 

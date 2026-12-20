@@ -28,7 +28,7 @@ internal fun lyricFollowSpec(motion: SongMotionScheme): DurationBasedAnimationSp
     motion.response(SongMotionDurations.PANEL_OPEN)
 
 internal fun lyricFocusSpring(motion: SongMotionScheme): FiniteAnimationSpec<Float> =
-    motion.spatialSpring(dampingRatio = .48f, stiffness = 580f, visibilityThreshold = .002f)
+    motion.spatialSpring(dampingRatio = .84f, stiffness = 260f, visibilityThreshold = .002f)
 
 internal data class LyricResponse(val stiffness: Float, val damping: Float, val wave: Float)
 
@@ -36,14 +36,14 @@ internal fun lyricResponse(intervalMs: Long, distanceFraction: Float): LyricResp
     val rapid = ((1_420f - intervalMs) / 1_140f).coerceIn(0f, 1f)
     val far = ((abs(distanceFraction) - .2f) / .55f).coerceIn(0f, 1f)
     return LyricResponse(
-        195f + 710f * rapid * rapid + 125f * far,
-        .80f + .12f * rapid + .04f * far,
-        (1f - .83f * rapid) * (1f - .45f * far),
+        175f + 620f * rapid * rapid + 120f * far,
+        .85f + .08f * rapid + .03f * far,
+        (1f - .80f * rapid) * (1f - .42f * far),
     )
 }
 
 internal fun lyricRowDelayMillis(relativeIndex: Int): Long =
-    if (relativeIndex < 0) 0L else 32L + 40L * relativeIndex.coerceAtMost(LAST_STAGGERED_ROW)
+    if (relativeIndex < 0) 0L else 36L + 42L * relativeIndex.coerceAtMost(LAST_STAGGERED_ROW)
 
 internal fun staggerLyricFollow(previous: Int?, next: Int, distance: Float?, isPlaying: Boolean): Boolean =
     isPlaying && previous != null && next > previous && distance != null && distance > 1f
@@ -107,13 +107,14 @@ internal fun lyricFollowDistance(itemOffset: Int?, anchorOffset: Int, viewportHe
     return distance.toFloat().takeIf { abs(it) <= viewportHeight * .85f }
 }
 
-internal fun lyricLineAlpha(relativeIndex: Int): Float = when (relativeIndex) {
-    0 -> 1f
-    1 -> .68f
-    -1 -> .60f
-    2 -> .51f
-    -2 -> .45f
-    else -> .40f
+internal fun lyricLineAlpha(relativeIndex: Int): Float = when {
+    relativeIndex == 0 -> 1f
+    relativeIndex == 1 -> .40f
+    relativeIndex == 2 -> .35f
+    relativeIndex > 2 -> .30f
+    relativeIndex == -1 -> .30f
+    relativeIndex == -2 -> .24f
+    else -> .20f
 }
 
 /** The list translates by -consumed. Keep the same visual position on the first

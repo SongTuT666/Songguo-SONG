@@ -176,13 +176,6 @@ private class NeighborAudioResolution(
  * 向 UI 暴露播放状态（当前歌曲 / 播放进度 / 队列 / 频谱）。
  */
 @UnstableApi
-internal data class LyricPlaybackClockSample(
-    val positionMs: Long,
-    val isActuallyPlaying: Boolean,
-    val playbackSpeed: Float = 1f,
-)
-
-@UnstableApi
 internal class MutableLyricPlaybackClockSample(
     var positionMs: Long = 0L,
     var isActuallyPlaying: Boolean = false,
@@ -704,9 +697,6 @@ class PlayerController @Inject constructor(
     private val mutableRecentAccountRevision = MutableStateFlow(0L)
     internal val recentAccountRevision = mutableRecentAccountRevision.asStateFlow()
 
-    private val _shuffleEnabled = MutableStateFlow(false)
-    val shuffleEnabled: StateFlow<Boolean> = _shuffleEnabled.asStateFlow()
-
     private val _repeatMode = MutableStateFlow(Player.REPEAT_MODE_ALL)
     val repeatMode: StateFlow<Int> = _repeatMode.asStateFlow()
 
@@ -860,7 +850,6 @@ class PlayerController @Inject constructor(
             // local/online queue type is known.
             if (restoredMode != _playMode.value) queueAdvance?.cancel()
             _playMode.value = restoredMode
-            _shuffleEnabled.value = restoredMode == PlayMode.SHUFFLE
             _repeatMode.value = if (restoredMode == PlayMode.REPEAT_ONE) {
                 Player.REPEAT_MODE_ONE
             } else {
@@ -4037,7 +4026,6 @@ class PlayerController @Inject constructor(
                 player.repeatMode = Player.REPEAT_MODE_ONE
             }
         }
-        _shuffleEnabled.value = player.shuffleModeEnabled
         _repeatMode.value = player.repeatMode
         resetOnlineShuffleNavigation()
         if (persist) {
@@ -4461,21 +4449,51 @@ class PlayerController @Inject constructor(
      * [finishCurrentTrack] 为 true 时，到点后等待当前曲完整结束再截断自动续播。
      */
     fun setSleepTimer(minutes: Int?, finishCurrentTrack: Boolean = false) {
+        if (minutes == null || minutes <= 0) {
+            ++sleepTimerGeneration
+            sleepTimerJob?.cancel()
+            sleepTimerJob = null
+            playerInstance?.setPauseAtEndOfMediaItems(false)
+            _sleepTimerState.value = _sleepTimerState.value.asInactive()
+            return
+        }
+        val targetEpochMs = System.currentTimeMillis() + minutes * 60_000L
+        scheduleSleepTimerCountdown(targetEpochMs, minutes, finishCurrentTrack)
+    }
+
+    /** 修改“播完本曲再停止”；若计时已到，关闭该选项会立即停止。 */
+    fun setSleepTimerFinishCurrentTrack(enabled: Boolean) {
+        val current = _sleepTimerState.value
+        if (current.waitingForTrackEnd && !enabled) {
+            completeSleepTimerStop(playerInstance)
+            return
+        }
+        _sleepTimerState.value = current.copy(finishCurrentTrack = enabled)
+    }
+
+    /** Extends an active sleep timer from the Fluid Cloud / Live Update action without clearing finish-track preference. */
+    fun extendSleepTimer(extraMinutes: Int) {
+        if (extraMinutes <= 0) return
+        val current = _sleepTimerState.value
+        val now = System.currentTimeMillis()
+        val remainingMs = if (current.waitingForTrackEnd) 0L else ((current.endEpochMs ?: now) - now).coerceAtLeast(0L)
+        val extraMs = extraMinutes * 60_000L
+        val targetEpochMs = now + remainingMs + extraMs
+        val totalMinutes = ((remainingMs + extraMs + 59_999L) / 60_000L).toInt().coerceAtLeast(extraMinutes)
+        scheduleSleepTimerCountdown(targetEpochMs, totalMinutes, current.finishCurrentTrack)
+    }
+
+    private fun scheduleSleepTimerCountdown(targetEpochMs: Long, durationMinutes: Int, finishCurrentTrack: Boolean) {
         val generation = ++sleepTimerGeneration
         sleepTimerJob?.cancel()
         sleepTimerJob = null
         playerInstance?.setPauseAtEndOfMediaItems(false)
-        if (minutes == null || minutes <= 0) {
-            _sleepTimerState.value = _sleepTimerState.value.asInactive()
-            return
-        }
-        val durationMs = minutes * 60_000L
-        val targetEpochMs = System.currentTimeMillis() + durationMs
         fluidLiveUpdates.get().attachSleepTimer(this)
         _sleepTimerState.value = SleepTimerState(
             endEpochMs = targetEpochMs,
-            durationMinutes = minutes,
+            durationMinutes = durationMinutes,
             finishCurrentTrack = finishCurrentTrack,
+            waitingForTrackEnd = false,
         )
         sleepTimerJob = scope.launch {
             while (true) {
@@ -4507,78 +4525,25 @@ class PlayerController @Inject constructor(
         }
     }
 
-    /** 修改“播完本曲再停止”；若计时已到，关闭该选项会立即停止。 */
-    fun setSleepTimerFinishCurrentTrack(enabled: Boolean) {
-        val current = _sleepTimerState.value
-        if (current.waitingForTrackEnd && !enabled) {
-            completeSleepTimerStop(playerInstance)
-            return
-        }
-        _sleepTimerState.value = current.copy(finishCurrentTrack = enabled)
-    }
+    fun next() = skipTrack(forward = true)
 
-    /** Extends an active sleep timer from the Fluid Cloud / Live Update action without clearing finish-track preference. */
-    fun extendSleepTimer(extraMinutes: Int) {
-        if (extraMinutes <= 0) return
-        val current = _sleepTimerState.value
-        val now = System.currentTimeMillis()
-        val remainingMs = if (current.waitingForTrackEnd) {
-            0L
-        } else {
-            ((current.endEpochMs ?: now) - now).coerceAtLeast(0L)
-        }
-        val extraMs = extraMinutes * 60_000L
-        val targetEpochMs = now + remainingMs + extraMs
-        val totalMinutes = ((remainingMs + extraMs + 59_999L) / 60_000L).toInt().coerceAtLeast(extraMinutes)
-        val generation = ++sleepTimerGeneration
-        sleepTimerJob?.cancel()
-        sleepTimerJob = null
-        playerInstance?.setPauseAtEndOfMediaItems(false)
-        fluidLiveUpdates.get().attachSleepTimer(this)
-        _sleepTimerState.value = SleepTimerState(
-            endEpochMs = targetEpochMs,
-            durationMinutes = totalMinutes,
-            finishCurrentTrack = current.finishCurrentTrack,
-            waitingForTrackEnd = false,
-        )
-        sleepTimerJob = scope.launch {
-            while (true) {
-                val left = targetEpochMs - System.currentTimeMillis()
-                if (left <= 0L) break
-                delay(minOf(left, 15_000L))
-                if (generation != sleepTimerGeneration) return@launch
-            }
-            if (generation != sleepTimerGeneration) return@launch
-            sleepTimerJob = null
-            val activePlayer = playerInstance
-            if (
-                _sleepTimerState.value.finishCurrentTrack &&
-                activePlayer?.playWhenReady == true &&
-                activePlayer.mediaItemCount > 0
-            ) {
-                activePlayer.setPauseAtEndOfMediaItems(true)
-                _sleepTimerState.value = _sleepTimerState.value.copy(
-                    endEpochMs = null,
-                    waitingForTrackEnd = true,
-                )
-            } else {
-                completeSleepTimerStop(activePlayer)
-            }
-        }
-    }
+    fun previous() = skipTrack(forward = false)
 
-    fun next() {
+    private fun skipTrack(forward: Boolean) {
         cancelFusion()
-        if (deferStartupAction(action = ::next) || navigateLazyQueue(forward = true)) return
-        listeningIntent(ListeningEndReason.NEXT)
+        val deferred = if (forward) ::next else ::previous
+        if (deferStartupAction(action = deferred) || navigateLazyQueue(forward = forward)) return
+        listeningIntent(if (forward) ListeningEndReason.NEXT else ListeningEndReason.PREVIOUS)
         prepareForExplicitPlayback()
         val activePlayer = player
         if (activePlayer.mediaItemCount == 0 && queueSongs.isNotEmpty()) {
             val currentIdx = currentQueueIndex().coerceIn(0, queueSongs.lastIndex)
-            val nextIdx = if (queueSongs.size > 1) (currentIdx + 1) % queueSongs.size else 0
+            val targetIdx = if (queueSongs.size > 1) {
+                if (forward) (currentIdx + 1) % queueSongs.size else (currentIdx - 1 + queueSongs.size) % queueSongs.size
+            } else 0
             audioFadeController.cancelAll(activePlayer, restoreVolume = false)
             audioFadeController.armTimelineFadeIn(activePlayer, AUDIO_FADE_MANUAL_SWITCH_IN_MS)
-            activePlayer.setMediaItems(queueSongs.map(Song::toMediaItem), nextIdx, 0L)
+            activePlayer.setMediaItems(queueSongs.map(Song::toMediaItem), targetIdx, 0L)
             applyPlayMode(_playMode.value, persist = false)
             activePlayer.prepare()
             val started = startOrResumePlayer(activePlayer, prepareIfIdle = false, forceFocusRequest = true)
@@ -4588,7 +4553,12 @@ class PlayerController @Inject constructor(
             if (started) startPlaybackService()
             return
         }
-        val targetIndex = activePlayer.nextMediaItemIndex.takeUnless { it == C.INDEX_UNSET } ?: 0
+        val targetIndex = if (forward) {
+            activePlayer.nextMediaItemIndex.takeUnless { it == C.INDEX_UNSET } ?: 0
+        } else {
+            activePlayer.previousMediaItemIndex.takeUnless { it == C.INDEX_UNSET }
+                ?: if (activePlayer.mediaItemCount > 1) activePlayer.mediaItemCount - 1 else 0
+        }
         if (activePlayer.mediaItemCount > 1 && targetIndex != activePlayer.currentMediaItemIndex &&
             handoffCurrentPlayerForManualCrossfade(queueSongs.getOrNull(targetIndex))
         ) {
@@ -4611,69 +4581,14 @@ class PlayerController @Inject constructor(
         }
         audioFadeController.cancelAll(activePlayer, restoreVolume = false)
         audioFadeController.armFadeIn(activePlayer, AUDIO_FADE_MANUAL_SWITCH_IN_MS)
-        if (activePlayer.hasNextMediaItem()) {
-            activePlayer.seekToNextMediaItem()
+        if (forward) {
+            if (activePlayer.hasNextMediaItem()) activePlayer.seekToNextMediaItem()
+            else activePlayer.seekTo(0, 0L)
         } else {
-            activePlayer.seekTo(0, 0L)
-        }
-        if (startOrResumePlayer(activePlayer, prepareIfIdle = true, forceFocusRequest = true)) {
-            startPendingFadeIfCurrent(activePlayer)
-            startPlaybackService()
-        }
-    }
-
-    fun previous() {
-        cancelFusion()
-        if (deferStartupAction(action = ::previous) || navigateLazyQueue(forward = false)) return
-        listeningIntent(ListeningEndReason.PREVIOUS)
-        prepareForExplicitPlayback()
-        val activePlayer = player
-        if (activePlayer.mediaItemCount == 0 && queueSongs.isNotEmpty()) {
-            val currentIdx = currentQueueIndex().coerceIn(0, queueSongs.lastIndex)
-            val prevIdx = if (queueSongs.size > 1) (currentIdx - 1 + queueSongs.size) % queueSongs.size else 0
-            audioFadeController.cancelAll(activePlayer, restoreVolume = false)
-            audioFadeController.armTimelineFadeIn(activePlayer, AUDIO_FADE_MANUAL_SWITCH_IN_MS)
-            activePlayer.setMediaItems(queueSongs.map(Song::toMediaItem), prevIdx, 0L)
-            applyPlayMode(_playMode.value, persist = false)
-            activePlayer.prepare()
-            val started = startOrResumePlayer(activePlayer, prepareIfIdle = false, forceFocusRequest = true)
-            if (started) startPendingFadeIfCurrent(activePlayer)
-            updateCurrentSong()
-            _positionMs.value = 0L
-            if (started) startPlaybackService()
-            return
-        }
-        val targetIndex = activePlayer.previousMediaItemIndex.takeUnless { it == C.INDEX_UNSET }
-            ?: if (activePlayer.mediaItemCount > 1) activePlayer.mediaItemCount - 1 else 0
-        if (activePlayer.mediaItemCount > 1 && targetIndex != activePlayer.currentMediaItemIndex &&
-            handoffCurrentPlayerForManualCrossfade(queueSongs.getOrNull(targetIndex))
-        ) {
-            val items = List(activePlayer.mediaItemCount) { activePlayer.getMediaItemAt(it) }
-            val shuffleCopy = activePlayer.shuffleModeEnabled
-            val repeatCopy = activePlayer.repeatMode
-            val shuffleOrder = captureShuffleOrder(activePlayer)
-            val incoming = player
-            incoming.volume = 0f
-            incoming.setMediaItems(items, targetIndex, 0L)
-            if (shuffleOrder != null) incoming.setShuffleOrder(shuffleOrder)
-            incoming.shuffleModeEnabled = shuffleCopy
-            incoming.repeatMode = repeatCopy
-            incoming.prepare()
-            val started = startOrResumePlayer(incoming, prepareIfIdle = false, forceFocusRequest = true)
-            updateCurrentSong()
-            _positionMs.value = 0L
-            if (started) startPlaybackService()
-            return
-        }
-        audioFadeController.cancelAll(activePlayer, restoreVolume = false)
-        audioFadeController.armFadeIn(activePlayer, AUDIO_FADE_MANUAL_SWITCH_IN_MS)
-        // “上一首”始终切歌；首项按列表循环回到末项，单曲队列才回到开头。
-        if (activePlayer.hasPreviousMediaItem()) {
-            activePlayer.seekToPreviousMediaItem()
-        } else if (activePlayer.mediaItemCount > 1) {
-            activePlayer.seekTo(activePlayer.mediaItemCount - 1, 0L)
-        } else {
-            activePlayer.seekTo(0, 0L)
+            // “上一首”始终切歌；首项按列表循环回到末项，单曲队列才回到开头。
+            if (activePlayer.hasPreviousMediaItem()) activePlayer.seekToPreviousMediaItem()
+            else if (activePlayer.mediaItemCount > 1) activePlayer.seekTo(activePlayer.mediaItemCount - 1, 0L)
+            else activePlayer.seekTo(0, 0L)
         }
         if (startOrResumePlayer(activePlayer, prepareIfIdle = true, forceFocusRequest = true)) {
             startPendingFadeIfCurrent(activePlayer)
@@ -4709,28 +4624,6 @@ class PlayerController @Inject constructor(
 
     internal fun releaseWordTimedLyricsClock() {
         wordTimedLyricsClockObservers.updateAndGet { current -> (current - 1).coerceAtLeast(0) }
-    }
-
-    @androidx.annotation.MainThread
-    internal fun currentLyricPlaybackPositionMs(songKey: String): Long? =
-        currentLyricPlaybackClockSample(songKey)?.positionMs
-
-    @androidx.annotation.MainThread
-    internal fun currentLyricPlaybackClockSample(songKey: String): LyricPlaybackClockSample? {
-        if (_currentSong.value?.stableKey != songKey) return null
-        val active = playerInstance
-        if (active != null && active.currentMediaItem?.mediaId == songKey && !_onlineTransitionPending.value) {
-            return LyricPlaybackClockSample(
-                positionMs = active.currentPosition.coerceAtLeast(0L),
-                isActuallyPlaying = active.isPlaying,
-                playbackSpeed = active.playbackParameters.speed,
-            )
-        }
-        return LyricPlaybackClockSample(
-            positionMs = _positionMs.value,
-            isActuallyPlaying = false,
-            playbackSpeed = 1f,
-        )
     }
 
     @Volatile
@@ -5238,8 +5131,6 @@ class PlayerController @Inject constructor(
     // Only the player thread mutates these fields. Each rendering deck owns its own port.
     private val fusionPorts = java.util.WeakHashMap<ExoPlayer, FusionPort>()
     internal fun audibleStageBridge() = playerInstance?.let { fusionPorts[it]?.audibleStage() }
-    internal fun hasActiveVisualHandoff(): Boolean =
-        audioFadeController.isOverlapCrossfadeActive || mixTail != null || fusionPair != null
 
     /** True only while an audible AutoMix / dual-deck transition bridge is actively rendering right now. */
     internal fun isActivelyMixingBridge(): Boolean =
