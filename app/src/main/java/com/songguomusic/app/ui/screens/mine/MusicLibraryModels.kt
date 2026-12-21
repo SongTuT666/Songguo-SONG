@@ -40,8 +40,49 @@ internal data class MusicAccountUiModel(
     val loading: Boolean,
     val statusMessage: String,
     val checkedInToday: Boolean = false,
+    val conceptUpgradedToday: Boolean = false,
     val sessionExpired: Boolean = false,
+    val vipKnown: Boolean = false,
+    val vipLabel: String = "",
+    val vipTier: Int = 0,
 )
+
+@Immutable
+internal data class AccountVipBadgeSpec(
+    val label: String,
+    val tier: Int, // 0=非会员, 1=基础会员/畅听VIP/音乐包/绿钻, 2=黑胶VIP/豪华绿钻/豪华VIP/概念VIP/VIP, 3=黑胶SVIP/超级会员/超级VIP/SVIP
+)
+
+/**
+ * Resolves the authentic platform-specific membership badge displayed beside an account's nickname.
+ * Returns null only when membership status has not been confirmed yet.
+ */
+internal fun resolveAccountVipBadge(account: MusicAccountUiModel): AccountVipBadgeSpec? {
+    if (!account.loggedIn || account.source == MusicSource.LOCAL || account.source == MusicSource.PLUGIN) return null
+    val explicit = account.vipLabel.trim()
+    if (explicit.isNotEmpty()) {
+        return AccountVipBadgeSpec(explicit, account.vipTier.coerceIn(1, 3))
+    }
+    if (!account.vipKnown) return null
+    if (!account.isVip) return AccountVipBadgeSpec("非会员", 0)
+    val fallback = when (account.source) {
+        MusicSource.NETEASE -> if (account.vipTier >= 3) "黑胶SVIP" to 3 else "黑胶VIP" to 2
+        MusicSource.QQ -> when {
+            account.vipTier >= 3 -> "超级会员" to 3
+            account.vipTier == 2 -> "豪华绿钻" to 2
+            else -> "绿钻" to 1
+        }
+        MusicSource.KUGOU -> when {
+            account.vipTier >= 3 -> "超级VIP" to 3
+            account.vipTier == 2 -> "豪华VIP" to 2
+            else -> "畅听VIP" to 1
+        }
+        MusicSource.QISHUI -> if (account.vipTier >= 3) "SVIP" to 3 else "VIP" to 2
+        MusicSource.BODIAN -> if (account.vipTier >= 3) "SVIP" to 3 else "VIP" to 2
+        else -> "VIP" to 2
+    }
+    return AccountVipBadgeSpec(fallback.first, fallback.second)
+}
 
 internal sealed interface PlaylistDestination {
     data class Album(val album: CatalogAlbum) : PlaylistDestination
@@ -264,32 +305,91 @@ internal fun buildMusicAccountModels(
     val source = module.accountSource() ?: return@mapNotNull null
     if (source == MusicSource.SPOTIFY) return@mapNotNull null
     if (source == MusicSource.NETEASE) {
+        val profile = neteaseSession?.profile
+        val neteaseVipType = profile?.vipType ?: 0
+        val neteaseSvip = profile?.svipKnown == true && profile.svipActive
+        val neteaseLabel = when {
+            !profile?.vipLabel.isNullOrBlank() -> profile!!.vipLabel
+            neteaseSvip -> "黑胶SVIP"
+            neteaseVipType >= 11 -> "黑胶VIP"
+            neteaseVipType > 0 -> "音乐包"
+            else -> ""
+        }
+        val neteaseTier = when {
+            profile != null && profile.vipTier > 0 -> profile.vipTier
+            neteaseSvip -> 3
+            neteaseVipType >= 11 -> 2
+            neteaseVipType > 0 -> 1
+            else -> 0
+        }
         MusicAccountUiModel(
             source = source,
             loggedIn = neteaseSession != null,
-            nickname = neteaseSession?.profile?.nickname.orEmpty(),
-            avatarUrl = neteaseSession?.profile?.avatarUrl.orEmpty(),
-            isVip = (neteaseSession?.profile?.vipType ?: 0) > 0,
+            nickname = profile?.nickname.orEmpty(),
+            avatarUrl = profile?.avatarUrl.orEmpty(),
+            isVip = neteaseSvip || neteaseVipType > 0 || neteaseTier > 0,
             writeReady = neteaseSession != null,
             playlistCount = neteasePlaylistCount,
             loading = source in loadingSources,
             statusMessage = "登录后管理云端歌单",
+            vipKnown = profile != null && (profile.svipKnown || neteaseVipType > 0 || neteaseLabel.isNotEmpty()),
+            vipLabel = neteaseLabel,
+            vipTier = neteaseTier,
         )
     } else {
         val session = platformSessions[source]
+        val inferredLabel = when {
+            !session?.vipLabel.isNullOrBlank() -> session!!.vipLabel
+            session?.vipKnown == true && session.vipType > 0 -> when (source) {
+                MusicSource.QISHUI -> if (session.vipType >= 2) "SVIP" else "VIP"
+                MusicSource.BODIAN -> if (session.vipType >= 2) "SVIP" else "VIP"
+                MusicSource.QQ -> when {
+                    session.vipType >= 3 -> "超级会员"
+                    session.vipType == 2 -> "豪华绿钻"
+                    else -> "绿钻"
+                }
+                MusicSource.KUGOU -> when {
+                    session.conceptUpgradedToday -> "概念VIP"
+                    session.kugouEdition == com.songguomusic.app.data.remote.KugouClientEdition.CONCEPT -> "畅听VIP"
+                    session.vipType >= 6 -> "超级VIP"
+                    else -> "豪华VIP"
+                }
+                else -> "VIP"
+            }
+            else -> ""
+        }
+        val inferredTier = when {
+            session != null && session.vipTier > 0 -> session.vipTier
+            session?.vipKnown == true && session.vipType > 0 -> when (source) {
+                MusicSource.QISHUI, MusicSource.BODIAN -> if (session.vipType >= 2) 3 else 2
+                MusicSource.QQ -> session.vipType.coerceIn(1, 3)
+                MusicSource.KUGOU -> when {
+                    session.conceptUpgradedToday -> 2
+                    session.kugouEdition == com.songguomusic.app.data.remote.KugouClientEdition.CONCEPT -> 1
+                    session.vipType >= 6 -> 3
+                    else -> 2
+                }
+                else -> 2
+            }
+            else -> 0
+        }
         MusicAccountUiModel(
             source = source,
             loggedIn = session?.loggedIn == true,
             nickname = session?.nickname.orEmpty(),
             avatarUrl = session?.avatarUrl.orEmpty(),
-            isVip = session?.vipKnown == true && session.vipType > 0,
+            isVip = session?.vipKnown == true && (session.vipType > 0 || inferredTier > 0),
             writeReady = session?.writeReady == true,
             playlistCount = platformPlaylistCounts[source] ?: 0,
             loading = source in loadingSources,
             statusMessage = session?.message?.takeIf(String::isNotBlank)
                 ?: "登录后同步账号音乐",
             checkedInToday = session?.checkedInToday == true,
+            conceptUpgradedToday = session?.conceptUpgradedToday == true,
             sessionExpired = session?.sessionExpired == true,
+            vipKnown = session?.vipKnown == true,
+            vipLabel = inferredLabel,
+            vipTier = inferredTier,
         )
     }
 }

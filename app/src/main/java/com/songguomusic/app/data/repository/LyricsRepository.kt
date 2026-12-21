@@ -388,32 +388,49 @@ class LyricsRepository @Inject constructor(
         return LyricsOwnerScope(namespace, account, eligible = plugin?.enabled == true, sourceRevision = plugin?.contentHash)
     }
 
-    private suspend fun loadPlatformPayload(song: Song): PlatformLyricsPayload? = when (lyricsRouteFor(song.source)) {
-        LyricsRoute.PLUGIN -> null
-        LyricsRoute.NETEASE -> loadFromProvider(neteaseLyricsProvider, song)
-        LyricsRoute.QQ -> loadFromProvider(qqLyricsProvider, song)
-        LyricsRoute.KUGOU -> loadFromProvider(kugouLyricsProvider, song)
-        LyricsRoute.QISHUI -> loadFromProvider(qishuiLyricsProvider, song)
-        LyricsRoute.BODIAN -> loadFromProvider(bodianLyricsProvider, song)
-        LyricsRoute.LOCAL -> remoteMusicRepository.fetchLrclibLyrics(
-            title = song.title,
-            artist = song.artist,
-            album = song.album,
-            durationMs = song.durationMs,
-        )?.let { PlatformLyricsPayload(it) }
-        // Spotify 没有可用的官方歌词接口；只使用独立歌词库的严格元数据请求，不借别的平台猜版本。
-        LyricsRoute.LRCLIB -> remoteMusicRepository.fetchLrclibLyrics(
-            title = song.title,
-            artist = song.artist,
-            album = song.album,
-            durationMs = song.durationMs,
-        )?.let { PlatformLyricsPayload(it) }
-    }.also { payload ->
+    private suspend fun loadPlatformPayload(song: Song): PlatformLyricsPayload? {
+        val primary = when (lyricsRouteFor(song.source)) {
+            LyricsRoute.PLUGIN -> null
+            LyricsRoute.NETEASE -> loadFromProvider(neteaseLyricsProvider, song)
+            LyricsRoute.QQ -> loadFromProvider(qqLyricsProvider, song)
+            LyricsRoute.KUGOU -> loadFromProvider(kugouLyricsProvider, song)
+            LyricsRoute.QISHUI -> loadFromProvider(qishuiLyricsProvider, song)
+            LyricsRoute.BODIAN -> loadFromProvider(bodianLyricsProvider, song)
+            LyricsRoute.LOCAL -> fetchLrclibFallback(song)
+            // Spotify 没有可用的官方歌词接口；只使用独立歌词库的严格元数据请求，不借别的平台猜版本。
+            LyricsRoute.LRCLIB -> fetchLrclibFallback(song)
+        }
+        val payload = primary ?: if (lyricsRouteFor(song.source) !in setOf(LyricsRoute.PLUGIN, LyricsRoute.LOCAL, LyricsRoute.LRCLIB)) {
+            // Anonymous LRCLIB public fallback when primary platform returns no lyrics (e.g. indie/overseas tracks).
+            fetchLrclibFallback(song)
+        } else {
+            null
+        }
         if (payload == null) {
             Log.w(TAG, "${song.source.displayName}歌词未找到: ${song.title} - ${song.artist}")
         } else {
-            Log.d(TAG, "歌词来源: ${song.source.displayName} | ${song.stableKey}")
+            Log.d(TAG, "歌词来源: ${if (primary != null) song.source.displayName else "LRCLIB 兜底"} | ${song.stableKey}")
         }
+        return payload
+    }
+
+    private suspend fun fetchLrclibFallback(song: Song): PlatformLyricsPayload? {
+        remoteMusicRepository.fetchLrclibLyrics(
+            title = song.title,
+            artist = song.artist,
+            album = song.album,
+            durationMs = song.durationMs,
+        )?.let { return PlatformLyricsPayload(it) }
+        val cleanTitle = com.songguomusic.app.data.remote.AmllTtmlLyricsSource.stripTitleNoise(song.title)
+        if (cleanTitle.isNotBlank() && cleanTitle != song.title) {
+            remoteMusicRepository.fetchLrclibLyrics(
+                title = cleanTitle,
+                artist = song.artist,
+                album = "",
+                durationMs = song.durationMs,
+            )?.let { return PlatformLyricsPayload(it) }
+        }
+        return null
     }
 
     private suspend fun loadFromProvider(

@@ -24,6 +24,7 @@ internal class PlaybackHeadroom private constructor(
     companion object {
         private const val HOP = 48
         private const val CEILING = .954f
+        private val SINC_PROBE_FRACTIONS = floatArrayOf(0.25f, 0.5f, 0.75f)
 
         // The sink uses Catmull-Rom. Split its equivalent cubic Bézier at
         // the midpoint and take the convex hull of both halves. This also
@@ -55,8 +56,20 @@ internal class PlaybackHeadroom private constructor(
                     val p = i*2
                     val prev = max(0,p-2)
                     val next = min(pcm.size-2,p+4)
-                    peak = max(peak,bound(pcm[prev],pcm[p],pcm[p+2],pcm[next]))
-                    peak = max(peak,bound(pcm[prev+1],pcm[p+1],pcm[p+3],pcm[next+1]))
+                    val leftBound = bound(pcm[prev],pcm[p],pcm[p+2],pcm[next])
+                    val rightBound = bound(pcm[prev+1],pcm[p+1],pcm[p+3],pcm[next+1])
+                    peak = max(peak, max(leftBound, rightBound))
+                    // When local samples approach hot territory, also bound true 12-tap Sinc inter-sample peaks.
+                    if (leftBound > 0.72f || rightBound > 0.72f) {
+                        for (frac in SINC_PROBE_FRACTIONS) {
+                            if (leftBound > 0.72f) {
+                                peak = max(peak, abs(interpolateFusionSampleRaw(pcm, frames, i, frac, 0)))
+                            }
+                            if (rightBound > 0.72f) {
+                                peak = max(peak, abs(interpolateFusionSampleRaw(pcm, frames, i, frac, 1)))
+                            }
+                        }
+                    }
                 }
                 if (peak>CEILING) {
                     val scale = CEILING / peak

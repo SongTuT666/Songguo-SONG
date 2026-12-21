@@ -45,7 +45,9 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -147,6 +149,7 @@ internal fun UpdateVersionCheckCard(
     onPermissionNeeded: () -> Unit,
     onSettingsUnavailable: () -> Unit,
     onOpenNotes: () -> Unit,
+    glassColor: Color = Color(0xFF33573E),
 ) {
     val context = LocalContext.current
     val motion = LocalSongMotion.current
@@ -154,6 +157,7 @@ internal fun UpdateVersionCheckCard(
     val surfaceSource = LocalSurfaceSource.current
     val ink = MaterialTheme.colorScheme.onSurface
     val muted = MaterialTheme.colorScheme.onSurfaceVariant
+    var currentNotesOpen by remember { mutableStateOf(false) }
     val permissionLauncher = rememberLauncherForActivityResult(ActivityResultContracts.StartActivityForResult()) { }
 
     val triggerInstall: () -> Unit = {
@@ -207,7 +211,21 @@ internal fun UpdateVersionCheckCard(
             horizontalArrangement = Arrangement.spacedBy(8.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
-            Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
+            Column(
+                Modifier
+                    .weight(1f)
+                    .clip(RoundedCornerShape(10.dp))
+                    .clickable(
+                        enabled = interactive && CurrentVersionReleaseNotes.MARKDOWN.isNotBlank(),
+                        role = Role.Button,
+                        onClick = {
+                            haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                            currentNotesOpen = true
+                        },
+                    )
+                    .semantics { contentDescription = "查看当前版本更新说明" },
+                verticalArrangement = Arrangement.spacedBy(3.dp),
+            ) {
                 Text("当前版本", style = MaterialTheme.typography.bodySmall, color = muted)
                 Text(
                     text = "松果 SONG · ${BuildConfig.VERSION_NAME}",
@@ -301,6 +319,14 @@ internal fun UpdateVersionCheckCard(
                 )
             }
         }
+    }
+    if (currentNotesOpen) {
+        PostUpdateReleaseNotesDialog(
+            versionName = CurrentVersionReleaseNotes.VERSION_NAME,
+            releaseNotes = CurrentVersionReleaseNotes.MARKDOWN,
+            glassColor = glassColor,
+            onDismiss = { currentNotesOpen = false },
+        )
     }
 }
 

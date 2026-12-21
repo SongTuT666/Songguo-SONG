@@ -33,7 +33,7 @@ internal fun <T> playNextBatchInsertionOrder(items: List<T>, queueIsEmpty: Boole
     if (queueIsEmpty && items.isNotEmpty()) listOf(items.first()) + items.drop(1).asReversed()
     else items.asReversed()
 
-internal enum class VisualPcmEncoding(val bytesPerSample: Int) { PCM_16(2), PCM_FLOAT(4) }
+internal enum class VisualPcmEncoding(val bytesPerSample: Int) { PCM_16(2), PCM_24(3), PCM_32(4), PCM_FLOAT(4) }
 
 /** A byte anchor, not packet arrival, determines the PTS of each complete source frame. */
 internal fun pcmTimeAtByte(anchorUs: Long, anchorByte: Long, byte: Long, frameBytes: Int, rate: Int): Long {

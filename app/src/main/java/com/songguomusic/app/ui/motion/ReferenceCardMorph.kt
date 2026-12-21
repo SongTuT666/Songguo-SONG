@@ -93,6 +93,7 @@ internal fun elasticCapsuleMenuBounds(
     progress: Float,
     density: Float,
     bottomDocked: Boolean = false,
+    allowNegativeOvertravel: Boolean = true,
 ): Rect {
     val opensUp = anchor.center.y >= destination.center.y
     val attachedRight = anchor.center.x >= destination.center.x
@@ -104,12 +105,15 @@ internal fun elasticCapsuleMenuBounds(
         val cx = referenceCardMix(anchor.center.x, destination.center.x, p)
         Rect(cx - rawBase.width / 2f, rawBase.top, cx + rawBase.width / 2f, rawBase.bottom)
     } else rawBase
-    val travel = capsuleOvertravel(progress)
-    val widthChange = (travel * maxOf(base.width, 128f * density)).coerceIn(-6f * density, 10f * density)
+    val rawTravel = capsuleOvertravel(progress)
+    val travel = if (allowNegativeOvertravel) rawTravel else rawTravel.coerceAtLeast(0f)
+    val minNegativeWidth = -minOf(6f * density, anchor.width * .08f)
+    val minNegativeHeight = -minOf(6f * density, anchor.height * .12f)
+    val widthChange = (travel * maxOf(base.width, 128f * density)).coerceIn(minNegativeWidth, 10f * density)
     // Even a single-row strip needs a readable shoulder. Tall cards use their
     // own height, with bounded travel around the measured resting rectangle.
     val heightRate = maxOf(base.height, (if (travel > 0f) 180f else 224f) * density)
-    val heightChange = (travel * heightRate).coerceIn(-6f * density, 13f * density)
+    val heightChange = (travel * heightRate).coerceIn(minNegativeHeight, 13f * density)
     // A full-width sheet has room for the rebound above its upper edge.
     if (bottomDocked && travel > 0f) {
         val limit = 11f * density

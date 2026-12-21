@@ -48,6 +48,7 @@ import com.songguomusic.app.ui.components.chrome.ProvideSongChromePlaybackMateri
 import com.songguomusic.app.ui.motion.LocalSongMotion
 import com.songguomusic.app.ui.motion.LocalSongPlayerListScope
 import com.songguomusic.app.ui.motion.rememberPlayerLaunchWithoutSongOrigin
+import com.songguomusic.app.util.artworkMemoryMatchIdentity
 import com.songguomusic.app.util.loadArtworkStageTint
 import com.songguomusic.app.util.withReadOnlyArtworkBitmap
 import com.songguomusic.app.visual.immersive.stageArtworkTint
@@ -148,6 +149,31 @@ private fun paperGround(source: Color): Color {
     return Color(channel(ink.red), channel(ink.green), channel(ink.blue))
 }
 
+internal fun dailyPaperAtmosphereKey(song: Song): String =
+    song.remoteArtworkUrl?.takeIf(String::isNotBlank)?.let(::artworkMemoryMatchIdentity)
+        ?: "local:${song.albumId}"
+
+internal fun dailyPaperEvictionKey(
+    cachedKeys: Set<String>,
+    protectedKeys: Set<String>,
+    songKeysByIndex: List<String>,
+    currentPosition: Float,
+    maxEntries: Int = 16,
+): String? {
+    if (cachedKeys.size <= maxEntries) return null
+    val evictable = cachedKeys.filter { it !in protectedKeys }
+    if (evictable.isEmpty()) return null
+    return evictable.maxByOrNull { key ->
+        var best = Float.POSITIVE_INFINITY
+        for (i in songKeysByIndex.indices) {
+            if (songKeysByIndex[i] == key) {
+                best = minOf(best, abs(i - currentPosition))
+            }
+        }
+        best
+    }
+}
+
 /** A warm pair follows the same fractional position as the paper, including spring reversals. */
 @Composable
 internal fun DailyCoverShelfScene(
@@ -156,21 +182,33 @@ internal fun DailyCoverShelfScene(
 ) {
     val motion = LocalSongMotion.current
     val context = LocalContext.current
-    val samples = remember(context, songs) { mutableStateMapOf<Int, PaperAtmosphere>() }
+    // Key cached atmospheres by canonical artwork identity rather than `songs` list equality so
+    // pull-to-refresh with unchanged tracks (or refreshed metadata/URL tokens) never wipes the
+    // decoded background or flashes solid `fallbackColor`. Genuine cover changes keep `lastFocus`
+    // painted until the new atmosphere finishes decoding and crossfades in.
+    val samples = remember(context) { mutableStateMapOf<String, PaperAtmosphere>() }
     val printColor = remember { ColorFilter.colorMatrix(ColorMatrix().apply { setToSaturation(1.42f) }) }
-    // Key by slot so a change of focus does not cancel overlapping image requests.
-    // Only a late sample needs a short reveal. Warm samples have no animation clock.
-    val arrivals = remember(samples) { mutableStateMapOf<Int, PaperBlend>() }
-    var lastFocus by remember(samples) { mutableStateOf<PaperAtmosphere?>(null) }
-    LaunchedEffect(samples, focus) {
-        samples[focus]?.let { lastFocus = it }
+    val arrivals = remember(context) { mutableStateMapOf<String, PaperBlend>() }
+    var lastFocus by remember(context) { mutableStateOf<PaperAtmosphere?>(null) }
+    var lastFocusKey by remember(context) { mutableStateOf<String?>(null) }
+    val latestSongs by rememberUpdatedState(songs)
+    val focusKey = songs.getOrNull(focus)?.let(::dailyPaperAtmosphereKey)
+    LaunchedEffect(samples, focusKey) {
+        if (focusKey != null) {
+            samples[focusKey]?.let {
+                lastFocus = it
+                lastFocusKey = focusKey
+            }
+        }
     }
     for (offset in intArrayOf(0, -1, 1, -2, 2, -3, 3)) {
         val index = focus + offset
-        val uri = songs.getOrNull(index)?.albumArtUri ?: continue
+        val song = songs.getOrNull(index) ?: continue
+        val uri = song.albumArtUri
+        val artworkKey = dailyPaperAtmosphereKey(song)
         key(index) {
-            LaunchedEffect(samples, index, uri) {
-                if (index in samples) return@LaunchedEffect
+            LaunchedEffect(samples, artworkKey, uri) {
+                if (artworkKey in samples) return@LaunchedEffect
                 val sample = try {
                     withContext(Dispatchers.Default) {
                         withReadOnlyArtworkBitmap(context.applicationContext, uri) { bitmap ->
@@ -183,38 +221,65 @@ internal fun DailyCoverShelfScene(
                 } catch (_: Exception) {
                     null
                 } ?: return@LaunchedEffect
+                val currentSongs = latestSongs
                 val current = position.floatValue
-                val near = current.roundToInt()
-                val previous = samples[if (index > current) index - 1 else index + 1] ?: lastFocus
-                samples[index] = sample
-                if (near == index) lastFocus = sample
-                if (samples.size > 12) samples.remove(samples.keys.maxBy { abs(it - current) })
-                if (abs(current - index) < 1f && previous != null) try {
-                    arrivals[index] = PaperBlend(previous, sample, 0f)
+                val near = clampDailyCoverShelfPosition(current, currentSongs.size).roundToInt()
+                val currentIndex = currentSongs.indexOfFirst { dailyPaperAtmosphereKey(it) == artworkKey }
+                val neighborIndex = when {
+                    currentIndex < 0 -> -1
+                    currentIndex > current -> currentIndex - 1
+                    else -> currentIndex + 1
+                }
+                val previous = currentSongs.getOrNull(neighborIndex)?.let(::dailyPaperAtmosphereKey)
+                    ?.let(samples::get)
+                    ?: lastFocus
+                samples[artworkKey] = sample
+                if (currentSongs.getOrNull(near)?.let(::dailyPaperAtmosphereKey) == artworkKey) {
+                    lastFocus = sample
+                    lastFocusKey = artworkKey
+                }
+                val protectedKeys = buildSet {
+                    add(artworkKey)
+                    lastFocusKey?.let(::add)
+                    for (d in -3..3) {
+                        currentSongs.getOrNull(near + d)?.let(::dailyPaperAtmosphereKey)?.let(::add)
+                    }
+                }
+                dailyPaperEvictionKey(
+                    cachedKeys = samples.keys,
+                    protectedKeys = protectedKeys,
+                    songKeysByIndex = currentSongs.map(::dailyPaperAtmosphereKey),
+                    currentPosition = current,
+                )?.let(samples::remove)
+                if (currentIndex >= 0 && abs(current - currentIndex) < 1f && previous != null && previous !== sample) try {
+                    arrivals[artworkKey] = PaperBlend(previous, sample, 0f)
                     animate(0f, 1f, animationSpec = motion.optical(105)) { alpha, _ ->
-                        arrivals[index] = PaperBlend(previous, sample, alpha)
+                        arrivals[artworkKey] = PaperBlend(previous, sample, alpha)
                     }
                 } finally {
-                    arrivals.remove(index)
+                    arrivals.remove(artworkKey)
                 }
             }
         }
     }
-    val blend by remember(samples, position) {
+    val blend by remember(samples, arrivals, position) {
         derivedStateOf {
+            val currentSongs = latestSongs
             val p = position.floatValue
-            val span = dailyPaperSpan(p, songs.size)
-            val left = samples[span.left]
-            val right = samples[span.right]
-            if (span.fraction == 0f) {
-                arrivals[span.left] ?: (left ?: lastFocus)?.let { PaperBlend(it, it, 0f) }
+            val span = dailyPaperSpan(p, currentSongs.size)
+            val leftKey = currentSongs.getOrNull(span.left)?.let(::dailyPaperAtmosphereKey)
+            val rightKey = currentSongs.getOrNull(span.right)?.let(::dailyPaperAtmosphereKey)
+            val left = leftKey?.let(samples::get)
+            val right = rightKey?.let(samples::get)
+            if (span.fraction == 0f || leftKey == rightKey) {
+                leftKey?.let(arrivals::get) ?: (left ?: lastFocus)?.let { PaperBlend(it, it, 0f) }
             } else if (left != null && right != null) {
                 val t = span.fraction
-                val weight = t * (arrivals[span.right]?.fraction ?: 1f) +
-                    (1f - t) * (1f - (arrivals[span.left]?.fraction ?: 1f))
+                val weight = t * (arrivals[rightKey]?.fraction ?: 1f) +
+                    (1f - t) * (1f - (arrivals[leftKey]?.fraction ?: 1f))
                 PaperBlend(left, right, weight)
             } else {
-                arrivals[span.left] ?: arrivals[span.right] ?:
+                leftKey?.let(arrivals::get) ?: rightKey?.let(arrivals::get) ?:
                     (left ?: right ?: lastFocus)?.let { PaperBlend(it, it, 0f) }
             }
         }
@@ -409,8 +474,9 @@ internal fun DailyCoverShelf(
     val haptics by rememberUpdatedState(LocalHapticFeedback.current)
     val scope = rememberCoroutineScope()
     val latestCount by rememberUpdatedState(songs.size)
+    val songKeys = remember(songs) { songs.map(Song::stableKey) }
     var settling by remember { mutableStateOf<Job?>(null) }
-    var landingIndex by remember(rendererOwnerKey, songs) { mutableIntStateOf(selected) }
+    var landingIndex by remember(rendererOwnerKey, songKeys) { mutableIntStateOf(selected) }
     var landingSpeed by remember { mutableFloatStateOf(0f) }
     var dragging by remember { mutableStateOf(false) }
     val galleryTicker = rememberDailyGalleryTicker(rendererOwnerKey, selected, songs.size)
@@ -441,13 +507,18 @@ internal fun DailyCoverShelf(
         !viewing && rackCompact > .001f -> DailyCdSwitchPhase.RETURNING
         else -> DailyCdSwitchPhase.IDLE
     }
-    fun focus(index: Int, velocity: Float = 0f, followInput: Boolean = false) {
+    fun focus(
+        index: Int,
+        velocity: Float = 0f,
+        followInput: Boolean = false,
+        preserveVelocity: Boolean = false,
+    ) {
         val target = index.coerceIn(0, (latestCount - 1).coerceAtLeast(0)).toFloat()
         landingIndex = target.toInt()
         songs.getOrNull(landingIndex)?.let(latestWarm)
         if (latestInspected != null) onInspect(songs[target.toInt()].stableKey)
         if (abs(positionState.floatValue - target) < .001f && settling?.isActive != true) return
-        val retarget = viewing && settling?.isActive == true && !followInput
+        val retarget = (viewing || preserveVelocity) && settling?.isActive == true && !followInput
         val initialSpeed = if (retarget) landingSpeed else velocity
         settling?.cancel()
         settling = scope.launch {
@@ -455,7 +526,7 @@ internal fun DailyCoverShelf(
                 val distance = abs(positionState.floatValue - target)
                 val spec = when {
                     !motion.spatialMotionEnabled -> motion.direct<Float>()
-                    viewing && (followInput || retarget) -> motion.spatialSpring(
+                    (viewing || preserveVelocity) && (followInput || retarget) -> motion.spatialSpring(
                         dampingRatio = .88f, stiffness = 185f, visibilityThreshold = .001f)
                     followInput || distance <= .19f -> motion.spatialSpring(
                         dampingRatio = .846f, stiffness = 215f, visibilityThreshold = .001f)
@@ -474,11 +545,11 @@ internal fun DailyCoverShelf(
     fun inspect(index: Int, velocity: Float = 0f) {
         val target = index.coerceIn(songs.indices)
         onInspect(songs[target].stableKey)
-        focus(target, velocity)
+        focus(target, velocity, preserveVelocity = true)
     }
     // A changed account/list cancels its old landing. Returning from the list finishes the
     // saved fractional pose instead of leaving a half-turned cover permanently at rest.
-    LaunchedEffect(songs, motion) {
+    LaunchedEffect(songKeys, motion) {
         settling?.cancelAndJoin()
         val target = restoredDailyShelfPosition(songs, positionState.floatValue, latestInspected).roundToInt()
         if (!dragging && abs(positionState.floatValue - target) > .001f) focus(target)
@@ -523,7 +594,7 @@ internal fun DailyCoverShelf(
     BoxWithConstraints(modifier.fillMaxSize()) {
         // Keep the GL viewport fixed during the lift. Only the caption and ruler move.
         val available = (maxHeight - hintBottomClearance - DailyShelfListHintHeight).coerceAtLeast(0.dp)
-        val captionBand = minOf(122.dp, (available * .28f).coerceAtLeast(72.dp))
+        val captionBand = minOf(130.dp, (available * .29f).coerceAtLeast(76.dp))
         val stageHeight = (available - captionBand).coerceAtLeast(0.dp)
         val sheetWidth = minOf(maxWidth * (300f / 390f), stageHeight * (300f / 474f), 326.dp * (300f / 293f))
         val spread = dailyCdRackSmoothStep((rackCompact + .015f) / .96f)
@@ -572,7 +643,10 @@ internal fun DailyCoverShelf(
                     }
                     Box(Modifier.fillMaxSize().draggable(
                         state = drag, orientation = Orientation.Horizontal,
-                        startDragImmediately = settling?.isActive == true,
+                        // Keep startDragImmediately = false so tapping a settling card isn't
+                        // immediately stolen as a zero-distance drag; real horizontal drags still
+                        // cancel settling as soon as touch slop is crossed.
+                        startDragImmediately = false,
                         onDragStarted = {
                             galleryTicker.onDragStarted(positionState.floatValue)
                             dragging = true
@@ -632,9 +706,10 @@ internal fun DailyCoverShelf(
                             playbackRequestKey = playbackRequestKey,
                             settled = !inputMoving && abs(position - selected) < .001f &&
                                 abs(rackCompact - if (viewing) 1f else 0f) < .001f,
-                            playEnabled = !busy && !playBusy && !inputMoving && canStartPlayback(),
+                            playEnabled = !busy && !playBusy && !dragging && canStartPlayback(),
                             onPlay = playSelected,
                             favoriteFor = favoriteFor, onHeart = onHeart, inputMoving = inputMoving,
+                            dragging = dragging,
                             onFirstPaper = { paperPresented = true },
                             interruptEntrance = dragging || settling?.isActive == true || inspectedSongKey != null)
                     }

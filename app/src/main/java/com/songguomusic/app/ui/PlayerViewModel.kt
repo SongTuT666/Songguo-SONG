@@ -182,6 +182,7 @@ class PlayerViewModel @Inject constructor(
     }
     val playbackQualityPreferences = controller.playbackQualityPreferences
     val qualitySwitching = controller.qualitySwitching
+    internal val realAudioStreamInfo = controller.realAudioStreamInfo
 
     private val favoriteAccounts = favoriteSessionSources.associateWith { source ->
         platformAccountRepository.session(source).map { it?.takeIf(PlatformSession::loggedIn) }
@@ -261,7 +262,10 @@ class PlayerViewModel @Inject constructor(
 
     fun changePlaybackQuality(source: MusicSource, quality: PlaybackQuality) {
         viewModelScope.launch {
-            controller.changePlaybackQuality(source, quality)
+            val error = controller.changePlaybackQuality(source, quality)
+            if (!error.isNullOrBlank()) {
+                AppNoticeCenter.post(error, failure = true)
+            }
         }
     }
 

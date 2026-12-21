@@ -57,11 +57,21 @@ internal class LyricInkMap private constructor(
     val pixels: IntArray,
 ) {
     companion object {
+        private class RowSliceSpan(
+            val x0: Int,
+            val x1: Int,
+            val attack: Int,
+            val length: Int,
+            val leftDist: Int,
+            val rightDist: Int,
+        )
+
         fun create(
             width: Int,
             lineEdges: IntArray,
             cues: List<LyricInkCue>,
             featherPx: Float,
+            overhangPadPx: Int = 0,
         ): LyricInkMap? {
             val rowCount = lineEdges.size - 1
             if (rowCount !in 1..255 || width <= 0 || cues.isEmpty()) return null
@@ -73,6 +83,8 @@ internal class LyricInkMap private constructor(
             for (row in 0 until rowCount) {
                 pixels.fill(-0x1000000 or row, lineEdges[row], lineEdges[row + 1])
             }
+            val pad = overhangPadPx.coerceAtLeast(0)
+            val rowSpans = if (pad > 0) Array(rowCount) { ArrayList<RowSliceSpan>() } else null
             for (cue in cues) {
                 val start = cue.word.timeMs - origin
                 val duration = cue.word.durationMs
@@ -93,7 +105,54 @@ internal class LyricInkMap private constructor(
                             (distance * 65535f).roundToInt().coerceIn(0, 65535), feather,
                         )
                     }
+                    if (rowSpans != null && run.row in 0 until rowCount && x1 > x0) {
+                        val startFrac = (offset / cue.width).coerceIn(0f, 1f)
+                        val endFrac = ((offset + run.width) / cue.width).coerceIn(0f, 1f)
+                        val startPacked = pack((startFrac * 65535f).roundToInt().coerceIn(0, 65535), feather)
+                        val endPacked = pack((endFrac * 65535f).roundToInt().coerceIn(0, 65535), feather)
+                        rowSpans[run.row].add(
+                            RowSliceSpan(
+                                x0 = x0,
+                                x1 = x1,
+                                attack = attack,
+                                length = length,
+                                leftDist = if (run.rtl) endPacked else startPacked,
+                                rightDist = if (run.rtl) startPacked else endPacked,
+                            ),
+                        )
+                    }
                     offset += run.width
+                }
+            }
+            if (rowSpans != null) {
+                for (row in 0 until rowCount) {
+                    val spans = rowSpans[row]
+                    if (spans.isEmpty()) continue
+                    spans.sortBy { it.x0 }
+                    val index = (1 + 3 * row) * stride
+                    for (i in spans.indices) {
+                        val current = spans[i]
+                        val prevRight = if (i == 0) 0 else spans[i - 1].x1
+                        val leftGap = (current.x0 - prevRight).coerceAtLeast(0)
+                        val padLeft = if (i == 0) minOf(pad, leftGap) else minOf(pad, leftGap / 2)
+                        for (x in (current.x0 - padLeft) until current.x0) {
+                            if ((pixels[index + x] and 255) == 0) {
+                                pixels[index + x] = current.attack
+                                pixels[index + stride + x] = current.length
+                                pixels[index + 2 * stride + x] = current.leftDist
+                            }
+                        }
+                        val nextLeft = if (i == spans.lastIndex) width else spans[i + 1].x0
+                        val rightGap = (nextLeft - current.x1).coerceAtLeast(0)
+                        val padRight = if (i == spans.lastIndex) minOf(pad, rightGap) else minOf(pad, rightGap - rightGap / 2)
+                        for (x in current.x1 until (current.x1 + padRight)) {
+                            if ((pixels[index + x] and 255) == 0) {
+                                pixels[index + x] = current.attack
+                                pixels[index + stride + x] = current.length
+                                pixels[index + 2 * stride + x] = current.rightDist
+                            }
+                        }
+                    }
                 }
             }
             return LyricInkMap(origin, stride, rows, pixels)

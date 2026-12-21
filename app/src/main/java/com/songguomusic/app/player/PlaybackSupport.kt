@@ -1305,6 +1305,19 @@ internal class TimedStereoAnalysisPcmDecoder(
                     val signed = (bytes[offset].toInt() and 0xff) or (bytes[offset + 1].toInt() shl 8)
                     signed / 32768f
                 }
+                VisualPcmEncoding.PCM_24 -> {
+                    val signed = (bytes[offset].toInt() and 0xff) or
+                        ((bytes[offset + 1].toInt() and 0xff) shl 8) or
+                        (bytes[offset + 2].toInt() shl 16)
+                    signed / 8_388_608f
+                }
+                VisualPcmEncoding.PCM_32 -> {
+                    val signed = (bytes[offset].toInt() and 0xff) or
+                        ((bytes[offset + 1].toInt() and 0xff) shl 8) or
+                        ((bytes[offset + 2].toInt() and 0xff) shl 16) or
+                        (bytes[offset + 3].toInt() shl 24)
+                    signed / 2_147_483_648f
+                }
                 VisualPcmEncoding.PCM_FLOAT -> Float.fromBits(
                     (bytes[offset].toInt() and 0xff) or ((bytes[offset + 1].toInt() and 0xff) shl 8) or
                         ((bytes[offset + 2].toInt() and 0xff) shl 16) or (bytes[offset + 3].toInt() shl 24),

@@ -116,6 +116,7 @@ internal fun ImmersivePlaybackCard(
     val sleepTimerState by viewModel.sleepTimerState.collectAsStateWithLifecycle()
     val qualitySwitching by viewModel.qualitySwitching.collectAsStateWithLifecycle()
     val neteaseSvipActive by viewModel.neteaseSvipActive.collectAsStateWithLifecycle()
+    val realAudioStreamInfo by viewModel.realAudioStreamInfo.collectAsStateWithLifecycle()
     var menuOpen by remember { mutableStateOf(false) }
     var qualityMenuOpen by remember { mutableStateOf(false) }
     var showTimerSheet by rememberSaveable { mutableStateOf(false) }
@@ -152,7 +153,8 @@ internal fun ImmersivePlaybackCard(
 
     var menuBottomLimitPx by remember { mutableStateOf<Int?>(null) }
     val qualitySource = song?.source?.takeIf { it.supportsPlaybackQuality() }
-    val displayedQuality = actualPlaybackQualityForUi(song)
+    val displayedQuality = actualPlaybackQualityForUi(song) ?: song?.requestedPlaybackQuality
+    val activeStreamInfo = realAudioStreamInfo?.takeIf { it.songKey == song?.stableKey }
 
     LaunchedEffect(song?.stableKey, active) {
         if (!active) return@LaunchedEffect
@@ -439,10 +441,12 @@ internal fun ImmersivePlaybackCard(
                 song = song, currentLyric = "", qualitySource = qualitySource,
                 selectedQuality = displayedQuality, displayedQuality = displayedQuality,
                 qualityCap = song?.playbackQualityCap,
-                unavailableQualities = song?.unavailablePlaybackQualities.orEmpty(),
+                unavailableQualities = song?.unavailablePlaybackQualities.orEmpty() +
+                    song?.entitlementDeniedPlaybackQualities.orEmpty(),
                 qualityAvailabilityKnown = song?.hasPlaybackQualityAvailability == true,
                 neteaseSvipActive = neteaseSvipActive, qualitySwitching = qualitySwitching,
                 qualityMenuOpen = qualityMenuOpen, qualityGlassColor = playerGlassColor,
+                realStreamInfo = activeStreamInfo,
                 onQualityMenuChange = { if (it) menuOpen = false; qualityMenuOpen = it },
                 onChangePlaybackQuality = viewModel::changePlaybackQuality,
                 onOpenComments = {}, onOpenQueue = onOpenQueue, showInlineActions = false, compact = true,

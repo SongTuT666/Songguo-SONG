@@ -176,6 +176,8 @@ data class NeteaseSessionProfile(
     val svipKnown: Boolean = false,
     val svipActive: Boolean = false,
     val svipExpireTime: Long = 0,
+    val vipLabel: String = "",
+    val vipTier: Int = 0,
 )
 
 data class NeteaseSession(
@@ -2514,10 +2516,13 @@ class NeteaseAccountRepository @Inject constructor(
             null
         } ?: return profile
         val active = response.svipActiveOrNull() ?: return profile
+        val resolvedTier = response.resolveNeteaseVipTier()
         return profile.copy(
             svipKnown = true,
             svipActive = active,
             svipExpireTime = response.data?.redplus?.expireTime ?: 0L,
+            vipLabel = resolvedTier?.first ?: profile.vipLabel,
+            vipTier = resolvedTier?.second ?: profile.vipTier,
         )
     }
 
@@ -2566,6 +2571,8 @@ class NeteaseAccountRepository @Inject constructor(
         svipKnown = previous?.svipKnown ?: false,
         svipActive = previous?.svipActive ?: false,
         svipExpireTime = previous?.svipExpireTime ?: 0L,
+        vipLabel = previous?.vipLabel.orEmpty(),
+        vipTier = previous?.vipTier ?: 0,
     )
 
     private fun NeteaseTrack.toSong(privilege: NeteasePrivilege? = null): Song = Song(

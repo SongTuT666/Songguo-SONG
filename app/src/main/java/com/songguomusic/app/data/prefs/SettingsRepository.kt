@@ -16,6 +16,9 @@ import com.songguomusic.app.data.model.PlaybackQuality
 import com.songguomusic.app.data.model.defaultPlaybackQuality
 import com.songguomusic.app.data.model.normalizePlaybackQuality
 import com.songguomusic.app.data.remote.PrivatePlaybackAccounts
+import com.songguomusic.app.player.AudiophileAudioSettings
+import com.songguomusic.app.player.LoudnessNormalizationMode
+import com.songguomusic.app.player.ParametricEqConfig
 import com.songguomusic.app.ui.components.PlayerMenuMaterialMode
 import com.songguomusic.app.ui.glass.GlassConfigJson
 import com.songguomusic.app.ui.glass.GlassTuningDocument
@@ -42,6 +45,12 @@ internal val Context.dataStore: DataStore<Preferences> by preferencesDataStore(
 internal const val LYRICS_OFFSET_LIMIT_MS = 5_000L
 internal const val MIN_LYRICS_FONT_SIZE_SP = 18f
 internal const val MAX_LYRICS_FONT_SIZE_SP = 30f
+internal const val MIN_DESKTOP_LYRICS_FONT_SP = 14f
+internal const val MAX_DESKTOP_LYRICS_FONT_SP = 32f
+internal const val DEFAULT_DESKTOP_LYRICS_FONT_SP = 20f
+internal const val DESKTOP_LYRICS_COLOR_COUNT = 6
+internal const val DEFAULT_DESKTOP_LYRICS_Y_FRACTION = 0.10f
+internal const val DEFAULT_DESKTOP_LYRICS_LANDSCAPE_Y_FRACTION = 0.04f
 internal const val DEFAULT_NEIGHBOR_PREFETCH_COUNT = 1
 internal const val MAX_NEIGHBOR_PREFETCH_COUNT = 5
 internal const val DEFAULT_CROSSFADE_DURATION_SECONDS = 4
@@ -125,6 +134,17 @@ data class FluidLiveUpdatesFeatureConfig(
         get() = listOf(sleepTimer, modelDownload, updateDownload, experimentalLyric).count { it }
 }
 
+/** 桌面悬浮歌词配置（跨应用悬浮、竖/横屏位置、字号、配色与防误触锁定）。 */
+data class DesktopLyricsConfig(
+    val enabled: Boolean = false,
+    val locked: Boolean = false,
+    val showTranslation: Boolean = true,
+    val fontSizeSp: Float = DEFAULT_DESKTOP_LYRICS_FONT_SP,
+    val colorPreset: Int = 0,
+    val positionYFraction: Float = DEFAULT_DESKTOP_LYRICS_Y_FRACTION,
+    val landscapePositionYFraction: Float = DEFAULT_DESKTOP_LYRICS_LANDSCAPE_Y_FRACTION,
+)
+
 data class BackgroundImageSelection(
     val imageName: String?,
     val sourceName: String?,
@@ -147,6 +167,11 @@ class SettingsRepository internal constructor(
         val RESUME_AFTER_INTERRUPTION = booleanPreferencesKey("resume_after_interruption")
         val ALLOW_CONCURRENT_PLAYBACK = booleanPreferencesKey("allow_concurrent_playback")
         val AUTO_ADAPT_QUALITY_BY_NETWORK = booleanPreferencesKey("auto_adapt_quality_by_network_v1")
+        val HIGH_PRECISION_FLOAT_OUTPUT = booleanPreferencesKey("high_precision_float_output_v1")
+        val USB_BIT_PERFECT_ENABLED = booleanPreferencesKey("usb_bit_perfect_enabled_v1")
+        val PURE_SPATIAL_BYPASS_ENABLED = booleanPreferencesKey("pure_spatial_bypass_enabled_v1")
+        val LOUDNESS_NORMALIZATION_MODE = stringPreferencesKey("loudness_normalization_mode_v1")
+        val PARAMETRIC_EQ_CONFIG = stringPreferencesKey("parametric_eq_config_v1")
         // Retain the existing on/off choice across the expansion to all unplayable tracks.
         val AUTO_SKIP_UNAVAILABLE_SONGS = booleanPreferencesKey("auto_skip_vip_songs_v1")
         val AUDIO_DECODER = stringPreferencesKey("audio_decoder_preference_v1")
@@ -157,7 +182,9 @@ class SettingsRepository internal constructor(
         val NEIGHBOR_PREFETCH_COUNT = intPreferencesKey("neighbor_prefetch_count_v1")
         val IMMERSIVE_SHELF_OPEN = booleanPreferencesKey("immersive_shelf_open")
         val SHOW_LYRICS_TRANSLATION = booleanPreferencesKey("show_lyrics_translation")
+        val LYRICS_SUBTITLE_MODE = stringPreferencesKey("lyrics_subtitle_mode_v1")
         val ACOUSTIC_LYRIC_REFINEMENT_ENABLED = booleanPreferencesKey("acoustic_lyric_refinement_v1")
+        val DRY_VOCAL_LYRIC_ENHANCEMENT_ENABLED = booleanPreferencesKey("dry_vocal_lyric_enhancement_v1")
         val SYSTEM_LIVE_LYRICS_ENABLED = booleanPreferencesKey("system_live_lyrics_enabled_v1")
         val LIVE_LYRICS_COLOROS_ENABLED = booleanPreferencesKey("live_lyrics_coloros_enabled_v1")
         val LIVE_LYRICS_STANDARD_ENABLED = booleanPreferencesKey("live_lyrics_standard_enabled_v1")
@@ -170,7 +197,15 @@ class SettingsRepository internal constructor(
         val FLUID_LIVE_UPDATE_UPDATE_DOWNLOAD_ENABLED = booleanPreferencesKey("fluid_live_update_update_download_enabled_v1")
         val SUPER_LYRIC_ENABLED = booleanPreferencesKey("super_lyric_enabled_v1")
         val EXPERIMENTAL_LIVE_LYRIC_CAPSULE_ENABLED = booleanPreferencesKey("experimental_live_lyric_capsule_enabled_v1")
+        val DESKTOP_LYRICS_ENABLED = booleanPreferencesKey("desktop_lyrics_enabled_v1")
+        val DESKTOP_LYRICS_LOCKED = booleanPreferencesKey("desktop_lyrics_locked_v1")
+        val DESKTOP_LYRICS_SHOW_TRANSLATION = booleanPreferencesKey("desktop_lyrics_show_translation_v1")
+        val DESKTOP_LYRICS_FONT_SIZE_SP = floatPreferencesKey("desktop_lyrics_font_size_sp_v1")
+        val DESKTOP_LYRICS_COLOR_PRESET = intPreferencesKey("desktop_lyrics_color_preset_v1")
+        val DESKTOP_LYRICS_POSITION_Y_FRACTION = floatPreferencesKey("desktop_lyrics_position_y_v1")
+        val DESKTOP_LYRICS_LANDSCAPE_Y_FRACTION = floatPreferencesKey("desktop_lyrics_landscape_y_v1")
         val LYRICS_OFFSET_MS = longPreferencesKey("lyrics_offset_ms")
+        val PLAYER_LYRIC_SEGMENTS = stringPreferencesKey("player_lyric_segments_v1")
         val LYRICS_FONT_SIZE_SP = floatPreferencesKey("lyrics_font_size_sp")
         val PLAY_MODE = stringPreferencesKey("play_mode")
         val NETEASE_PLAYBACK_QUALITY = stringPreferencesKey("netease_playback_quality")
@@ -285,11 +320,44 @@ class SettingsRepository internal constructor(
     }
 
     val autoAdaptQualityByNetwork: Flow<Boolean> = store.data.map { preferences ->
-        preferences.asMap()[Keys.AUTO_ADAPT_QUALITY_BY_NETWORK] as? Boolean ?: true
+        preferences.asMap()[Keys.AUTO_ADAPT_QUALITY_BY_NETWORK] as? Boolean ?: false
     }.distinctUntilChanged()
 
     suspend fun setAutoAdaptQualityByNetwork(enabled: Boolean) {
         store.edit { it[Keys.AUTO_ADAPT_QUALITY_BY_NETWORK] = enabled }
+    }
+
+    internal val audiophileAudioSettings: Flow<AudiophileAudioSettings> = store.data.map { preferences ->
+        val raw = preferences.asMap()
+        AudiophileAudioSettings(
+            highPrecisionFloatOutput = raw[Keys.HIGH_PRECISION_FLOAT_OUTPUT] as? Boolean ?: true,
+            usbBitPerfectEnabled = raw[Keys.USB_BIT_PERFECT_ENABLED] as? Boolean ?: false,
+            pureSpatialBypassEnabled = raw[Keys.PURE_SPATIAL_BYPASS_ENABLED] as? Boolean ?: false,
+            loudnessNormalization = LoudnessNormalizationMode.fromStored(raw[Keys.LOUDNESS_NORMALIZATION_MODE] as? String),
+            eqConfig = ParametricEqConfig.parse(raw[Keys.PARAMETRIC_EQ_CONFIG] as? String),
+        )
+    }.catch { error ->
+        if (error is java.io.IOException) emit(AudiophileAudioSettings()) else throw error
+    }.distinctUntilChanged()
+
+    suspend fun setHighPrecisionFloatOutput(enabled: Boolean) {
+        store.edit { it[Keys.HIGH_PRECISION_FLOAT_OUTPUT] = enabled }
+    }
+
+    suspend fun setUsbBitPerfectEnabled(enabled: Boolean) {
+        store.edit { it[Keys.USB_BIT_PERFECT_ENABLED] = enabled }
+    }
+
+    suspend fun setPureSpatialBypassEnabled(enabled: Boolean) {
+        store.edit { it[Keys.PURE_SPATIAL_BYPASS_ENABLED] = enabled }
+    }
+
+    internal suspend fun setLoudnessNormalizationMode(mode: LoudnessNormalizationMode) {
+        store.edit { it[Keys.LOUDNESS_NORMALIZATION_MODE] = mode.storedValue }
+    }
+
+    internal suspend fun setParametricEqConfig(config: ParametricEqConfig) {
+        store.edit { it[Keys.PARAMETRIC_EQ_CONFIG] = config.serialize() }
     }
 
     internal val audioDecoderPreference: Flow<AudioDecoderPreference> = store.data.map { preferences ->
@@ -585,10 +653,32 @@ class SettingsRepository internal constructor(
         .map { it.asMap()[Keys.SHOW_LYRICS_TRANSLATION] as? Boolean ?: true }
         .distinctUntilChanged()
 
+    /** 副行展示模式：仅翻译、仅音译、或音译+翻译三行同显。 */
+    val lyricsSubtitleMode: Flow<com.songguomusic.app.data.model.LyricSubtitleMode> = store.data
+        .map { prefs ->
+            val stored = prefs.asMap()[Keys.LYRICS_SUBTITLE_MODE] as? String
+            com.songguomusic.app.data.model.LyricSubtitleMode.entries.firstOrNull { it.name == stored }
+                ?: com.songguomusic.app.data.model.LyricSubtitleMode.TRANSLATION
+        }
+        .distinctUntilChanged()
+
+    suspend fun setLyricsSubtitleMode(mode: com.songguomusic.app.data.model.LyricSubtitleMode) {
+        store.edit { it[Keys.LYRICS_SUBTITLE_MODE] = mode.name }
+    }
+
     /** 是否启用 50 Hz 声学真值校时（自动校偏 + 句尾虚长拖音裁切 + 句内换气分离）。 */
     val acousticLyricRefinementEnabled: Flow<Boolean> = store.data
         .map { it.asMap()[Keys.ACOUSTIC_LYRIC_REFINEMENT_ENABLED] as? Boolean ?: true }
         .distinctUntilChanged()
+
+    /** 是否在已安装 SCNet / HT-Demucs 分轨模型时，按需用人声干声增强重鼓曲目校时。 */
+    val dryVocalLyricEnhancementEnabled: Flow<Boolean> = store.data
+        .map { it.asMap()[Keys.DRY_VOCAL_LYRIC_ENHANCEMENT_ENABLED] as? Boolean ?: true }
+        .distinctUntilChanged()
+
+    suspend fun setDryVocalLyricEnhancementEnabled(enabled: Boolean) {
+        store.edit { it[Keys.DRY_VOCAL_LYRIC_ENHANCEMENT_ENABLED] = enabled }
+    }
 
     /** 是否向 ColorOS 流体云、HyperOS、vivo 原子岛、Flyme 状态栏及车机同步实时歌词与控制能力。 */
     val systemLiveLyricsEnabled: Flow<Boolean> = store.data
@@ -640,6 +730,27 @@ class SettingsRepository internal constructor(
         .map { it.asMap()[Keys.EXPERIMENTAL_LIVE_LYRIC_CAPSULE_ENABLED] as? Boolean ?: false }
         .distinctUntilChanged()
 
+    /** 跨应用桌面悬浮歌词总配置。 */
+    val desktopLyricsConfig: Flow<DesktopLyricsConfig> = store.data
+        .map { prefs ->
+            val raw = prefs.asMap()
+            DesktopLyricsConfig(
+                enabled = raw[Keys.DESKTOP_LYRICS_ENABLED] as? Boolean ?: false,
+                locked = raw[Keys.DESKTOP_LYRICS_LOCKED] as? Boolean ?: false,
+                showTranslation = raw[Keys.DESKTOP_LYRICS_SHOW_TRANSLATION] as? Boolean ?: true,
+                fontSizeSp = (raw[Keys.DESKTOP_LYRICS_FONT_SIZE_SP] as? Float ?: DEFAULT_DESKTOP_LYRICS_FONT_SP)
+                    .coerceIn(MIN_DESKTOP_LYRICS_FONT_SP, MAX_DESKTOP_LYRICS_FONT_SP),
+                colorPreset = (raw[Keys.DESKTOP_LYRICS_COLOR_PRESET] as? Int ?: 0)
+                    .coerceIn(0, DESKTOP_LYRICS_COLOR_COUNT - 1),
+                positionYFraction = (raw[Keys.DESKTOP_LYRICS_POSITION_Y_FRACTION] as? Float ?: DEFAULT_DESKTOP_LYRICS_Y_FRACTION)
+                    .coerceIn(0.02f, 0.88f),
+                landscapePositionYFraction = (
+                    raw[Keys.DESKTOP_LYRICS_LANDSCAPE_Y_FRACTION] as? Float ?: DEFAULT_DESKTOP_LYRICS_LANDSCAPE_Y_FRACTION
+                ).coerceIn(0.02f, 0.86f),
+            )
+        }
+        .distinctUntilChanged()
+
     /** 只影响歌词时间轴，不改变音频播放位置。 */
     // Stable keys include the provider (and plugin id). Never persist a media URL or lyric text.
     internal fun trackLyricOffset(key: String): Flow<Long> {
@@ -652,6 +763,44 @@ class SettingsRepository internal constructor(
     private fun trackTimingKey(key: String) = longPreferencesKey(
         "player_lyric_v1_" + java.util.UUID.nameUUIDFromBytes(key.toByteArray(Charsets.UTF_8))
     )
+
+    private fun trackSegmentId(key: String): String =
+        java.util.UUID.nameUUIDFromBytes(key.toByteArray(Charsets.UTF_8)).toString().replace("-", "").take(16)
+
+    /** Per-track piecewise lyric offsets ("from current line onward"), stored compactly under one DataStore key. */
+    internal fun trackLyricSegments(key: String): Flow<List<com.songguomusic.app.lyrics.LyricOffsetSegment>> {
+        val id = trackSegmentId(key)
+        return store.data.map { prefs ->
+            val raw = prefs.asMap()[Keys.PLAYER_LYRIC_SEGMENTS] as? String
+            com.songguomusic.app.lyrics.LyricFileCodec.decodeSegmentStore(raw)[id].orEmpty()
+        }.distinctUntilChanged()
+    }
+
+    internal suspend fun adjustTrackLyricSegment(key: String, fromTimeMs: Long, delta: Long?) {
+        val id = trackSegmentId(key)
+        store.edit { prefs ->
+            val map = com.songguomusic.app.lyrics.LyricFileCodec.decodeSegmentStore(prefs[Keys.PLAYER_LYRIC_SEGMENTS])
+            val current = map[id].orEmpty()
+            val updated = com.songguomusic.app.lyrics.LyricFileCodec.updateSegments(current, fromTimeMs, delta)
+            if (updated.isEmpty()) map.remove(id) else {
+                map.remove(id)
+                map[id] = updated
+            }
+            if (map.isEmpty()) prefs.remove(Keys.PLAYER_LYRIC_SEGMENTS)
+            else prefs[Keys.PLAYER_LYRIC_SEGMENTS] = com.songguomusic.app.lyrics.LyricFileCodec.encodeSegmentStore(map)
+        }
+    }
+
+    internal suspend fun clearTrackLyricSegments(key: String) {
+        val id = trackSegmentId(key)
+        store.edit { prefs ->
+            val map = com.songguomusic.app.lyrics.LyricFileCodec.decodeSegmentStore(prefs[Keys.PLAYER_LYRIC_SEGMENTS])
+            if (map.remove(id) != null) {
+                if (map.isEmpty()) prefs.remove(Keys.PLAYER_LYRIC_SEGMENTS)
+                else prefs[Keys.PLAYER_LYRIC_SEGMENTS] = com.songguomusic.app.lyrics.LyricFileCodec.encodeSegmentStore(map)
+            }
+        }
+    }
 
     internal suspend fun adjustPlayerTiming(key: String?, delta: Long?) {
         val field = key?.let(::trackTimingKey) ?: Keys.LYRICS_OFFSET_MS
@@ -778,6 +927,46 @@ class SettingsRepository internal constructor(
 
     suspend fun setExperimentalLiveLyricCapsuleEnabled(enabled: Boolean) {
         store.edit { it[Keys.EXPERIMENTAL_LIVE_LYRIC_CAPSULE_ENABLED] = enabled }
+    }
+
+    suspend fun setDesktopLyricsEnabled(enabled: Boolean) {
+        store.edit {
+            it[Keys.DESKTOP_LYRICS_ENABLED] = enabled
+            if (!enabled) it[Keys.DESKTOP_LYRICS_LOCKED] = false
+        }
+    }
+
+    suspend fun setDesktopLyricsLocked(locked: Boolean) {
+        store.edit { it[Keys.DESKTOP_LYRICS_LOCKED] = locked }
+    }
+
+    suspend fun setDesktopLyricsShowTranslation(show: Boolean) {
+        store.edit { it[Keys.DESKTOP_LYRICS_SHOW_TRANSLATION] = show }
+    }
+
+    suspend fun setDesktopLyricsFontSizeSp(fontSizeSp: Float) {
+        store.edit {
+            it[Keys.DESKTOP_LYRICS_FONT_SIZE_SP] = fontSizeSp
+                .coerceIn(MIN_DESKTOP_LYRICS_FONT_SP, MAX_DESKTOP_LYRICS_FONT_SP)
+        }
+    }
+
+    suspend fun setDesktopLyricsColorPreset(preset: Int) {
+        store.edit {
+            it[Keys.DESKTOP_LYRICS_COLOR_PRESET] = preset.coerceIn(0, DESKTOP_LYRICS_COLOR_COUNT - 1)
+        }
+    }
+
+    suspend fun setDesktopLyricsPositionYFraction(fraction: Float) {
+        store.edit {
+            it[Keys.DESKTOP_LYRICS_POSITION_Y_FRACTION] = fraction.coerceIn(0.02f, 0.88f)
+        }
+    }
+
+    suspend fun setDesktopLyricsLandscapePositionYFraction(fraction: Float) {
+        store.edit {
+            it[Keys.DESKTOP_LYRICS_LANDSCAPE_Y_FRACTION] = fraction.coerceIn(0.02f, 0.86f)
+        }
     }
 
     suspend fun setOnlyLoggedInSearchSources(enabled: Boolean) {

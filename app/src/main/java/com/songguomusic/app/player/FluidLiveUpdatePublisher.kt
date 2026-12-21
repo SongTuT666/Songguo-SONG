@@ -24,6 +24,56 @@ import androidx.core.content.ContextCompat
 import com.songguomusic.app.MainActivity
 import com.songguomusic.app.R
 import java.util.concurrent.ConcurrentHashMap
+import kotlinx.coroutines.CancellationException
+
+internal enum class FluidLivePublishMode {
+    PROMOTED_API36,
+    STANDARD_FALLBACK,
+}
+
+/**
+ * Selects whether to attempt Android 16+ Promoted ProgressStyle/Live Update posting or go directly
+ * to a standard notification. ColorOS/OPlus devices (and any ROM that has explicitly granted
+ * `canPostPromotedNotifications`) try the promoted API first; other OEMs such as vivo/iQOO
+ * OriginOS without promoted permission use the standard notification directly to avoid OEM
+ * `ProgressStyle` / capsule framework crashes.
+ */
+internal fun resolveFluidLivePublishMode(
+    status: FluidLiveUpdateStatus,
+    promotedDegraded: Boolean,
+): FluidLivePublishMode = when {
+    !status.platformSupported || promotedDegraded -> FluidLivePublishMode.STANDARD_FALLBACK
+    status.isColorOsOrOplus || status.canPostPromoted -> FluidLivePublishMode.PROMOTED_API36
+    else -> FluidLivePublishMode.STANDARD_FALLBACK
+}
+
+/**
+ * Executes a promoted Live Update notification post with automatic fallback to a standard
+ * notification if the OEM framework throws during building or `NotificationManager.notify()`.
+ */
+internal inline fun executeFluidLiveNotificationWithFallback(
+    initialMode: FluidLivePublishMode,
+    onPromotedFailure: (Throwable) -> Unit,
+    postPromoted: () -> Boolean,
+    postStandard: () -> Boolean,
+): Boolean {
+    if (initialMode == FluidLivePublishMode.PROMOTED_API36) {
+        try {
+            return postPromoted()
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (err: Throwable) {
+            onPromotedFailure(err)
+        }
+    }
+    return try {
+        postStandard()
+    } catch (cancelled: CancellationException) {
+        throw cancelled
+    } catch (_: Throwable) {
+        false
+    }
+}
 
 internal data class FluidLiveUpdateStatus(
     val platformSupported: Boolean,
@@ -47,12 +97,15 @@ internal const val FLUID_LIVE_UPDATE_NOTIFICATION_SLEEP_TIMER = 2101
 internal const val FLUID_LIVE_UPDATE_NOTIFICATION_MODEL_DOWNLOAD = 2102
 internal const val FLUID_LIVE_UPDATE_NOTIFICATION_UPDATE_DOWNLOAD = 2103
 internal const val FLUID_LIVE_UPDATE_NOTIFICATION_EXPERIMENTAL_LYRIC = 2104
+internal const val FLUID_LIVE_UPDATE_NOTIFICATION_DESKTOP_LYRICS_LOCK = 2108
 
 internal const val FLUID_ACTION_SLEEP_EXTEND_15M = "com.songguomusic.app.action.FLUID_SLEEP_EXTEND_15M"
 internal const val FLUID_ACTION_SLEEP_CANCEL = "com.songguomusic.app.action.FLUID_SLEEP_CANCEL"
 internal const val FLUID_ACTION_MODEL_CANCEL = "com.songguomusic.app.action.FLUID_MODEL_CANCEL"
 internal const val FLUID_ACTION_UPDATE_CANCEL = "com.songguomusic.app.action.FLUID_UPDATE_CANCEL"
 internal const val FLUID_ACTION_LYRIC_CAPSULE_CLOSE = "com.songguomusic.app.action.FLUID_LYRIC_CAPSULE_CLOSE"
+internal const val FLUID_ACTION_DESKTOP_LYRICS_UNLOCK = "com.songguomusic.app.action.DESKTOP_LYRICS_UNLOCK"
+internal const val FLUID_ACTION_DESKTOP_LYRICS_CLOSE = "com.songguomusic.app.action.DESKTOP_LYRICS_CLOSE"
 
 private const val FLUID_TAG = "FluidLiveUpdate"
 private const val REQUEST_PROMOTED_ONGOING_EXTRA = "android.requestPromotedOngoing"
@@ -183,16 +236,33 @@ internal fun formatExperimentalLyricShortChip(
 }
 
 /**
+ * Formats experimental lyric pill text respecting each ROM's status-bar chip budget:
+ * - ColorOS 16+ right-wing camera-split pill keeps its proven 14 code points / 12 visual units budget.
+ * - Other Android 16+ ROMs (OriginOS 6, HyperOS 3, MagicOS 10, One UI 8, Pixel) adhere to the
+ *   AOSP `shortCriticalText` compact chip guideline (<= 7 code points / 10 visual units).
+ */
+internal fun formatExperimentalLyricShortChipForDevice(
+    line: String,
+    isColorOs: Boolean,
+): String = if (isColorOs) {
+    formatExperimentalLyricShortChip(line, maxCodePoints = 14, maxVisualUnits = 12)
+} else {
+    formatExperimentalLyricShortChip(line, maxCodePoints = 7, maxVisualUnits = 10)
+}
+
+/**
  * Native Android 16+ / ColorOS 16+ Live Updates capsule publisher using 100% public SDK APIs.
  * Enforces ColorOS/OPlus `ProgressStyle` requirements (derived from FluidCapsule experience)
  * and safely no-ops on API < 36.
  */
 internal object FluidLiveUpdatePublisher {
     private val loggedProbeKeys = ConcurrentHashMap.newKeySet<String>()
+    @Volatile private var promotedProgressDegraded = false
+    @Volatile private var promotedCompactDegraded = false
 
     fun isPlatformSupported(): Boolean = Build.VERSION.SDK_INT >= 36
 
-    fun inspectStatus(context: Context): FluidLiveUpdateStatus {
+    fun inspectStatus(context: Context): FluidLiveUpdateStatus = runCatching {
         val nm = context.getSystemService(NotificationManager::class.java)
         val postGranted = if (Build.VERSION.SDK_INT >= 33) {
             ContextCompat.checkSelfPermission(context, Manifest.permission.POST_NOTIFICATIONS) ==
@@ -207,11 +277,19 @@ internal object FluidLiveUpdatePublisher {
         } else {
             false
         }
-        return FluidLiveUpdateStatus(
+        FluidLiveUpdateStatus(
             platformSupported = supported,
             notificationsEnabled = notifEnabled,
             canPostPromoted = canPromote,
             isColorOsOrOplus = SystemIslandCapabilities.isColorOsDevice(),
+        )
+    }.getOrElse { err ->
+        Log.w(FLUID_TAG, "inspectStatus failed: ${err.javaClass.simpleName}")
+        FluidLiveUpdateStatus(
+            platformSupported = isPlatformSupported(),
+            notificationsEnabled = false,
+            canPostPromoted = false,
+            isColorOsOrOplus = runCatching { SystemIslandCapabilities.isColorOsDevice() }.getOrDefault(false),
         )
     }
 
@@ -224,35 +302,87 @@ internal object FluidLiveUpdatePublisher {
                 putExtra(Settings.EXTRA_APP_PACKAGE, pkg)
                 addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
             }
-            if (promoIntent.resolveActivity(pm) != null) return promoIntent
+            if (runCatching { promoIntent.resolveActivity(pm) != null }.getOrDefault(false)) {
+                return promoIntent
+            }
         }
         val notifIntent = Intent(Settings.ACTION_APP_NOTIFICATION_SETTINGS).apply {
             putExtra(Settings.EXTRA_APP_PACKAGE, pkg)
             addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
         }
-        if (notifIntent.resolveActivity(pm) != null) return notifIntent
+        if (runCatching { notifIntent.resolveActivity(pm) != null }.getOrDefault(false)) {
+            return notifIntent
+        }
         return Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS).apply {
             data = Uri.fromParts("package", pkg, null)
             addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
         }
     }
 
-    fun ensureChannel(context: Context) {
-        val nm = context.getSystemService(NotificationManager::class.java) ?: return
-        if (nm.getNotificationChannel(FLUID_LIVE_UPDATE_CHANNEL_ID) != null) return
-        val channel = NotificationChannel(
-            FLUID_LIVE_UPDATE_CHANNEL_ID,
-            "实况通知与流体云",
-            NotificationManager.IMPORTANCE_DEFAULT,
-        ).apply {
-            description = "睡眠定时、AI 模型与更新下载及实验性实况胶囊"
-            setSound(null, null)
-            enableVibration(false)
-            enableLights(false)
-            setShowBadge(false)
-            lockscreenVisibility = Notification.VISIBILITY_PUBLIC
+    /**
+     * Launches the best reachable promotion/notification settings screen without crashing on OEMs
+     * where `APP_NOTIFICATION_PROMOTION_SETTINGS` resolves in PackageManager yet throws
+     * `SecurityException` on `startActivity()`.
+     */
+    fun openPromotionSettings(context: Context): Boolean {
+        val pkg = context.packageName
+        val candidates = buildList {
+            if (Build.VERSION.SDK_INT >= 36) {
+                add(
+                    Intent(ACTION_PROMOTION_SETTINGS_FALLBACK).apply {
+                        putExtra(Settings.EXTRA_APP_PACKAGE, pkg)
+                        addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                    },
+                )
+            }
+            add(
+                Intent(Settings.ACTION_APP_NOTIFICATION_SETTINGS).apply {
+                    putExtra(Settings.EXTRA_APP_PACKAGE, pkg)
+                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                },
+            )
+            add(
+                Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS).apply {
+                    data = Uri.fromParts("package", pkg, null)
+                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                },
+            )
         }
-        nm.createNotificationChannel(channel)
+        for (candidate in candidates) {
+            val launched = runCatching {
+                context.startActivity(candidate)
+                true
+            }.getOrDefault(false)
+            if (launched) return true
+        }
+        return false
+    }
+
+    private fun isSafeNotificationBitmap(bitmap: Bitmap?): Boolean {
+        if (bitmap == null || bitmap.isRecycled || bitmap.width <= 0 || bitmap.height <= 0) return false
+        return Build.VERSION.SDK_INT < Build.VERSION_CODES.O || bitmap.config != Bitmap.Config.HARDWARE
+    }
+
+    fun ensureChannel(context: Context) {
+        runCatching {
+            val nm = context.getSystemService(NotificationManager::class.java) ?: return
+            if (nm.getNotificationChannel(FLUID_LIVE_UPDATE_CHANNEL_ID) != null) return
+            val channel = NotificationChannel(
+                FLUID_LIVE_UPDATE_CHANNEL_ID,
+                "实况通知与流体云",
+                NotificationManager.IMPORTANCE_DEFAULT,
+            ).apply {
+                description = "睡眠定时、AI 模型与更新下载及实验性实况胶囊"
+                setSound(null, null)
+                enableVibration(false)
+                enableLights(false)
+                setShowBadge(false)
+                lockscreenVisibility = Notification.VISIBILITY_PUBLIC
+            }
+            nm.createNotificationChannel(channel)
+        }.onFailure { err ->
+            Log.w(FLUID_TAG, "ensureChannel failed: ${err.javaClass.simpleName}")
+        }
     }
 
     @SuppressLint("MissingPermission")
@@ -274,48 +404,91 @@ internal object FluidLiveUpdatePublisher {
         @DrawableRes trackerIconRes: Int? = R.drawable.ic_live_tracker_dot,
         contentIntent: PendingIntent? = null,
         actions: List<FluidLiveActionSpec> = emptyList(),
-    ): Boolean {
-        if (!isPlatformSupported()) return false
-        val status = inspectStatus(context)
-        if (!status.notificationsEnabled) return false
-        val nm = context.getSystemService(NotificationManager::class.java) ?: return false
-        ensureChannel(context)
-
-        val safeTitle = title.trim().ifEmpty { context.getString(R.string.app_name) }
-        val safeShort = shortCriticalText.trim().takeIf { it.isNotEmpty() }
-        val resolvedContentIntent = contentIntent ?: defaultAppContentIntent(context, notificationId)
-        val notification = buildPromotedApi36(
-            context = context,
-            smallIconRes = smallIconRes,
-            title = safeTitle,
-            text = text.trim(),
-            shortCriticalText = safeShort,
-            progress = progress,
-            segments = segments,
-            styledByProgress = styledByProgress,
-            ongoing = ongoing,
-            category = category,
-            countdownEndEpochMs = countdownEndEpochMs,
-            largeIcon = largeIcon,
-            trackerIconRes = trackerIconRes,
-            contentIntent = resolvedContentIntent,
-            actions = actions,
-        )
-        val promotable = runCatching { hasPromotableCharacteristicsApi36(notification) }.getOrDefault(false)
-        if (loggedProbeKeys.add("$slotName:${status.canPostPromoted}:$promotable")) {
-            Log.i(
-                FLUID_TAG,
-                "slot=$slotName sdk=${Build.VERSION.SDK_INT} targetSdk=${context.applicationInfo.targetSdkVersion} " +
-                    "colorOs=${status.isColorOsOrOplus} canPostPromoted=${status.canPostPromoted} " +
-                    "hasPromotableCharacteristics=$promotable ongoing=$ongoing",
-            )
+    ): Boolean = try {
+        if (!isPlatformSupported()) {
+            false
+        } else {
+            val status = inspectStatus(context)
+            val nm = context.getSystemService(NotificationManager::class.java)
+            if (!status.notificationsEnabled || nm == null) {
+                false
+            } else {
+                ensureChannel(context)
+                val safeTitle = title.trim().ifEmpty { context.getString(R.string.app_name) }
+                val safeText = text.trim()
+                val safeShort = shortCriticalText.trim().takeIf { it.isNotEmpty() }
+                val resolvedContentIntent = contentIntent ?: defaultAppContentIntentOrNull(context, notificationId)
+                val mode = resolveFluidLivePublishMode(status, promotedProgressDegraded)
+                executeFluidLiveNotificationWithFallback(
+                    initialMode = mode,
+                    onPromotedFailure = { err ->
+                        promotedProgressDegraded = true
+                        Log.w(
+                            FLUID_TAG,
+                            "promoted progress failed slot=$slotName, degrading to standard: ${err.javaClass.simpleName}",
+                        )
+                    },
+                    postPromoted = {
+                        val notification = buildPromotedApi36(
+                            context = context,
+                            smallIconRes = smallIconRes,
+                            title = safeTitle,
+                            text = safeText,
+                            shortCriticalText = safeShort,
+                            progress = progress,
+                            segments = segments,
+                            styledByProgress = styledByProgress,
+                            ongoing = ongoing,
+                            category = category,
+                            countdownEndEpochMs = countdownEndEpochMs,
+                            largeIcon = largeIcon,
+                            trackerIconRes = trackerIconRes,
+                            contentIntent = resolvedContentIntent,
+                            actions = actions,
+                        )
+                        val promotable = runCatching { hasPromotableCharacteristicsApi36(notification) }.getOrDefault(false)
+                        if (loggedProbeKeys.add("$slotName:${status.canPostPromoted}:$promotable")) {
+                            Log.i(
+                                FLUID_TAG,
+                                "slot=$slotName sdk=${Build.VERSION.SDK_INT} targetSdk=${context.applicationInfo.targetSdkVersion} " +
+                                    "colorOs=${status.isColorOsOrOplus} canPostPromoted=${status.canPostPromoted} " +
+                                    "hasPromotableCharacteristics=$promotable ongoing=$ongoing",
+                            )
+                        }
+                        nm.notify(notificationId, notification)
+                        promotable
+                    },
+                    postStandard = {
+                        val fallback = buildStandardProgressFallback(
+                            context = context,
+                            smallIconRes = smallIconRes,
+                            title = safeTitle,
+                            text = safeText,
+                            progress = progress,
+                            segments = segments,
+                            ongoing = ongoing,
+                            category = category,
+                            countdownEndEpochMs = countdownEndEpochMs,
+                            largeIcon = largeIcon,
+                            contentIntent = resolvedContentIntent,
+                            actions = actions,
+                        )
+                        if (loggedProbeKeys.add("$slotName:standard:${status.isColorOsOrOplus}:$promotedProgressDegraded")) {
+                            Log.i(
+                                FLUID_TAG,
+                                "slot=$slotName style=standard_fallback sdk=${Build.VERSION.SDK_INT} " +
+                                    "colorOs=${status.isColorOsOrOplus} degraded=$promotedProgressDegraded",
+                            )
+                        }
+                        nm.notify(notificationId, fallback)
+                        false
+                    },
+                )
+            }
         }
-        return runCatching {
-            nm.notify(notificationId, notification)
-            promotable
-        }.onFailure { err ->
-            Log.w(FLUID_TAG, "post failed slot=$slotName: ${err.javaClass.simpleName}")
-        }.getOrDefault(false)
+    } catch (err: Throwable) {
+        Log.w(FLUID_TAG, "post failed slot=$slotName: ${err.javaClass.simpleName}")
+        false
     }
 
     /**
@@ -337,48 +510,83 @@ internal object FluidLiveUpdatePublisher {
         category: String = Notification.CATEGORY_STATUS,
         contentIntent: PendingIntent? = null,
         actions: List<FluidLiveActionSpec> = emptyList(),
-    ): Boolean {
-        if (!isPlatformSupported()) return false
-        val status = inspectStatus(context)
-        if (!status.notificationsEnabled) return false
-        val nm = context.getSystemService(NotificationManager::class.java) ?: return false
-        ensureChannel(context)
-
-        val safeTitle = title.trim().ifEmpty { context.getString(R.string.app_name) }
-        val safeShort = shortCriticalText.trim().takeIf { it.isNotEmpty() }
-        val resolvedContentIntent = contentIntent ?: defaultAppContentIntent(context, notificationId)
-        val notification = buildPromotedCompactApi36(
-            context = context,
-            smallIconRes = smallIconRes,
-            title = safeTitle,
-            text = text.trim(),
-            shortCriticalText = safeShort,
-            largeIcon = largeIcon,
-            ongoing = ongoing,
-            category = category,
-            contentIntent = resolvedContentIntent,
-            actions = actions,
-        )
-        val promotable = runCatching { hasPromotableCharacteristicsApi36(notification) }.getOrDefault(false)
-        if (loggedProbeKeys.add("$slotName:compact:${status.canPostPromoted}:$promotable")) {
-            Log.i(
-                FLUID_TAG,
-                "slot=$slotName style=compact sdk=${Build.VERSION.SDK_INT} targetSdk=${context.applicationInfo.targetSdkVersion} " +
-                    "colorOs=${status.isColorOsOrOplus} canPostPromoted=${status.canPostPromoted} " +
-                    "hasPromotableCharacteristics=$promotable ongoing=$ongoing hasCover=${largeIcon != null}",
-            )
+    ): Boolean = try {
+        if (!isPlatformSupported()) {
+            false
+        } else {
+            val status = inspectStatus(context)
+            val nm = context.getSystemService(NotificationManager::class.java)
+            if (!status.notificationsEnabled || nm == null) {
+                false
+            } else {
+                ensureChannel(context)
+                val safeTitle = title.trim().ifEmpty { context.getString(R.string.app_name) }
+                val safeText = text.trim()
+                val safeShort = shortCriticalText.trim().takeIf { it.isNotEmpty() }
+                val resolvedContentIntent = contentIntent ?: defaultAppContentIntentOrNull(context, notificationId)
+                val mode = resolveFluidLivePublishMode(status, promotedCompactDegraded)
+                executeFluidLiveNotificationWithFallback(
+                    initialMode = mode,
+                    onPromotedFailure = { err ->
+                        promotedCompactDegraded = true
+                        Log.w(
+                            FLUID_TAG,
+                            "promoted compact failed slot=$slotName, degrading to standard: ${err.javaClass.simpleName}",
+                        )
+                    },
+                    postPromoted = {
+                        val notification = buildPromotedCompactApi36(
+                            context = context,
+                            smallIconRes = smallIconRes,
+                            title = safeTitle,
+                            text = safeText,
+                            shortCriticalText = safeShort,
+                            largeIcon = largeIcon,
+                            ongoing = ongoing,
+                            category = category,
+                            contentIntent = resolvedContentIntent,
+                            actions = actions,
+                        )
+                        val promotable = runCatching { hasPromotableCharacteristicsApi36(notification) }.getOrDefault(false)
+                        if (loggedProbeKeys.add("$slotName:compact:${status.canPostPromoted}:$promotable")) {
+                            Log.i(
+                                FLUID_TAG,
+                                "slot=$slotName style=compact sdk=${Build.VERSION.SDK_INT} targetSdk=${context.applicationInfo.targetSdkVersion} " +
+                                    "colorOs=${status.isColorOsOrOplus} canPostPromoted=${status.canPostPromoted} " +
+                                    "hasPromotableCharacteristics=$promotable ongoing=$ongoing hasCover=${largeIcon != null}",
+                            )
+                        }
+                        nm.notify(notificationId, notification)
+                        promotable
+                    },
+                    postStandard = {
+                        val fallback = buildStandardCompactFallback(
+                            context = context,
+                            smallIconRes = smallIconRes,
+                            title = safeTitle,
+                            text = safeText,
+                            largeIcon = largeIcon,
+                            ongoing = ongoing,
+                            category = category,
+                            contentIntent = resolvedContentIntent,
+                            actions = actions,
+                        )
+                        nm.notify(notificationId, fallback)
+                        false
+                    },
+                )
+            }
         }
-        return runCatching {
-            nm.notify(notificationId, notification)
-            promotable
-        }.onFailure { err ->
-            Log.w(FLUID_TAG, "post compact failed slot=$slotName: ${err.javaClass.simpleName}")
-        }.getOrDefault(false)
+    } catch (err: Throwable) {
+        Log.w(FLUID_TAG, "post compact failed slot=$slotName: ${err.javaClass.simpleName}")
+        false
     }
 
     fun cancel(context: Context, notificationId: Int) {
-        val nm = context.getSystemService(NotificationManager::class.java) ?: return
-        runCatching { nm.cancel(notificationId) }
+        runCatching {
+            val nm = context.getSystemService(NotificationManager::class.java) ?: return
+            nm.cancel(notificationId)
+        }
     }
 
     fun defaultAppContentIntent(context: Context, requestCode: Int): PendingIntent =
@@ -391,6 +599,9 @@ internal object FluidLiveUpdatePublisher {
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
         )
 
+    private fun defaultAppContentIntentOrNull(context: Context, requestCode: Int): PendingIntent? =
+        runCatching { defaultAppContentIntent(context, requestCode) }.getOrNull()
+
     fun actionBroadcastIntent(context: Context, action: String, requestCode: Int): PendingIntent =
         PendingIntent.getBroadcast(
             context,
@@ -398,6 +609,9 @@ internal object FluidLiveUpdatePublisher {
             Intent(context, FluidLiveUpdateActionReceiver::class.java).setAction(action),
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
         )
+
+    fun actionBroadcastIntentOrNull(context: Context, action: String, requestCode: Int): PendingIntent? =
+        runCatching { actionBroadcastIntent(context, action, requestCode) }.getOrNull()
 
     @RequiresApi(36)
     private fun checkCanPostPromotedApi36(nm: NotificationManager): Boolean =
@@ -422,7 +636,7 @@ internal object FluidLiveUpdatePublisher {
         countdownEndEpochMs: Long?,
         largeIcon: Bitmap?,
         @DrawableRes trackerIconRes: Int?,
-        contentIntent: PendingIntent,
+        contentIntent: PendingIntent?,
         actions: List<FluidLiveActionSpec>,
     ): Notification {
         val safeSegments = segments.filter { it.length > 0 }.ifEmpty {
@@ -435,7 +649,9 @@ internal object FluidLiveUpdatePublisher {
             .setStyledByProgress(styledByProgress)
             .setProgress(clampedProgress)
         if (trackerIconRes != null) {
-            style.setProgressTrackerIcon(Icon.createWithResource(context, trackerIconRes))
+            runCatching {
+                style.setProgressTrackerIcon(Icon.createWithResource(context, trackerIconRes))
+            }
         }
         safeSegments.forEach { seg ->
             style.addProgressSegment(
@@ -446,12 +662,12 @@ internal object FluidLiveUpdatePublisher {
         val extras = Bundle().apply {
             if (ongoing) putBoolean(REQUEST_PROMOTED_ONGOING_EXTRA, true)
         }
+        val smallIcon = Icon.createWithResource(context, smallIconRes)
 
         val builder = Notification.Builder(context, FLUID_LIVE_UPDATE_CHANNEL_ID)
-            .setSmallIcon(Icon.createWithResource(context, smallIconRes))
+            .setSmallIcon(smallIcon)
             .setContentTitle(title)
             .setContentText(text)
-            .setContentIntent(contentIntent)
             .setCategory(category)
             .setVisibility(Notification.VISIBILITY_PUBLIC)
             .setOnlyAlertOnce(true)
@@ -459,8 +675,11 @@ internal object FluidLiveUpdatePublisher {
             .setAutoCancel(!ongoing)
             .setStyle(style)
             .addExtras(extras)
+        if (contentIntent != null) {
+            builder.setContentIntent(contentIntent)
+        }
 
-        if (largeIcon != null && !largeIcon.isRecycled) {
+        if (isSafeNotificationBitmap(largeIcon)) {
             builder.setLargeIcon(largeIcon)
         }
         if (ongoing) {
@@ -479,7 +698,7 @@ internal object FluidLiveUpdatePublisher {
         }
         actions.take(3).forEach { act ->
             builder.addAction(
-                Notification.Action.Builder(null, act.label, act.pendingIntent).build(),
+                Notification.Action.Builder(smallIcon, act.label, act.pendingIntent).build(),
             )
         }
         return builder.build()
@@ -495,17 +714,17 @@ internal object FluidLiveUpdatePublisher {
         largeIcon: Bitmap?,
         ongoing: Boolean,
         category: String,
-        contentIntent: PendingIntent,
+        contentIntent: PendingIntent?,
         actions: List<FluidLiveActionSpec>,
     ): Notification {
         val extras = Bundle().apply {
             if (ongoing) putBoolean(REQUEST_PROMOTED_ONGOING_EXTRA, true)
         }
+        val smallIcon = Icon.createWithResource(context, smallIconRes)
         val builder = Notification.Builder(context, FLUID_LIVE_UPDATE_CHANNEL_ID)
-            .setSmallIcon(Icon.createWithResource(context, smallIconRes))
+            .setSmallIcon(smallIcon)
             .setContentTitle(title)
             .setContentText(text)
-            .setContentIntent(contentIntent)
             .setCategory(category)
             .setVisibility(Notification.VISIBILITY_PUBLIC)
             .setOnlyAlertOnce(true)
@@ -513,8 +732,11 @@ internal object FluidLiveUpdatePublisher {
             .setAutoCancel(!ongoing)
             .setShowWhen(false)
             .addExtras(extras)
+        if (contentIntent != null) {
+            builder.setContentIntent(contentIntent)
+        }
 
-        if (largeIcon != null && !largeIcon.isRecycled) {
+        if (isSafeNotificationBitmap(largeIcon)) {
             builder.setLargeIcon(largeIcon)
         }
         if (ongoing) {
@@ -525,7 +747,97 @@ internal object FluidLiveUpdatePublisher {
         }
         actions.take(2).forEach { act ->
             builder.addAction(
-                Notification.Action.Builder(null, act.label, act.pendingIntent).build(),
+                Notification.Action.Builder(smallIcon, act.label, act.pendingIntent).build(),
+            )
+        }
+        return builder.build()
+    }
+
+    /**
+     * Standard ongoing/progress notification using only rock-solid Android framework APIs
+     * (no `ProgressStyle`, no promoted request flags, no tracker icon, non-null action icons)
+     * so OEM ROMs like iQOO/vivo OriginOS 6 never crash when sleep timer or downloads run.
+     */
+    private fun buildStandardProgressFallback(
+        context: Context,
+        @DrawableRes smallIconRes: Int,
+        title: String,
+        text: String,
+        progress: Int,
+        segments: List<FluidProgressSegmentSpec>,
+        ongoing: Boolean,
+        category: String,
+        countdownEndEpochMs: Long?,
+        largeIcon: Bitmap?,
+        contentIntent: PendingIntent?,
+        actions: List<FluidLiveActionSpec>,
+    ): Notification {
+        val totalLength = segments.filter { it.length > 0 }.sumOf { it.length }.coerceAtLeast(100)
+        val clampedProgress = progress.coerceIn(0, totalLength)
+        val smallIcon = Icon.createWithResource(context, smallIconRes)
+        val builder = Notification.Builder(context, FLUID_LIVE_UPDATE_CHANNEL_ID)
+            .setSmallIcon(smallIcon)
+            .setContentTitle(title)
+            .setContentText(text)
+            .setCategory(category)
+            .setVisibility(Notification.VISIBILITY_PUBLIC)
+            .setOnlyAlertOnce(true)
+            .setOngoing(ongoing)
+            .setAutoCancel(!ongoing)
+            .setProgress(totalLength, clampedProgress, false)
+        if (contentIntent != null) {
+            builder.setContentIntent(contentIntent)
+        }
+        if (isSafeNotificationBitmap(largeIcon)) {
+            builder.setLargeIcon(largeIcon)
+        }
+        if (countdownEndEpochMs != null && countdownEndEpochMs > 0L) {
+            builder.setWhen(countdownEndEpochMs)
+                .setShowWhen(true)
+                .setUsesChronometer(true)
+                .setChronometerCountDown(true)
+        } else {
+            builder.setShowWhen(false)
+        }
+        actions.take(3).forEach { act ->
+            builder.addAction(
+                Notification.Action.Builder(smallIcon, act.label, act.pendingIntent).build(),
+            )
+        }
+        return builder.build()
+    }
+
+    private fun buildStandardCompactFallback(
+        context: Context,
+        @DrawableRes smallIconRes: Int,
+        title: String,
+        text: String,
+        largeIcon: Bitmap?,
+        ongoing: Boolean,
+        category: String,
+        contentIntent: PendingIntent?,
+        actions: List<FluidLiveActionSpec>,
+    ): Notification {
+        val smallIcon = Icon.createWithResource(context, smallIconRes)
+        val builder = Notification.Builder(context, FLUID_LIVE_UPDATE_CHANNEL_ID)
+            .setSmallIcon(smallIcon)
+            .setContentTitle(title)
+            .setContentText(text)
+            .setCategory(category)
+            .setVisibility(Notification.VISIBILITY_PUBLIC)
+            .setOnlyAlertOnce(true)
+            .setOngoing(ongoing)
+            .setAutoCancel(!ongoing)
+            .setShowWhen(false)
+        if (contentIntent != null) {
+            builder.setContentIntent(contentIntent)
+        }
+        if (isSafeNotificationBitmap(largeIcon)) {
+            builder.setLargeIcon(largeIcon)
+        }
+        actions.take(2).forEach { act ->
+            builder.addAction(
+                Notification.Action.Builder(smallIcon, act.label, act.pendingIntent).build(),
             )
         }
         return builder.build()

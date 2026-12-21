@@ -167,6 +167,20 @@ enum class LyricWordTimingFormat { YRC, QRC, KRC, TTML }
 /** 演唱时间的证据来源。估算字词只留作旧版显示兼容，不能作为真实人声数据。 */
 enum class LyricTimingSource { NATIVE_WORD, AI_ALIGNED, VOCAL_GUIDED, ESTIMATED, LINE_ONLY }
 
+/** A Ruby phonetic annotation (e.g. Japanese furigana) anchored to UTF-16 character offsets in [LyricLine.text]. */
+data class LyricRubySpan(
+    val startChar: Int,
+    val endChar: Int,
+    val text: String,
+)
+
+/** Controls which auxiliary subtitle tracks render below main lyrics when enabled. */
+enum class LyricSubtitleMode {
+    TRANSLATION,
+    ROMANIZATION,
+    BOTH,
+}
+
 /** 单行歌词，估算的逐字时间由 [wordTimingsEstimated] 标记。 */
 data class LyricLine(
     val timeMs: Long,
@@ -183,6 +197,8 @@ data class LyricLine(
     val wordTimingsAligned: Boolean = false,
     /** 由本曲 50 Hz 真实人声能量曲线 + 韵律停顿引导生成的逐字兜底时间。 */
     val wordTimingsVocalGuided: Boolean = false,
+    /** TTML Ruby 上标注音（如日语振假名），按 UTF-16 字符范围锚定在 [text] 上。 */
+    val rubySpans: List<LyricRubySpan> = emptyList(),
 ) {
     // copy(words = ...) 也会重新判断来源，避免行级歌词或估算时间被误认作原生逐字。
     val timingSource = when {

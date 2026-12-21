@@ -38,20 +38,29 @@ import com.songguomusic.app.data.db.RecentDao
 import com.songguomusic.app.data.db.RecentPlayEntity
 import com.songguomusic.app.data.model.MusicSource
 import com.songguomusic.app.data.plugins.MusicPluginRepository
+import com.songguomusic.app.data.model.PLAYBACK_QUALITY_BITRATE_KEY
+import com.songguomusic.app.data.model.PLAYBACK_QUALITY_CAP_KEY
 import com.songguomusic.app.data.model.PlaybackQuality
 import com.songguomusic.app.data.model.Song
 import com.songguomusic.app.data.model.availablePlaybackQualities
 import com.songguomusic.app.data.model.defaultPlaybackQuality
+import com.songguomusic.app.data.model.entitlementDeniedPlaybackQualities
+import com.songguomusic.app.data.model.hasPlaybackQualityAvailability
+import com.songguomusic.app.data.model.mergeEntitlementDeniedQualities
 import com.songguomusic.app.data.model.mergePlaybackQualityAvailability
 import com.songguomusic.app.data.model.neteaseServiceId
 import com.songguomusic.app.data.model.normalizePlaybackQuality
 import com.songguomusic.app.data.model.platformRowKey
+import com.songguomusic.app.data.model.playbackQualityCap
 import com.songguomusic.app.data.model.playbackQualityLongLabel
+import com.songguomusic.app.data.model.playbackQualityRank
 import com.songguomusic.app.data.model.qqSongIdentifiers
 import com.songguomusic.app.data.model.resolvedPlaybackQuality
 import com.songguomusic.app.data.model.requestedPlaybackQuality
 import com.songguomusic.app.data.model.supportsPlaybackQuality
 import com.songguomusic.app.data.model.unavailablePlaybackQualities
+import com.songguomusic.app.data.remote.PlaybackFailureKind
+import com.songguomusic.app.data.remote.hasFreshNeteaseQualityCatalog
 import com.songguomusic.app.data.remote.withNeteaseAvailabilityFrom
 import com.songguomusic.app.data.model.withoutResolvedPlaybackQuality
 import com.songguomusic.app.data.listening.ListeningRecordRepository
@@ -212,10 +221,15 @@ class PlayerController @Inject constructor(
         private const val PROGRESS_PERSIST_INTERVAL_MS = 15_000L
         private const val BACKGROUND_PROGRESS_PERSIST_INTERVAL_MS = 60_000L
         private const val MAX_ONLINE_REFRESH_ATTEMPTS = 3
-        private val MUSIC_AUDIO_ATTRIBUTES = AudioAttributes.Builder()
-            .setUsage(C.USAGE_MEDIA)
-            .setContentType(C.AUDIO_CONTENT_TYPE_MUSIC)
-            .build()
+        private fun buildMusicAudioAttributes(pureSpatialBypass: Boolean): AudioAttributes =
+            AudioAttributes.Builder()
+                .setUsage(C.USAGE_MEDIA)
+                .setContentType(C.AUDIO_CONTENT_TYPE_MUSIC)
+                .setSpatializationBehavior(
+                    if (pureSpatialBypass) C.SPATIALIZATION_BEHAVIOR_NEVER
+                    else C.SPATIALIZATION_BEHAVIOR_AUTO,
+                )
+                .build()
     }
 
     /** 服务销毁时会 release 并置空；下次访问时按需重建 */
@@ -417,12 +431,112 @@ class PlayerController @Inject constructor(
             }
         },
     )
+    private val usbBitPerfect = UsbBitPerfectController(context)
+    internal val usbBitPerfectStatus: StateFlow<UsbBitPerfectStatus> = usbBitPerfect.status
+    private val dspSinks = java.util.Collections.synchronizedMap(
+        java.util.WeakHashMap<ExoPlayer, AudiophileDspAudioSink>(),
+    )
+    @Volatile private var audiophileSettings = AudiophileAudioSettings()
+    @Volatile private var autoAdaptQualityEnabled = false
+    private val _realAudioStreamInfo = MutableStateFlow<RealAudioStreamInfo?>(null)
+    internal val realAudioStreamInfo: StateFlow<RealAudioStreamInfo?> = _realAudioStreamInfo.asStateFlow()
+
     @Volatile private var cachedAudioDecoderPreference: AudioDecoderPreference? = null
     internal val audioDecoderPreference = settingsRepository.audioDecoderPreference
         .onEach { cachedAudioDecoderPreference = it }
         .stateIn(scope, SharingStarted.Eagerly, null)
     private val _activeAudioDecoder = MutableStateFlow<ActiveAudioDecoder?>(null)
     internal val activeAudioDecoder = _activeAudioDecoder.asStateFlow()
+
+    private fun syncRealStreamInfoFromDeck(
+        player: ExoPlayer? = playerInstance,
+        renderer: PreferredAudioRenderer? = activeAudioRenderer,
+        song: Song? = _currentSong.value,
+    ) {
+        val songKey = song?.stableKey.orEmpty()
+        val diag = renderer?.outputDiagnostics
+        val inputFmt = diag?.lastInputFormat
+        val sink = player?.let(dspSinks::get)
+        val sinkFmt = sink?.lastConfiguredInputFormat
+        val trackCfg = diag?.lastTrackConfig
+        val prev = _realAudioStreamInfo.value?.takeIf { it.songKey == songKey && songKey.isNotEmpty() }
+
+        val nonRawInputMime = inputFmt?.sampleMimeType?.takeUnless { it == androidx.media3.common.MimeTypes.AUDIO_RAW }
+        val codecLabel = audioDecoderFormatLabel(nonRawInputMime)
+            ?: renderer?.currentActiveDecoder?.formatLabel?.takeUnless { it == "PCM" && prev?.codecLabel != null }
+            ?: prev?.codecLabel
+            ?: audioDecoderFormatLabel(inputFmt?.sampleMimeType ?: sinkFmt?.sampleMimeType)
+
+        val inputDepth = listOfNotNull(
+            inputFmt?.pcmEncoding?.takeIf { it != C.ENCODING_INVALID && it != C.ENCODING_PCM_FLOAT }?.let(::pcmEncodingBitDepth),
+            sinkFmt?.pcmEncoding?.takeIf { it != C.ENCODING_INVALID && it != C.ENCODING_PCM_FLOAT }?.let(::pcmEncodingBitDepth),
+        ).firstOrNull { it > 0 } ?: prev?.inputBitDepth ?: 0
+
+        val sampleRate = inputFmt?.sampleRate?.takeIf { it > 0 }
+            ?: sinkFmt?.sampleRate?.takeIf { it > 0 }
+            ?: trackCfg?.sampleRate?.takeIf { it > 0 }
+            ?: prev?.inputSampleRateHz
+            ?: 0
+
+        val bitrate = when {
+            (inputFmt?.bitrate ?: 0) > 0 -> inputFmt!!.bitrate
+            (inputFmt?.averageBitrate ?: 0) > 0 -> inputFmt!!.averageBitrate
+            (inputFmt?.peakBitrate ?: 0) > 0 -> inputFmt!!.peakBitrate
+            else -> song?.platformData?.get(PLAYBACK_QUALITY_BITRATE_KEY)?.toIntOrNull()
+                ?: song?.platformData?.get("local_bitrate_bps")?.toIntOrNull()
+                ?: prev?.inputBitrateBps
+                ?: 0
+        }
+
+        val channels = inputFmt?.channelCount?.takeIf { it > 0 }
+            ?: sinkFmt?.channelCount?.takeIf { it > 0 }
+            ?: prev?.channelCount
+            ?: 0
+
+        val outputEncoding = trackCfg?.encoding?.takeIf { it != C.ENCODING_INVALID }
+            ?: sinkFmt?.pcmEncoding?.takeIf { it != C.ENCODING_INVALID }
+            ?: prev?.outputEncoding
+            ?: C.ENCODING_INVALID
+        val outputRate = trackCfg?.sampleRate?.takeIf { it > 0 }
+            ?: sinkFmt?.sampleRate?.takeIf { it > 0 }
+            ?: prev?.outputSampleRateHz
+            ?: 0
+        val outputOffload = trackCfg?.offload ?: prev?.outputOffload ?: false
+
+        val usb = usbBitPerfect.status.value
+        val settings = audiophileSettings
+        val next = RealAudioStreamInfo(
+            songKey = songKey,
+            codecLabel = codecLabel,
+            mimeType = nonRawInputMime ?: inputFmt?.sampleMimeType ?: prev?.mimeType,
+            inputSampleRateHz = sampleRate,
+            inputBitDepth = inputDepth,
+            inputBitrateBps = bitrate,
+            channelCount = channels,
+            outputEncoding = outputEncoding,
+            outputSampleRateHz = outputRate,
+            outputOffload = outputOffload,
+            usbBitPerfectActive = settings.usbBitPerfectEnabled && usb.bitPerfectActive,
+            usbDeviceName = usb.deviceName,
+            pureSpatialBypass = settings.pureSpatialBypassEnabled,
+            dspSummary = sink?.activeDspSummary(),
+            replayGainAppliedDb = sink?.currentReplayGainDb(),
+        )
+        if (next.hasVerifiedStream) {
+            _realAudioStreamInfo.value = next
+        }
+    }
+
+    private fun refreshRealStreamInfoSummary() {
+        syncRealStreamInfoFromDeck()
+    }
+
+    private fun requiresPcmForAudiophileDsp(): Boolean {
+        val s = audiophileSettings
+        return s.eqConfig.hasNonZeroGain ||
+            s.loudnessNormalization != LoudnessNormalizationMode.OFF ||
+            s.usbBitPerfectEnabled
+    }
 
     // Lock-free volatile read on Media3's playback thread and main thread; never block the
     // main Looper waiting on DataStore initialization during cold-start PlaybackService creation.
@@ -446,7 +560,8 @@ class PlayerController @Inject constructor(
             spectrumProcessor.hasActiveObserver,
             overlapActive = audioFadeController.isOverlapCrossfadeActive || crossfadeAdvancingTrack,
             offloadBlockedForItem = (currentKey != null && offloadFallbackSongKey == currentKey) ||
-                audioFadeController.transitionMode == AudioTransitionMode.SMART,
+                audioFadeController.transitionMode == AudioTransitionMode.SMART ||
+                requiresPcmForAudiophileDsp(),
         )
         val wantOffloadMode = if (wantOffload) {
             androidx.media3.common.TrackSelectionParameters.AudioOffloadPreferences.AUDIO_OFFLOAD_MODE_ENABLED
@@ -820,6 +935,58 @@ class PlayerController @Inject constructor(
             settingsRepository.crossfadeDurationSeconds.collect { seconds ->
                 audioFadeController.setCrossfadeDurationSeconds(seconds)
             }
+        }
+        scope.launch {
+            settingsRepository.autoAdaptQualityByNetwork.distinctUntilChanged().collect { enabled ->
+                val changed = autoAdaptQualityEnabled != enabled
+                autoAdaptQualityEnabled = enabled
+                if (changed) {
+                    cachedAudioAuthorityBySource.clear()
+                    neighborAudioResolutions.clear()
+                    prewarmedOnlineUrls.clear()
+                    queueUrlResolvedAtMs.clear()
+                    neighborAudioRevision.value++
+                }
+            }
+        }
+        scope.launch {
+            var initialized = false
+            settingsRepository.audiophileAudioSettings.collect { updated ->
+                val previous = audiophileSettings
+                audiophileSettings = updated
+                usbBitPerfect.setEnabled(updated.usbBitPerfectEnabled, updated.pureSpatialBypassEnabled)
+                if (!initialized) {
+                    initialized = true
+                    return@collect
+                }
+                val active = playerInstance
+                if (active != null && previous.pureSpatialBypassEnabled != updated.pureSpatialBypassEnabled) {
+                    active.setAudioAttributes(buildMusicAudioAttributes(updated.pureSpatialBypassEnabled), false)
+                }
+                val dspChanged = previous.eqConfig != updated.eqConfig ||
+                    previous.loudnessNormalization != updated.loudnessNormalization ||
+                    previous.usbBitPerfectEnabled != updated.usbBitPerfectEnabled
+                if (dspChanged) {
+                    applyAudioDecoderPolicy(forceReapply = previous.usbBitPerfectEnabled != updated.usbBitPerfectEnabled)
+                    refreshRealStreamInfoSummary()
+                }
+                if (active != null && previous.highPrecisionFloatOutput != updated.highPrecisionFloatOutput) {
+                    recreatePrimaryDeckForPrecisionChange(active)
+                }
+            }
+        }
+        scope.launch {
+            usbBitPerfect.status.collect {
+                refreshRealStreamInfoSummary()
+            }
+        }
+        scope.launch {
+            _currentSong
+                .map { it?.stableKey }
+                .distinctUntilChanged()
+                .collect {
+                    syncRealStreamInfoFromDeck()
+                }
         }
         scope.launch {
             settingsRepository.audioDecoderPreference.distinctUntilChanged().collect { pref ->
@@ -1567,6 +1734,7 @@ class PlayerController @Inject constructor(
         cachedActiveMediaId = null
         activeAudioRenderer = null
         _activeAudioDecoder.value = null
+        _realAudioStreamInfo.value = null
         _isPlaying.value = false
         prefetchNavigationRevision.value++
         publishMiniPlayPause()
@@ -2553,6 +2721,7 @@ class PlayerController @Inject constructor(
         cachedActiveMediaId = incoming.currentMediaItem?.mediaId
         activeAudioRenderer = incomingRenderer
         _activeAudioDecoder.value = incomingRenderer.currentActiveDecoder
+        syncRealStreamInfoFromDeck(incoming, incomingRenderer)
 
         incoming.setHandleAudioBecomingNoisy(true)
         incoming.setWakeMode(playbackWakeMode)
@@ -2613,10 +2782,52 @@ class PlayerController @Inject constructor(
         return true
     }
 
+    /**
+     * Rebuilds the active ExoPlayer deck when `setEnableFloatOutput` toggles so the new Float32 / 16-bit
+     * AudioSink configuration takes effect immediately while preserving exact playback position and state.
+     */
+    private fun recreatePrimaryDeckForPrecisionChange(oldPlayer: ExoPlayer) {
+        if (playerInstance !== oldPlayer) return
+        val itemCount = oldPlayer.mediaItemCount
+        if (itemCount <= 0) return
+        val wasPlaying = oldPlayer.playWhenReady && oldPlayer.playbackState != Player.STATE_ENDED
+        val posMs = oldPlayer.currentPosition.coerceAtLeast(0L)
+        val index = oldPlayer.currentMediaItemIndex.coerceIn(0, itemCount - 1)
+        val items = List(itemCount) { oldPlayer.getMediaItemAt(it) }
+        val shuffleEnabled = oldPlayer.shuffleModeEnabled
+        val repeatMode = oldPlayer.repeatMode
+        val shuffleOrder = captureShuffleOrder(oldPlayer)
+        audioFadeController.cancelAll(oldPlayer, restoreVolume = true)
+        cancelFusion(realign = false)
+        val bundle = runCatching { buildDeckPlayer(attachAsPrimary = false) }.getOrNull() ?: return
+        decoderReconfigMutationDepth++
+        try {
+            bundle.player.setMediaItems(items, index, posMs)
+            if (shuffleOrder != null) bundle.player.setShuffleOrder(shuffleOrder)
+            bundle.player.shuffleModeEnabled = shuffleEnabled
+            bundle.player.repeatMode = repeatMode
+            bundle.player.prepare()
+            promoteCrossfadeIncomingDeck(
+                outgoing = oldPlayer,
+                incoming = bundle.player,
+                incomingRenderer = bundle.renderer,
+                startImmediately = wasPlaying,
+            )
+            if (!wasPlaying) bundle.player.pause()
+            runCatching {
+                oldPlayer.stop()
+                oldPlayer.release()
+            }
+        } finally {
+            decoderReconfigMutationDepth--
+        }
+    }
+
     private fun buildDeckPlayer(attachAsPrimary: Boolean): PlaybackDeckBundle {
         val fusionPort = FusionPort()
         val deckPlayerRef = java.util.concurrent.atomic.AtomicReference<ExoPlayer?>(null)
         var deckRendererRef: PreferredAudioRenderer? = null
+        var pendingBuiltDspSink: AudiophileDspAudioSink? = null
         val isPrimaryDeck = {
             val deck = deckPlayerRef.get()
             deck != null && playerInstance === deck
@@ -2642,20 +2853,31 @@ class PlayerController @Inject constructor(
                         .build(),
                 )
                 .build()
+            val defaultSink = DefaultAudioSink.Builder(context)
+                .setAudioOutputProvider(audioOutput)
+                .setAudioProcessorChain(DefaultAudioSink.DefaultAudioProcessorChain())
+                .setEnableFloatOutput(audiophileSettings.highPrecisionFloatOutput)
+                .build()
             val visual = VisualClockAudioSink(
-                DefaultAudioSink.Builder(context)
-                    .setAudioOutputProvider(audioOutput)
-                    .setAudioProcessorChain(
-                        DefaultAudioSink.DefaultAudioProcessorChain(
-                            spectrumProcessor.createDeckProcessor(isPrimaryDeck),
-                        ),
-                    )
-                    .setEnableFloatOutput(false)
-                    .build(),
+                defaultSink,
                 spectrumProcessor,
                 isActiveDeck = isPrimaryDeck,
             )
-            val audioSink = FusionAudioSink(visual, fusionPort)
+            var dspSinkRef: AudiophileDspAudioSink? = null
+            val dspSink = AudiophileDspAudioSink(
+                delegate = visual,
+                spectrum = spectrumProcessor,
+                usbBitPerfect = usbBitPerfect,
+                settingsProvider = { audiophileSettings },
+                isActiveDeck = isPrimaryDeck,
+                onInputConfigured = { _, _ ->
+                    if (isPrimaryDeck()) {
+                        syncRealStreamInfoFromDeck(deckPlayerRef.get(), deckRendererRef)
+                    }
+                },
+            )
+            dspSinkRef = dspSink
+            val audioSink = FusionAudioSink(dspSink, fusionPort)
             val audioRenderer = PreferredAudioRenderer(
                 context = context,
                 adapterFactory = DefaultMediaCodecAdapterFactory(context),
@@ -2666,9 +2888,20 @@ class PlayerController @Inject constructor(
                 preference = ::decoderPreferenceForPlayback,
                 highPrecisionClockActive = { fusionPort.mixing || (isPrimaryDeck() && spectrumProcessor.hasActiveObserver) },
                 lyricsPrecisionClockActive = { isPrimaryDeck() && wordTimedLyricsClockObservers.get() > 0 },
+                onAudioInputFormat = { _ ->
+                    if (isPrimaryDeck()) {
+                        syncRealStreamInfoFromDeck(deckPlayerRef.get(), deckRendererRef)
+                    }
+                },
+                onAudioTrackConfigured = { _ ->
+                    if (isPrimaryDeck()) {
+                        syncRealStreamInfoFromDeck(deckPlayerRef.get(), deckRendererRef)
+                    }
+                },
             ) { active ->
                 if (activeAudioRenderer === deckRendererRef) {
                     _activeAudioDecoder.value = active
+                    syncRealStreamInfoFromDeck(deckPlayerRef.get(), deckRendererRef)
                 }
             }
             deckRendererRef = audioRenderer
@@ -2676,7 +2909,10 @@ class PlayerController @Inject constructor(
             arrayOf<Renderer>(
                 audioRenderer,
                 MetadataRenderer(metadataRendererOutput, eventHandler.looper),
-            )
+            ).also {
+                deckPlayerRef.get()?.let { p -> dspSinks[p] = dspSink }
+                pendingBuiltDspSink = dspSink
+            }
         }
 
         // Fast-seek LoadControl:
@@ -2710,7 +2946,7 @@ class PlayerController @Inject constructor(
             // SharedAudioFocusManager owns one continuous OS AudioFocus grant across primary and
             // outgoing A/B decks, so per-deck ExoPlayer focus management stays disabled.
             .setAudioAttributes(
-                MUSIC_AUDIO_ATTRIBUTES,
+                buildMusicAudioAttributes(audiophileSettings.pureSpatialBypassEnabled),
                 /* handleAudioFocus = */ false,
             )
             .setHandleAudioBecomingNoisy(attachAsPrimary)
@@ -2720,12 +2956,16 @@ class PlayerController @Inject constructor(
             .also { p ->
                 deckPlayerRef.set(p)
                 fusionPorts[p] = fusionPort
+                pendingBuiltDspSink?.let { dspSinks[p] = it; pendingBuiltDspSink = null }
                 deckRendererRef?.let { p.addAnalyticsListener(it.outputDiagnostics) }
-                val initialOffload = attachAsPrimary && audioFadeController.transitionMode != AudioTransitionMode.SMART && shouldUseAudioOffload(
-                    decoderPreferenceForPlayback(),
-                    Build.VERSION.SDK_INT,
-                    spectrumProcessor.hasActiveObserver,
-                )
+                val initialOffload = attachAsPrimary &&
+                    audioFadeController.transitionMode != AudioTransitionMode.SMART &&
+                    !requiresPcmForAudiophileDsp() &&
+                    shouldUseAudioOffload(
+                        decoderPreferenceForPlayback(),
+                        Build.VERSION.SDK_INT,
+                        spectrumProcessor.hasActiveObserver,
+                    )
                 p.trackSelectionParameters = p.trackSelectionParameters
                     .buildUpon()
                     .setAudioOffloadPreferences(buildAudioOffloadPreferences(initialOffload))
@@ -2915,8 +3155,17 @@ class PlayerController @Inject constructor(
                         }
                     }
 
+                    override fun onMetadata(metadata: androidx.media3.common.Metadata) {
+                        if (playerInstance !== p) return
+                        parseReplayGainFromMetadata(metadata)?.let { rg ->
+                            dspSinks[p]?.updateReplayGain(rg)
+                            refreshRealStreamInfoSummary()
+                        }
+                    }
+
                     override fun onMediaItemTransition(mediaItem: MediaItem?, reason: Int) {
                         if (playerInstance !== p) return
+                        dspSinks[p]?.resetForNewTrack()
                         cachedActiveMediaId = mediaItem?.mediaId
                         if (reason != Player.MEDIA_ITEM_TRANSITION_REASON_PLAYLIST_CHANGED) {
                             fusionFailedPairKey = null
@@ -3826,25 +4075,52 @@ class PlayerController @Inject constructor(
             val playable = resolution.song?.let {
                 if (source == MusicSource.QQ) authorizedQqQueueSong(currentSongToSwitch, it, queueSongs) else it
             } ?: run {
-                resolution.observedSong?.takeIf { targetIsStillCurrent() &&
-                    (source != MusicSource.QQ || resolvedQueueSong(currentSongToSwitch, it, queueSongs) != null)
-                }?.let { observed ->
-                    val annotated = if (source == MusicSource.NETEASE) {
-                        currentSongToSwitch.withNeteaseAvailabilityFrom(observed)
-                    } else currentSongToSwitch.mergePlaybackQualityAvailability(
-                        available = observed.availablePlaybackQualities.orEmpty(),
-                        unavailable = observed.unavailablePlaybackQualities.orEmpty(),
-                    )
-                    queueSongs[currentIndex] = annotated
-                    _queue.value = queueSongs.toList()
-                    _currentSong.value = annotated
-                    persistCurrentQueue()
+                val transientFailure = resolution.failureKind in setOf(
+                    PlaybackFailureKind.TRANSIENT,
+                    PlaybackFailureKind.RATE_LIMIT,
+                    PlaybackFailureKind.SESSION,
+                )
+                if (targetIsStillCurrent()) {
+                    var annotated = currentSongToSwitch
+                    resolution.observedSong?.takeIf {
+                        source != MusicSource.QQ || resolvedQueueSong(currentSongToSwitch, it, queueSongs) != null
+                    }?.let { observed ->
+                        annotated = if (source == MusicSource.NETEASE) {
+                            annotated.withNeteaseAvailabilityFrom(observed)
+                        } else annotated.mergePlaybackQualityAvailability(
+                            available = observed.availablePlaybackQualities.orEmpty(),
+                            unavailable = observed.unavailablePlaybackQualities.orEmpty(),
+                        )
+                        if (observed.entitlementDeniedPlaybackQualities.isNotEmpty()) {
+                            annotated = annotated.mergeEntitlementDeniedQualities(
+                                denied = observed.entitlementDeniedPlaybackQualities,
+                            )
+                        }
+                    }
+                    if (!transientFailure) {
+                        annotated = annotated.mergeEntitlementDeniedQualities(denied = setOf(normalized))
+                    }
+                    if (annotated != currentSongToSwitch) {
+                        queueSongs[currentIndex] = annotated
+                        _queue.value = queueSongs.toList()
+                        _currentSong.value = annotated
+                        persistCurrentQueue()
+                    }
                 }
                 return@withLock resolution.message
                     ?: "${source.displayName}暂时无法提供所选音质"
             }
             val resolved = playable.resolvedPlaybackQuality
             if (resolved != normalized || playable.isTrial) {
+                if (targetIsStillCurrent()) {
+                    val annotated = currentSongToSwitch.mergeEntitlementDeniedQualities(denied = setOf(normalized))
+                    if (annotated != currentSongToSwitch) {
+                        queueSongs[currentIndex] = annotated
+                        _queue.value = queueSongs.toList()
+                        _currentSong.value = annotated
+                        persistCurrentQueue()
+                    }
+                }
                 return@withLock "${source.displayName}未返回所选" +
                     playbackQualityLongLabel(source, normalized) + "，未更改音质"
             }
@@ -3942,18 +4218,26 @@ class PlayerController @Inject constructor(
             }
 
             // Commit observable state only after every fallible step above has succeeded.
+            cachedAudioAuthorityBySource.remove(source)
             queueSongs.indices.forEach { index ->
                 if (queueSongs[index].source == source && index != currentIndex) {
                     queueSongs[index] = queueSongs[index].withoutResolvedPlaybackQuality()
-                    queueItemUids.getOrNull(index)?.let(queueUrlResolvedAtMs::remove)
+                    queueItemUids.getOrNull(index)?.let { uid ->
+                        queueUrlResolvedAtMs.remove(uid)
+                        neighborAudioResolutions.remove(uid)
+                    }
                 }
             }
-            queueSongs[currentIndex] = playable
-            markQueueUrlResolved(queueItemUids.getOrNull(currentIndex), playable)
+            prewarmedOnlineUrls.entries.removeAll { (_, pair) -> pair.first.source == source }
+            cancelFusion(realign = false)
+            neighborAudioRevision.value++
+            val committedPlayable = preserveKnownQualityState(currentSongToSwitch, playable)
+            queueSongs[currentIndex] = committedPlayable
+            markQueueUrlResolved(queueItemUids.getOrNull(currentIndex), committedPlayable)
             _queue.value = queueSongs.toList()
-            _currentSong.value = playable
+            _currentSong.value = committedPlayable
             resourceListeningBoundary(listeningBefore, listeningTime)
-            _durationMs.value = playable.durationMs.coerceAtLeast(0L)
+            _durationMs.value = committedPlayable.durationMs.coerceAtLeast(0L)
             _playbackQualityPreferences.value = previousPreferences + (source to normalized)
             onlineRefreshAttemptKey = null
             persistCurrentQueue()
@@ -3962,6 +4246,39 @@ class PlayerController @Inject constructor(
         } finally {
             _qualitySwitching.value = false
         }
+    }
+
+    /**
+     * Retains previously established catalog availability, entitlement denials, and upper quality
+     * cap when switching qualities on the same song so unentitled tiers never flash back to bright.
+     */
+    private fun preserveKnownQualityState(previous: Song, updated: Song): Song {
+        var result = updated
+        if (previous.source == MusicSource.NETEASE && previous.hasFreshNeteaseQualityCatalog() &&
+            !result.hasFreshNeteaseQualityCatalog()
+        ) {
+            result = result.withNeteaseAvailabilityFrom(previous)
+        } else if (previous.hasPlaybackQualityAvailability && !result.hasPlaybackQualityAvailability) {
+            result = result.mergePlaybackQualityAvailability(
+                available = previous.availablePlaybackQualities.orEmpty(),
+                unavailable = previous.unavailablePlaybackQualities.orEmpty(),
+            )
+        }
+        val resolved = result.resolvedPlaybackQuality
+        if (previous.entitlementDeniedPlaybackQualities.isNotEmpty() || result.entitlementDeniedPlaybackQualities.isNotEmpty()) {
+            val cleared = if (resolved != null && !result.isTrial) setOf(resolved) else emptySet()
+            result = result.mergeEntitlementDeniedQualities(
+                denied = previous.entitlementDeniedPlaybackQualities,
+                cleared = cleared,
+            )
+        }
+        val prevCap = previous.playbackQualityCap
+        if (prevCap != null && result.playbackQualityCap == null && resolved != null &&
+            playbackQualityRank(result.source, resolved) <= playbackQualityRank(result.source, prevCap)
+        ) {
+            result = result.copy(platformData = result.platformData + (PLAYBACK_QUALITY_CAP_KEY to prevCap.name))
+        }
+        return result
     }
 
     private inline fun <T> mutateQualityMediaItem(block: () -> T): T {
@@ -4940,7 +5257,7 @@ class PlayerController @Inject constructor(
             val quality = if (song.source.supportsPlaybackQuality()) {
                 settingsRepository.playbackQuality(song.source).first().name
             } else "default"
-            val result = accountFingerprint(song.sourceIdentity, account, quality)
+            val result = accountFingerprint(song.sourceIdentity, account, quality, autoAdaptQualityEnabled.toString())
             cachedAudioAuthorityBySource[song.source] = result
             result
         } catch (cancelled: CancellationException) {
@@ -6037,7 +6354,10 @@ class PlayerController @Inject constructor(
         ) {
             val nextUid = queueItemUids.getOrNull(nextIndex)
             val hasFreshUrl = hasFreshPrefetchedStreamUrl(nextSong, nextUid)
-            val alreadyCached = nextUid != null && neighborAudioResolutions[nextUid]?.isUsableFor(nextSong) == true
+            val expectedAuthority = cachedAudioAuthorityBySource[nextSong.source]
+            val alreadyCached = nextUid != null && neighborAudioResolutions[nextUid]?.let { res ->
+                res.isUsableFor(nextSong) && (expectedAuthority == null || res.authority == expectedAuthority)
+            } == true
             if (!hasFreshUrl && !alreadyCached && pendingQueuePrefetch.isEmpty() &&
                 firstOnlineQueuePrefetchUid != queueItemUids.getOrNull(lazyIndex) &&
                 crossfadePrefetch.claim(lazyOnlineQueueRequest, neighborAudioRevision.value, nextUid)
@@ -6138,7 +6458,12 @@ class PlayerController @Inject constructor(
                 return AUDIO_FADE_OUTRO_TICK_MS
             }
         } else if (unavailableQueueRow(nextSong, nextIndex) == null && nextSong.source != MusicSource.SPOTIFY) {
-            val onlineCached = nextUid.let { neighborAudioResolutions[it]?.takeIf { res -> res.isUsableFor(nextSong) } }
+            val expectedOnlineAuth = cachedAudioAuthorityBySource[nextSong.source]
+            val onlineCached = nextUid.let {
+                neighborAudioResolutions[it]?.takeIf { res ->
+                    res.isUsableFor(nextSong) && (expectedOnlineAuth == null || res.authority == expectedOnlineAuth)
+                }
+            }
             val live = fusionPair?.takeIf { it.index == currentIndex && it.next == nextIndex && ownsFusion(it) }?.liveSong
             val smart = audioFadeController.transitionMode == AudioTransitionMode.SMART
             val readySong = when {
@@ -6980,6 +7305,7 @@ private fun neighborAudioKey(song: Song, authority: String): String? {
         authority,
         song.requestedPlaybackQuality?.name.orEmpty(),
         song.resolvedPlaybackQuality?.name.orEmpty(),
+        song.platformData[PLAYBACK_QUALITY_BITRATE_KEY].orEmpty(),
         streamType,
         safeExt,
     )

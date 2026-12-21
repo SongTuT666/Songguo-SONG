@@ -13,9 +13,12 @@ import com.songguomusic.app.data.model.PLAYBACK_UNAVAILABLE_QUALITIES_KEY
 import com.songguomusic.app.data.model.PlaybackQuality
 import com.songguomusic.app.data.model.Song
 import com.songguomusic.app.data.model.matchesPlatformTrack
+import com.songguomusic.app.data.model.mergeEntitlementDeniedQualities
 import com.songguomusic.app.data.model.nominalBitrate
 import com.songguomusic.app.data.model.normalizePlaybackQuality
 import com.songguomusic.app.data.model.playbackQualityFallbackChain
+import com.songguomusic.app.data.model.playbackQualityLongLabel
+import com.songguomusic.app.data.model.playbackQualityRank
 import com.songguomusic.app.data.model.qqSongIdentifiers
 import com.songguomusic.app.data.model.resolvedPlaybackQuality
 import com.songguomusic.app.data.model.withPlaybackQuality
@@ -65,8 +68,11 @@ internal fun qqPlaybackCandidates(requested: PlaybackQuality): List<QqPlaybackCa
     val allowed = playbackQualityFallbackChain(MusicSource.QQ, requested).toSet()
     return listOf(
         QqPlaybackCandidate(PlaybackQuality.JYMASTER, "AI00", "flac"),
+        QqPlaybackCandidate(PlaybackQuality.JYMASTER, "RS01", "flac"),
         QqPlaybackCandidate(PlaybackQuality.LOSSLESS, "F000", "flac"),
         QqPlaybackCandidate(PlaybackQuality.HIGH, "M800", "mp3"),
+        QqPlaybackCandidate(PlaybackQuality.HIGH, "O800", "ogg"),
+        QqPlaybackCandidate(PlaybackQuality.HIGH, "O600", "ogg"),
         QqPlaybackCandidate(PlaybackQuality.STANDARD, "M500", "mp3"),
         // AAC remains a proven decoder-compatible fallback for the standard tier. It is not
         // represented as QQ's NAC/TL01 option, which stays disabled until a decoder exists.
@@ -377,9 +383,14 @@ internal fun parseQqPlaybackResponse(
         if (!row.qqVkeyText("ekey").isNullOrBlank()) continue
         val full = url(row, "purl") ?: continue
         if (isQqTrialEchoOfPreview(full, previews)) continue
+        val skippedHigher = entries.asSequence()
+            .map { it.candidate.quality }
+            .filter { playbackQualityRank(MusicSource.QQ, it) > playbackQualityRank(MusicSource.QQ, candidate.quality) }
+            .toSet()
         return RemoteMusicRepository.PlaybackResolution(
             track.copy(remoteStreamUrl = full.toString(), remoteHeaders = emptyMap(), isTrial = false)
-                .withPlaybackQuality(requested, candidate.quality),
+                .withPlaybackQuality(requested, candidate.quality)
+                .mergeEntitlementDeniedQualities(denied = skippedHigher, cleared = setOf(candidate.quality)),
         )
     }
 
@@ -520,6 +531,7 @@ internal fun kugouPlaybackCandidates(
         ),
         PlaybackQuality.HIGH to listOf(
             Triple(exactHash("hq_hash", "HQFileHash", "hash_320", "320hash"), "320", "320"),
+            Triple(exactHash("ogg_320_hash"), "320", "320"),
         ),
         PlaybackQuality.STANDARD to listOf(
             Triple(
@@ -527,6 +539,7 @@ internal fun kugouPlaybackCandidates(
                 "128",
                 "128",
             ),
+            Triple(exactHash("ogg_128_hash"), "128", "128"),
         ),
     )
     // The same media hash can legitimately be requested with a lower compatibility quality. Only
@@ -585,7 +598,7 @@ class ExperimentalMusicProviders @Inject internal constructor(
         playbackVipType: Int? = null,
         allowTokenRefresh: Boolean = true,
     ): RemoteMusicRepository.PlaybackResolution = when (song.source) {
-        MusicSource.QQ -> resolveQq(song, requestedQuality)
+        MusicSource.QQ -> resolveQq(song, requestedQuality, strictQuality = strictQuality)
         MusicSource.KUGOU -> resolveKugou(
             song.copy(title = stripAudioFileExtension(song.title)),
             requestedQuality,
@@ -603,6 +616,7 @@ class ExperimentalMusicProviders @Inject internal constructor(
                 song = song,
                 requestedQuality = requestedQuality,
                 cookie = qishuiCookie,
+                strictQuality = strictQuality,
             ).also { res ->
                 if (res.failureKind == PlaybackFailureKind.SESSION && qishuiCookie != null) {
                     accounts.markSessionExpired(
@@ -660,16 +674,18 @@ class ExperimentalMusicProviders @Inject internal constructor(
     private suspend fun resolveQq(
         song: Song,
         requestedQuality: PlaybackQuality,
+        strictQuality: Boolean = false,
     ): RemoteMusicRepository.PlaybackResolution =
         withContext(Dispatchers.IO) {
             kotlinx.coroutines.withTimeoutOrNull(18_000L) {
-                resolveQqBounded(song, requestedQuality)
+                resolveQqBounded(song, requestedQuality, strictQuality = strictQuality)
             } ?: qqPlaybackFailure(PlaybackFailureKind.TRANSIENT, "QQ 音乐解析超时，请重试")
         }
 
     private suspend fun resolveQqBounded(
         song: Song,
         requestedQuality: PlaybackQuality,
+        strictQuality: Boolean = false,
     ): RemoteMusicRepository.PlaybackResolution {
             val ids = song.qqSongIdentifiers()
             if (ids.mid == null && ids.id == null) {
@@ -700,7 +716,13 @@ class ExperimentalMusicProviders @Inject internal constructor(
                 }
             }
             val guid = (SecureRandom().nextLong().ushr(1) % 9_000_000_000L + 1_000_000_000L).toString()
-            val candidates = qqPlaybackCandidates(requestedQuality)
+            val normalizedRequestedQq = normalizePlaybackQuality(MusicSource.QQ, requestedQuality)
+            val allQqCandidates = qqPlaybackCandidates(normalizedRequestedQq)
+            val candidates = if (strictQuality) {
+                allQqCandidates.filter { it.quality == normalizedRequestedQq }.ifEmpty { allQqCandidates }
+            } else {
+                allQqCandidates
+            }
             val failedHosts = qqPlaybackNodes.failedHosts(track)
 
             data class QqAttemptResult(
@@ -810,7 +832,7 @@ class ExperimentalMusicProviders @Inject internal constructor(
                 }
 
                 val effectiveType = if (songType != 0 && track === song) 0 else songType
-                val nonMasterCandidates = candidates.filterNot { it.quality == PlaybackQuality.JYMASTER }
+                val nonMasterCandidates = candidates.filterNot { it.prefix == "AI00" }
                     .ifEmpty { candidates }
                 val fallbackSteps: List<Pair<QqVkeyProfile, List<QqPlaybackCandidate>>> = if (hasMusicLogin) {
                     listOf(
@@ -820,11 +842,13 @@ class ExperimentalMusicProviders @Inject internal constructor(
                 } else {
                     listOf(QqVkeyProfile.WEB_URL_GET_VKEY to candidates)
                 }
-                val knownVip = hasMusicLogin && accounts.isQqKnownVip()
+                val knownVip = hasMusicLogin && (accounts.isQqKnownVip() || !accounts.isQqVipVerified())
 
                 for ((profile, stepCandidates) in fallbackSteps) {
                     val metFull = isFull(bestResolution) &&
-                        (!knownVip || (bestResolution.song?.resolvedPlaybackQuality?.rank ?: -1) >= requestedQuality.rank)
+                        (!knownVip || (bestResolution.song?.resolvedPlaybackQuality?.let {
+                            playbackQualityRank(MusicSource.QQ, it)
+                        } ?: -1) >= playbackQualityRank(MusicSource.QQ, normalizedRequestedQq))
                     if (metFull || bestResolution.failureKind == PlaybackFailureKind.RATE_LIMIT) break
                     val fallbackResponse = try {
                         postJson(
@@ -887,7 +911,7 @@ class ExperimentalMusicProviders @Inject internal constructor(
                     }
                 }
                 var rs02PreviewUsed = false
-                if (attempt.resolution.song == null &&
+                if (!strictQuality && attempt.resolution.song == null &&
                     attempt.resolution.failureKind != PlaybackFailureKind.SESSION &&
                     attempt.resolution.failureKind != PlaybackFailureKind.RATE_LIMIT
                 ) {
@@ -937,7 +961,18 @@ class ExperimentalMusicProviders @Inject internal constructor(
                     }
                 }
                 val response = attempt.response
-                val resolution = attempt.resolution
+                val rawResolution = attempt.resolution
+                val resolution = if (strictQuality && rawResolution.song != null &&
+                    (rawResolution.song.isTrial ||
+                        normalizePlaybackQuality(MusicSource.QQ, rawResolution.song.resolvedPlaybackQuality ?: PlaybackQuality.STANDARD) != normalizedRequestedQq)
+                ) {
+                    RemoteMusicRepository.PlaybackResolution(
+                        song = null,
+                        message = "当前歌曲暂不提供 QQ 音乐${playbackQualityLongLabel(MusicSource.QQ, normalizedRequestedQq)}",
+                    )
+                } else {
+                    rawResolution
+                }
                 val current = finishQqPlaybackResolution(
                     song, track, resolution, sameCredentials = accounts.cookieOrNull(MusicSource.QQ) == cookie,
                 )
@@ -1088,9 +1123,13 @@ class ExperimentalMusicProviders @Inject internal constructor(
                         return null
                     }
                     val actualQuality = s.resolvedPlaybackQuality
-                    if (actualQuality != null && actualQuality.rank < targetQuality.rank) {
-                        val bestRank = downgradedFallback?.song?.resolvedPlaybackQuality?.rank ?: -1
-                        if (actualQuality.rank > bestRank) downgradedFallback = res
+                    if (actualQuality != null &&
+                        playbackQualityRank(MusicSource.KUGOU, actualQuality) < playbackQualityRank(MusicSource.KUGOU, targetQuality)
+                    ) {
+                        val bestRank = downgradedFallback?.song?.resolvedPlaybackQuality?.let {
+                            playbackQualityRank(MusicSource.KUGOU, it)
+                        } ?: -1
+                        if (playbackQualityRank(MusicSource.KUGOU, actualQuality) > bestRank) downgradedFallback = res
                         return null
                     }
                     return res
@@ -1100,7 +1139,9 @@ class ExperimentalMusicProviders @Inject internal constructor(
                     candidates.forEachIndexed { fallbackIndex, candidate ->
                         val bestDowngraded = downgradedFallback
                         if (bestDowngraded != null && !strictQuality &&
-                            (bestDowngraded.song?.resolvedPlaybackQuality?.rank ?: -1) >= candidate.quality.rank
+                            (bestDowngraded.song?.resolvedPlaybackQuality?.let {
+                                playbackQualityRank(MusicSource.KUGOU, it)
+                            } ?: -1) >= playbackQualityRank(MusicSource.KUGOU, candidate.quality)
                         ) {
                             return bestDowngraded to authExpired
                         }
@@ -1204,7 +1245,9 @@ class ExperimentalMusicProviders @Inject internal constructor(
                 for ((fallbackIndex, candidate) in candidates.withIndex()) {
                     val bestDowngraded = downgradedFallback
                     if (bestDowngraded != null && !strictQuality &&
-                        (bestDowngraded.song?.resolvedPlaybackQuality?.rank ?: -1) >= candidate.quality.rank
+                        (bestDowngraded.song?.resolvedPlaybackQuality?.let {
+                            playbackQualityRank(MusicSource.KUGOU, it)
+                        } ?: -1) >= playbackQualityRank(MusicSource.KUGOU, candidate.quality)
                     ) {
                         return@resolveAttempt bestDowngraded
                     }
@@ -1359,16 +1402,18 @@ class ExperimentalMusicProviders @Inject internal constructor(
         playbackUrl: String,
         requestedQuality: PlaybackQuality,
         candidate: KugouHashCandidate,
+        scopedNode: JsonObject = root,
     ): RemoteMusicRepository.PlaybackResolution {
-        val artwork = findString(root, setOf("img", "image", "album_img", "cover"))
-            ?.replace("{size}", "500")?.let(::https)
-        val isTrial = isKugouTrialResponse(root, song.durationMs)
-        val bitrate = kugouReportedBitrate(root)
-        val resolvedQuality = inferKugouReportedQuality(root, bitrate, candidate)
+        val artwork = findString(scopedNode, setOf("img", "image", "album_img", "cover"))
+            ?: findString(root, setOf("img", "image", "album_img", "cover"))
+        val normalizedArtwork = artwork?.replace("{size}", "500")?.let(::https)
+        val isTrial = isKugouTrialResponse(scopedNode, song.durationMs)
+        val bitrate = kugouReportedBitrate(scopedNode).takeIf { it > 0L } ?: kugouReportedBitrate(root)
+        val resolvedQuality = inferKugouReportedQuality(scopedNode, bitrate, candidate)
         return RemoteMusicRepository.PlaybackResolution(
             song.copy(
                 remoteStreamUrl = playbackUrl,
-                remoteArtworkUrl = artwork ?: song.remoteArtworkUrl,
+                remoteArtworkUrl = normalizedArtwork ?: song.remoteArtworkUrl,
                 isTrial = isTrial,
             ).withPlaybackQuality(
                 requested = requestedQuality,
@@ -1568,9 +1613,11 @@ class ExperimentalMusicProviders @Inject internal constructor(
             .build()
         val root = executeJson(request, cancellationJob)
         val statusOk = (root.long("status") ?: 1L) == 1L && (root.long("error_code") ?: root.long("errcode") ?: 0L) == 0L
-        val playbackUrl = if (statusOk) findUrl(root) else null
+        val playbackMatch = if (statusOk) extractKugouPlaybackMatch(root) else null
+        val playbackUrl = playbackMatch?.first
+        val scopedNode = playbackMatch?.second ?: root
         logKugouQuality(
-            root = root,
+            root = scopedNode,
             requestedQuality = requestedQuality,
             candidate = candidate,
             fallbackIndex = fallbackIndex,
@@ -1585,7 +1632,7 @@ class ExperimentalMusicProviders @Inject internal constructor(
             )
             return null
         }
-        return buildKugouResolution(song, root, playbackUrl, requestedQuality, candidate)
+        return buildKugouResolution(song, root, playbackUrl, requestedQuality, candidate, scopedNode = scopedNode)
     }
 
     /** Extracts playback URL from both v5/url (`data` object/root) and v6/priv_url (`data` array). */
@@ -1638,11 +1685,16 @@ class ExperimentalMusicProviders @Inject internal constructor(
             else -> null
         }
         if (mapped != null) return mapped
-        // Guard against silent tracker downgrade (e.g. requesting FLAC/Viper but receiving 128k MP3).
-        if (ext == "mp3" && bitrate in 1L..192_000L && candidate.quality.rank > PlaybackQuality.STANDARD.rank) {
+        // Guard against silent tracker downgrade across all lossy containers (mp3/m4a/aac/ogg).
+        val lossyExt = ext in setOf("mp3", "m4a", "aac", "ogg")
+        if (lossyExt && bitrate in 1L..192_000L &&
+            playbackQualityRank(MusicSource.KUGOU, candidate.quality) > playbackQualityRank(MusicSource.KUGOU, PlaybackQuality.STANDARD)
+        ) {
             return PlaybackQuality.STANDARD
         }
-        if (ext == "mp3" && bitrate in 240_000L..360_000L && candidate.quality.rank > PlaybackQuality.HIGH.rank) {
+        if (lossyExt && bitrate in 193_000L..400_000L &&
+            playbackQualityRank(MusicSource.KUGOU, candidate.quality) > playbackQualityRank(MusicSource.KUGOU, PlaybackQuality.HIGH)
+        ) {
             return PlaybackQuality.HIGH
         }
         return candidate.quality
@@ -1709,9 +1761,10 @@ class ExperimentalMusicProviders @Inject internal constructor(
 
 /**
  * Pure parser for Kugou v5/url (`data` object/root) and v6/priv_url (`data` array with
- * `info.url` / `relate_goods[*].info.url`).
+ * `info.url` / `relate_goods[*].info.url`). Returns both the playback URL and the exact
+ * JSON object node that owns that URL so metadata/trial detection never bleeds from sibling items.
  */
-internal fun extractKugouPlaybackUrl(element: kotlinx.serialization.json.JsonElement): String? {
+internal fun extractKugouPlaybackMatch(element: kotlinx.serialization.json.JsonElement): Pair<String, JsonObject>? {
     val root = element as? JsonObject ?: return null
     fun pick(container: JsonObject?): String? {
         if (container == null) return null
@@ -1726,18 +1779,20 @@ internal fun extractKugouPlaybackUrl(element: kotlinx.serialization.json.JsonEle
                 }?.replace("\\/", "/")?.takeIf { it.startsWith("http://") || it.startsWith("https://") }
             }
     }
-    pick(root)?.let { return it }
+    pick(root)?.let { return it to root }
     when (val data = root["data"]) {
-        is JsonObject -> pick(data)?.let { return it }
+        is JsonObject -> pick(data)?.let { return it to data }
         is JsonArray -> {
             for (entry in data) {
                 val obj = entry as? JsonObject ?: continue
-                pick(obj)?.let { return it }
-                pick(obj["info"] as? JsonObject)?.let { return it }
+                pick(obj)?.let { return it to obj }
+                val info = obj["info"] as? JsonObject
+                pick(info)?.let { return it to obj }
                 (obj["relate_goods"] as? JsonArray)?.forEach { related ->
                     val relObj = related as? JsonObject ?: return@forEach
-                    pick(relObj)?.let { return it }
-                    pick(relObj["info"] as? JsonObject)?.let { return it }
+                    pick(relObj)?.let { return it to relObj }
+                    val relInfo = relObj["info"] as? JsonObject
+                    pick(relInfo)?.let { return it to relObj }
                 }
             }
         }
@@ -1745,6 +1800,9 @@ internal fun extractKugouPlaybackUrl(element: kotlinx.serialization.json.JsonEle
     }
     return null
 }
+
+internal fun extractKugouPlaybackUrl(element: kotlinx.serialization.json.JsonElement): String? =
+    extractKugouPlaybackMatch(element)?.first
 
 /**
  * Detects Kugou 60-second trial clips across `v5/url`, `h5_v5`, `v6/priv_url`, and legacy

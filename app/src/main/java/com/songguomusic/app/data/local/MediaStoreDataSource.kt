@@ -14,6 +14,8 @@ import javax.inject.Singleton
 
 internal const val MEDIA_STORE_ARTIST_ID = "mediaStoreArtistId"
 internal const val MEDIA_STORE_ALBUM_ARTIST = "mediaStoreAlbumArtist"
+internal const val MEDIA_STORE_MIME_TYPE = "local_mime_type"
+internal const val MEDIA_STORE_BITRATE_BPS = "local_bitrate_bps"
 
 internal fun String?.mediaStoreTag(): String? =
     this?.trim()?.takeUnless { it.isEmpty() || it.equals("<unknown>", ignoreCase = true) }
@@ -31,11 +33,15 @@ internal fun mediaStoreSongProjection(sdk: Int): Array<String> = buildList {
     add(MediaStore.Audio.Media.DATE_ADDED)
     add(MediaStore.Audio.Media.TRACK)
     add(MediaStore.Audio.Media.SIZE)
+    add(MediaStore.Audio.Media.MIME_TYPE)
     if (sdk >= Build.VERSION_CODES.Q) {
         add(MediaStore.Audio.Media.VOLUME_NAME)
         add(MediaStore.Audio.Media.RELATIVE_PATH)
     }
-    if (sdk >= Build.VERSION_CODES.R) add(MediaStore.Audio.Media.ALBUM_ARTIST)
+    if (sdk >= Build.VERSION_CODES.R) {
+        add(MediaStore.Audio.Media.ALBUM_ARTIST)
+        add(MediaStore.Audio.Media.BITRATE)
+    }
 }.toTypedArray()
 
 internal fun mediaStoreSongSelection(sdk: Int): String = buildList {
@@ -77,6 +83,10 @@ class MediaStoreDataSource @Inject constructor(
                 val dateCol = cursor.getColumnIndexOrThrow(MediaStore.Audio.Media.DATE_ADDED)
                 val trackCol = cursor.getColumnIndexOrThrow(MediaStore.Audio.Media.TRACK)
                 val sizeCol = cursor.getColumnIndexOrThrow(MediaStore.Audio.Media.SIZE)
+                val mimeCol = cursor.getColumnIndex(MediaStore.Audio.Media.MIME_TYPE)
+                val bitrateCol = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                    cursor.getColumnIndex(MediaStore.Audio.Media.BITRATE)
+                } else -1
                 val volumeCol = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) cursor.getColumnIndex(MediaStore.Audio.Media.VOLUME_NAME) else -1
                 val relativeCol = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) cursor.getColumnIndex(MediaStore.Audio.Media.RELATIVE_PATH) else -1
                 while (cursor.moveToNext()) {
@@ -86,6 +96,8 @@ class MediaStoreDataSource @Inject constructor(
                     val path = cursor.getString(dataCol)
                     val artistId = if (cursor.isNull(artistIdCol)) 0L else cursor.getLong(artistIdCol)
                     val albumArtist = if (albumArtistCol >= 0) cursor.getString(albumArtistCol).mediaStoreTag() else null
+                    val mimeType = if (mimeCol >= 0 && !cursor.isNull(mimeCol)) cursor.getString(mimeCol)?.trim()?.takeIf { it.isNotEmpty() } else null
+                    val bitrateBps = if (bitrateCol >= 0 && !cursor.isNull(bitrateCol)) cursor.getLong(bitrateCol).takeIf { it > 0L } else null
                     val song = Song(
                         id = id,
                         title = cursor.getString(titleCol).mediaStoreTag()
@@ -101,6 +113,8 @@ class MediaStoreDataSource @Inject constructor(
                         platformData = buildMap {
                             if (artistId > 0) put(MEDIA_STORE_ARTIST_ID, artistId.toString())
                             if (albumArtist != null) put(MEDIA_STORE_ALBUM_ARTIST, albumArtist)
+                            if (mimeType != null) put(MEDIA_STORE_MIME_TYPE, mimeType)
+                            if (bitrateBps != null) put(MEDIA_STORE_BITRATE_BPS, bitrateBps.toString())
                         },
                     )
                     entries += LocalAudioEntry(

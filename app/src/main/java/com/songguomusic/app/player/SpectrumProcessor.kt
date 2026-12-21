@@ -65,6 +65,37 @@ class SpectrumProcessor : BaseAudioProcessor() {
         inputTimeUs = if (timeUs == C.TIME_UNSET) Long.MIN_VALUE else timeUs
         inputTimeBytePosition = streamBytePosition
     }
+
+    /**
+     * Zero-copy upstream PCM tap used by [AudiophileDspAudioSink] ahead of [DefaultAudioSink].
+     * Supports 16/24/32-bit integer and 32-bit Float PCM without needing an AudioProcessor memcpy,
+     * keeping visualizers & Emily particles alive even when `enableFloatOutput = true`.
+     */
+    internal fun offerUpstreamPcm(
+        buffer: ByteBuffer,
+        sampleRate: Int,
+        channelCount: Int,
+        pcmEncoding: Int,
+        presentationTimeUs: Long,
+    ) {
+        val size = buffer.remaining()
+        if (size <= 0) return
+        val active = worker
+        if (active != null && hasConsumers()) {
+            val encoding = when (pcmEncoding) {
+                C.ENCODING_PCM_16BIT -> VisualPcmEncoding.PCM_16
+                C.ENCODING_PCM_24BIT -> VisualPcmEncoding.PCM_24
+                C.ENCODING_PCM_32BIT -> VisualPcmEncoding.PCM_32
+                C.ENCODING_PCM_FLOAT -> VisualPcmEncoding.PCM_FLOAT
+                else -> null
+            }
+            if (encoding != null && sampleRate > 0 && channelCount in 1..32) {
+                val timeUs = if (presentationTimeUs == C.TIME_UNSET) Long.MIN_VALUE else presentationTimeUs
+                active.offer(buffer, streamBytePosition, generation.get(), sampleRate, channelCount, encoding, timeUs)
+            }
+        }
+        streamBytePosition += size
+    }
     internal fun presentationClockEpoch(): Long = generation.get()
     internal fun updatePresentationPosition(
         timeUs: Long,

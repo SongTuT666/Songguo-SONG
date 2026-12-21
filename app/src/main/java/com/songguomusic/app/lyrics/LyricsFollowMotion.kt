@@ -256,7 +256,9 @@ internal class LyricsFollowMotion {
         fun updateRowOffsets(frameNanos: Long) {
             if (trail == null || lastTarget != index) return
             val start = firstFrame ?: frameNanos.also { firstFrame = it }
-            val carry = 1f - ((frameNanos - start).toFloat() / releaseNanos).coerceIn(0f, 1f)
+            val t = ((frameNanos - start).toFloat() / releaseNanos).coerceIn(0f, 1f)
+            // Smooth quadratic release removes velocity corner when consecutive lines interrupt mid-wave.
+            val carry = (1f - t) * (1f - t)
             trail.record(frameNanos, traveled)
             activeFirstIndex = firstRow
             activeOffsetCount = slotCount

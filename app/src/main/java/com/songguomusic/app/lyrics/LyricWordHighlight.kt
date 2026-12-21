@@ -16,6 +16,7 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.drawWithCache
+import androidx.compose.ui.draw.drawWithContent
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.CompositingStrategy
@@ -32,6 +33,7 @@ import androidx.compose.ui.text.style.ResolvedTextDirection
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.songguomusic.app.data.model.LyricLine
+import com.songguomusic.app.data.model.LyricRubySpan
 import com.songguomusic.app.data.model.LyricTimingSource
 import com.songguomusic.app.data.model.LyricWord
 import com.songguomusic.app.ui.motion.LocalSongMotion
@@ -52,6 +54,7 @@ internal fun WordTimedLyricText(
     singEndMs: Long? = null,
     enhanced: Boolean = true,
     preparation: LyricPreparation? = null,
+    singleLine: Boolean = false,
     onWrappedWords: ((TextLayoutResult, List<LyricWord>) -> Unit)? = null,
 ) {
     val position = rememberUpdatedState(lyricPositionMs)
@@ -68,10 +71,38 @@ internal fun WordTimedLyricText(
         val weight = animateFloatAsState(
             if (active && motion) 1f else 0f, motionSpec.optical(180), label = "wholeLineLight",
         )
+        val lineOnlyLayout = remember(line.text, line.rubySpans) { mutableStateOf<TextLayoutResult?>(null) }
+        val rubyOverlay = if (line.rubySpans.isNotEmpty()) {
+            remember(line.rubySpans, ink, style.fontSize) {
+                Modifier.drawWithCache {
+                    val fontSizePx = style.fontSize.toPx()
+                    val rubyPaint = createLyricRubyPaint(ink, fontSizePx, density)
+                    onDrawWithContent {
+                        drawContent()
+                        lineOnlyLayout.value?.let { result ->
+                            drawLyricRubyAnnotations(
+                                canvas = drawContext.canvas.nativeCanvas,
+                                layout = result,
+                                rubySpans = line.rubySpans,
+                                paint = rubyPaint,
+                                baseAlpha = ink.alpha,
+                                fontSizePx = fontSizePx,
+                                gapPx = 1.5.dp.toPx(),
+                            )
+                        }
+                    }
+                }
+            }
+        } else Modifier
         val marked = if (active) modifier.testTag("lyrics_line_timed_line") else modifier
         Text(
             text = line.text, style = style, color = ink,
-            onTextLayout = onWrappedWords?.let { report -> { result -> report(result, emptyList()) } },
+            maxLines = if (singleLine) 1 else Int.MAX_VALUE,
+            softWrap = !singleLine,
+            onTextLayout = { result ->
+                lineOnlyLayout.value = result
+                onWrappedWords?.invoke(result, emptyList())
+            },
             modifier = marked.graphicsLayer {
                 val blend = weight.value
                 val light = if (active && motion) {
@@ -80,7 +111,7 @@ internal fun WordTimedLyricText(
                 } else LYRIC_REST_LIGHT
                 alpha = lyricLineBlend(blend, light)
                 compositingStrategy = CompositingStrategy.ModulateAlpha
-            },
+            }.then(rubyOverlay),
         )
         return
     }
@@ -105,8 +136,8 @@ internal fun WordTimedLyricText(
                 val result = layout.value ?: return@LaunchedEffect
                 if (singStartMs - currentPosMs() < 55L || result.size.width.toLong() * result.size.height > 2_097_152L)
                     return@LaunchedEffect
-                val glowRadiusDp = if (line.isBackground) 2.6.dp else 4.0.dp
-                val maxLiftDp = if (line.isBackground) 1.6.dp else 3.2.dp
+                val glowRadiusDp = if (line.isBackground) 2.8.dp else 4.4.dp
+                val maxLiftDp = if (line.isBackground) 1.8.dp else 3.6.dp
                 with(density) {
                     holder.prepare(result, words, ink, 11.5.dp.toPx(), glowRadiusDp.toPx(), maxLiftDp.toPx()) { layout.value === result }
                 }
@@ -115,11 +146,14 @@ internal fun WordTimedLyricText(
         holder
     } else null
     val highlight = if (active && cache != null) {
-        remember(cache, singStartMs, singEndMs, line.isBackground) {
+        remember(cache, singStartMs, singEndMs, line.isBackground, line.rubySpans, style.fontSize) {
             Modifier.testTag("lyrics_word_timed_line").drawWithCache {
                 val featherPx = 11.5.dp.toPx()
-                val radiusPx = (if (line.isBackground) 2.6.dp else 4.0.dp).toPx()
-                val liftPx = (if (line.isBackground) 1.6.dp else 3.2.dp).toPx()
+                val radiusPx = (if (line.isBackground) 2.8.dp else 4.4.dp).toPx()
+                val liftPx = (if (line.isBackground) 1.8.dp else 3.6.dp).toPx()
+                val fontSizePx = style.fontSize.toPx()
+                val rubyGapPx = 1.5.dp.toPx()
+                val rubyPaint = if (line.rubySpans.isNotEmpty()) createLyricRubyPaint(ink, fontSizePx, density) else null
                 val cachedLayout = layout.value
                 val cachedRenderer = cachedLayout?.let { cache.renderer(it, words, ink, featherPx, radiusPx, liftPx) }
                 onDrawWithContent {
@@ -141,6 +175,43 @@ internal fun WordTimedLyricText(
                         val alpha = if (animate) lyricLineLight(now, singStartMs, singEndMs, strength) else 1f
                         drawText(result, color = ink.copy(alpha = ink.alpha * alpha))
                     }
+                    if (rubyPaint != null && line.rubySpans.isNotEmpty()) {
+                        drawLyricRubyAnnotations(
+                            canvas = drawContext.canvas.nativeCanvas,
+                            layout = result,
+                            rubySpans = line.rubySpans,
+                            paint = rubyPaint,
+                            baseAlpha = ink.alpha,
+                            fontSizePx = fontSizePx,
+                            gapPx = rubyGapPx,
+                            words = words,
+                            nowMs = now,
+                            enhanced = animate,
+                            liftPx = liftPx,
+                        )
+                    }
+                }
+            }
+        }
+    } else if (line.rubySpans.isNotEmpty()) {
+        remember(line.rubySpans, ink, style.fontSize) {
+            Modifier.drawWithCache {
+                val fontSizePx = style.fontSize.toPx()
+                val rubyGapPx = 1.5.dp.toPx()
+                val rubyPaint = createLyricRubyPaint(ink, fontSizePx, density)
+                onDrawWithContent {
+                    drawContent()
+                    layout.value?.let { result ->
+                        drawLyricRubyAnnotations(
+                            canvas = drawContext.canvas.nativeCanvas,
+                            layout = result,
+                            rubySpans = line.rubySpans,
+                            paint = rubyPaint,
+                            baseAlpha = ink.alpha,
+                            fontSizePx = fontSizePx,
+                            gapPx = rubyGapPx,
+                        )
+                    }
                 }
             }
         }
@@ -149,12 +220,108 @@ internal fun WordTimedLyricText(
         text = line.text,
         style = style,
         color = ink,
+        maxLines = if (singleLine) 1 else Int.MAX_VALUE,
+        softWrap = !singleLine,
         modifier = modifier.then(highlight),
         onTextLayout = {
             layout.value = it
             onWrappedWords?.invoke(it, words)
         },
     )
+}
+
+private fun createLyricRubyPaint(ink: Color, fontSizePx: Float, density: Float): android.graphics.Paint =
+    android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG or android.graphics.Paint.SUBPIXEL_TEXT_FLAG).apply {
+        color = ink.copy(alpha = (ink.alpha * 0.84f).coerceIn(0f, 1f)).toArgb()
+        textSize = (fontSizePx * 0.36f).coerceIn(9.5f * density, 15.5f * density)
+        textAlign = android.graphics.Paint.Align.CENTER
+        typeface = android.graphics.Typeface.create(android.graphics.Typeface.DEFAULT, android.graphics.Typeface.BOLD)
+    }
+
+/**
+ * Computes synchronized illumination alpha (0.42..1.00) and buoyant lift ratio (0..1) for a
+ * TTML Ruby annotation from its overlapping [LyricWord] cues so furigana illuminates and floats
+ * in lockstep with the sung Kanji underneath.
+ */
+internal fun computeRubyWordHighlight(
+    span: LyricRubySpan,
+    words: List<LyricWord>,
+    nowMs: Double,
+    enhanced: Boolean,
+): Pair<Float, Float> {
+    if (words.isEmpty()) return 0.84f to 0f
+    var startMs = Long.MAX_VALUE
+    var endMs = Long.MIN_VALUE
+    var matched = 0
+    for (word in words) {
+        if (word.endChar > span.startChar && word.startChar < span.endChar) {
+            if (word.timeMs < startMs) startMs = word.timeMs
+            val wEnd = word.timeMs + word.durationMs.coerceAtLeast(1L)
+            if (wEnd > endMs) endMs = wEnd
+            matched++
+        }
+    }
+    if (matched == 0 || startMs == Long.MAX_VALUE || endMs <= startMs) return 0.84f to 0f
+    val durMs = (endMs - startMs).coerceAtLeast(1L)
+    val syntheticWord = LyricWord(span.text, startMs, durMs, 0, span.text.length)
+    val dt = nowMs - startMs
+    if (dt <= 0.0) return 0.42f to 0f
+    if (dt < durMs) {
+        val cov = lyricWordExpressiveCoverage(syntheticWord, nowMs, singleGlyphOnset = 0)
+        val alpha = (0.42f + 0.58f * cov).coerceIn(0.42f, 1.00f)
+        val lift = if (!enhanced) 0f else {
+            val rise = (dt / minOf(150.0, maxOf(40.0, durMs * 0.42))).toFloat().coerceIn(0f, 1f)
+            val smoothRise = rise * rise * (3f - 2f * rise)
+            val tier = if (durMs >= 320L) 1f else 0.68f
+            smoothRise * tier
+        }
+        return alpha to lift
+    }
+    val tail = if (enhanced) lyricWordPostReleaseTail(syntheticWord, nowMs) else 0f
+    val tier = if (durMs >= 320L) 0.88f else 0.58f
+    return 1.00f to (tail * tier)
+}
+
+private fun drawLyricRubyAnnotations(
+    canvas: android.graphics.Canvas,
+    layout: TextLayoutResult,
+    rubySpans: List<LyricRubySpan>,
+    paint: android.graphics.Paint,
+    baseAlpha: Float,
+    fontSizePx: Float,
+    gapPx: Float,
+    words: List<LyricWord> = emptyList(),
+    nowMs: Double? = null,
+    enhanced: Boolean = false,
+    liftPx: Float = 0f,
+) {
+    val textLen = layout.layoutInput.text.length
+    if (textLen <= 0 || layout.lineCount <= 0) return
+    val layoutWidth = layout.size.width.toFloat().coerceAtLeast(1f)
+    for (span in rubySpans) {
+        if (span.text.isBlank()) continue
+        val start = span.startChar.coerceIn(0, textLen - 1)
+        val end = (span.endChar - 1).coerceIn(start, textLen - 1)
+        val row = layout.getLineForOffset(start)
+        val rowEnd = (layout.getLineEnd(row, visibleEnd = true) - 1).coerceIn(start, end)
+        val startBox = layout.getBoundingBox(start)
+        val endBox = layout.getBoundingBox(rowEnd)
+        val halfW = paint.measureText(span.text) * 0.5f
+        val rawCenterX = (minOf(startBox.left, endBox.left) + maxOf(startBox.right, endBox.right)) * 0.5f
+        val centerX = if (halfW * 2f < layoutWidth) {
+            rawCenterX.coerceIn(halfW, layoutWidth - halfW)
+        } else {
+            layoutWidth * 0.5f
+        }
+        val (alphaFactor, liftFactor) = if (nowMs != null && words.isNotEmpty()) {
+            computeRubyWordHighlight(span, words, nowMs, enhanced)
+        } else {
+            0.84f to 0f
+        }
+        paint.alpha = (baseAlpha * alphaFactor * 255f).toInt().coerceIn(0, 255)
+        val baselineY = layout.getLineBaseline(row) - fontSizePx * 0.94f - gapPx - liftPx * 0.82f * liftFactor
+        canvas.drawText(span.text, centerX, baselineY, paint)
+    }
 }
 
 private val lyricGrapheme = Regex("\\X")

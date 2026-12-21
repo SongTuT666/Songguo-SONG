@@ -23,10 +23,11 @@ import androidx.compose.ui.unit.dp
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import com.songguomusic.app.data.model.CatalogArtist
-import com.songguomusic.app.data.model.MusicSource
 import com.songguomusic.app.data.model.Song
 import com.songguomusic.app.data.remote.catalog.CatalogLoadException
 import com.songguomusic.app.data.remote.catalog.MusicCatalogRepository
+import com.songguomusic.app.data.remote.catalog.hasCompleteEmbeddedCatalogArtists
+import com.songguomusic.app.data.remote.catalog.isMissingCatalogArtistPortrait
 import com.songguomusic.app.data.remote.catalog.knownCatalogReferences
 import com.songguomusic.app.ui.components.ArtworkImage
 import com.songguomusic.app.ui.components.LiquidGlassDialogFrame
@@ -66,26 +67,10 @@ class CatalogArtistPickerViewModel @Inject constructor(private val repository: M
     internal fun viewArtists(song: Song, requestScope: CoroutineScope) {
         dismiss()
         val known = song.knownCatalogReferences().artists
-        if (known.isNotEmpty() && (song.source != MusicSource.KUGOU || song.platformData["catalog_artists_complete"] == "true")) {
+        if (song.hasCompleteEmbeddedCatalogArtists(known)) {
             state.value = CatalogArtistPickerState(song, known, showPicker = known.size > 1)
             if (known.size > 1) {
-                val token = generation
-                // Embedded references identify the artists but may omit portraits. Keep
-                // the picker usable while the repository enriches these same real IDs.
-                job = requestScope.launch {
-                    try {
-                        val portraits = repository.resolveSongArtists(song).associateBy(CatalogArtist::stableKey)
-                        if (generation == token && state.value.song?.stableKey == song.stableKey && state.value.showPicker) {
-                            state.value = state.value.copy(artists = state.value.artists.map { artist ->
-                                artist.copy(artworkUrl = portraits[artist.stableKey]?.artworkUrl ?: artist.artworkUrl)
-                            })
-                        }
-                    } catch (cancelled: CancellationException) {
-                        throw cancelled
-                    } catch (_: Exception) {
-                        // Portraits are optional; keep verified choices available on failure.
-                    }
-                }
+                launchPortraitEnrichment(song, known, generation, requestScope)
             }
             return
         }
@@ -95,14 +80,44 @@ class CatalogArtistPickerViewModel @Inject constructor(private val repository: M
         state.value = CatalogArtistPickerState(song = song, loading = true)
         job = requestScope.launch {
             try {
-                val artists = repository.resolveSongArtists(song)
+                val artists = repository.resolveSongArtists(song, enrichPortraits = false)
                 if (artists.isEmpty()) throw CatalogLoadException("这首歌曲暂未提供可查看的歌手")
-                if (generation == token) state.value = CatalogArtistPickerState(song, artists, showPicker = artists.size > 1)
+                if (generation == token) {
+                    state.value = CatalogArtistPickerState(song, artists, showPicker = artists.size > 1)
+                    if (artists.size > 1) {
+                        launchPortraitEnrichment(song, artists, token, requestScope)
+                    }
+                }
             } catch (cancelled: CancellationException) {
                 throw cancelled
             } catch (error: Exception) {
                 if (generation == token) state.value = CatalogArtistPickerState(song = song,
                     error = (error as? CatalogLoadException)?.message ?: "歌手资料加载失败，请检查网络后重试", showPicker = true)
+            }
+        }
+    }
+
+    private fun launchPortraitEnrichment(
+        song: Song,
+        artists: List<CatalogArtist>,
+        token: Int,
+        requestScope: CoroutineScope,
+    ) {
+        if (artists.none { isMissingCatalogArtistPortrait(it.source, it.artworkUrl) }) return
+        // Embedded/resolved references identify the artists but may omit portraits. Keep
+        // the picker immediately usable while the repository enriches these same real IDs.
+        job = requestScope.launch {
+            try {
+                val portraits = repository.enrichSongArtistPortraits(artists).associateBy(CatalogArtist::stableKey)
+                if (generation == token && state.value.song?.stableKey == song.stableKey && state.value.showPicker) {
+                    state.value = state.value.copy(artists = state.value.artists.map { artist ->
+                        artist.copy(artworkUrl = portraits[artist.stableKey]?.artworkUrl ?: artist.artworkUrl)
+                    })
+                }
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (_: Exception) {
+                // Portraits are optional; keep verified choices available on failure.
             }
         }
     }

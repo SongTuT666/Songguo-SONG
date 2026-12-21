@@ -2,12 +2,14 @@ package com.songguomusic.app.lyrics
 
 import com.songguomusic.app.data.model.LyricDocument
 import com.songguomusic.app.data.model.LyricLine
+import com.songguomusic.app.data.model.LyricRubySpan
 import com.songguomusic.app.data.model.LyricTimingSource
 import com.songguomusic.app.data.model.LyricWord
 import com.songguomusic.app.data.remote.isPlaceholderLyricLine
 import com.songguomusic.app.lyrics.alignment.AlignedPage
 import com.songguomusic.app.visual.emily.SongVocalCurve
 import java.lang.Character.UnicodeScript
+import java.util.Locale
 import kotlin.math.abs
 import kotlin.math.ln
 import kotlin.math.roundToInt
@@ -131,7 +133,7 @@ internal object VocalGuidedWordTiming {
         curve: SongVocalCurve?,
         trackDurationMs: Long,
     ): LyricLine? {
-        val tokens = tokenizeProsodic(line.text)
+        val tokens = tokenizeProsodic(line.text, line.rubySpans)
         if (tokens.isEmpty()) return null
 
         val startMs = line.timeMs
@@ -588,11 +590,67 @@ internal object VocalGuidedWordTiming {
         return AcousticLineProfile(activeStart, activeEnd, rawNorm, segOnset, segSustain)
     }
 
-    private fun tokenizeProsodic(text: String): List<ProsodicToken> {
+    private val englishFunctionWords = setOf(
+        "a", "an", "the", "to", "of", "in", "on", "at", "by", "for", "and", "or", "but",
+        "is", "are", "was", "were", "be", "been", "it", "its", "that", "as", "with", "from",
+        "this", "into", "than", "then", "so", "if", "my", "your", "our", "his", "her", "their",
+    )
+
+    private fun isJapaneseSmallYoon(ch: Char): Boolean = ch in "ゃゅょぁぃぅぇぉゎャュョァィゥェォヮ"
+    private fun isJapaneseSokuon(ch: Char): Boolean = ch == 'っ' || ch == 'ッ'
+    private fun isJapaneseLongMark(ch: Char): Boolean = ch == 'ー'
+    private fun isJapaneseNasalMora(ch: Char): Boolean = ch == 'ん' || ch == 'ン'
+
+    private fun countRubyMorae(ruby: String): Float {
+        var morae = 0f
+        for (ch in ruby) {
+            when {
+                ch.isWhitespace() -> Unit
+                isJapaneseSmallYoon(ch) -> morae += 0.05f
+                isJapaneseSokuon(ch) -> morae += 0.55f
+                isJapaneseLongMark(ch) -> morae += 0.85f
+                isJapaneseNasalMora(ch) -> morae += 0.85f
+                else -> morae += 1.0f
+            }
+        }
+        return morae.coerceAtLeast(1.0f)
+    }
+
+    private fun hangulSyllableWeight(code: Int): Float {
+        val s = code - 0xAC00
+        val medial = (s % 588) / 28
+        val tail = s % 28
+        // Compound diphthongs (wa, wae, oe, wo, we, wi, ui) carry slight glide length.
+        val diphthongBonus = if (medial in setOf(9, 10, 11, 14, 15, 16, 19)) 0.08f else 0f
+        val codaWeight = when (tail) {
+            0 -> 0.94f // open syllable
+            4, 8, 16, 21 -> 1.18f // resonant nasal/liquid batchim (ㄴ, ㄹ, ㅁ, ㅇ)
+            else -> 1.08f // obstruent batchim
+        }
+        return codaWeight + diphthongBonus
+    }
+
+    private fun tokenizeProsodic(
+        text: String,
+        rubySpans: List<LyricRubySpan> = emptyList(),
+    ): List<ProsodicToken> {
         val raw = ArrayList<ProsodicToken>()
         var wordStart = -1
         var wordEnd = -1
         var consecutiveSpaces = 0
+
+        // Precompute ruby-derived mora weight per Kanji char when TTML furigana is present.
+        val rubyCharWeight = if (rubySpans.isEmpty()) null else {
+            FloatArray(text.length) { 0f }.also { weights ->
+                for (span in rubySpans) {
+                    val s = span.startChar.coerceIn(0, text.length)
+                    val e = span.endChar.coerceIn(s, text.length)
+                    val baseLen = (e - s).coerceAtLeast(1)
+                    val perChar = (countRubyMorae(span.text) / baseLen).coerceIn(0.85f, 2.4f)
+                    for (idx in s until e) weights[idx] = perChar
+                }
+            }
+        }
 
         fun flushWord() {
             if (wordStart >= 0 && wordEnd > wordStart) {
@@ -616,6 +674,8 @@ internal object VocalGuidedWordTiming {
             val start = match.range.first
             val end = match.range.last + 1
             val code = text.codePointAt(start)
+            val ch = if (code <= 0xFFFF) code.toChar() else '\u0000'
+            val script = UnicodeScript.of(code)
             when {
                 Character.isWhitespace(code) || Character.isSpaceChar(code) -> {
                     flushWord()
@@ -624,10 +684,53 @@ internal object VocalGuidedWordTiming {
                         applyInterClausePause(0.85f)
                     }
                 }
-                UnicodeScript.of(code) in eastAsianScripts -> {
+                isJapaneseLongMark(ch) -> {
                     flushWord()
                     consecutiveSpaces = 0
-                    raw += ProsodicToken(start, end, 1.0f)
+                    if (raw.isNotEmpty() && raw.last().end == start) {
+                        val last = raw.last()
+                        raw[raw.lastIndex] = last.copy(end = end, weight = last.weight + 0.78f)
+                    } else {
+                        raw += ProsodicToken(start, end, 0.85f)
+                    }
+                }
+                isJapaneseSmallYoon(ch) -> {
+                    flushWord()
+                    consecutiveSpaces = 0
+                    if (raw.isNotEmpty() && raw.last().end == start) {
+                        // Attach small yōon glide (ゃ/ゅ/ょ/ぁ/ぃ/ぅ/ぇ/ぉ) to its preceding mora so "しゃ" stays 1 cue.
+                        val last = raw.last()
+                        raw[raw.lastIndex] = last.copy(end = end, weight = last.weight + 0.08f)
+                    } else {
+                        raw += ProsodicToken(start, end, 0.85f)
+                    }
+                }
+                isJapaneseSokuon(ch) -> {
+                    flushWord()
+                    consecutiveSpaces = 0
+                    if (raw.isNotEmpty() && raw.last().end == start) {
+                        // Geminate sokuon (っ/ッ) acts as a crisp pre-plosive hold rather than a separate vowel attack.
+                        val last = raw.last()
+                        raw[raw.lastIndex] = last.copy(
+                            end = end,
+                            weight = last.weight + 0.36f,
+                            pauseAfterWeight = maxOf(last.pauseAfterWeight, 0.16f),
+                        )
+                    } else {
+                        raw += ProsodicToken(start, end, 0.45f)
+                    }
+                }
+                script in eastAsianScripts -> {
+                    flushWord()
+                    consecutiveSpaces = 0
+                    val weight = when {
+                        rubyCharWeight != null && start in rubyCharWeight.indices && rubyCharWeight[start] > 0f ->
+                            rubyCharWeight[start]
+                        code in 0xAC00..0xD7A3 -> hangulSyllableWeight(code)
+                        isJapaneseNasalMora(ch) -> 0.84f
+                        else -> 1.0f
+                    }
+                    raw += ProsodicToken(start, end, weight)
                 }
                 Character.isLetterOrDigit(code) -> {
                     consecutiveSpaces = 0
@@ -691,20 +794,36 @@ internal object VocalGuidedWordTiming {
         return raw
     }
 
-    private fun latinWordWeight(word: String): Float {
+    internal fun latinWordWeight(word: String): Float {
+        val lowerWord = word.lowercase(Locale.ROOT).trim('\'', '’', '-')
+        if (lowerWord.isEmpty()) return 0.85f
         var syllables = 0
         var prevVowel = false
-        for (ch in word) {
-            val lower = ch.lowercaseChar()
-            val vowel = lower in "aeiouy"
+        for (ch in lowerWord) {
+            val vowel = ch in "aeiouy"
             if (vowel && !prevVowel) syllables++
             prevVowel = vowel
         }
-        if (word.length > 2 && word.endsWith('e', ignoreCase = true) && syllables > 1) {
+        val endsWithSyllabicLe = lowerWord.length >= 4 &&
+            lowerWord.endsWith("le") &&
+            lowerWord[lowerWord.length - 3] !in "aeiouy"
+        if (lowerWord.length > 2 && lowerWord.endsWith('e') && !endsWithSyllabicLe && syllables > 1) {
             syllables--
         }
+        // Silent past-tense "-ed" (e.g. "walked", "loved") except after t/d ("wanted", "needed").
+        if (lowerWord.length > 3 && lowerWord.endsWith("ed") && syllables > 1) {
+            val beforeEd = lowerWord[lowerWord.length - 3]
+            if (beforeEd !in "td" && beforeEd !in "aeiouy") {
+                syllables--
+            }
+        }
         val effectiveSyllables = syllables.coerceAtLeast(1)
-        return (effectiveSyllables * 0.92f + word.length * 0.08f).coerceIn(0.95f, 4.8f)
+        val base = (effectiveSyllables * 0.92f + lowerWord.length * 0.08f).coerceIn(0.95f, 4.8f)
+        return if (lowerWord in englishFunctionWords) {
+            (base * 0.76f).coerceAtLeast(0.66f)
+        } else {
+            base
+        }
     }
 
     private fun isClausePausePunctuation(code: Int): Boolean = when (code.toChar()) {

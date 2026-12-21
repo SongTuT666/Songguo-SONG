@@ -16,6 +16,7 @@ import androidx.compose.ui.graphics.drawscope.CanvasDrawScope
 import androidx.compose.ui.graphics.toArgb
 import androidx.compose.ui.text.TextLayoutResult
 import androidx.compose.ui.text.drawText
+import androidx.compose.ui.text.font.FontStyle
 import com.songguomusic.app.data.model.LyricWord
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
@@ -41,6 +42,7 @@ internal class LyricGlyphs(
     val maxWordEndMs: Double,
     val coversAllInk: Boolean,
     val liftPx: Float = 0f,
+    val overhangPadPx: Int = 0,
 )
 
 // Keep at most one pending blur on a worker. The UI still owns the original
@@ -136,6 +138,11 @@ private fun lyricInkMask(
         it.word.timeMs.toDouble() + it.word.durationMs.toDouble() + lyricWordTailMs(it.word.durationMs).toDouble()
     } ?: 0.0
     val coversAllInk = wordsCoverAllInk(layout.layoutInput.text.text, words)
+    val overhangPadPx = if (layout.layoutInput.style.fontStyle == FontStyle.Italic) {
+        maxOf(6, (lineHeight * 0.24f).roundToInt()).coerceAtMost(18)
+    } else {
+        maxOf(2, (lineHeight * 0.06f).roundToInt()).coerceAtMost(6)
+    }
     return {
         val glow: Bitmap?
         val glowLeft: Float
@@ -184,6 +191,7 @@ private fun lyricInkMask(
                 maxWordEndMs = maxWordEndMs,
                 coversAllInk = coversAllInk,
                 liftPx = liftPx,
+                overhangPadPx = overhangPadPx,
             ),
             cues,
             feather,

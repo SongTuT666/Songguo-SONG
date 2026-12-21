@@ -158,14 +158,20 @@ class MusicCatalogRepository internal constructor(
         }.songs)
     }
 
-    suspend fun resolveSongArtists(song: Song): List<CatalogArtist> {
+    suspend fun resolveSongArtists(song: Song, enrichPortraits: Boolean = true): List<CatalogArtist> {
         val embedded = song.knownCatalogReferences()
-        if (embedded.artists.isNotEmpty() &&
-            (song.source != MusicSource.KUGOU || song.platformData["catalog_artists_complete"] == "true")
-        ) return enrichArtistPortraits(embedded.artists)
+        if (song.hasCompleteEmbeddedCatalogArtists(embedded.artists)) {
+            return if (enrichPortraits) enrichArtistPortraits(embedded.artists) else embedded.artists
+        }
         val resolved = resolveSongReferences(song)
         if (!resolved.artistsComplete) throw CatalogLoadException("平台暂未返回完整歌手资料，请稍后重试")
-        return enrichArtistPortraits(resolved.artists)
+        return if (enrichPortraits) enrichArtistPortraits(resolved.artists) else resolved.artists
+    }
+
+    /** Enriches optional artist portraits without blocking initial navigation or picker presentation. */
+    suspend fun enrichSongArtistPortraits(values: List<CatalogArtist>): List<CatalogArtist> {
+        if (values.none { isMissingCatalogArtistPortrait(it.source, it.artworkUrl) }) return values
+        return enrichArtistPortraits(values)
     }
 
     /** Missing portraits are optional metadata. Never replace a verified identity or fail
@@ -236,6 +242,26 @@ internal fun CatalogAlbum.isValidCatalogReference(): Boolean = validCatalogId(so
 internal fun isMissingCatalogArtistPortrait(source: MusicSource, url: String?): Boolean =
     url.isNullOrBlank() || (source == MusicSource.NETEASE && url.substringBefore('?').substringAfterLast('/') in
         setOf("18686200114669622.jpg", "5639395138885805.jpg"))
+
+internal fun Song.hasCompleteEmbeddedCatalogArtists(
+    known: List<CatalogArtist> = knownCatalogReferences().artists,
+): Boolean {
+    if (known.isEmpty()) return false
+    if (source != MusicSource.KUGOU) return true
+    return when (platformData["catalog_artists_complete"]) {
+        "true" -> true
+        "false" -> false
+        else -> {
+            // Legacy cached Kugou songs saved before catalog_artists_complete was written still carry
+            // real server-provided catalogArtists. Use the instant path only when they cover the full
+            // displayed credit string without omitting collaborators.
+            val display = artist.trim()
+            display.isNotBlank() &&
+                kgArtistNamesCoverDisplay(known, display) &&
+                (known.size > 1 || !kugouDisplayLooksCollaborative(display))
+        }
+    }
+}
 
 internal fun Song.catalogReferenceCacheKey(): String = if (source == MusicSource.KUGOU) {
     // A Kugou recording hash can belong to several releases. Album-audio identity must partition the cache.

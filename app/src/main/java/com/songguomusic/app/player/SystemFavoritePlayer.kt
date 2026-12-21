@@ -275,6 +275,15 @@ open class SystemFavoritePlayer(player: Player) : ForwardingPlayer(player) {
             nextExtras.putLong(VIVO_SUPPORT_EVENT_KEY, 31L)
             nextExtras.putLong(VIVO_LOOP_MODE_KEY, live.vivoLoopMode)
             extrasTouched = true
+        } else {
+            if (nextExtras.containsKey(VIVO_SUPPORT_EVENT_KEY)) {
+                nextExtras.remove(VIVO_SUPPORT_EVENT_KEY)
+                extrasTouched = true
+            }
+            if (nextExtras.containsKey(VIVO_LOOP_MODE_KEY)) {
+                nextExtras.remove(VIVO_LOOP_MODE_KEY)
+                extrasTouched = true
+            }
         }
 
         val heartRating = liked?.let(::HeartRating) ?: HeartRating()

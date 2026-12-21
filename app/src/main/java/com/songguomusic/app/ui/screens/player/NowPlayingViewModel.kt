@@ -15,11 +15,13 @@ import com.songguomusic.app.data.plugins.MusicPluginRepository
 import com.songguomusic.app.data.repository.LyricsRepository
 import com.songguomusic.app.data.repository.lyricsCacheKey
 import com.songguomusic.app.data.repository.PlaylistRepository
+import com.songguomusic.app.data.prefs.DesktopLyricsConfig
 import com.songguomusic.app.data.prefs.SettingsRepository
 import com.songguomusic.app.data.prefs.EmilyVisualSettings
 import com.songguomusic.app.data.remote.AmllTtmlLyricsSource
 import com.songguomusic.app.data.remote.CrossSourceLyricsEnricher
 import com.songguomusic.app.data.remote.LyricMatchCandidate
+import com.songguomusic.app.player.DesktopLyricsOverlayManager
 import com.songguomusic.app.player.SystemLiveLyricsBridge
 import com.songguomusic.app.data.remote.NeteaseAccountRepository
 import com.songguomusic.app.data.remote.NeteaseCommentPage
@@ -117,6 +119,7 @@ class NowPlayingViewModel @Inject constructor(
     private val lyricsRepository: LyricsRepository,
     private val crossSourceLyricsEnricher: CrossSourceLyricsEnricher,
     private val systemLiveLyricsBridge: SystemLiveLyricsBridge,
+    private val desktopLyricsOverlay: DesktopLyricsOverlayManager,
     private val playlistRepository: PlaylistRepository,
     private val neteaseAccountRepository: NeteaseAccountRepository,
     private val platformAccountRepository: PlatformAccountRepository,
@@ -141,6 +144,7 @@ class NowPlayingViewModel @Inject constructor(
     val playbackError = playerController.playbackError
     val playbackQualityPreferences = playerController.playbackQualityPreferences
     val qualitySwitching = playerController.qualitySwitching
+    internal val realAudioStreamInfo = playerController.realAudioStreamInfo
     /** `null` means the account membership endpoint has not answered authoritatively yet. */
     val neteaseSvipActive: StateFlow<Boolean?> = neteaseAccountRepository.svipActive
 
@@ -164,6 +168,10 @@ class NowPlayingViewModel @Inject constructor(
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000L), true)
     val acousticLyricRefinementEnabled: StateFlow<Boolean> = settingsRepository.acousticLyricRefinementEnabled
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000L), true)
+    val dryVocalLyricEnhancementEnabled: StateFlow<Boolean> = settingsRepository.dryVocalLyricEnhancementEnabled
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000L), true)
+    val desktopLyricsConfig: StateFlow<DesktopLyricsConfig> = settingsRepository.desktopLyricsConfig
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000L), DesktopLyricsConfig())
     // The first sheet snapshot is a real saved (or pending) profile, so Compare and Undo
     // cannot accidentally target the defaults while DataStore is resuming.
     internal val emilyPanel = combine(
@@ -188,9 +196,26 @@ class NowPlayingViewModel @Inject constructor(
             else settingsRepository.trackLyricOffset(key).map { key to it }
         }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000L), null to 0L)
 
+    internal val playerTimingSegments: StateFlow<Pair<String?, List<com.songguomusic.app.lyrics.LyricOffsetSegment>>> =
+        currentSong.map { it?.stableKey }.distinctUntilChanged()
+            .flatMapLatest { key ->
+                if (key == null) flowOf(null to emptyList())
+                else settingsRepository.trackLyricSegments(key).map { key to it }
+            }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000L), null to emptyList())
+
     internal fun adjustPlayerTiming(key: String?, delta: Long?) {
         if (key != null && currentSong.value?.stableKey != key) return
         viewModelScope.launch { settingsRepository.adjustPlayerTiming(key, delta) }
+    }
+
+    internal fun adjustTrackLyricSegment(key: String?, fromTimeMs: Long, delta: Long?) {
+        if (key == null || currentSong.value?.stableKey != key) return
+        viewModelScope.launch { settingsRepository.adjustTrackLyricSegment(key, fromTimeMs, delta) }
+    }
+
+    internal fun clearTrackLyricSegments(key: String?) {
+        if (key == null || currentSong.value?.stableKey != key) return
+        viewModelScope.launch { settingsRepository.clearTrackLyricSegments(key) }
     }
 
     val lyricsFontSizeSp: StateFlow<Float> = settingsRepository.lyricsFontSizeSp
@@ -248,6 +273,8 @@ class NowPlayingViewModel @Inject constructor(
         viewModelScope.launch {
             kotlinx.coroutines.delay(1_800L)
             runCatching { neteaseAccountRepository.refreshSvipStatus() }
+            kotlinx.coroutines.delay(1_800L)
+            crossSourceLyricsEnricher.prewarmAmllIndex()
         }
     }
 
@@ -327,6 +354,7 @@ class NowPlayingViewModel @Inject constructor(
         val timingSource = state.score?.source?.metadata?.get("word_timing_source")
         when {
             crossSourceLyricsEnricher.isOriginalOnlyOverride(song) -> "原源"
+            timingSource == "imported_manual" -> "已导入"
             timingSource == AmllTtmlLyricsSource.SOURCE_TAG_AMLL_TTML ||
                 timingSource == "${AmllTtmlLyricsSource.SOURCE_TAG_AMLL_TTML}_manual" -> "AMLL 音节"
             crossSourceLyricsEnricher.manualModeLabel(song) != null -> "已指定"
@@ -381,6 +409,16 @@ class NowPlayingViewModel @Inject constructor(
         }
     }
 
+    internal suspend fun importExternalLyrics(
+        expectedSongKey: String?,
+        rawText: String,
+        fileName: String?,
+    ): String? {
+        val song = currentSong.value ?: return null
+        if (expectedSongKey != null && song.stableKey != expectedSongKey) return null
+        return crossSourceLyricsEnricher.importManualLyrics(song, rawText, fileName)
+    }
+
     /** 专辑封面主色调，用于粒子与歌词舞台着色 */
     private val lastArtworkTint = LastArtworkTint(context)
     val paletteColors: StateFlow<List<Color>> = currentSong
@@ -431,12 +469,40 @@ class NowPlayingViewModel @Inject constructor(
     internal fun acquireWordTimedLyricsClock() = playerController.acquireWordTimedLyricsClock()
     internal fun releaseWordTimedLyricsClock() = playerController.releaseWordTimedLyricsClock()
 
+    val lyricsSubtitleMode: StateFlow<com.songguomusic.app.data.model.LyricSubtitleMode> =
+        settingsRepository.lyricsSubtitleMode.stateIn(
+            viewModelScope,
+            SharingStarted.WhileSubscribed(5_000L),
+            com.songguomusic.app.data.model.LyricSubtitleMode.TRANSLATION,
+        )
+
     fun setShowLyricsTranslation(enabled: Boolean) = viewModelScope.launch {
         settingsRepository.setShowLyricsTranslation(enabled)
     }
 
+    fun setLyricsSubtitleMode(mode: com.songguomusic.app.data.model.LyricSubtitleMode) = viewModelScope.launch {
+        settingsRepository.setLyricsSubtitleMode(mode)
+    }
+
     fun setAcousticLyricRefinementEnabled(enabled: Boolean) = viewModelScope.launch {
         settingsRepository.setAcousticLyricRefinementEnabled(enabled)
+    }
+
+    fun setDryVocalLyricEnhancementEnabled(enabled: Boolean) = viewModelScope.launch {
+        settingsRepository.setDryVocalLyricEnhancementEnabled(enabled)
+    }
+
+    fun setDesktopLyricsEnabled(enabled: Boolean) {
+        if (enabled) desktopLyricsOverlay.ensureStarted()
+        viewModelScope.launch { settingsRepository.setDesktopLyricsEnabled(enabled) }
+    }
+
+    fun setDesktopLyricsLocked(locked: Boolean) = viewModelScope.launch {
+        settingsRepository.setDesktopLyricsLocked(locked)
+    }
+
+    fun onDesktopLyricsPermissionRechecked() {
+        desktopLyricsOverlay.onOverlayPermissionRechecked()
     }
 
     internal fun publishRefinedSystemLyrics(songKey: String, document: com.songguomusic.app.data.model.LyricDocument) {
@@ -462,7 +528,10 @@ class NowPlayingViewModel @Inject constructor(
 
     fun changePlaybackQuality(source: MusicSource, quality: PlaybackQuality) {
         viewModelScope.launch {
-            playerController.changePlaybackQuality(source, quality)
+            val error = playerController.changePlaybackQuality(source, quality)
+            if (!error.isNullOrBlank()) {
+                AppNoticeCenter.post(error, failure = true)
+            }
         }
     }
 

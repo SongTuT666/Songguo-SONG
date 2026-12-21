@@ -42,7 +42,8 @@ internal enum class SettingsCategory(
         description = "音频过渡、解码、后台与搜索",
         sectionKeys = setOf(
             "audio-fade", "audio-crossfade-duration", "ai-stems", "fusion-cache-limit", "fusion-cache-clear",
-            "audio-decoder", "auto-adapt-quality", "lyric-alignment-model",
+            "audio-decoder", "high-precision-float", "usb-bit-perfect", "pure-spatial-bypass",
+            "loudness-normalization", "parametric-eq", "auto-adapt-quality", "lyric-alignment-model",
             "auto-play-on-launch", "resume-after-interruption", "concurrent-playback", "background-playback",
             "neighbor-prefetch", "auto-skip-unavailable-songs",
             "logged-in-sources", "private-playback",
@@ -55,10 +56,10 @@ internal enum class SettingsCategory(
     ),
     SYSTEM_LIVE(
         title = "桌面与实况",
-        description = "桌面小组件、流体云与系统歌词",
+        description = "小组件、桌面歌词与流体云",
         sectionKeys = setOf(
             "desktop-widgets",
-            "system-live-lyrics", "fluid-live-updates", "super-lyric-protocol",
+            "desktop-lyrics", "system-live-lyrics", "fluid-live-updates", "super-lyric-protocol",
         ),
     ),
     LISTENING(
@@ -100,7 +101,7 @@ internal enum class SettingsSubpage(
     PLAYBACK_AUDIO(
         parent = SettingsCategory.PLAYBACK,
         title = "音频过渡与解码",
-        description = "过渡模式、AI 混音、逐字模型与音频解码",
+        description = "过渡、高精直通、均衡器、解码与逐字模型",
         glyph = SoftLiquidGlyph.PLAYBACK_SEARCH,
     ),
     PLAYBACK_BEHAVIOR(
@@ -123,8 +124,8 @@ internal enum class SettingsSubpage(
     ),
     SYSTEM_FLUID_CLOUD(
         parent = SettingsCategory.SYSTEM_LIVE,
-        title = "流体云与系统歌词",
-        description = "系统歌词与实况胶囊",
+        title = "桌面歌词与流体云",
+        description = "桌面悬浮歌词、系统歌词与实况胶囊",
         glyph = SoftLiquidGlyph.IMMERSIVE,
     ),
     UPDATES_STATEMENT(

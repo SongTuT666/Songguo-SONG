@@ -122,6 +122,7 @@ internal class ButtonGlassExpansion(
     private val onDestinationChanged: ((Rect) -> Unit)? = null,
     private val blendCompleteSource: Boolean = false,
     private val elasticSearchOutline: Boolean = false,
+    private val softCapsuleContentFade: Boolean = false,
 ) {
     val refractionScaleAtPose: (() -> Float)? = if (elasticSearchOutline) {
         { 1f + .20f * anchoredSearchGlassFlow(currentProgress()) }
@@ -247,7 +248,11 @@ internal class ButtonGlassExpansion(
         return if (suppressEmbeddedSource()) alpha * referenceCardSmoothPhase(p, .025f, .14f) else alpha
     }
     private fun contentAlpha(p: Float): Float =
-        providedPose()?.contentAlpha?.coerceIn(0f, 1f) ?: profile.contentAlpha(p)
+        providedPose()?.contentAlpha?.coerceIn(0f, 1f) ?: if (softCapsuleContentFade) {
+            referenceCardSmoothPhase(p, .48f, .90f)
+        } else {
+            profile.contentAlpha(p)
+        }
     private fun elevationPx(p: Float): Float {
         providedPose()?.let { return it.elevationPx.coerceAtLeast(0f) }
         val embedded = suppressEmbeddedSource()
@@ -282,7 +287,7 @@ internal class ButtonGlassExpansion(
         when {
             elasticSearchOutline -> anchoredSearchCardBounds(source, destination, progress(), density)
             elasticCapsule -> elasticCapsuleMenuBounds(source.bounds, destination, progress(), density,
-                bottomDocked = elasticBottomDocked)
+                bottomDocked = elasticBottomDocked, allowNegativeOvertravel = !softCapsuleContentFade)
             profile.panelGeometry -> referencePanelMorphFrame(source, destination, p, radius).bounds
             else -> referenceCardMorphFrame(source, destination, p, radius, density).bounds
         }
@@ -531,7 +536,8 @@ internal class ButtonGlassExpansion(
         }
         translationX = offset.x
         translationY = offset.y
-        val bodyScale = sampled?.accountContentScale?.coerceAtLeast(.001f) ?: 1f
+        val bodyScale = sampled?.accountContentScale?.coerceAtLeast(.001f)
+            ?: if (softCapsuleContentFade) (0.84f + 0.16f * referenceCardSmoothPhase(p, .40f, 1f)) else 1f
         scaleX = bodyScale
         scaleY = bodyScale
         if (sampled != null) {
@@ -550,9 +556,15 @@ internal class ButtonGlassExpansion(
         } else {
             shape = RectangleShape
             clip = false
-            renderEffect = if (refractContent) contentLens?.effect(live.size, liveRadius(live, p),
-                Offset((live.width - size.width) / 2f, (live.height - size.height) / 2f) + offset, p, density)
-                else null
+            val softBlur = if (softCapsuleContentFade && Build.VERSION.SDK_INT >= 31) {
+                ((1f - referenceCardSmoothPhase(p, .48f, .94f)) * .45f).coerceIn(0f, 1f)
+            } else 0f
+            renderEffect = when {
+                softBlur > 0.01f -> travelContentBlur[(softBlur * travelContentBlur.lastIndex).roundToInt()]
+                refractContent -> contentLens?.effect(live.size, liveRadius(live, p),
+                    Offset((live.width - size.width) / 2f, (live.height - size.height) / 2f) + offset, p, density)
+                else -> null
+            }
         }
     }
 

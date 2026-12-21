@@ -24,6 +24,38 @@ class SongVocalCurve private constructor(
     /** 50 Hz syllable attack strength derived from unsmoothed vocal dB rise and dip-to-peak contrast. */
     fun onset(positionMs: Double): Float = sample(onsetStrength, positionMs, 0f)
 
+    /**
+     * Splices a cleaner drum-free dry vocal curve segment (e.g. from SCNet/Demucs vocal stem lane 3)
+     * into `[offsetMs, offsetMs + drySegment.durationMs)` without disturbing the rest of the track.
+     */
+    fun mergeWithDryVocalSegment(drySegment: SongVocalCurve, offsetMs: Long): SongVocalCurve {
+        val totalFrames = lights.size
+        val startFrame = (offsetMs / 20L).toInt()
+        val dryFrames = drySegment.lights.size
+        if (totalFrames == 0 || dryFrames == 0 || startFrame >= totalFrames || startFrame + dryFrames <= 0) {
+            return this
+        }
+        val mergedLights = lights.copyOf()
+        val mergedEnv = envelope.copyOf()
+        val mergedSharp = sharpEnvelope.copyOf()
+        val mergedOnset = onsetStrength.copyOf()
+        val copyLo = maxOf(0, startFrame)
+        val copyHi = minOf(totalFrames, startFrame + dryFrames)
+        val featherFrames = minOf(5, (copyHi - copyLo) / 4).coerceAtLeast(0)
+        for (dst in copyLo until copyHi) {
+            val src = dst - startFrame
+            val edgeDist = minOf(dst - copyLo, copyHi - 1 - dst)
+            val w = if (featherFrames > 0 && edgeDist < featherFrames) {
+                (edgeDist + 1f) / (featherFrames + 1f)
+            } else 1f
+            mergedLights[dst] = mergedLights[dst] + (drySegment.lights[src] - mergedLights[dst]) * w
+            mergedEnv[dst] = mergedEnv[dst] + (drySegment.envelope[src] - mergedEnv[dst]) * w
+            mergedSharp[dst] = mergedSharp[dst] + (drySegment.sharpEnvelope[src] - mergedSharp[dst]) * w
+            mergedOnset[dst] = mergedOnset[dst] + (drySegment.onsetStrength[src] - mergedOnset[dst]) * w
+        }
+        return SongVocalCurve(mergedLights, mergedEnv, mergedSharp, mergedOnset)
+    }
+
     private fun sample(values: FloatArray, ms: Double, fallback: Float): Float {
         if (!ms.isFinite() || ms < 0.0 || ms >= durationMs) return fallback
         // The STFT windows are centred on the middle of each 20 ms interval.
@@ -126,6 +158,137 @@ class SongVocalCurve private constructor(
             smoothLightly(sharpEnvelope)
             return SongVocalCurve(lights, envelope, sharpEnvelope, onsetStrength)
         }
+
+        /**
+         * Builds a drum-free 50 Hz [SongVocalCurve] directly from isolated dry vocal PCM
+         * (e.g. SCNet/HT-Demucs lane 3 vocals or mono vocal buffer).
+         */
+        fun fromDryVocalPcm(
+            pcm: FloatArray,
+            sampleRateHz: Int,
+            stereoInterleaved: Boolean = false,
+            expectedDurationMs: Long? = null,
+        ): SongVocalCurve? {
+            if (pcm.isEmpty() || sampleRateHz < 8_000) return null
+            val channels = if (stereoInterleaved) 2 else 1
+            val totalSampleFrames = pcm.size / channels
+            val hop = (sampleRateHz / 50).coerceAtLeast(1)
+            val n = totalSampleFrames / hop
+            if (n < 1 || n > 60_000) return null
+            if (expectedDurationMs != null && expectedDurationMs > 0 && abs(expectedDurationMs - n * 20L) >= 1_500L) {
+                return null
+            }
+
+            val db = FloatArray(n)
+            val histogram = IntArray(256)
+            var activeCount = 0
+            for (t in 0 until n) {
+                var sumSq = 0.0
+                val baseSample = t * hop * channels
+                for (i in 0 until hop) {
+                    val idx = baseSample + i * channels
+                    val sample = if (channels == 2) {
+                        0.5f * (pcm[idx] + pcm[idx + 1])
+                    } else {
+                        pcm[idx]
+                    }
+                    sumSq += (sample * sample).toDouble()
+                }
+                val rms = sqrt(sumSq / hop)
+                val frameDb = if (rms > 1e-7) (20.0 * kotlin.math.log10(rms)).toFloat() else -120f
+                db[t] = frameDb
+                if (frameDb > -54f) {
+                    val bin = ((frameDb + 85f) * 3f).toInt().coerceIn(0, 255)
+                    histogram[bin]++
+                    activeCount++
+                }
+            }
+            if (activeCount < 4) {
+                return SongVocalCurve(FloatArray(n) { 1f }, FloatArray(n), FloatArray(n), FloatArray(n))
+            }
+            var acc = 0
+            var upperBin = 0
+            while (upperBin < 255 && acc < activeCount * 0.90f) {
+                acc += histogram[upperBin]
+                upperBin++
+            }
+            val upperDb = (upperBin / 3f - 85f).coerceIn(-34f, -4f)
+            val floorDb = (upperDb - 36f).coerceAtLeast(-72f)
+
+            val lights = FloatArray(n)
+            val envelope = FloatArray(n)
+            val sharpEnvelope = FloatArray(n)
+            val onsetStrength = FloatArray(n)
+            val norm = FloatArray(n) { t -> gate((db[t] - floorDb) / (upperDb - floorDb).coerceAtLeast(12f)) }
+            for (t in 0 until n) {
+                val env = norm[t]
+                lights[t] = 1f + env * (-0.14f + 0.32f * gate((db[t] - (upperDb - 14f)) / 14f))
+                envelope[t] = env
+                sharpEnvelope[t] = env
+                val prev1 = if (t >= 1) db[t - 1] else db[t]
+                val prev2 = if (t >= 2) db[t - 2] else prev1
+                val next1 = if (t + 1 < n) db[t + 1] else db[t]
+                val dbRise = (maxOf(db[t], next1) - minOf(prev1, prev2)).coerceAtLeast(0f)
+                val prevEnv = if (t >= 1) norm[t - 1] else 0f
+                val entryBoost = gate((env - prevEnv - 0.12f) / 0.34f)
+                val dipRise = gate((dbRise - 2.2f) / 7.5f)
+                val vocalGate = gate((env - 0.10f) / 0.36f)
+                onsetStrength[t] = (maxOf(dipRise, entryBoost * 0.94f) * vocalGate).coerceIn(0f, 1f)
+            }
+            smooth(lights)
+            smooth(envelope)
+            smoothLightly(sharpEnvelope)
+            return SongVocalCurve(lights, envelope, sharpEnvelope, onsetStrength)
+        }
+    }
+}
+
+/**
+ * Bounded in-memory sidecar linking separated dry-vocal 50 Hz curve segments (e.g. from `:stems`
+ * lane 3) back to the active song's acoustic lyric refinement & vocal-guided DP with zero duplicate inference.
+ */
+internal object DryVocalStemCurveStore {
+    private const val MAX_TRACKS = 8
+    private data class Segment(val offsetMs: Long, val curve: SongVocalCurve)
+    private val cache = LinkedHashMap<String, MutableList<Segment>>(MAX_TRACKS, 0.75f, true)
+    private val _revision = kotlinx.coroutines.flow.MutableStateFlow(0L)
+    val revision: kotlinx.coroutines.flow.StateFlow<Long> = _revision
+
+    @Synchronized
+    fun hasPublished(songKey: String?): Boolean = !songKey.isNullOrBlank() && cache[songKey]?.isNotEmpty() == true
+
+    @Synchronized
+    fun publishedCount(songKey: String?): Int = if (songKey.isNullOrBlank()) 0 else cache[songKey]?.size ?: 0
+
+    @Synchronized
+    fun publish(songKey: String, offsetMs: Long, dryCurve: SongVocalCurve) {
+        if (songKey.isBlank() || offsetMs < 0L || dryCurve.durationMs <= 0L) return
+        val list = cache.getOrPut(songKey) { ArrayList(4) }
+        list.removeAll { it.offsetMs == offsetMs }
+        list.add(Segment(offsetMs, dryCurve))
+        if (list.size > 16) list.removeAt(0)
+        while (cache.size > MAX_TRACKS) {
+            val oldest = cache.entries.iterator().next().key
+            cache.remove(oldest)
+        }
+        _revision.value = _revision.value + 1L
+    }
+
+    @Synchronized
+    fun enhance(songKey: String?, baseCurve: SongVocalCurve?): SongVocalCurve? {
+        if (songKey.isNullOrBlank() || baseCurve == null) return baseCurve
+        val segments = cache[songKey] ?: return baseCurve
+        var enhanced: SongVocalCurve = baseCurve
+        for (seg in segments) {
+            enhanced = enhanced.mergeWithDryVocalSegment(seg.curve, seg.offsetMs)
+        }
+        return enhanced
+    }
+
+    @Synchronized
+    fun clear() {
+        cache.clear()
+        _revision.value = _revision.value + 1L
     }
 }
 

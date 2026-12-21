@@ -128,6 +128,7 @@ internal object QishuiSongProvider {
         song: Song,
         requestedQuality: PlaybackQuality = defaultPlaybackQuality(MusicSource.QISHUI),
         cookie: String? = null,
+        strictQuality: Boolean = false,
     ): RemoteMusicRepository.PlaybackResolution {
         playbackUnavailableReason(song)?.let { reason ->
             return RemoteMusicRepository.PlaybackResolution(song = null, message = reason)
@@ -243,6 +244,7 @@ internal object QishuiSongProvider {
                     playerInfoFallbackUrl = tp?.primitiveText("url_player_info")?.takeIf(::isAllowedPlayerInfoUrl)
                     parseValidatedTrack(song, normalizedQuality, root, json,
                         accountGrant = accountRequest,
+                        strictQuality = strictQuality,
                     ).also { resolution ->
                         val resolvedSong = resolution.song
                         logResolution(
@@ -307,6 +309,7 @@ internal object QishuiSongProvider {
                     requestedQuality = normalizedQuality,
                     root = observedRoot,
                     playerInfoUrl = playerInfoFallbackUrl!!,
+                    strictQuality = strictQuality,
                 )
             } else null
             if (parsedSong != null && !parsedSong.isTrial) {
@@ -344,6 +347,7 @@ internal object QishuiSongProvider {
         requestedQuality: PlaybackQuality,
         root: JsonObject,
         playerInfoUrl: String,
+        strictQuality: Boolean = false,
     ): RemoteMusicRepository.PlaybackResolution? {
         val request = Request.Builder()
             .url(playerInfoUrl)
@@ -357,7 +361,7 @@ internal object QishuiSongProvider {
                 val body = response.body.string()
                 val infoRoot = runCatching { json.parseToJsonElement(body) as? JsonObject }.getOrNull()
                     ?: return@readCancellable null
-                parsePlayerInfoFallback(song, requestedQuality, root, infoRoot)
+                parsePlayerInfoFallback(song, requestedQuality, root, infoRoot, strictQuality = strictQuality)
             }
         } catch (cancelled: CancellationException) {
             throw cancelled
@@ -371,6 +375,7 @@ internal object QishuiSongProvider {
         requestedQuality: PlaybackQuality,
         trackRoot: JsonObject,
         infoRoot: JsonObject,
+        strictQuality: Boolean = false,
     ): RemoteMusicRepository.PlaybackResolution? {
         trackRejection(song, trackRoot)?.let { return it }
         val seoTrack = trackRoot["seo_track"] as? JsonObject
@@ -448,6 +453,7 @@ internal object QishuiSongProvider {
             track = track,
             candidates = candidates,
             trackDurationMs = trackDurationMs,
+            strictQuality = strictQuality,
         )
     }
 
@@ -574,6 +580,7 @@ internal object QishuiSongProvider {
         root: JsonObject,
         json: Json,
         accountGrant: Boolean = false,
+        strictQuality: Boolean = false,
     ): RemoteMusicRepository.PlaybackResolution {
         val seoTrack = root["seo_track"] as? JsonObject
         val track = (seoTrack?.get("track") as? JsonObject) ?: (root["track"] as? JsonObject)
@@ -685,6 +692,7 @@ internal object QishuiSongProvider {
             track = track,
             candidates = candidates,
             trackDurationMs = trackDurationMs,
+            strictQuality = strictQuality,
         )
     }
 
@@ -694,6 +702,7 @@ internal object QishuiSongProvider {
         track: JsonObject?,
         candidates: List<Candidate>,
         trackDurationMs: Long,
+        strictQuality: Boolean = false,
     ): RemoteMusicRepository.PlaybackResolution {
         val normalizedRequested = normalizePlaybackQuality(MusicSource.QISHUI, requestedQuality)
         val durationToleranceMs = if (trackDurationMs > 0L) {
@@ -720,7 +729,16 @@ internal object QishuiSongProvider {
         val sorted = pool.sortedWith(
             compareBy<Candidate>({ it.quality.rank }, { !it.lowFallback }, { it.bitrate }),
         )
-        val selected = sorted.lastOrNull { it.quality.rank <= normalizedRequested.rank } ?: sorted.first()
+        val selected = if (strictQuality) {
+            sorted.lastOrNull { it.quality == normalizedRequested }
+                ?: return RemoteMusicRepository.PlaybackResolution(
+                    song = null,
+                    message = "汽水音乐当前歌曲暂不提供${playbackQualityLongLabel(MusicSource.QISHUI, normalizedRequested)}",
+                    observedSong = song,
+                )
+        } else {
+            sorted.lastOrNull { it.quality.rank <= normalizedRequested.rank } ?: sorted.first()
+        }
 
         val allOptions = playbackQualityOptions(MusicSource.QISHUI).map { it.quality }
         val availableQualities = nonLowCandidates.mapTo(linkedSetOf(), Candidate::quality)

@@ -22,22 +22,50 @@ class FluidLiveUpdateActionReceiver : BroadcastReceiver() {
     @Inject lateinit var settingsRepository: dagger.Lazy<SettingsRepository>
 
     override fun onReceive(context: Context, intent: Intent?) {
-        when (intent?.action) {
-            FLUID_ACTION_SLEEP_EXTEND_15M -> playerController.get().extendSleepTimer(15)
-            FLUID_ACTION_SLEEP_CANCEL -> playerController.get().setSleepTimer(null)
-            FLUID_ACTION_MODEL_CANCEL -> StemResources.get(context).stop()
-            FLUID_ACTION_UPDATE_CANCEL -> {
-                appUpdateRepository.get().cancelDownload()
-                fluidCoordinator.get().clearUpdateDownload()
-            }
-            FLUID_ACTION_LYRIC_CAPSULE_CLOSE -> {
-                fluidCoordinator.get().clearExperimentalLyric()
-                val pending = goAsync()
-                CoroutineScope(SupervisorJob() + Dispatchers.IO).launch {
-                    try {
-                        settingsRepository.get().setExperimentalLiveLyricCapsuleEnabled(false)
-                    } finally {
-                        pending.finish()
+        runCatching {
+            when (intent?.action) {
+                FLUID_ACTION_SLEEP_EXTEND_15M -> playerController.get().extendSleepTimer(15)
+                FLUID_ACTION_SLEEP_CANCEL -> playerController.get().setSleepTimer(null)
+                FLUID_ACTION_MODEL_CANCEL -> StemResources.get(context).stop()
+                FLUID_ACTION_UPDATE_CANCEL -> {
+                    appUpdateRepository.get().cancelDownload()
+                    fluidCoordinator.get().clearUpdateDownload()
+                }
+                FLUID_ACTION_LYRIC_CAPSULE_CLOSE -> {
+                    fluidCoordinator.get().clearExperimentalLyric()
+                    val pending = goAsync()
+                    CoroutineScope(SupervisorJob() + Dispatchers.IO).launch {
+                        try {
+                            runCatching {
+                                settingsRepository.get().setExperimentalLiveLyricCapsuleEnabled(false)
+                            }
+                        } finally {
+                            runCatching { pending.finish() }
+                        }
+                    }
+                }
+                FLUID_ACTION_DESKTOP_LYRICS_UNLOCK -> {
+                    val pending = goAsync()
+                    CoroutineScope(SupervisorJob() + Dispatchers.IO).launch {
+                        try {
+                            runCatching {
+                                settingsRepository.get().setDesktopLyricsLocked(false)
+                            }
+                        } finally {
+                            runCatching { pending.finish() }
+                        }
+                    }
+                }
+                FLUID_ACTION_DESKTOP_LYRICS_CLOSE -> {
+                    val pending = goAsync()
+                    CoroutineScope(SupervisorJob() + Dispatchers.IO).launch {
+                        try {
+                            runCatching {
+                                settingsRepository.get().setDesktopLyricsEnabled(false)
+                            }
+                        } finally {
+                            runCatching { pending.finish() }
+                        }
                     }
                 }
             }

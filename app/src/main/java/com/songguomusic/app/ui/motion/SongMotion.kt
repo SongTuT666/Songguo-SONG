@@ -103,11 +103,14 @@ data class SongMotionScheme(
     internal fun capsuleSurface(
         opening: Boolean,
         openingDamping: Float = AccountCardOpeningDamping,
+        closingDamping: Float = AccountCardClosingDamping,
+        closingStiffness: Float = 300f,
+        closingThreshold: Float = .0025f,
     ): FiniteAnimationSpec<Float> = spatialSpring(
-        dampingRatio = if (opening) openingDamping else AccountCardClosingDamping,
+        dampingRatio = if (opening) openingDamping else closingDamping,
         // The compact return covers a shorter path than the full account body.
-        stiffness = if (opening) AccountCardOpeningStiffness else 300f,
-        visibilityThreshold = .0025f,
+        stiffness = if (opening) AccountCardOpeningStiffness else closingStiffness,
+        visibilityThreshold = if (opening) .0025f else closingThreshold,
     )
 
     fun <T> direct(): FiniteAnimationSpec<T> = snap()

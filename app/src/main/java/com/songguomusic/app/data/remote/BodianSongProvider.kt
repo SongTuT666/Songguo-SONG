@@ -22,15 +22,18 @@ import okhttp3.Request
 
 internal fun bodianBitratePlan(requested: PlaybackQuality): List<Int> =
     when (normalizePlaybackQuality(MusicSource.BODIAN, requested)) {
-        PlaybackQuality.LOSSLESS -> listOf(2000, 20000, 320, 128)
+        PlaybackQuality.HI_RES -> listOf(20000, 2000, 320, 128)
+        PlaybackQuality.LOSSLESS -> listOf(2000, 320, 128)
         PlaybackQuality.HIGH -> listOf(320, 128)
         PlaybackQuality.STANDARD -> listOf(128)
         else -> listOf(320, 128)
     }
 
 internal fun bodianStreamQualityLevel(format: String, bitrate: Long): PlaybackQuality = when {
+    format.equals("flac", ignoreCase = true) && (bitrate == 20_000L || bitrate >= 2_100L) -> PlaybackQuality.HI_RES
     format.equals("flac", ignoreCase = true) -> PlaybackQuality.LOSSLESS
-    bitrate >= 320L -> PlaybackQuality.HIGH
+    format.isNotEmpty() && bitrate >= 320L -> PlaybackQuality.HIGH
+    bitrate in 256L..999L -> PlaybackQuality.HIGH
     else -> PlaybackQuality.STANDARD
 }
 
@@ -84,7 +87,17 @@ internal class BodianSongProvider @Inject constructor(
         val normalized = normalizePlaybackQuality(MusicSource.BODIAN, requested)
         val auth = cookie?.let(::parseBodianAuth)
         val devId = auth?.devId ?: anonymousDeviceId
-        val bitrates = bodianBitratePlan(normalized)
+        val bitrates = if (exactQualityOnly) {
+            when (normalized) {
+                PlaybackQuality.HI_RES -> listOf(20000)
+                PlaybackQuality.LOSSLESS -> listOf(2000)
+                PlaybackQuality.HIGH -> listOf(320)
+                PlaybackQuality.STANDARD -> listOf(128)
+                else -> bodianBitratePlan(normalized)
+            }
+        } else {
+            bodianBitratePlan(normalized)
+        }
 
         var bestUrl: String? = null
         var bestQuality: PlaybackQuality? = null
@@ -134,16 +147,24 @@ internal class BodianSongProvider @Inject constructor(
                 continue
             }
 
-            val format = data.bodianText("format").lowercase()
-            if (format.isNotEmpty() && format !in setOf("mp3", "flac", "aac", "m4a")) continue
+            val rawFormat = data.bodianText("format").lowercase()
+            if (rawFormat.isNotEmpty() && rawFormat !in setOf("mp3", "flac", "aac", "m4a")) continue
             val url = bodianSafeHttpUrl(data.bodianText("audioHttpsUrl"))
                 .ifBlank { bodianSafeHttpUrl(data.bodianText("audioUrl")) }
             if (url.isBlank()) continue
 
+            val format = rawFormat.ifEmpty {
+                when {
+                    ".flac" in url.lowercase() -> "flac"
+                    ".m4a" in url.lowercase() -> "m4a"
+                    ".aac" in url.lowercase() -> "aac"
+                    ".mp3" in url.lowercase() -> "mp3"
+                    else -> ""
+                }
+            }
             val rawBitrate = data.bodianLong("bitrate")
             val bitrate = when {
-                rawBitrate != null && rawBitrate > 0L -> if (rawBitrate == 20_000L && format == "flac") 2_000L else rawBitrate
-                br == 20000 -> 2_000L
+                rawBitrate != null && rawBitrate > 0L -> rawBitrate
                 else -> br.toLong()
             }
             val level = bodianStreamQualityLevel(format, bitrate)
@@ -202,7 +223,11 @@ internal class BodianSongProvider @Inject constructor(
             )
         }
         val resolvedDuration = if (song.durationMs <= 0L && finalDurationSec > 0L) finalDurationSec * 1000L else song.durationMs
-        val bitrateBps = if (finalBitrate in 1L..9_999L) finalBitrate * 1000L else finalBitrate
+        val bitrateBps = when {
+            finalBitrate == 20_000L -> 2_400_000L
+            finalBitrate in 1L..9_999L -> finalBitrate * 1000L
+            else -> finalBitrate
+        }
         val playable = song.copy(
             durationMs = resolvedDuration,
             remoteStreamUrl = finalUrl,

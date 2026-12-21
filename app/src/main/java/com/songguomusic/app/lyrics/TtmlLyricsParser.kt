@@ -2,6 +2,7 @@ package com.songguomusic.app.lyrics
 
 import com.songguomusic.app.data.model.LyricDocument
 import com.songguomusic.app.data.model.LyricLine
+import com.songguomusic.app.data.model.LyricRubySpan
 import com.songguomusic.app.data.model.LyricSinger
 import com.songguomusic.app.data.model.LyricWord
 import java.io.StringReader
@@ -78,7 +79,12 @@ internal object TtmlLyricsParser {
         val background = hasRole("x-bg")
         val translation = hasRole("x-translation")
         val pronunciation = hasRole("x-roman") || hasRole("x-transliteration")
-        val auxiliary = translation || pronunciation || get("ruby") == "text" || get("ruby") == "textContainer"
+        val rubyRole = get("ruby")
+        val isRubyContainer = rubyRole == "container" || tag == "ruby"
+        val isRubyBase = rubyRole == "base" || tag == "rb"
+        val isRubyBaseContainer = rubyRole == "baseContainer" || tag == "rbc"
+        val isRubyText = rubyRole == "text" || rubyRole == "textContainer" || tag == "rt" || tag == "rp" || tag == "rtc"
+        val auxiliary = translation || pronunciation || isRubyText
         val begin get() = timeMs(get("begin"))
         fun end(start: Long) = timeMs(get("end")) ?: timeMs(get("dur"))?.plus(start)
         fun children() = parts.filterIsInstance<Node>()
@@ -186,7 +192,7 @@ internal object TtmlLyricsParser {
                 }
                 visit(lane, owner)
                 if (background && backing.size == 1) auxiliary.addAll(backingNotes)
-                val (text, words, solo) = content(lane, timed = true, parent = owner)
+                val (text, words, solo, rubies) = content(lane, timed = true, parent = owner)
                 if (text.isBlank()) return
                 val start = lane.begin ?: words.minOfOrNull { it.timeMs } ?: node.begin ?: return
                 val end = lane.end(start)?.takeIf { it > start } ?: words.maxOfOrNull { it.timeMs + it.durationMs }
@@ -208,6 +214,7 @@ internal object TtmlLyricsParser {
                     durationMs = end?.minus(start)?.takeIf { it > 0L },
                     translation = track(false), romanization = track(true),
                     agent = singer, isBackground = background,
+                    rubySpans = rubies,
                 )
             }
             add(node, node.background, agent)
@@ -230,12 +237,31 @@ internal object TtmlLyricsParser {
         return LyricDocument(rows, mapOf("format" to "ttml"))
     }
 
-    private data class Content(val text: String, val words: List<LyricWord>, val solo: String?)
+    private data class Content(
+        val text: String,
+        val words: List<LyricWord>,
+        val solo: String?,
+        val rubySpans: List<LyricRubySpan> = emptyList(),
+    )
+
+    private fun extractPlainText(node: Node): String {
+        val sb = StringBuilder()
+        fun walk(n: Node) {
+            if (n.tag == "rp") return
+            for (part in n.parts) when (part) {
+                is StringBuilder -> sb.append(part)
+                is Node -> walk(part)
+            }
+        }
+        walk(node)
+        return sb.toString().trim()
+    }
 
     /** Construct ranges as the text is appended. Repeated words must never rely on indexOf. */
     private fun content(root: Node, timed: Boolean, parent: String? = null): Content {
         val value = StringBuilder()
         val cues = ArrayList<LyricWord>()
+        val rubies = ArrayList<LyricRubySpan>()
         // Track actual text nodes. A timed span may contain a formatting span that
         // assigns the singer. A single cue shared by two people cannot be split.
         var fragments = 0
@@ -276,42 +302,98 @@ internal object TtmlLyricsParser {
             val from = value.length
             val previous = cues.size
             val firstFragment = fragments
-            for (part in node.parts) when (part) {
-                is StringBuilder -> {
-                    if ('\n' in part && part.isBlank()) {
-                        // Preserve inter-word space across pretty-printed XML newlines for Latin scripts
-                        // without inserting spaces into CJK formatted paragraphs.
-                        if (value.isNotEmpty() && isLatinTrailingJoiner(value[value.lastIndex])) {
-                            pendingLatinBreak = true
+            if (node.isRubyContainer && node !== root) {
+                val baseRanges = ArrayList<IntRange>(2)
+                val rubyTexts = ArrayList<String>(2)
+                for (part in node.parts) when (part) {
+                    is StringBuilder -> {
+                        if ('\n' in part && part.isBlank()) continue
+                        val s = value.length
+                        if (timed && part.isNotBlank()) {
+                            if (lastSinger != singer) lastChange = fragments
+                            lastSinger = singer
+                            fragments++
                         }
-                        continue
+                        value.append(part)
+                        if (value.length > s) baseRanges += s until value.length
                     }
-                    if (pendingLatinBreak) {
-                        pendingLatinBreak = false
-                        if (part.isNotEmpty() && isLatinWordChar(part[0]) &&
-                            value.isNotEmpty() && !value[value.lastIndex].isWhitespace()
-                        ) {
-                            value.append(' ')
+                    is Node -> when {
+                        part.background -> Unit
+                        part.isRubyBaseContainer -> {
+                            for (b in part.children()) {
+                                if (b.auxiliary || b.background) continue
+                                val s = value.length
+                                append(b, singer)
+                                if (value.length > s) baseRanges += s until value.length
+                            }
+                        }
+                        part.rubyRole == "textContainer" || part.tag == "rtc" -> {
+                            for (t in part.children()) {
+                                if (t.tag == "rp") continue
+                                extractPlainText(t).takeIf(String::isNotBlank)?.let(rubyTexts::add)
+                            }
+                        }
+                        part.rubyRole == "text" || part.tag == "rt" -> {
+                            extractPlainText(part).takeIf(String::isNotBlank)?.let(rubyTexts::add)
+                        }
+                        part.tag == "rp" || part.auxiliary -> Unit
+                        else -> {
+                            val s = value.length
+                            append(part, singer)
+                            if (value.length > s) baseRanges += s until value.length
                         }
                     }
-                    if (timed && part.isNotBlank()) {
-                        if (lastSinger != singer) lastChange = fragments
-                        lastSinger = singer
-                        fragments++
-                    }
-                    value.append(part)
                 }
-                is Node -> when {
-                    part.background || part.auxiliary -> Unit
-                    part.tag == "br" -> {
-                        pendingLatinBreak = false
-                        value.append('\n')
+                if (timed && rubyTexts.isNotEmpty() && value.length > from) {
+                    if (baseRanges.size == rubyTexts.size) {
+                        for (idx in baseRanges.indices) {
+                            val r = baseRanges[idx]
+                            if (r.first <= r.last) {
+                                rubies += LyricRubySpan(r.first, r.last + 1, rubyTexts[idx])
+                            }
+                        }
+                    } else {
+                        rubies += LyricRubySpan(from, value.length, rubyTexts.joinToString(""))
                     }
-                    else -> append(part, singer)
+                }
+            } else {
+                for (part in node.parts) when (part) {
+                    is StringBuilder -> {
+                        if ('\n' in part && part.isBlank()) {
+                            // Preserve inter-word space across pretty-printed XML newlines for Latin scripts
+                            // without inserting spaces into CJK formatted paragraphs.
+                            if (value.isNotEmpty() && isLatinTrailingJoiner(value[value.lastIndex])) {
+                                pendingLatinBreak = true
+                            }
+                            continue
+                        }
+                        if (pendingLatinBreak) {
+                            pendingLatinBreak = false
+                            if (part.isNotEmpty() && isLatinWordChar(part[0]) &&
+                                value.isNotEmpty() && !value[value.lastIndex].isWhitespace()
+                            ) {
+                                value.append(' ')
+                            }
+                        }
+                        if (timed && part.isNotBlank()) {
+                            if (lastSinger != singer) lastChange = fragments
+                            lastSinger = singer
+                            fragments++
+                        }
+                        value.append(part)
+                    }
+                    is Node -> when {
+                        part.background || part.auxiliary -> Unit
+                        part.tag == "br" -> {
+                            pendingLatinBreak = false
+                            value.append('\n')
+                        }
+                        else -> append(part, singer)
+                    }
                 }
             }
             // A timed parent around timed children describes an interval, not an extra word.
-            if (!timed || node === root || node.tag != "span" || cues.size != previous) return
+            if (!timed || node === root || (node.tag != "span" && node.tag != "ruby") || cues.size != previous) return
             val start = node.begin ?: return
             val end = node.end(start)?.takeIf { it > start } ?: return
             val word = value.substring(from)
@@ -328,12 +410,17 @@ internal object TtmlLyricsParser {
         if (sharedCue || (solo != null && solo != parent)) {
             for (i in cues.indices) if (cues[i].singer != null) cues[i] = cues[i].copy(singer = null)
         }
-        if (value.length == text.length) return Content(text, cues, solo)
+        if (value.length == text.length) return Content(text, cues, solo, rubies)
         val leading = value.indexOfFirst { !it.isWhitespace() }.coerceAtLeast(0)
+        val remappedRubies = rubies.mapNotNull { span ->
+            val from = (span.startChar - leading).coerceAtLeast(0)
+            val to = (span.endChar - leading).coerceAtMost(text.length)
+            if (to <= from) null else span.copy(startChar = from, endChar = to)
+        }
         return Content(text, cues.mapNotNull { cue ->
             val from = (cue.startChar - leading).coerceAtLeast(0)
             val to = (cue.endChar - leading).coerceAtMost(text.length)
             if (to <= from) null else cue.copy(text = text.substring(from, to), startChar = from, endChar = to)
-        }, solo)
+        }, solo, remappedRubies)
     }
 }

@@ -101,18 +101,37 @@ internal fun deferAudioOffloadEnable(
 ): Boolean = enabling && !explicitChoice && playWhenReady &&
     (state == Player.STATE_READY || state == Player.STATE_BUFFERING)
 
-/** Per-deck, main-thread counters. Keep no exceptions, media, device names or account data. */
+/** Per-deck, main-thread telemetry & counters. Keep no exceptions, media, device names or account data. */
 @UnstableApi
-internal class DeckOutputDiagnostics : AnalyticsListener {
+internal class DeckOutputDiagnostics(
+    private val onAudioInputFormat: ((Format) -> Unit)? = null,
+    private val onAudioTrackConfigured: ((AudioSink.AudioTrackConfig) -> Unit)? = null,
+) : AnalyticsListener {
     private var initialized = 0
     private var released = 0
     private var lastOffload: Boolean? = null
     private var underruns = 0
     private var sinkErrors = 0
 
+    @Volatile var lastInputFormat: Format? = null
+        private set
+    @Volatile var lastTrackConfig: AudioSink.AudioTrackConfig? = null
+        private set
+
+    override fun onAudioInputFormatChanged(
+        eventTime: AnalyticsListener.EventTime,
+        format: Format,
+        decoderReuseEvaluation: DecoderReuseEvaluation?,
+    ) {
+        lastInputFormat = format
+        onAudioInputFormat?.invoke(format)
+    }
+
     override fun onAudioTrackInitialized(eventTime: AnalyticsListener.EventTime, audioTrackConfig: AudioSink.AudioTrackConfig) {
         initialized++
         lastOffload = audioTrackConfig.offload
+        lastTrackConfig = audioTrackConfig
+        onAudioTrackConfigured?.invoke(audioTrackConfig)
     }
 
     override fun onAudioTrackReleased(eventTime: AnalyticsListener.EventTime, audioTrackConfig: AudioSink.AudioTrackConfig) {
@@ -207,13 +226,15 @@ internal class PreferredAudioRenderer(
     private val preference: () -> AudioDecoderPreference,
     private val highPrecisionClockActive: () -> Boolean = { false },
     private val lyricsPrecisionClockActive: () -> Boolean = { false },
+    private val onAudioInputFormat: ((Format) -> Unit)? = null,
+    private val onAudioTrackConfigured: ((AudioSink.AudioTrackConfig) -> Unit)? = null,
     private val reportActive: (ActiveAudioDecoder?) -> Unit,
 ) : MediaCodecAudioRenderer(context, adapterFactory, platformSelector, true, eventHandler, events, sink) {
     companion object {
         internal const val MSG_REAPPLY_DECODER = 0x534F4E47
     }
 
-    val outputDiagnostics = DeckOutputDiagnostics()
+    val outputDiagnostics = DeckOutputDiagnostics(onAudioInputFormat, onAudioTrackConfigured)
     var offloadDeferred = false
 
     private var appliedPreference = AudioDecoderPreference.SYSTEM

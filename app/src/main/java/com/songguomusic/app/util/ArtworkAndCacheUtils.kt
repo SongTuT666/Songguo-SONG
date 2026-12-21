@@ -275,6 +275,10 @@ suspend fun loadArtworkBitmap(
     return drawable.toBitmap(config = Bitmap.Config.ARGB_8888)
 }
 
+/** Synchronous cache peek for artwork stage tint so refreshes/re-entries never flash a fallback color. */
+internal fun peekCachedArtworkStageTint(uri: Uri): Int? =
+    artworkColorBundles.peek(artworkDisplayIdentity(uri.toString()))?.stageTint
+
 /** One source of truth for artwork hue across the stage, home cards and playback surfaces. */
 suspend fun loadArtworkStageTint(context: Context, uri: Uri): Int? =
     loadArtworkColorBundle(context, uri)?.stageTint

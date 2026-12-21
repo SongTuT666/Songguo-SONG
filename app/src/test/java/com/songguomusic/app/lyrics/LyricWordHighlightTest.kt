@@ -197,4 +197,31 @@ class LyricWordHighlightTest {
         assertEquals(65_535, map.u16(1, 3))
         assertEquals(65_535, map.u16(2, 3))
     }
+
+    @Test fun overhangPaddingExtendsIntoWhitespaceGapsWithoutTouchingNeighborWords() {
+        val first = LyricInkCue(
+            LyricWord("soul", 1_000L, 400L, 0, 4),
+            listOf(LyricInkSlice(0, 20f, 60f, false)),
+        )
+        val second = LyricInkCue(
+            LyricWord("next", 1_600L, 500L, 5, 9),
+            listOf(LyricInkSlice(0, 72f, 100f, false)),
+        )
+        val map = requireNotNull(
+            LyricInkMap.create(120, intArrayOf(0, 50), listOf(first, second), 8f, overhangPadPx = 6),
+        )
+        // Leading empty margin before first word gets padded up to 6px with distance = 0
+        assertEquals(255, map.pixels[map.stride + 14] and 255)
+        assertEquals(0, map.u16(3, 14))
+        assertEquals(0, map.pixels[map.stride + 13] and 255)
+        // 12px gap between [60, 72) splits evenly: 60..65 -> first (dist 65535), 66..71 -> second (dist 0)
+        assertEquals(0, map.u16(1, 65))
+        assertEquals(65_535, map.u16(3, 65))
+        assertEquals(600, map.u16(1, 66))
+        assertEquals(0, map.u16(3, 66))
+        // Trailing margin after second word gets padded up to 6px with distance = 65535
+        assertEquals(255, map.pixels[map.stride + 105] and 255)
+        assertEquals(65_535, map.u16(3, 105))
+        assertEquals(0, map.pixels[map.stride + 106] and 255)
+    }
 }

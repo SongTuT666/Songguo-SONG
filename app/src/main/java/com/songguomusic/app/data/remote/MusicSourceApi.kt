@@ -405,6 +405,9 @@ data class NeteaseVipInfoResponse(
 data class NeteaseVipInfoData(
     val now: Long = 0,
     val redplus: NeteaseVipProduct? = null,
+    val associator: NeteaseVipProduct? = null,
+    val musicPackage: NeteaseVipProduct? = null,
+    val redVipLevel: Int = 0,
 )
 
 @Serializable
@@ -422,6 +425,25 @@ internal fun NeteaseVipInfoResponse.svipActiveOrNull(
     val nowMs = payload.now.takeIf { it > 0L } ?: fallbackNow
     val product = payload.redplus ?: return false
     return product.vipCode > 0 && product.expireTime > nowMs
+}
+
+/**
+ * Resolves the authentic Netease Cloud Music membership tier label & rank (0..3), or null if the
+ * response is not authoritative.
+ */
+internal fun NeteaseVipInfoResponse.resolveNeteaseVipTier(
+    fallbackNow: Long = System.currentTimeMillis(),
+): Pair<String, Int>? {
+    if (code != 200) return null
+    val payload = data ?: return null
+    val nowMs = payload.now.takeIf { it > 0L } ?: fallbackNow
+    fun NeteaseVipProduct?.isActive(): Boolean = this != null && vipCode > 0 && expireTime > nowMs
+    return when {
+        payload.redplus.isActive() -> "黑胶SVIP" to 3
+        payload.associator.isActive() -> "黑胶VIP" to 2
+        payload.musicPackage.isActive() -> "音乐包" to 1
+        else -> "" to 0
+    }
 }
 
 @Serializable

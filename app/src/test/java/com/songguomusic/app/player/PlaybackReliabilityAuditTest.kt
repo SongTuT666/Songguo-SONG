@@ -245,7 +245,8 @@ class PlaybackReliabilityAuditTest {
     @Test
     fun bodianHighPlanExcludesHiResAndOnlineRetryPolicyStopsOnTerminalMessages() {
         assertEquals(listOf(320, 128), bodianBitratePlan(PlaybackQuality.HIGH))
-        assertEquals(listOf(2000, 20000, 320, 128), bodianBitratePlan(PlaybackQuality.LOSSLESS))
+        assertEquals(listOf(2000, 320, 128), bodianBitratePlan(PlaybackQuality.LOSSLESS))
+        assertEquals(listOf(20000, 2000, 320, 128), bodianBitratePlan(PlaybackQuality.HI_RES))
         assertFalse(
             shouldRetryOnlinePlaybackResolution(
                 RemoteMusicRepository.PlaybackResolution(null, "汽水音乐暂未向免费账号提供播放地址"),

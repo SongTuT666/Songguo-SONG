@@ -1,6 +1,5 @@
 package com.songguomusic.app.ui.screens.settings
 
-import android.content.ActivityNotFoundException
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.expandVertically
@@ -8,6 +7,7 @@ import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.shrinkVertically
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
@@ -21,6 +21,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.selection.toggleable
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.ExpandMore
@@ -38,28 +39,271 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Brush
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
+import com.songguomusic.app.data.prefs.DesktopLyricsConfig
 import com.songguomusic.app.data.prefs.FluidLiveUpdatesFeatureConfig
+import com.songguomusic.app.data.prefs.MAX_DESKTOP_LYRICS_FONT_SP
+import com.songguomusic.app.data.prefs.MIN_DESKTOP_LYRICS_FONT_SP
 import com.songguomusic.app.data.prefs.SystemLiveLyricsChannelsConfig
+import com.songguomusic.app.player.DESKTOP_LYRICS_COLOR_PRESETS
+import com.songguomusic.app.player.DesktopLyricsPermissions
 import com.songguomusic.app.player.FluidLiveUpdatePublisher
 import com.songguomusic.app.player.SuperLyricBridge
 import com.songguomusic.app.player.SuperLyricServerStatus
 import com.songguomusic.app.player.SystemIslandCapabilities
 import com.songguomusic.app.player.SystemLyricChannelKind
 import com.songguomusic.app.ui.components.GlassSwitch as Switch
+import com.songguomusic.app.ui.components.LiquidGlassLensSlider
+import com.songguomusic.app.ui.components.LiquidGlassLensSliderStyle
 import com.songguomusic.app.ui.components.settingsDetailSurface
 import com.songguomusic.app.ui.screens.home.ListeningCardPalette
 import com.songguomusic.app.ui.theme.SongText as Text
+import kotlin.math.roundToInt
+
+/**
+ * Cross-app floating Desktop Lyrics settings card:
+ * Level 1: Master switch (automatically guides through Android overlay permission if not yet granted)
+ * Level 2: Lock touch-through, translation toggle, liquid-glass font size slider & 6 color presets
+ */
+@Composable
+internal fun DesktopLyricsHierarchyCard(
+    config: DesktopLyricsConfig,
+    palette: ListeningCardPalette,
+    previewActive: Boolean = true,
+    onPreviewActiveChanged: (Boolean) -> Unit = {},
+    onToggleEnabled: (Boolean) -> Unit,
+    onToggleLocked: (Boolean) -> Unit,
+    onToggleTranslation: (Boolean) -> Unit,
+    onFontSizeChange: (Float) -> Unit,
+    onColorPresetChange: (Int) -> Unit,
+    onPermissionRechecked: () -> Unit,
+) {
+    val context = LocalContext.current
+    val lifecycleOwner = LocalLifecycleOwner.current
+    val haptic = LocalHapticFeedback.current
+    var canDrawOverlays by remember(context) { mutableStateOf(DesktopLyricsPermissions.canDrawOverlays(context)) }
+    var pendingEnableAfterGrant by rememberSaveable { mutableStateOf(false) }
+
+    DisposableEffect(previewActive) {
+        onPreviewActiveChanged(previewActive)
+        onDispose { onPreviewActiveChanged(false) }
+    }
+
+    DisposableEffect(lifecycleOwner, context) {
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_RESUME) {
+                val granted = DesktopLyricsPermissions.canDrawOverlays(context)
+                canDrawOverlays = granted
+                if (granted && pendingEnableAfterGrant) {
+                    pendingEnableAfterGrant = false
+                    onToggleEnabled(true)
+                }
+                onPermissionRechecked()
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
+    }
+
+    val openOverlaySettings: () -> Unit = {
+        try {
+            context.startActivity(DesktopLyricsPermissions.createOverlayPermissionIntent(context))
+        } catch (_: Exception) {
+            runCatching {
+                context.startActivity(
+                    android.content.Intent(android.provider.Settings.ACTION_APPLICATION_DETAILS_SETTINGS).apply {
+                        data = android.net.Uri.fromParts("package", context.packageName, null)
+                        addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK)
+                    },
+                )
+            }
+        }
+    }
+
+    val effectiveChecked = config.enabled && canDrawOverlays
+    val subtitle = when {
+        !canDrawOverlays && config.enabled -> "悬浮窗权限未授予，点击重新授权"
+        !canDrawOverlays -> "需开启悬浮窗权限"
+        !config.enabled -> "切到桌面或其他应用时自动悬浮显示"
+        config.locked -> "已锁定防误触 · 应用内自动隐藏"
+        else -> "应用内自动隐藏 · 切至桌面/游戏悬浮显示"
+    }
+
+    MasterHierarchyGlassCard(
+        title = "桌面歌词",
+        subtitle = subtitle,
+        checked = effectiveChecked,
+        masterTag = "settings_desktop_lyrics",
+        onToggleMaster = { wantEnable ->
+            if (wantEnable && !canDrawOverlays) {
+                pendingEnableAfterGrant = true
+                openOverlaySettings()
+            } else {
+                pendingEnableAfterGrant = false
+                onToggleEnabled(wantEnable)
+            }
+        },
+    ) {
+        HierarchySubSwitchRow(
+            title = "锁定歌词位置",
+            description = "触摸穿透防误触，通知栏可解锁",
+            badge = if (config.locked) "已锁定" else null,
+            checked = config.locked,
+            enabled = effectiveChecked,
+            indentStart = 22.dp,
+            tag = "settings_desktop_lyrics_lock",
+            onChange = onToggleLocked,
+        )
+
+        SettingsInnerDivider(startIndent = 22.dp)
+        HierarchySubSwitchRow(
+            title = "显示翻译",
+            description = "下方同步展示副行翻译",
+            badge = null,
+            checked = config.showTranslation,
+            enabled = effectiveChecked,
+            indentStart = 22.dp,
+            tag = "settings_desktop_lyrics_translation",
+            onChange = onToggleTranslation,
+        )
+
+        SettingsInnerDivider(startIndent = 22.dp)
+        // Compact single-row liquid-glass font size slider (14–32 sp)
+        var dragFraction by remember { mutableStateOf<Float?>(null) }
+        val fontSpan = (MAX_DESKTOP_LYRICS_FONT_SP - MIN_DESKTOP_LYRICS_FONT_SP).coerceAtLeast(1f)
+        val liveFraction = dragFraction ?: ((config.fontSizeSp - MIN_DESKTOP_LYRICS_FONT_SP) / fontSpan).coerceIn(0f, 1f)
+        val liveSp = (MIN_DESKTOP_LYRICS_FONT_SP + liveFraction * fontSpan).roundToInt()
+
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .testTag("settings_desktop_lyrics_font_size")
+                .padding(start = 22.dp, end = 18.dp, top = 10.dp, bottom = 10.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(12.dp),
+        ) {
+            Text(
+                text = "字号",
+                style = MaterialTheme.typography.bodyMedium,
+                fontWeight = FontWeight.Medium,
+                color = MaterialTheme.colorScheme.onSurface,
+            )
+            LiquidGlassLensSlider(
+                value = { liveFraction },
+                onValueChange = { logical ->
+                    dragFraction = logical
+                    val sp = (MIN_DESKTOP_LYRICS_FONT_SP + logical * fontSpan).roundToInt().toFloat()
+                    onFontSizeChange(sp)
+                },
+                modifier = Modifier.weight(1f),
+                tint = MaterialTheme.colorScheme.onSurface,
+                trackAlpha = 0.18f,
+                fillAlpha = 0.85f,
+                enabled = effectiveChecked,
+                style = LiquidGlassLensSliderStyle.PearlCapsule,
+                onHorizontalDragChange = { dragging -> if (!dragging) dragFraction = null },
+                onValueStepHaptic = { logical, lastLogical ->
+                    val prev = (MIN_DESKTOP_LYRICS_FONT_SP + lastLogical * fontSpan).roundToInt()
+                    val next = (MIN_DESKTOP_LYRICS_FONT_SP + logical * fontSpan).roundToInt()
+                    if (prev != next) haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                },
+            )
+            Text(
+                text = "${liveSp} sp",
+                style = MaterialTheme.typography.labelMedium,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                maxLines = 1,
+            )
+        }
+
+        SettingsInnerDivider(startIndent = 22.dp)
+        // Compact single-row 6-preset color selector
+        val activePreset = DESKTOP_LYRICS_COLOR_PRESETS.getOrElse(config.colorPreset) { DESKTOP_LYRICS_COLOR_PRESETS[0] }
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .testTag("settings_desktop_lyrics_color")
+                .padding(start = 22.dp, end = 18.dp, top = 11.dp, bottom = 12.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(10.dp),
+        ) {
+            Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                Text(
+                    text = "配色",
+                    style = MaterialTheme.typography.bodyMedium,
+                    fontWeight = FontWeight.Medium,
+                    color = MaterialTheme.colorScheme.onSurface,
+                )
+                Text(
+                    text = activePreset.label,
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            }
+            Row(
+                horizontalArrangement = Arrangement.spacedBy(9.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                DESKTOP_LYRICS_COLOR_PRESETS.forEach { preset ->
+                    val selected = config.colorPreset == preset.index
+                    val ringColor = if (selected) {
+                        MaterialTheme.colorScheme.onSurface.copy(alpha = 0.92f)
+                    } else {
+                        MaterialTheme.colorScheme.onSurface.copy(alpha = 0.22f)
+                    }
+                    Box(
+                        modifier = Modifier
+                            .size(26.dp)
+                            .testTag("settings_desktop_lyrics_color_${preset.index}")
+                            .clip(CircleShape)
+                            .border(if (selected) 2.dp else 1.dp, ringColor, CircleShape)
+                            .clickable(
+                                enabled = effectiveChecked,
+                                role = Role.RadioButton,
+                            ) {
+                                haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                onColorPresetChange(preset.index)
+                            }
+                            .padding(3.dp)
+                            .clip(CircleShape)
+                            .then(
+                                if (preset.index == 0) {
+                                    Modifier.background(
+                                        Brush.sweepGradient(
+                                            listOf(
+                                                Color(0xFFFFD86B),
+                                                Color(0xFFFF9EC4),
+                                                Color(0xFF7DD3FC),
+                                                Color(0xFF5CF2D6),
+                                                Color(0xFFFFD86B),
+                                            ),
+                                        ),
+                                    )
+                                } else {
+                                    Modifier.background(Color(preset.previewArgb))
+                                },
+                            )
+                            .semantics { contentDescription = "桌面歌词配色 ${preset.label}" },
+                    )
+                }
+            }
+        }
+    }
+}
 
 /** Orders system lyric channels so the current device's native ROM always appears first. */
 internal fun orderedSystemLyricChannels(primary: SystemLyricChannelKind): List<SystemLyricChannelKind> {
@@ -236,7 +480,7 @@ private fun SystemLyricChannelRow(
             onChange = onToggleColorOs,
         )
         SystemLyricChannelKind.STANDARD -> HierarchySubSwitchRow(
-            title = "HyperOS 与通用歌词",
+            title = remember { SystemIslandCapabilities.standardChannelDisplayTitle() },
             description = "标准媒体会话歌词元数据",
             badge = if (isCurrentRom) "当前系统" else null,
             checked = config.standard,
@@ -382,11 +626,7 @@ internal fun FluidLiveUpdatesHierarchyCard(
         val permHaptic = LocalHapticFeedback.current
         val openPermissionSettings: (Boolean) -> Unit = {
             permHaptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-            try {
-                context.startActivity(FluidLiveUpdatePublisher.openPromotionSettingsIntent(context))
-            } catch (_: ActivityNotFoundException) {
-                // Safe no-op on stripped custom ROMs without settings activity
-            }
+            FluidLiveUpdatePublisher.openPromotionSettings(context)
         }
 
         Row(

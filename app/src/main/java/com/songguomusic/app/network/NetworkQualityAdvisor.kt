@@ -6,6 +6,7 @@ import android.net.NetworkCapabilities
 import com.songguomusic.app.data.model.MusicSource
 import com.songguomusic.app.data.model.PlaybackQuality
 import com.songguomusic.app.data.model.normalizePlaybackQuality
+import com.songguomusic.app.data.model.playbackQualityRank
 import dagger.hilt.android.qualifiers.ApplicationContext
 import javax.inject.Inject
 import javax.inject.Singleton
@@ -30,16 +31,17 @@ class NetworkQualityAdvisor @Inject constructor(
         val isCellular = caps.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR)
 
         return when {
-            // Very weak / severely constrained link -> standard 128k keeps stream uninterrupted.
-            downKbps in 1 until 1_200 -> PlaybackQuality.STANDARD
-            // Weak cellular or severely throttled metered link -> high 320k (~1/5 of lossless size).
-            isCellular && downKbps in 1 until 8_000 -> PlaybackQuality.HIGH
-            !isWifiOrEthernet && metered && downKbps in 1 until 6_000 -> PlaybackQuality.HIGH
-            isWifiOrEthernet && downKbps in 1 until 4_000 -> PlaybackQuality.HIGH
-            // Moderate mobile / Wi-Fi -> cap ultra-large master/Hi-Res streams at FLAC lossless.
-            isCellular && downKbps in 1 until 25_000 -> PlaybackQuality.LOSSLESS
-            isWifiOrEthernet && downKbps in 1 until 15_000 -> PlaybackQuality.LOSSLESS
-            // Fast Wi-Fi / strong 5G / Ethernet (or unknown bandwidth) -> keep user's full choice.
+            // Severely constrained link (< 600 kbps) -> 128k keeps stream uninterrupted.
+            downKbps in 1 until 600 -> PlaybackQuality.STANDARD
+            // Weak link (< 2 Mbps cellular or < 1.5 Mbps Wi-Fi) -> 320k HQ (~0.32 Mbps).
+            isCellular && downKbps in 1 until 2_000 -> PlaybackQuality.HIGH
+            !isWifiOrEthernet && metered && downKbps in 1 until 1_800 -> PlaybackQuality.HIGH
+            isWifiOrEthernet && downKbps in 1 until 1_500 -> PlaybackQuality.HIGH
+            // Moderate link (< 6.5 Mbps cellular or < 5.5 Mbps Wi-Fi) -> cap ultra-heavy 24/96–192k
+            // Hi-Res/Master streams (~3.5–5.5 Mbps) down to CD Lossless FLAC (~1 Mbps).
+            isCellular && downKbps in 1 until 6_500 -> PlaybackQuality.LOSSLESS
+            isWifiOrEthernet && downKbps in 1 until 5_500 -> PlaybackQuality.LOSSLESS
+            // Healthy 4G/5G/Wi-Fi/Ethernet (or unknown bandwidth) -> keep user's full choice.
             else -> null
         }
     }
@@ -47,7 +49,7 @@ class NetworkQualityAdvisor @Inject constructor(
     fun adaptQuality(source: MusicSource, preferred: PlaybackQuality): PlaybackQuality {
         val normalizedPreferred = normalizePlaybackQuality(source, preferred)
         val cap = recommendedMaxQuality() ?: return normalizedPreferred
-        return if (normalizedPreferred.rank > cap.rank) {
+        return if (playbackQualityRank(source, normalizedPreferred) > playbackQualityRank(source, cap)) {
             normalizePlaybackQuality(source, cap)
         } else {
             normalizedPreferred

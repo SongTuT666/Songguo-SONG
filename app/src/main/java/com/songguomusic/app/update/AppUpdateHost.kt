@@ -20,6 +20,7 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
@@ -44,6 +45,7 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.graphics.luminance
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.LiveRegionMode
@@ -225,6 +227,8 @@ fun AppUpdateHost(
                 state = presented,
                 enabled = acceptsInput,
                 dismissLabel = "取消",
+                glassColor = glassColor,
+                useSatinPillButtons = true,
                 onDismiss = dismiss,
                 onRetry = { viewModel.check(manual = true, showDialog = true) },
                 onDownload = viewModel::download,
@@ -274,22 +278,24 @@ private fun UpdateReleaseNotesDialog(
         onDismiss = onDismiss,
         showHeader = false,
         dismissEnabled = !state.preparingInstall,
+        dimBackdrop = true,
         buttonGlassExpansion = anchored,
         refractCardContent = false,
         motionSourceKey = sourceKey,
         overlayHost = overlayHost,
         overlayTag = "update_notes_dialog_overlay",
         cardOpeningBounce = true,
-        cardCenterYFraction = .48f,
-        cardHorizontalPadding = 20.dp,
+        cardCenterYFraction = .49f,
+        cardHorizontalPadding = 22.dp,
         cardCenterAboveIme = true,
         keepCardOpenerVisible = true,
         reopenInputAllowed = false,
         preserveBackdropColor = true,
-        readingSurfaceBlurDp = 10f,
+        readingSurfaceBlurDp = 16f,
     ) {
         val ink = MaterialTheme.colorScheme.onSurface
         val muted = MaterialTheme.colorScheme.onSurfaceVariant
+        val darkGlass = ink.luminance() > 0.5f
         val panel = LocalGlassPanelMotion.current
         val closing = panel?.closing == true
         val acceptsInput = !closing && panel?.parentBackGestureActive != true
@@ -298,6 +304,7 @@ private fun UpdateReleaseNotesDialog(
         SideEffect { if (!closing) heldState = state }
         val presented = if (closing) heldState else state
         val release = presented.release
+        val notesScroll = rememberScrollState()
 
         Column(
             modifier = Modifier
@@ -307,7 +314,7 @@ private fun UpdateReleaseNotesDialog(
                         alpha = referenceCardSmoothPhase(panel.referenceVisualProgress, .82f, .98f)
                     }
                 }
-                .padding(horizontal = 20.dp, vertical = 18.dp)
+                .padding(start = 22.dp, end = 22.dp, top = 22.dp, bottom = 18.dp)
                 .testTag("update_release_notes_dialog"),
         ) {
             Row(
@@ -318,7 +325,8 @@ private fun UpdateReleaseNotesDialog(
                 Text(
                     text = "更新说明",
                     style = MaterialTheme.typography.titleLarge,
-                    fontWeight = FontWeight.SemiBold,
+                    fontSize = 20.sp,
+                    fontWeight = FontWeight.Bold,
                     color = ink,
                     modifier = Modifier.weight(1f),
                 )
@@ -327,39 +335,56 @@ private fun UpdateReleaseNotesDialog(
                     val badge = if (sizeLabel.isNotEmpty()) "v${release.versionName} · $sizeLabel" else "v${release.versionName}"
                     Box(
                         modifier = Modifier
-                            .clip(RoundedCornerShape(percent = 50))
+                            .clip(CircleShape)
                             .background(ink.copy(alpha = 0.09f))
-                            .border(0.8.dp, ink.copy(alpha = 0.16f), RoundedCornerShape(percent = 50))
+                            .border(0.8.dp, ink.copy(alpha = 0.16f), CircleShape)
                             .padding(horizontal = 10.dp, vertical = 4.dp),
                     ) {
-                        Text(badge, style = MaterialTheme.typography.labelMedium, color = ink)
+                        Text(badge, style = MaterialTheme.typography.labelMedium, fontWeight = FontWeight.SemiBold, color = ink)
                     }
                 }
             }
 
-            Column(
+            Spacer(Modifier.height(14.dp))
+            Box(
+                Modifier
+                    .fillMaxWidth()
+                    .height(0.6.dp)
+                    .background(ink.copy(alpha = if (darkGlass) 0.12f else 0.08f)),
+            )
+
+            Box(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .heightIn(min = 100.dp, max = 440.dp)
-                    .verticalScroll(rememberScrollState())
-                    .padding(top = 13.dp, bottom = 8.dp)
-                    .testTag("update_release_notes_scroll"),
-                verticalArrangement = Arrangement.spacedBy(10.dp),
+                    .heightIn(min = 100.dp, max = 420.dp)
+                    .releaseNotesVerticalEdgeFade(
+                        fadeTop = notesScroll.canScrollBackward,
+                        fadeBottom = notesScroll.canScrollForward,
+                    ),
             ) {
-                if (presented.loadingFullNotes && presented.fullReleaseNotes == null) {
-                    Row(
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(8.dp),
-                    ) {
-                        CircularProgressIndicator(Modifier.size(14.dp), color = muted, strokeWidth = 1.8.dp)
-                        Text("正在读取完整更新说明…", style = MaterialTheme.typography.bodySmall, color = muted)
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .verticalScroll(notesScroll)
+                        .padding(top = 14.dp, bottom = 14.dp)
+                        .testTag("update_release_notes_scroll"),
+                    verticalArrangement = Arrangement.spacedBy(10.dp),
+                ) {
+                    if (presented.loadingFullNotes && presented.fullReleaseNotes == null) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                            CircularProgressIndicator(Modifier.size(14.dp), color = muted, strokeWidth = 1.8.dp)
+                            Text("正在读取完整更新说明…", style = MaterialTheme.typography.bodySmall, color = muted)
+                        }
                     }
+                    ReleaseNotesFormattedBody(
+                        rawNotes = presented.effectiveReleaseNotes,
+                        ink = ink,
+                        muted = muted,
+                    )
                 }
-                ReleaseNotesFormattedBody(
-                    rawNotes = presented.effectiveReleaseNotes,
-                    ink = ink,
-                    muted = muted,
-                )
             }
 
             // Live progress/status bar inside the dialog if downloading or ready
@@ -394,6 +419,8 @@ private fun UpdateReleaseNotesDialog(
                 state = presented,
                 enabled = acceptsInput,
                 dismissLabel = "关闭",
+                glassColor = glassColor,
+                useSatinPillButtons = true,
                 showRetryWhenUnavailable = false,
                 onDismiss = dismiss,
                 onRetry = {},
@@ -463,6 +490,18 @@ private fun UpdateAvailableContent(state: UpdateUiState) {
     message?.let { Text(it, style = MaterialTheme.typography.bodySmall, color = muted) }
 }
 
+private fun releaseNotesSectionAccent(heading: String, darkGlass: Boolean): Color = when {
+    heading.contains("新功能") || heading.contains("新增") ->
+        if (darkGlass) Color(0xFFFF869A) else Color(0xFFC93A52)
+    heading.contains("优化") || heading.contains("体验") || heading.contains("提升") ->
+        if (darkGlass) Color(0xFF8BE8FF) else Color(0xFF0A6696)
+    heading.contains("修复") || heading.contains("问题") ->
+        if (darkGlass) Color(0xFF88F2C0) else Color(0xFF0F7A4D)
+    heading.contains("实验") || heading.contains("注意") || heading.contains("说明") ->
+        if (darkGlass) Color(0xFFFFD885) else Color(0xFF9A6100)
+    else -> if (darkGlass) Color(0xFFD6E4F0) else Color(0xFF3E4B57)
+}
+
 @Composable
 internal fun ReleaseNotesFormattedBody(
     rawNotes: String,
@@ -474,26 +513,40 @@ internal fun ReleaseNotesFormattedBody(
         Text("暂无详细更新说明", style = MaterialTheme.typography.bodyMedium, color = muted)
         return
     }
-    Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+    val darkGlass = ink.luminance() > 0.5f
+    val defaultDot = if (darkGlass) Color(0xFFFF869A) else Color(0xFFC93A52)
+    Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(9.dp)) {
+        var currentAccent = defaultDot
         blocks.forEachIndexed { index, block ->
             when (block) {
                 is ReleaseNotesBlock.Heading -> {
-                    Text(
-                        text = block.text,
-                        style = MaterialTheme.typography.titleSmall,
-                        fontWeight = FontWeight.SemiBold,
-                        color = ink,
-                        modifier = if (index > 0) Modifier.padding(top = 6.dp) else Modifier,
-                    )
+                    val accent = releaseNotesSectionAccent(block.text, darkGlass)
+                    currentAccent = accent
+                    Box(
+                        modifier = Modifier
+                            .padding(top = if (index > 0) 8.dp else 0.dp, bottom = 1.dp)
+                            .clip(RoundedCornerShape(8.dp))
+                            .background(accent.copy(alpha = if (darkGlass) 0.17f else 0.11f))
+                            .padding(horizontal = 8.dp, vertical = 3.dp),
+                    ) {
+                        Text(
+                            text = block.text,
+                            fontSize = 11.5.sp,
+                            lineHeight = 14.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            color = accent,
+                        )
+                    }
                 }
                 is ReleaseNotesBlock.Bullet -> {
+                    val bulletAccent = currentAccent
                     Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.Top) {
                         Box(
                             modifier = Modifier
                                 .padding(top = 8.dp)
-                                .size(5.dp)
+                                .size(4.5.dp)
                                 .clip(CircleShape)
-                                .background(UpdateDialogAccentCoral.copy(alpha = 0.90f)),
+                                .background(bulletAccent.copy(alpha = 0.88f)),
                         )
                         Spacer(Modifier.width(9.dp))
                         val styled = remember(block, ink, muted) {
@@ -504,16 +557,16 @@ internal fun ReleaseNotesFormattedBody(
                                         append("：")
                                     }
                                 }
-                                withStyle(SpanStyle(color = ink.copy(alpha = 0.88f))) {
+                                withStyle(SpanStyle(color = ink.copy(alpha = 0.82f))) {
                                     append(block.body)
                                 }
                             }
                         }
                         Text(
                             text = styled,
-                            style = MaterialTheme.typography.bodyMedium,
-                            lineHeight = 21.sp,
-                            color = ink.copy(alpha = 0.88f),
+                            fontSize = 13.5.sp,
+                            lineHeight = 20.5.sp,
+                            color = ink.copy(alpha = 0.82f),
                             modifier = Modifier.weight(1f),
                         )
                     }
@@ -521,9 +574,9 @@ internal fun ReleaseNotesFormattedBody(
                 is ReleaseNotesBlock.Paragraph -> {
                     Text(
                         text = block.text,
-                        style = MaterialTheme.typography.bodyMedium,
-                        lineHeight = 21.sp,
-                        color = ink.copy(alpha = 0.88f),
+                        fontSize = 13.5.sp,
+                        lineHeight = 20.5.sp,
+                        color = ink.copy(alpha = 0.82f),
                     )
                 }
             }
@@ -536,6 +589,8 @@ private fun UpdateDialogFooter(
     state: UpdateUiState,
     enabled: Boolean,
     dismissLabel: String,
+    glassColor: Color = Color(0xFF33573E),
+    useSatinPillButtons: Boolean = false,
     showRetryWhenUnavailable: Boolean = true,
     onDismiss: () -> Unit,
     onRetry: () -> Unit,
@@ -550,38 +605,71 @@ private fun UpdateDialogFooter(
     val canUpdate = state.release != null && state.installBlockReason == null
     val installing = canUpdate && state.readyToInstall
     val showPrimaryAction = canUpdate || showRetryWhenUnavailable
-    Row(Modifier.fillMaxWidth().padding(top = 15.dp), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-        UpdateActionButton(
-            label = if (downloading) "取消下载" else dismissLabel,
-            onClick = if (downloading) onCancelDownload else onDismiss,
-            enabled = enabled && !state.preparingInstall,
-            modifier = Modifier.weight(1f).testTag(if (downloading) "update_dialog_cancel_download" else "update_dialog_cancel"),
-            containerColor = container,
-            borderColor = rim,
-            contentColor = ink,
-        )
-        if (showPrimaryAction) {
+    Row(Modifier.fillMaxWidth().padding(top = 12.dp), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+        if (useSatinPillButtons) {
+            ReleaseNotesDialogButton(
+                label = if (downloading) "取消下载" else dismissLabel,
+                onClick = if (downloading) onCancelDownload else onDismiss,
+                glassColor = glassColor,
+                primary = !showPrimaryAction,
+                enabled = enabled && !state.preparingInstall,
+                modifier = Modifier.weight(1f).testTag(if (downloading) "update_dialog_cancel_download" else "update_dialog_cancel"),
+            )
+            if (showPrimaryAction) {
+                ReleaseNotesDialogButton(
+                    label = when {
+                        installing -> "安装更新"
+                        canUpdate -> "下载更新"
+                        else -> "重试"
+                    },
+                    onClick = when {
+                        installing -> onInstall
+                        canUpdate -> onDownload
+                        else -> onRetry
+                    },
+                    glassColor = glassColor,
+                    primary = true,
+                    enabled = enabled && !state.checking && !downloading && !state.preparingInstall,
+                    modifier = Modifier.weight(1f).testTag(when {
+                        installing -> "update_dialog_install"
+                        canUpdate -> "update_dialog_download"
+                        else -> "update_dialog_retry"
+                    }),
+                )
+            }
+        } else {
             UpdateActionButton(
-                label = when {
-                    installing -> "安装更新"
-                    canUpdate -> "下载更新"
-                    else -> "重试"
-                },
-                onClick = when {
-                    installing -> onInstall
-                    canUpdate -> onDownload
-                    else -> onRetry
-                },
-                enabled = enabled && !state.checking && !downloading && !state.preparingInstall,
-                modifier = Modifier.weight(1f).testTag(when {
-                    installing -> "update_dialog_install"
-                    canUpdate -> "update_dialog_download"
-                    else -> "update_dialog_retry"
-                }),
+                label = if (downloading) "取消下载" else dismissLabel,
+                onClick = if (downloading) onCancelDownload else onDismiss,
+                enabled = enabled && !state.preparingInstall,
+                modifier = Modifier.weight(1f).testTag(if (downloading) "update_dialog_cancel_download" else "update_dialog_cancel"),
                 containerColor = container,
                 borderColor = rim,
                 contentColor = ink,
             )
+            if (showPrimaryAction) {
+                UpdateActionButton(
+                    label = when {
+                        installing -> "安装更新"
+                        canUpdate -> "下载更新"
+                        else -> "重试"
+                    },
+                    onClick = when {
+                        installing -> onInstall
+                        canUpdate -> onDownload
+                        else -> onRetry
+                    },
+                    enabled = enabled && !state.checking && !downloading && !state.preparingInstall,
+                    modifier = Modifier.weight(1f).testTag(when {
+                        installing -> "update_dialog_install"
+                        canUpdate -> "update_dialog_download"
+                        else -> "update_dialog_retry"
+                    }),
+                    containerColor = container,
+                    borderColor = rim,
+                    contentColor = ink,
+                )
+            }
         }
     }
 }

@@ -3,10 +3,17 @@ package com.songguomusic.app.ui.screens.mine
 import android.app.Activity
 import android.content.ContextWrapper
 import androidx.compose.animation.AnimatedContent
+import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.animateContentSize
+import androidx.compose.animation.core.animateDpAsState
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.expandHorizontally
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
+import androidx.compose.animation.scaleIn
+import androidx.compose.animation.scaleOut
+import androidx.compose.animation.shrinkHorizontally
 import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
@@ -33,7 +40,6 @@ import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.Logout
-import androidx.compose.material.icons.filled.Check
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
@@ -54,11 +60,13 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.StrokeJoin
+import androidx.compose.ui.graphics.TransformOrigin
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.input.nestedscroll.NestedScrollConnection
 import androidx.compose.ui.input.nestedscroll.NestedScrollSource
@@ -66,6 +74,7 @@ import androidx.compose.ui.input.nestedscroll.nestedScroll
 import androidx.compose.ui.input.pointer.PointerEventPass
 import androidx.compose.ui.input.pointer.changedToUp
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.layout.layout
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.platform.LocalContext
@@ -78,6 +87,7 @@ import androidx.compose.ui.semantics.selected
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Constraints
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
@@ -93,6 +103,11 @@ import com.songguomusic.app.ui.components.MusicSourceAccountMark
 import com.songguomusic.app.ui.components.MusicSourceMark
 import com.songguomusic.app.ui.components.SettingsReferenceGlassInk
 import com.songguomusic.app.ui.components.SettingsReferenceGlassSecondaryInk
+import com.songguomusic.app.ui.components.chrome.AccountHaloPaint
+import com.songguomusic.app.ui.components.chrome.AccountHaloPhase
+import com.songguomusic.app.ui.components.chrome.LocalSongChromeDark
+import com.songguomusic.app.ui.components.chrome.accountHaloPaint
+import com.songguomusic.app.ui.components.chrome.rememberAccountHaloPhase
 import com.songguomusic.app.ui.components.onboardingAnchor
 import com.songguomusic.app.ui.components.songMetadataMarquee
 import com.songguomusic.app.ui.motion.LocalSongMotion
@@ -100,10 +115,10 @@ import com.songguomusic.app.ui.screens.home.ListeningCardPalette
 import com.songguomusic.app.ui.screens.plugins.PluginLoginHost
 import com.songguomusic.app.ui.screens.plugins.PluginManagementViewModel
 import com.songguomusic.app.ui.theme.SongText as Text
+import kotlin.math.ceil
 
 private val SourceCardSwipeThreshold = 42.dp
 private val SourceLogoutButtonSize = 44.dp
-private val SourceCheckSize = 18.dp
 
 private class SourceCardListPull {
     var pointerDown = false
@@ -156,6 +171,7 @@ internal fun MusicSourceSwitcher(
     val card = LocalRootCardSlotBridge.current
     val density = LocalDensity.current
     val motion = LocalSongMotion.current
+    val selectedHaloPhase = rememberAccountHaloPhase { enabled }
     val busy = state.loading || state.openingPluginId != null || pluginState.loading || pluginState.operation != null
     val canCancel = state.openingPluginId != null || pluginState.loading || pluginState.operation != null
     val canExpand = enabled && !complete && !canCancel
@@ -365,7 +381,7 @@ internal fun MusicSourceSwitcher(
             selected = state.selection == localKey,
             enabled = enabled,
             testTag = if (complete) "source_select_builtin_LOCAL" else "source_quick_builtin_LOCAL",
-            checkInActionSlot = true,
+            haloPhase = selectedHaloPhase,
             logo = { MusicSourceAccountMark(localKey, null,
                 testTagPrefix = "source_local", tint = SettingsReferenceGlassInk) },
             onClick = { selectBuiltin(MusicSource.LOCAL) },
@@ -501,16 +517,22 @@ internal fun MusicSourceSwitcher(
                             val signedInSubtitle = when {
                                 sessionExpired && complete -> "登录已过期 · 点击头像重登"
                                 sessionExpired -> "登录已过期，请重新登录"
+                                builtin?.conceptUpgradedToday == true -> "今日已领概念VIP"
                                 builtin?.checkedInToday == true -> "今日已签到"
                                 else -> null
                             }
                             val signedInSourceLabel = when {
                                 sessionExpired -> "${row.sourceName} · 登录已过期"
+                                builtin?.conceptUpgradedToday == true -> "${row.sourceName} · 今日已领概念VIP"
                                 builtin?.checkedInToday == true -> "${row.sourceName} · 今日已签到"
                                 else -> row.sourceName
                             }
+                            val vipBadge = builtin?.let(::resolveAccountVipBadge)
                             SourceRow(
                                 title = row.nickname,
+                                titleBadge = vipBadge?.let { spec ->
+                                    { AccountVipTierBadge(spec = spec, source = builtin.source) }
+                                },
                                 subtitle = signedInSubtitle,
                                 subtitleError = sessionExpired,
                                 sourceLabel = signedInSourceLabel,
@@ -520,6 +542,7 @@ internal fun MusicSourceSwitcher(
                                 testTag = "${tagPrefix}_$rowKey",
                                 reserveActionSpace = complete,
                                 confirmingLogout = confirmingLogout,
+                                haloPhase = selectedHaloPhase,
                                 logo = { MusicSourceAccountMark(row.key, row.avatarUrl,
                                     Modifier.size(44.dp).then(avatarRefresh),
                                     contentDescription = refreshLabel.takeIf { complete },
@@ -563,6 +586,7 @@ internal fun MusicSourceSwitcher(
                                 enabled = enabled,
                                 testTag = "source_select_builtin_${account.source.name}",
                                 reserveActionSpace = true,
+                                haloPhase = selectedHaloPhase,
                                 logo = { SourcePlatformArtwork(selection) },
                                 onClick = { selectBuiltin(account.source) },
                                 actions = {
@@ -590,6 +614,7 @@ internal fun MusicSourceSwitcher(
                                 enabled = enabled && !pending,
                                 testTag = "source_select_plugin_$id",
                                 reserveActionSpace = true,
+                                haloPhase = selectedHaloPhase,
                                 logo = { SourcePlatformArtwork(row.key) },
                                 onClick = { openPlugin(id, select = true) { currentSelectionFinished() } },
                                 actions = {
@@ -604,6 +629,7 @@ internal fun MusicSourceSwitcher(
             }
         }
         if (rows.pinnedLocal != null) localRow(if (rows.items.isEmpty()) firstRow else Modifier)
+        Spacer(Modifier.height(6.dp))
     }
 }
 
@@ -726,9 +752,59 @@ private fun SourceLoginButton(tag: String, enabled: Boolean, onClick: () -> Unit
 }
 
 @Composable
+private fun AccountVipTierBadge(
+    spec: AccountVipBadgeSpec,
+    source: MusicSource,
+) {
+    val dark = com.songguomusic.app.ui.components.chrome.LocalSongChromeDark.current
+    val (bg, textColor) = when {
+        spec.tier >= 3 -> if (dark) {
+            Color(0xFFF3C35A).copy(alpha = 0.22f) to Color(0xFFFFD878)
+        } else {
+            Color(0xFFE6A832).copy(alpha = 0.20f) to Color(0xFFAF6F00)
+        }
+        spec.tier == 2 -> when (source) {
+            MusicSource.NETEASE -> if (dark) Color(0xFFFF6B7D).copy(alpha = 0.22f) to Color(0xFFFF96A2) else Color(0xFFE54B5D).copy(alpha = 0.16f) to Color(0xFFC92C3E)
+            MusicSource.QQ -> if (dark) Color(0xFF39D98A).copy(alpha = 0.22f) to Color(0xFF7AF0B4) else Color(0xFF1FB367).copy(alpha = 0.16f) to Color(0xFF108548)
+            MusicSource.KUGOU -> if (dark) Color(0xFF5AA9FF).copy(alpha = 0.22f) to Color(0xFF8CC5FF) else Color(0xFF2F8BFF).copy(alpha = 0.16f) to Color(0xFF1B6BD6)
+            MusicSource.QISHUI -> if (dark) Color(0xFF36DEC1).copy(alpha = 0.22f) to Color(0xFF7AF2DC) else Color(0xFF14B89A).copy(alpha = 0.16f) to Color(0xFF0A856F)
+            MusicSource.BODIAN -> if (dark) Color(0xFFFF8860).copy(alpha = 0.22f) to Color(0xFFFFB094) else Color(0xFFF06A3E).copy(alpha = 0.16f) to Color(0xFFC44920)
+            else -> if (dark) Color(0xFFF3C35A).copy(alpha = 0.20f) to Color(0xFFFFD878) else Color(0xFFE6A832).copy(alpha = 0.16f) to Color(0xFFAF6F00)
+        }
+        spec.tier == 1 -> when (source) {
+            MusicSource.NETEASE -> if (dark) Color(0xFFFF6B7D).copy(alpha = 0.16f) to Color(0xFFFFA8B2) else Color(0xFFE54B5D).copy(alpha = 0.12f) to Color(0xFFB83948)
+            MusicSource.QQ -> if (dark) Color(0xFF39D98A).copy(alpha = 0.16f) to Color(0xFF8AEFC0) else Color(0xFF1FB367).copy(alpha = 0.12f) to Color(0xFF177A47)
+            MusicSource.KUGOU -> if (dark) Color(0xFF5AA9FF).copy(alpha = 0.16f) to Color(0xFF9ACBFF) else Color(0xFF2F8BFF).copy(alpha = 0.12f) to Color(0xFF2366BF)
+            MusicSource.QISHUI -> if (dark) Color(0xFF36DEC1).copy(alpha = 0.16f) to Color(0xFF8AF0DE) else Color(0xFF14B89A).copy(alpha = 0.12f) to Color(0xFF117A67)
+            MusicSource.BODIAN -> if (dark) Color(0xFFFF8860).copy(alpha = 0.16f) to Color(0xFFFFBCA3) else Color(0xFFF06A3E).copy(alpha = 0.12f) to Color(0xFFB84E2A)
+            else -> if (dark) Color(0xFFF3C35A).copy(alpha = 0.15f) to Color(0xFFFFDF94) else Color(0xFFE6A832).copy(alpha = 0.12f) to Color(0xFF9C6908)
+        }
+        else -> SettingsReferenceGlassSecondaryInk.copy(alpha = 0.12f) to SettingsReferenceGlassSecondaryInk.copy(alpha = 0.78f)
+    }
+    Box(
+        modifier = Modifier
+            .clip(RoundedCornerShape(6.dp))
+            .background(bg)
+            .padding(horizontal = 6.dp, vertical = 2.dp),
+        contentAlignment = Alignment.Center,
+    ) {
+        Text(
+            text = spec.label,
+            color = textColor,
+            fontSize = 10.sp,
+            lineHeight = 12.sp,
+            fontWeight = if (spec.tier > 0) FontWeight.SemiBold else FontWeight.Medium,
+            maxLines = 1,
+            softWrap = false,
+        )
+    }
+}
+
+@Composable
 private fun SourceRow(
     title: String,
     modifier: Modifier = Modifier,
+    titleBadge: (@Composable () -> Unit)? = null,
     subtitle: String? = null,
     subtitleError: Boolean = false,
     sourceLabel: String = title,
@@ -736,62 +812,140 @@ private fun SourceRow(
     enabled: Boolean,
     testTag: String,
     reserveActionSpace: Boolean = false,
-    checkInActionSlot: Boolean = false,
     confirmingLogout: Boolean = false,
+    haloPhase: AccountHaloPhase? = null,
     logo: @Composable () -> Unit,
     onClick: () -> Unit,
     actions: @Composable () -> Unit = {},
 ) {
-    val actionWidth = maxOf(58.dp, with(LocalDensity.current) { 34.sp.toDp() } + 14.dp)
+    val actionWidth = maxOf(46.dp, with(LocalDensity.current) { 34.sp.toDp() } + 8.dp)
     val logoutInk = MaterialTheme.colorScheme.error
-    val feedback by animateColorAsState(
+    val motion = LocalSongMotion.current
+    val rowBg by animateColorAsState(
         if (confirmingLogout) logoutInk.copy(alpha = .09f) else Color.Transparent,
-        animationSpec = LocalSongMotion.current.optical(170),
+        animationSpec = motion.optical(170),
         label = "Account logout row",
     )
-    Row(modifier.fillMaxWidth().heightIn(min = 64.dp).testTag(testTag)
-        .semantics { this.selected = selected }
-        .background(feedback, RoundedCornerShape(16.dp))
-        .clickable(enabled = enabled, role = Role.Button,
-            onClickLabel = if (confirmingLogout) "取消退出" else "切换到$sourceLabel", onClick = onClick)
-        .padding(start = 18.dp, end = 8.dp, top = 10.dp, bottom = 10.dp), verticalAlignment = Alignment.CenterVertically) {
-        Box(Modifier.size(44.dp).testTag("${testTag}_artwork")) { logo() }
-        Spacer(Modifier.width(12.dp))
-        Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-            Text(title, modifier = Modifier.fillMaxWidth().songMetadataMarquee(preserveLayoutDuringDecorativePause = true),
-                color = SettingsReferenceGlassInk, style = MaterialTheme.typography.bodyLarge,
-                fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
-                maxLines = 1, overflow = TextOverflow.Ellipsis)
+    val haloAlpha by animateFloatAsState(
+        targetValue = if (selected && !confirmingLogout) 1f else 0f,
+        animationSpec = motion.optical(200),
+        label = "Account avatar halo",
+    )
+    val rowEndPadding by animateDpAsState(
+        targetValue = if (reserveActionSpace) 8.dp else 18.dp,
+        animationSpec = motion.spatialSpring(dampingRatio = 0.78f, stiffness = 360f),
+        label = "Account row end padding",
+    )
+    val rowShape = RoundedCornerShape(16.dp)
+    Row(
+        modifier
+            .fillMaxWidth()
+            .heightIn(min = 62.dp)
+            .testTag(testTag)
+            .semantics { this.selected = selected }
+            .clip(rowShape)
+            .background(rowBg, rowShape)
+            .clickable(
+                enabled = enabled,
+                role = Role.Button,
+                onClickLabel = if (confirmingLogout) "取消退出" else "切换到$sourceLabel",
+                onClick = onClick,
+            )
+            .padding(
+                start = 18.dp,
+                end = rowEndPadding,
+                top = 10.dp,
+                bottom = 10.dp,
+            ),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Box(Modifier.size(44.dp).testTag("${testTag}_artwork")) {
+            if (haloPhase != null && haloAlpha > 0.005f) {
+                Box(
+                    Modifier
+                        .size(39.dp)
+                        .layout { measurable, constraints ->
+                            val w = constraints.maxWidth
+                            val h = constraints.maxHeight
+                            val bleed = ceil(8.dp.toPx()).toInt() + 1
+                            val p = measurable.measure(Constraints.fixed(w + 2 * bleed, h + 2 * bleed))
+                            layout(w, h) { p.place(-bleed, -bleed) }
+                        }
+                        .accountHaloPaint(haloPhase) {
+                            val bleed = ceil(8.dp.toPx()).toInt() + 1
+                            val radius = ((size.minDimension - 2 * bleed) * 0.5f).coerceAtLeast(0f) + 0.6.dp.toPx()
+                            AccountHaloPaint(center, radius, haloAlpha)
+                        },
+                )
+            }
+            logo()
+        }
+        Spacer(Modifier.width(13.dp))
+        Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
+                Text(
+                    title,
+                    modifier = Modifier.weight(1f, fill = false).songMetadataMarquee(preserveLayoutDuringDecorativePause = true),
+                    color = SettingsReferenceGlassInk.copy(alpha = if (selected) 1f else 0.78f),
+                    style = MaterialTheme.typography.bodyLarge,
+                    fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+                titleBadge?.invoke()
+            }
             val rowSubtitle = if (confirmingLogout) "确认退出？" else subtitle
             if (rowSubtitle != null) {
-                Text(rowSubtitle, color = if (confirmingLogout || subtitleError) logoutInk else SettingsReferenceGlassSecondaryInk,
+                Text(
+                    rowSubtitle,
+                    color = if (confirmingLogout || subtitleError) logoutInk else SettingsReferenceGlassSecondaryInk,
                     style = MaterialTheme.typography.bodySmall,
-                    maxLines = 2, overflow = TextOverflow.Ellipsis)
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis,
+                )
             }
         }
-        if (!checkInActionSlot && (selected || reserveActionSpace)) {
-            Box(Modifier.width(24.dp), contentAlignment = Alignment.CenterEnd) {
-                if (selected) SourceSelectionCheck(Modifier.size(SourceCheckSize))
-            }
-        }
-        if (reserveActionSpace || (checkInActionSlot && selected)) {
+        AnimatedVisibility(
+            visible = reserveActionSpace,
+            enter = if (motion.spatialMotionEnabled) {
+                expandHorizontally(
+                    animationSpec = motion.spatialSpring(dampingRatio = 0.68f, stiffness = 340f),
+                    expandFrom = Alignment.End,
+                ) + scaleIn(
+                    animationSpec = motion.spatialSpring(dampingRatio = 0.56f, stiffness = 380f),
+                    initialScale = 0.42f,
+                    transformOrigin = TransformOrigin(0.85f, 0.5f),
+                ) + fadeIn(motion.optical(150))
+            } else {
+                fadeIn(motion.optical(130))
+            },
+            exit = if (motion.spatialMotionEnabled) {
+                shrinkHorizontally(
+                    animationSpec = motion.spatialSpring(dampingRatio = 0.88f, stiffness = 420f),
+                    shrinkTowards = Alignment.End,
+                ) + scaleOut(
+                    animationSpec = motion.optical(120),
+                    targetScale = 0.55f,
+                    transformOrigin = TransformOrigin(0.85f, 0.5f),
+                ) + fadeOut(motion.optical(100))
+            } else {
+                fadeOut(motion.optical(100))
+            },
+            label = "Account row actions",
+        ) {
             Row(
-                Modifier.width(actionWidth).testTag("${testTag}_actions"),
+                Modifier.padding(start = 4.dp).width(actionWidth).testTag("${testTag}_actions"),
                 horizontalArrangement = Arrangement.Center,
                 verticalAlignment = Alignment.CenterVertically,
             ) {
-                if (checkInActionSlot && selected) {
-                    SourceSelectionCheck(Modifier.size(SourceLogoutButtonSize)
-                        .padding((SourceLogoutButtonSize - SourceCheckSize) / 2))
-                } else actions()
+                actions()
             }
         }
     }
-}
-
-@Composable
-private fun SourceSelectionCheck(modifier: Modifier) {
-    Icon(Icons.Filled.Check, contentDescription = "当前音源", tint = SettingsReferenceGlassInk, modifier = modifier)
 }
 
 @Composable

@@ -287,6 +287,7 @@ internal fun DailyCdShelfScene(
     inputMoving: Boolean,
     onFirstPaper: () -> Unit,
     interruptEntrance: Boolean = false,
+    dragging: Boolean = inputMoving,
 ) {
     val context = LocalContext.current
     val motion = LocalSongMotion.current
@@ -388,8 +389,12 @@ internal fun DailyCdShelfScene(
     val taps = remember(lease, density) { DailyPaperTaps(tapScope, with(density) { 46.dp.toPx() }) }
     val haptic = LocalHapticFeedback.current
     var heart by remember(lease, focusedKey) { mutableStateOf<PaperHeartTouch?>(null) }
-    DisposableEffect(taps, focusedKey, inputMoving, active, failure) {
-        if (inputMoving || !active) heart = null
+    LaunchedEffect(dragging, active) {
+        if (dragging || !active) heart = null
+    }
+    // Only an active finger drag or lifecycle loss cancels a pending tap — letting the
+    // settle animation finish or cross a card boundary never drops a mid-motion tap.
+    DisposableEffect(taps, dragging, active, failure) {
         onDispose { taps.clear() }
     }
     val latestSelect by rememberUpdatedState(onSelect)
@@ -399,7 +404,7 @@ internal fun DailyCdShelfScene(
         if (key.startsWith("@inlay:")) {
             taps.clear()
             if (canPlay && key == "@inlay:$focusedKey") onPlay()
-        } else if (index >= 0 && !inputMoving && active) {
+        } else if (index >= 0 && !dragging && active) {
             taps.tap(key, point, select = {
                 if (latestSongs.getOrNull(index)?.stableKey == key &&
                     lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED)) latestSelect(index)

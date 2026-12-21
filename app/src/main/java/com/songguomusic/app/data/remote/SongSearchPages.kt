@@ -171,6 +171,7 @@ private fun kugouSearchSong(item: JsonObject): Song? {
             put("album_id", albumId)
             put("hash", hash)
             put("file_hash", hash)
+            if (catalog.artistsComplete) put("catalog_artists_complete", "true")
             item.text("MixSongID", "mixsongid", "AlbumAudioID", "album_audio_id", "Audioid", "EMixSongID")
                 ?.let { put("album_audio_id", it) }
             resource("SQFileHash", "sqfilehash", "sq_hash", "hash_flac", "sqhash", "SQHash", "Hash_flac")?.let { put("sq_hash", it) }

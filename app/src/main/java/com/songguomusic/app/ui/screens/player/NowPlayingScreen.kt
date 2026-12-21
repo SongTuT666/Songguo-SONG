@@ -124,6 +124,7 @@ import androidx.compose.ui.layout.LayoutCoordinates
 import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalHapticFeedback
@@ -148,12 +149,16 @@ import com.songguomusic.app.data.model.Song
 import com.songguomusic.app.data.model.platformRowKey
 import com.songguomusic.app.data.model.hasPlaybackQualityAvailability
 import com.songguomusic.app.data.model.availablePlaybackQualities
+import com.songguomusic.app.data.model.entitlementDeniedPlaybackQualities
 import com.songguomusic.app.data.model.playbackQualityCap
+import com.songguomusic.app.data.model.requestedPlaybackQuality
 import com.songguomusic.app.data.model.resolvedPlaybackQuality
 import com.songguomusic.app.data.model.supportsPlaybackQuality
 import com.songguomusic.app.data.model.unavailablePlaybackQualities
+import com.songguomusic.app.player.RealAudioStreamInfo
 import com.songguomusic.app.lyrics.AcousticLyricTimingRefiner
 import com.songguomusic.app.lyrics.CoverSingleLineLyricPreview
+import com.songguomusic.app.lyrics.DesktopLyricsQuickControls
 import com.songguomusic.app.lyrics.LyricMatchControls
 import com.songguomusic.app.lyrics.LyricsStage
 import com.songguomusic.app.lyrics.PlayerTimingControls
@@ -175,9 +180,11 @@ import com.songguomusic.app.ui.components.LiquidGlassDropdownMenu
 import com.songguomusic.app.ui.components.PlayerMenuMaterialMode
 import com.songguomusic.app.ui.components.NeteaseCommentsSheet
 import com.songguomusic.app.data.remote.supportsSongComments
+import com.songguomusic.app.ui.components.AudioStreamSpecChip
 import com.songguomusic.app.ui.components.PlaybackModeIcon
 import com.songguomusic.app.ui.components.PlaybackQualityChip
 import com.songguomusic.app.ui.components.PlaybackQualityMenu
+import com.songguomusic.app.ui.components.localOrPluginStreamBadge
 import com.songguomusic.app.ui.components.QueueListIcon
 import com.songguomusic.app.ui.components.NowPlayingQueueStage
 import com.songguomusic.app.ui.components.QueuePlayerDragHorizontalOutset
@@ -473,16 +480,23 @@ fun NowPlayingScreen(
     val lyricsLoading = lyricsSongKey != null && (!lyricsMatchSong || lyricsState.loading)
     val lyricsEnrichmentPending = lyricsMatchSong && lyricsState.enrichmentPending
     val showLyricsTranslation by viewModel.showLyricsTranslation.collectAsStateWithLifecycle()
+    val lyricsSubtitleMode by viewModel.lyricsSubtitleMode.collectAsStateWithLifecycle()
     val acousticLyricRefinementEnabled by viewModel.acousticLyricRefinementEnabled.collectAsStateWithLifecycle()
+    val dryVocalEnhancementEnabled by viewModel.dryVocalLyricEnhancementEnabled.collectAsStateWithLifecycle()
+    val dryVocalRev by com.songguomusic.app.visual.emily.DryVocalStemCurveStore.revision.collectAsStateWithLifecycle()
+    val appContext = LocalContext.current.applicationContext
     val globalOffset by viewModel.lyricsOffsetMs.collectAsStateWithLifecycle()
     val trackTiming by viewModel.playerTiming.collectAsStateWithLifecycle()
+    val trackSegmentsPair by viewModel.playerTimingSegments.collectAsStateWithLifecycle()
     val trackOffset = if (trackTiming.first == lyricsSongKey) trackTiming.second else 0L
+    val trackSegments = if (trackSegmentsPair.first == lyricsSongKey) trackSegmentsPair.second else emptyList()
     val lyricOffsetMs = globalOffset + trackOffset
     val lyricFontSizeSp by viewModel.lyricsFontSizeSp.collectAsStateWithLifecycle()
     val palette by viewModel.paletteColors.collectAsStateWithLifecycle()
     val playbackError by viewModel.playbackError.collectAsStateWithLifecycle()
     val qualitySwitching by viewModel.qualitySwitching.collectAsStateWithLifecycle()
     val neteaseSvipActive by viewModel.neteaseSvipActive.collectAsStateWithLifecycle()
+    val realAudioStreamInfo by viewModel.realAudioStreamInfo.collectAsStateWithLifecycle()
 
     var upperStage by rememberSaveable { mutableStateOf(if (initialLyricsSelected) PlayerUpperStage.LYRICS else PlayerUpperStage.ARTWORK) }
     val showLyrics = upperStage == PlayerUpperStage.LYRICS
@@ -530,8 +544,10 @@ fun NowPlayingScreen(
     val accent = palette.firstOrNull() ?: NeonCyan
     val qualitySource = song?.source?.takeIf { it.supportsPlaybackQuality() }
     // A platform preference is only the next request target. The chip and popup selection must
-    // represent the stream that this song actually resolved to, never the provider-wide default.
-    val displayedQuality = actualPlaybackQualityForUi(song)
+    // represent the stream that this song actually resolved to, falling back to its stored request
+    // while paused/restored so users can still inspect or switch quality before pressing play.
+    val displayedQuality = actualPlaybackQualityForUi(song) ?: song?.requestedPlaybackQuality
+    val activeStreamInfo = realAudioStreamInfo?.takeIf { it.songKey == song?.stableKey }
 
     val localMenuOpenState = remember { mutableStateOf(false) }
     var menuOpen by (moreMenuOpenState ?: localMenuOpenState)
@@ -686,6 +702,39 @@ fun NowPlayingScreen(
         canAlign && visibleLyrics && lyricsSongKey == song?.stableKey,
         allowNewWork = bridge.rows == null,
     )
+    val stemModelInstalled = remember(appContext, showLyrics) {
+        com.songguomusic.app.lyrics.alignment.DryVocalStemEnhancer.isStemModelInstalled(appContext)
+    }
+    LaunchedEffect(
+        song?.stableKey,
+        score?.document,
+        lighting?.curve,
+        visibleLyrics,
+        acousticLyricRefinementEnabled,
+        dryVocalEnhancementEnabled,
+        stemModelInstalled,
+    ) {
+        val activeSong = song ?: return@LaunchedEffect
+        val doc = score?.document ?: return@LaunchedEffect
+        val baseCurve = lighting?.curve ?: return@LaunchedEffect
+        if (!visibleLyrics || !acousticLyricRefinementEnabled || !dryVocalEnhancementEnabled || !stemModelInstalled) {
+            return@LaunchedEffect
+        }
+        val vocalCurveService = runCatching {
+            dagger.hilt.android.EntryPointAccessors.fromApplication(
+                appContext,
+                com.songguomusic.app.visual.emily.VocalCurveEntryPoint::class.java,
+            ).songVocalCurveService()
+        }.getOrNull() ?: return@LaunchedEffect
+        delay(2_500L)
+        com.songguomusic.app.lyrics.alignment.DryVocalStemEnhancer.enhanceIfEligible(
+            context = appContext,
+            song = activeSong,
+            document = doc,
+            curve = baseCurve,
+            vocalCurveService = vocalCurveService,
+        )
+    }
     // Layer 2 (50 Hz Acoustic Refiner for native/CTC lyrics) + Layer 3 (Onset + Sustain DP fallback
     // for remaining line-only / estimated lines), computed off the Main thread on Dispatchers.Default
     // so 120 Hz singing frames never stutter when vocal telemetry arrives.
@@ -693,7 +742,11 @@ fun NowPlayingScreen(
         Pair<com.songguomusic.app.lyrics.alignment.AlignedPage?, Pair<com.songguomusic.app.lyrics.alignment.AlignedPage, com.songguomusic.app.lyrics.AcousticRefinementSummary>?>
     >(
         initialValue = alignment to null,
-        keys = arrayOf(score, alignment, lighting?.curve, durationMs, song?.durationMs, lyricsEnrichmentPending, acousticLyricRefinementEnabled),
+        keys = arrayOf(
+            score, alignment, lighting?.curve, durationMs, song?.durationMs,
+            lyricsEnrichmentPending, acousticLyricRefinementEnabled,
+            dryVocalEnhancementEnabled, dryVocalRev, trackSegments,
+        ),
     ) {
         val doc = score?.document
         if (doc == null || lyricsEnrichmentPending) {
@@ -705,7 +758,11 @@ fun NowPlayingScreen(
             value = alignment to null
         }
         val trackDur = durationMs.takeIf { it > 0L } ?: song?.durationMs ?: 0L
-        val curve = lighting?.curve
+        val curve = if (dryVocalEnhancementEnabled) {
+            com.songguomusic.app.visual.emily.DryVocalStemCurveStore.enhance(song?.stableKey, lighting?.curve)
+        } else {
+            lighting?.curve
+        }
         val baseDisplay = alignment?.takeIf { it.original === doc }?.display ?: doc
         val computed = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Default) {
             val refinedPair = if (acousticLyricRefinementEnabled && curve != null) {
@@ -724,18 +781,40 @@ fun NowPlayingScreen(
                 curve = curve,
                 trackDurationMs = trackDur,
             )
-            (fallbackPage ?: afterRefinePage) to refinedPair
+            val preSegmentPage = fallbackPage ?: afterRefinePage
+            val finalPage = if (trackSegments.isNotEmpty()) {
+                val srcDisplay = preSegmentPage?.takeIf { it.original === doc }?.display ?: doc
+                val shiftedDoc = com.songguomusic.app.lyrics.LyricFileCodec.applyTimingSegments(srcDisplay, trackSegments)
+                if (shiftedDoc !== srcDisplay) {
+                    com.songguomusic.app.lyrics.alignment.AlignedPage(
+                        original = doc,
+                        display = shiftedDoc,
+                        timeline = com.songguomusic.app.lyrics.LyricTimeline(shiftedDoc),
+                        commitBeforeMs = Long.MAX_VALUE,
+                        changed = IntArray(shiftedDoc.lines.size) { it },
+                    )
+                } else preSegmentPage
+            } else preSegmentPage
+            finalPage to refinedPair
         }
         value = computed
     }
     val effectiveAlignment = acousticAndFallback.first?.takeIf { it.original === score?.document } ?: alignment
     val acousticRefinementPair = acousticAndFallback.second?.takeIf { it.first.original === score?.document }
     val acousticSummaryBadge = acousticRefinementPair?.second?.compactBadge()
-    LaunchedEffect(lyricsSongKey, acousticRefinementPair) {
+    var publishedRefinedForSong by remember(lyricsSongKey) { mutableStateOf(false) }
+    LaunchedEffect(lyricsSongKey, acousticRefinementPair, trackSegments, effectiveAlignment) {
         val key = lyricsSongKey ?: return@LaunchedEffect
-        val refinedDoc = acousticRefinementPair?.first?.display ?: return@LaunchedEffect
-        if (acousticRefinementPair.second.changed) {
-            viewModel.publishRefinedSystemLyrics(key, refinedDoc)
+        val effectiveDoc = effectiveAlignment?.takeIf { it.original === score?.document }?.display
+            ?: score?.document
+            ?: return@LaunchedEffect
+        val hasAcousticChange = acousticRefinementPair?.second?.changed == true
+        if (hasAcousticChange || trackSegments.isNotEmpty()) {
+            viewModel.publishRefinedSystemLyrics(key, effectiveDoc)
+            publishedRefinedForSong = true
+        } else if (publishedRefinedForSong) {
+            viewModel.publishRefinedSystemLyrics(key, effectiveDoc)
+            publishedRefinedForSong = false
         }
     }
     val bridgeSong = remember(score, trackOffset, trackTiming.first, lyricsSongKey, showLyrics, effectiveAlignment) {
@@ -1237,9 +1316,18 @@ fun NowPlayingScreen(
                                     if (live) lyricPositionMs() else sheet.lastPositionMs.toLong()
                                 }
                             }
+                            val dryVocalBadge = remember(lyricsSongKey, dryVocalRev, live) {
+                                if (!live || lyricsSongKey == null) null
+                                else com.songguomusic.app.visual.emily.DryVocalStemCurveStore.publishedCount(lyricsSongKey)
+                                    .takeIf { it > 0 }
+                                    ?.let { "已融合 SCNet 人声干声（$it 段）" }
+                            }
                             val timingControls = remember(
                                 globalOffset, live, canAlign, lyricsSongKey, viewModel,
                                 acousticLyricRefinementEnabled, acousticSummaryBadge,
+                                stemModelInstalled, dryVocalEnhancementEnabled, dryVocalBadge,
+                                trackSegments, sheet, coverLyricDoc, coverLyricTimeline,
+                                lyricPositionMs, lyricPositionExactMs,
                             ) {
                                 PlayerTimingControls(
                                     globalMs = globalOffset,
@@ -1247,6 +1335,40 @@ fun NowPlayingScreen(
                                     acousticRefinementEnabled = acousticLyricRefinementEnabled,
                                     acousticSummaryBadge = if (live) acousticSummaryBadge else null,
                                     onAcousticRefinementChange = viewModel::setAcousticLyricRefinementEnabled,
+                                    dryVocalStemAvailable = stemModelInstalled,
+                                    dryVocalEnhancementEnabled = dryVocalEnhancementEnabled,
+                                    dryVocalActiveBadge = dryVocalBadge,
+                                    onDryVocalEnhancementChange = viewModel::setDryVocalLyricEnhancementEnabled,
+                                    segments = if (live) trackSegments else emptyList(),
+                                    currentLineAnchorMs = {
+                                        val nowMs = lyricPositionMs()
+                                        val baseDoc = sheet.score?.document
+                                        val baseTimeline = sheet.score?.timeline
+                                        if (baseDoc != null && baseTimeline != null && baseDoc.lines.isNotEmpty()) {
+                                            val focusIdx = baseTimeline.at(nowMs).focusIndex.coerceIn(baseDoc.lines.indices)
+                                            baseDoc.lines[focusIdx].sungStartMs
+                                        } else nowMs
+                                    },
+                                    adjustSegment = if (live && lyricsSongKey != null) {
+                                        { fromTimeMs, delta ->
+                                            viewModel.adjustTrackLyricSegment(lyricsSongKey, fromTimeMs, delta)
+                                        }
+                                    } else null,
+                                    clearSegments = if (live && lyricsSongKey != null) {
+                                        { viewModel.clearTrackLyricSegments(lyricsSongKey) }
+                                    } else null,
+                                    livePreviewLine = if (live) {
+                                        {
+                                            val now = lyricPositionMs()
+                                            val doc = coverLyricDoc
+                                            val tl = coverLyricTimeline
+                                            if (doc != null && tl != null && doc.lines.isNotEmpty()) {
+                                                val st = tl.at(now)
+                                                doc.lines.getOrNull(st.voiceIndex ?: st.focusIndex)
+                                            } else null
+                                        }
+                                    } else null,
+                                    livePreviewPositionExactMs = if (live) lyricPositionExactMs else null,
                                 ) { global, delta ->
                                     if (global) viewModel.adjustPlayerTiming(null, delta)
                                     else if (live && lyricsSongKey != null) viewModel.adjustPlayerTiming(lyricsSongKey, delta)
@@ -1293,14 +1415,56 @@ fun NowPlayingScreen(
                             }
                             val lyricMatchMode by viewModel.lyricMatchModeLabel.collectAsStateWithLifecycle()
                             val lyricMatchSource by viewModel.lyricMatchActiveSource.collectAsStateWithLifecycle()
-                            val matchControls = remember(song?.stableKey, lyricMatchMode, lyricMatchSource, viewModel) {
+                            val matchControls = remember(
+                                song?.stableKey, song?.title, song?.displayArtist,
+                                lyricMatchMode, lyricMatchSource, viewModel, coverLyricDoc, lyricOffsetMs,
+                            ) {
                                 val boundKey = song?.stableKey
+                                val exportTitle = song?.title.orEmpty()
+                                val exportArtist = song?.displayArtist.orEmpty()
                                 LyricMatchControls(
                                     songKey = boundKey.orEmpty(),
                                     modeLabel = lyricMatchMode,
                                     activeSource = lyricMatchSource,
                                     onSearch = { query -> viewModel.searchLyricMatchCandidates(boundKey, query) },
                                     onSelect = { id, cand -> viewModel.selectLyricMatchCandidate(boundKey, id, cand) },
+                                    onImportLyrics = { rawText, fileName ->
+                                        viewModel.importExternalLyrics(boundKey, rawText, fileName)
+                                    },
+                                    onBuildExportTtml = {
+                                        val exportDoc = coverLyricDoc?.takeIf { it.lines.isNotEmpty() }
+                                        if (exportDoc == null) null else {
+                                            val safeName = exportTitle.replace(Regex("""[\\/:*?"<>|]"""), "_").trim().ifBlank { "lyrics" }
+                                            "$safeName.ttml" to com.songguomusic.app.lyrics.LyricFileCodec.exportDocumentAsTtml(
+                                                document = exportDoc,
+                                                title = exportTitle,
+                                                artist = exportArtist,
+                                                netOffsetMs = lyricOffsetMs,
+                                            )
+                                        }
+                                    },
+                                    onBuildExportLrc = {
+                                        val exportDoc = coverLyricDoc?.takeIf { it.lines.isNotEmpty() }
+                                        if (exportDoc == null) null else {
+                                            val safeName = exportTitle.replace(Regex("""[\\/:*?"<>|]"""), "_").trim().ifBlank { "lyrics" }
+                                            "$safeName.lrc" to com.songguomusic.app.lyrics.LyricFileCodec.exportDocumentAsLrc(
+                                                document = exportDoc,
+                                                title = exportTitle,
+                                                artist = exportArtist,
+                                                netOffsetMs = lyricOffsetMs,
+                                            )
+                                        }
+                                    },
+                                )
+                            }
+                            val desktopLyricsCfg by viewModel.desktopLyricsConfig.collectAsStateWithLifecycle()
+                            val desktopLyricsControls = remember(desktopLyricsCfg.enabled, desktopLyricsCfg.locked, viewModel) {
+                                DesktopLyricsQuickControls(
+                                    enabled = desktopLyricsCfg.enabled,
+                                    locked = desktopLyricsCfg.locked,
+                                    onToggleEnabled = viewModel::setDesktopLyricsEnabled,
+                                    onUnlock = { viewModel.setDesktopLyricsLocked(false) },
+                                    onPermissionRechecked = viewModel::onDesktopLyricsPermissionRechecked,
                                 )
                             }
                             LyricsStage(
@@ -1311,6 +1475,7 @@ fun NowPlayingScreen(
                                 bridge = bridge,
                                 vocalGain = vocalGainReader,
                                 matchControls = matchControls,
+                                desktopLyricsControls = desktopLyricsControls,
                                 audioEnergyFlow = viewModel.audioEnergyFeatures,
                                 paletteColors = palette,
                                 modifier = Modifier.fillMaxSize().graphicsLayer {
@@ -1327,10 +1492,12 @@ fun NowPlayingScreen(
                                 offsetMs = trackOffset,
                                 fontSizeSp = lyricFontSizeSp,
                                 showTranslation = showLyricsTranslation,
+                                subtitleMode = lyricsSubtitleMode,
                                 glassColor = playerGlassColor,
                                 onSeek = onLyricSeek,
                                 onFontSizeChange = viewModel::setLyricsFontSizeSp,
                                 onShowTranslationChange = viewModel::setShowLyricsTranslation,
+                                onSubtitleModeChange = viewModel::setLyricsSubtitleMode,
                                 onOpenQueue = {
                                     upperStage = PlayerUpperStage.QUEUE_FROM_LYRICS
                                 },
@@ -1394,12 +1561,14 @@ fun NowPlayingScreen(
                                 selectedQuality = displayedQuality,
                                 displayedQuality = displayedQuality,
                                 qualityCap = song?.playbackQualityCap,
-                                unavailableQualities = song?.unavailablePlaybackQualities.orEmpty(),
+                                unavailableQualities = song?.unavailablePlaybackQualities.orEmpty() +
+                                    song?.entitlementDeniedPlaybackQualities.orEmpty(),
                                 qualityAvailabilityKnown = song?.hasPlaybackQualityAvailability == true,
                                 neteaseSvipActive = neteaseSvipActive,
                                 qualitySwitching = qualitySwitching,
                                 qualityMenuOpen = qualityMenuOpen,
                                 qualityGlassColor = playerGlassColor,
+                                realStreamInfo = activeStreamInfo,
                                 onQualityMenuChange = {
                                     if (it) menuOpen = false
                                     qualityMenuOpen = it
@@ -1566,6 +1735,7 @@ internal fun SongInformationRow(
     lyricModifier: Modifier = Modifier,
     currentLyricLine: LyricLine? = null,
     lyricPositionExactMs: () -> Double = { 0.0 },
+    realStreamInfo: RealAudioStreamInfo? = null,
 ) {
     val showVipBadge = song?.requiresVipBadge() == true
     val qualityMenuKey = LocalSurfaceOwner.current?.let { "playback-quality:$it:$compact" }
@@ -1689,12 +1859,40 @@ internal fun SongInformationRow(
                                     glassColor = qualityGlassColor,
                                     harmonizeWithArtwork = compact,
                                     returnTargetKey = qualityMenuKey,
+                                    realStreamInfo = realStreamInfo,
                                     onDismissRequest = { onQualityMenuChange(false) },
                                     onQualitySelected = { quality ->
                                         onQualityMenuChange(false)
                                         onChangePlaybackQuality(qualitySource, quality)
                                     },
                                 )
+                            }
+                        } else if (song != null && (song.source == MusicSource.LOCAL || song.source == MusicSource.PLUGIN)) {
+                            val localBadge = remember(song, realStreamInfo) {
+                                localOrPluginStreamBadge(song, realStreamInfo)
+                            }
+                            if (localBadge != null) {
+                                Spacer(Modifier.width(if (showVipBadge) 5.dp else 2.dp))
+                                Row(verticalAlignment = Alignment.CenterVertically) {
+                                    if (showVipBadge) {
+                                        SongVipBadge(song = song)
+                                        Spacer(Modifier.width(2.dp))
+                                    }
+                                    AudioStreamSpecChip(
+                                        badgeLabel = localBadge,
+                                        realStreamInfo = realStreamInfo,
+                                        song = song,
+                                        glassColor = qualityGlassColor,
+                                        expanded = qualityMenuOpen,
+                                        onExpandedChange = onQualityMenuChange,
+                                        modifier = Modifier.testTag(if (compact) "immersive_local_spec_chip" else "local_spec_chip"),
+                                        returnTargetKey = qualityMenuKey,
+                                        lightweightSurface = compact,
+                                    )
+                                }
+                            } else if (showVipBadge) {
+                                Spacer(Modifier.width(5.dp))
+                                SongVipBadge(song = song)
                             }
                         } else if (showVipBadge) {
                             Spacer(Modifier.width(5.dp))

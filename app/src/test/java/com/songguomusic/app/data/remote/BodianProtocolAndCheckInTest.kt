@@ -180,9 +180,11 @@ class BodianProtocolAndCheckInTest {
 
     @Test
     fun bodianQualityPlanAndLevelMapCorrectly() {
-        assertEquals(listOf(2000, 20000, 320, 128), bodianBitratePlan(PlaybackQuality.LOSSLESS))
+        assertEquals(listOf(20000, 2000, 320, 128), bodianBitratePlan(PlaybackQuality.HI_RES))
+        assertEquals(listOf(2000, 320, 128), bodianBitratePlan(PlaybackQuality.LOSSLESS))
         assertEquals(listOf(320, 128), bodianBitratePlan(PlaybackQuality.HIGH))
         assertEquals(listOf(128), bodianBitratePlan(PlaybackQuality.STANDARD))
+        assertEquals(PlaybackQuality.HI_RES, bodianStreamQualityLevel("flac", 20000L))
         assertEquals(PlaybackQuality.LOSSLESS, bodianStreamQualityLevel("flac", 2000L))
         assertEquals(PlaybackQuality.HIGH, bodianStreamQualityLevel("mp3", 320L))
         assertEquals(PlaybackQuality.STANDARD, bodianStreamQualityLevel("mp3", 128L))

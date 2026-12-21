@@ -18,6 +18,7 @@ import javax.inject.Singleton
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.async
 import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.selects.select
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
@@ -188,12 +189,15 @@ class KugouCatalogProvider @Inject constructor(
     override suspend fun resolveSongReferences(song: Song): SongCatalogReferences {
         if (song.source != source) throw CatalogLoadException("只能打开歌曲所属平台的歌手和专辑")
         val knownArtists = song.catalogArtists.filter { it.source == source && kgNumericId(it.id) != null }
-        val knownArtistsComplete = knownArtists.isNotEmpty() && knownArtists.size == song.catalogArtists.size &&
-            song.platformData["catalog_artists_complete"] == "true"
+        val knownArtistsComplete = knownArtists.size == song.catalogArtists.size &&
+            song.hasCompleteEmbeddedCatalogArtists(knownArtists)
         val knownAlbum = song.catalogAlbum?.takeIf { it.source == source && kgNumericId(it.id) != null }
             ?: song.platformData["album_id"]?.let(::kgNumericId)?.let {
                 CatalogAlbum(source, it, song.album, song.artist, song.remoteArtworkUrl, artists = knownArtists)
             }
+        if (knownArtistsComplete && knownAlbum != null) {
+            return SongCatalogReferences(knownArtists, knownAlbum, artistsComplete = true)
+        }
         val hashes = kugouCatalogIdentityHashes(song)
         val albumAudioId = kgNumericId(song.platformData["album_audio_id"])
         if (hashes.isEmpty() && albumAudioId == null) return SongCatalogReferences(
@@ -202,7 +206,11 @@ class KugouCatalogProvider @Inject constructor(
 
         // Old caches have lost artist IDs. Query text is only a locator: the returned row must
         // match the original album-audio ID or a real media hash, never just a title/name/rank.
-        val (detail, matchedReferences) = coroutineScope {
+        // Race song/info (tiny, fast) against song_search_v2 (larger, needed for duet Splits) and
+        // cancel the slower peer as soon as complete verified credits and album identity arrive.
+        var detail: JsonObject? = null
+        var matchedReferences: SongCatalogReferences? = null
+        coroutineScope {
             val detailRequest = async {
                 hashes.firstOrNull()?.let { hash ->
                     optionalMetadata {
@@ -228,9 +236,44 @@ class KugouCatalogProvider @Inject constructor(
                     selectKugouCatalogMatchedReferences(song, rows)
                 }
             }
-            detailRequest.await() to exactRequest.await()
+            val detailFinishedFirst = select<Boolean> {
+                detailRequest.onAwait { resolved ->
+                    detail = resolved
+                    true
+                }
+                exactRequest.onAwait { resolved ->
+                    matchedReferences = resolved
+                    false
+                }
+            }
+            if (detailFinishedFirst) {
+                val resolvedDetail = detail
+                val detailArtists = resolvedDetail?.let(::parseKugouCatalogArtists).orEmpty()
+                val combined = if (knownArtistsComplete) {
+                    knownArtists
+                } else {
+                    (knownArtists + detailArtists).distinctBy(CatalogArtist::stableKey)
+                }
+                val detailComplete = knownArtistsComplete || (resolvedDetail != null &&
+                    combined.isNotEmpty() && kugouCatalogDetailArtistsComplete(song, resolvedDetail, combined))
+                val detailAlbum = knownAlbum ?: resolvedDetail?.let(::parseKugouCatalogAlbum)
+                if (detailComplete && detailAlbum != null) {
+                    exactRequest.cancel()
+                } else {
+                    matchedReferences = exactRequest.await()
+                }
+            } else {
+                val exactComplete = matchedReferences?.let { it.artists.isNotEmpty() && it.artistsComplete } == true
+                val exactAlbum = matchedReferences?.album ?: knownAlbum
+                if (exactComplete && exactAlbum != null) {
+                    detailRequest.cancel()
+                } else {
+                    detail = detailRequest.await()
+                }
+            }
         }
-        val detailArtists = detail?.let(::parseKugouCatalogArtists).orEmpty()
+        val finalDetail = detail
+        val detailArtists = finalDetail?.let(::parseKugouCatalogArtists).orEmpty()
         val matchedArtists = matchedReferences?.artists.orEmpty()
         val useMatched = matchedArtists.isNotEmpty() && (matchedReferences?.artistsComplete == true || !knownArtistsComplete)
         val resolvedArtists = when {
@@ -241,13 +284,13 @@ class KugouCatalogProvider @Inject constructor(
         val complete = when {
             useMatched -> matchedReferences?.artistsComplete == true
             knownArtistsComplete -> true
-            detail != null && resolvedArtists.isNotEmpty() ->
-                kugouCatalogDetailArtistsComplete(song, detail, resolvedArtists)
+            finalDetail != null && resolvedArtists.isNotEmpty() ->
+                kugouCatalogDetailArtistsComplete(song, finalDetail, resolvedArtists)
             else -> false
         }
         return SongCatalogReferences(
             artists = resolvedArtists,
-            album = matchedReferences?.album ?: knownAlbum,
+            album = matchedReferences?.album ?: knownAlbum ?: finalDetail?.let(::parseKugouCatalogAlbum),
             artistsComplete = complete,
         )
     }
@@ -397,17 +440,19 @@ internal fun parseKugouCatalogArtists(item: JsonObject): List<CatalogArtist> {
 
 /** A current artist context or scalar singerid is not proof of complete collaboration credits. */
 internal fun kugouCatalogArtistReferencesComplete(item: JsonObject): Boolean {
-    val rows = KG_ARTIST_ARRAY_KEYS.flatMap { item.kgArray(it).orEmpty() }
-    if (rows.isEmpty()) return false
+    val rows = KG_ARTIST_ARRAY_KEYS.firstNotNullOfOrNull { key ->
+        item.kgArray(key)?.takeIf { it.isNotEmpty() }
+    } ?: return false
     val artists = rows.mapNotNull { (it as? JsonObject)?.let(::parseKugouCatalogArtist) }
     if (artists.size != rows.size) return false
-    val display = kgClean(item.kgText("SingerName", "singername", "choricsinger", "singer_name").orEmpty())
+    val distinct = artists.distinctBy(CatalogArtist::stableKey)
+    val display = kgClean(item.kgText("SingerName", "singername", "choricsinger", "singer_name", "author_name").orEmpty())
         .ifBlank {
             kgClean(item.kgText("filename", "FileName", "name", "file_name").orEmpty())
                 .split(" - ", limit = 2).takeIf { it.size == 2 }?.first().orEmpty()
         }
     if (display.isBlank()) return true // Structured pairs are authoritative when no aggregate is present.
-    return kgArtistNamesCoverDisplay(artists, display)
+    return kgArtistNamesCoverDisplay(distinct, display)
 }
 
 internal const val KUGOU_PUBLIC_PLAYLIST_KEY = "kugou_public_playlist"
@@ -525,7 +570,11 @@ internal fun parseKugouCatalogSong(
         catalogArtists = artists, catalogAlbum = album,
         platformData = buildMap {
             put("hash", hash); put("file_hash", hash)
-            put("catalog_artists_complete", kugouCatalogArtistReferencesComplete(item).toString())
+            val artistsComplete = kugouCatalogArtistReferencesComplete(item) ||
+                (artists.isNotEmpty() && displayArtist.isNotBlank() &&
+                    kgArtistNamesCoverDisplay(artists, displayArtist) &&
+                    (artists.size > 1 || !kugouDisplayLooksCollaborative(displayArtist)))
+            put("catalog_artists_complete", artistsComplete.toString())
             album?.let { put("album_id", it.id) }
             albumAudioId?.let { put("album_audio_id", it) }
             listOf(
@@ -596,10 +645,18 @@ internal fun kugouCatalogDetailArtistsComplete(
         (originalCredits.isBlank() || kgArtistNamesCoverDisplay(artists, originalCredits))
 }
 
-private fun kgArtistNamesCoverDisplay(artists: List<CatalogArtist>, display: String): Boolean {
+internal fun kgArtistNamesCoverDisplay(artists: List<CatalogArtist>, display: String): Boolean {
     val names = artists.map(CatalogArtist::name)
     return listOf("、", "/", " / ", " & ", "&", ", ", ",", "，", "; ")
         .any { separator -> names.joinToString(separator) == display }
+}
+
+internal fun kugouDisplayLooksCollaborative(display: String): Boolean {
+    val text = display.trim()
+    if (text.isEmpty()) return false
+    return listOf("、", "/", " & ", ", ", "，", "; ").any { it in text } ||
+        text.contains(" feat.", ignoreCase = true) ||
+        text.contains(" ft.", ignoreCase = true)
 }
 
 private fun kugouCatalogIdentityHashes(song: Song): Set<String> =

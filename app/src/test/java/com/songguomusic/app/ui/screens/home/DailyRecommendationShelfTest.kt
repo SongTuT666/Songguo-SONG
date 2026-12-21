@@ -39,6 +39,60 @@ class DailyRecommendationShelfTest {
         assertNull(PaperLyrics.from(LyricDocument(listOf(LyricLine(0, "纯音乐，请欣赏")))))
     }
 
+    @Test fun paperLyricScrollTracksWordCursorAndLineProgressWithoutClippingEnds() {
+        // Fits on one line -> never scrolls
+        assertEquals(
+            0f,
+            computePaperLyricScrollPx(900f, 1000f, nowMs = 2_000.0, lineStartMs = 1_000L, lineEndMs = 5_000L),
+            0.001f,
+        )
+        // Reduced motion -> never scrolls
+        assertEquals(
+            0f,
+            computePaperLyricScrollPx(1600f, 1000f, nowMs = 3_000.0, lineStartMs = 1_000L, lineEndMs = 5_000L, motionEnabled = false),
+            0.001f,
+        )
+        // Word-timed single-line scroll follows the active syllable around 48% of viewport width
+        val spans = listOf(
+            PaperLyricWordSpan(timeMs = 1_000L, durationMs = 1_000L, leftPx = 0f, rightPx = 400f),
+            PaperLyricWordSpan(timeMs = 2_000L, durationMs = 1_500L, leftPx = 420f, rightPx = 1_100f),
+            PaperLyricWordSpan(timeMs = 3_500L, durationMs = 1_500L, leftPx = 1_120f, rightPx = 1_700f),
+        )
+        // Early word (< 480px) stays pinned at left start
+        assertEquals(
+            0f,
+            computePaperLyricScrollPx(1_700f, 1_000f, nowMs = 1_500.0, lineStartMs = 1_000L, lineEndMs = 5_000L, wordSpans = spans),
+            0.001f,
+        )
+        // Mid-line word advances smoothly toward maxScroll = 700px
+        val midScroll = computePaperLyricScrollPx(
+            1_700f, 1_000f, nowMs = 2_750.0, lineStartMs = 1_000L, lineEndMs = 5_000L, wordSpans = spans,
+        )
+        assertTrue("Expected midScroll in 200..400 but was $midScroll", midScroll in 200f..400f)
+        // Late word settles cleanly at maxScroll = 700px
+        assertEquals(
+            700f,
+            computePaperLyricScrollPx(1_700f, 1_000f, nowMs = 4_800.0, lineStartMs = 1_000L, lineEndMs = 5_000L, wordSpans = spans),
+            0.001f,
+        )
+        // Line-timed / translation scroll holds head (14%), glides monotonically, holds tail (14%)
+        assertEquals(
+            0f,
+            computePaperLyricScrollPx(1_600f, 1_000f, nowMs = 1_500.0, lineStartMs = 1_000L, lineEndMs = 5_000L),
+            0.001f,
+        )
+        val halfPan = computePaperLyricScrollPx(1_600f, 1_000f, nowMs = 3_000.0, lineStartMs = 1_000L, lineEndMs = 5_000L)
+        assertEquals(300f, halfPan, 1.5f)
+        assertEquals(
+            600f,
+            computePaperLyricScrollPx(1_600f, 1_000f, nowMs = 4_600.0, lineStartMs = 1_000L, lineEndMs = 5_000L),
+            0.001f,
+        )
+        // Unknown end timestamp still scrolls smoothly without NaN or overshoot
+        val openEnd = computePaperLyricScrollPx(1_600f, 1_000f, nowMs = 4_000.0, lineStartMs = 1_000L, lineEndMs = null)
+        assertTrue(openEnd in 1f..600f)
+    }
+
     @Test fun paperBackgroundUsesTheActualFractionOnBothSidesOfTheSelectionThreshold() {
         for (step in (0..128) + (128 downTo 0)) {
             val t = step / 128f
@@ -374,5 +428,37 @@ class DailyRecommendationShelfTest {
         assertTrue(recoveredRev > tracker.leaseStartRevision)
         tracker.markSent(recoveredRev)
         assertTrue(tracker.shouldAcceptPresented(recoveredRev, tracker.uiEpoch))
+    }
+
+    @Test fun paperAtmosphereKeyAndEvictionSurviveUnchangedRefresh() {
+        val original = Song(
+            id = 101L,
+            title = "Stay Gold",
+            artist = "宇多田ヒカル",
+            album = "HEART STATION",
+            albumId = 10L,
+            durationMs = 316_000L,
+            path = null,
+            dateAddedSec = 0L,
+            track = 6,
+            source = MusicSource.NETEASE,
+            remoteId = "101",
+            remoteArtworkUrl = "https://p2.music.126.net/abc123/staygold.jpg?param=300y300",
+            platformData = mapOf("netease_quality_checked_at" to "1000"),
+        )
+        val refreshed = original.copy(
+            remoteArtworkUrl = "https://p2.music.126.net/abc123/staygold.jpg?param=600y600",
+            platformData = mapOf("netease_quality_checked_at" to "2000"),
+        )
+        assertEquals(dailyPaperAtmosphereKey(original), dailyPaperAtmosphereKey(refreshed))
+
+        // Eviction drops keys removed from the list first, then the farthest unprotected key.
+        val songKeys = List(20) { "art:$it" }
+        val cached = (0 until 16).map { "art:$it" }.toSet() + "art:stale"
+        val protected = (3..9).map { "art:$it" }.toSet()
+        assertEquals("art:stale", dailyPaperEvictionKey(cached, protected, songKeys, currentPosition = 6f, maxEntries = 16))
+        val cachedLive = (0 until 17).map { "art:$it" }.toSet()
+        assertEquals("art:16", dailyPaperEvictionKey(cachedLive, protected, songKeys, currentPosition = 6f, maxEntries = 16))
+        assertNull(dailyPaperEvictionKey(protected, protected, songKeys, currentPosition = 6f, maxEntries = 16))
     }
 }

@@ -582,7 +582,7 @@ class MusicPluginRuntime @Inject constructor(
             id == "bilibili" && digest == "84e0e125c1ec304f9473252eaa980cbd3e781e9947d03d3874d4ac9690f022b6" -> """
                 export async function __songAndroidStream({id, quality}) {
                   const audio = await audioOf(await locate(id), quality);
-                  return {url: audio.urls[0], type: 'm4a', quality: audio.as === 'flac' ? 'lossless' : quality === 'standard' ? 'standard' : 'high', bitRate: audio.bandwidth, headers: {Referer: REFERER, 'User-Agent': UA}, actualSource: 'Bilibili'};
+                  return {url: audio.urls[0], type: audio.as === 'flac' ? 'flac' : 'm4a', quality: audio.as === 'flac' ? 'lossless' : quality === 'standard' ? 'standard' : 'high', bitRate: audio.bandwidth, headers: {Referer: REFERER, 'User-Agent': UA}, actualSource: 'Bilibili'};
                 }
             """.trimIndent()
             id == "mygotify" && digest == "2ec67dc5a62d62e5dc854c1f40cc6cf4368a2cfdcc60737c1c5365ce693775db" -> """

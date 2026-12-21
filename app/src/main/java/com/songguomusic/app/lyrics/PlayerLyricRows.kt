@@ -149,7 +149,14 @@ internal fun formatMergedClausesForDisplay(line: LyricLine): LyricLine {
     }
     if (!brokeAny || rebuilt == text) return line
 
-    if (line.words.isEmpty()) return line.copy(text = rebuilt)
+    val remappedRubies = if (line.rubySpans.isEmpty()) emptyList() else {
+        line.rubySpans.mapNotNull { span ->
+            val from = offsets[span.startChar.coerceIn(0, text.length)]
+            val to = offsets[span.endChar.coerceIn(0, text.length)]
+            if (to <= from || to > rebuilt.length) null else span.copy(startChar = from, endChar = to)
+        }
+    }
+    if (line.words.isEmpty()) return line.copy(text = rebuilt, rubySpans = remappedRubies)
     val hadDrawable = drawableLyricWords(line).isNotEmpty()
     val remappedWords = line.words.map { w ->
         val from = offsets[w.startChar.coerceIn(0, text.length)]
@@ -157,7 +164,7 @@ internal fun formatMergedClausesForDisplay(line: LyricLine): LyricLine {
         if (to <= from || to > rebuilt.length) return line
         w.copy(text = rebuilt.substring(from, to), startChar = from, endChar = to)
     }
-    val candidate = line.copy(text = rebuilt, words = remappedWords)
+    val candidate = line.copy(text = rebuilt, words = remappedWords, rubySpans = remappedRubies)
     return if (hadDrawable && drawableLyricWords(candidate).isEmpty()) line else candidate
 }
 
@@ -198,13 +205,23 @@ private fun splitSingerPhrases(line: LyricLine): List<LyricLine> {
         val from = first.startChar
         val start = part.minOf { it.timeMs }
         val end = part.maxOf { it.timeMs + it.durationMs }
+        val toEnd = part.last().endChar
+        val phraseRubies = if (line.rubySpans.isEmpty()) emptyList() else {
+            line.rubySpans.mapNotNull { span ->
+                val rf = (span.startChar - from).coerceAtLeast(0)
+                val rt = (span.endChar - from).coerceAtMost(toEnd - from)
+                if (rt <= rf || span.endChar <= from || span.startChar >= toEnd) null
+                else span.copy(startChar = rf, endChar = rt)
+            }
+        }
         phrases += line.copy(
-            timeMs = start, text = line.text.substring(from, part.last().endChar), durationMs = end - start,
+            timeMs = start, text = line.text.substring(from, toEnd), durationMs = end - start,
             words = part.map { it.copy(startChar = it.startChar - from, endChar = it.endChar - from, singer = null) },
             agent = agent, isDuet = first.singer?.isDuet ?: line.isDuet,
             // 一句只有一份副轨时保留一次，不猜测某个词组的对应译文。
             translation = line.translation.takeIf { i == 0 },
             romanization = line.romanization.takeIf { i == 0 },
+            rubySpans = phraseRubies,
         )
         i = until
     }
@@ -254,12 +271,20 @@ private fun splitBackingPhrases(line: LyricLine): List<LyricLine> {
         if (remapped.isEmpty()) return listOf(line)
         val start = if (index == 0) line.timeMs else remapped.minOf(LyricWord::timeMs)
         val end = remapped.maxOf { it.timeMs + it.durationMs.coerceAtMost(Long.MAX_VALUE - it.timeMs) }
+        val remappedRubies = if (line.rubySpans.isEmpty()) emptyList() else {
+            line.rubySpans.mapNotNull { span ->
+                val from = offsets[span.startChar.coerceIn(0, text.length)].coerceAtMost(row.length)
+                val to = offsets[span.endChar.coerceIn(0, text.length)].coerceAtMost(row.length)
+                if (to <= from) null else span.copy(startChar = from, endChar = to)
+            }
+        }
         line.copy(
             timeMs = start, text = row, words = remapped,
             durationMs = (end - start).takeIf { it > 0L },
             translation = line.translation.takeIf { index == 0 },
             romanization = line.romanization.takeIf { index == 0 },
             isBackground = index != 0,
+            rubySpans = remappedRubies,
         )
     }
 }

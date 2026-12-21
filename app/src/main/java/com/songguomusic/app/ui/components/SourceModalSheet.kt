@@ -75,6 +75,7 @@ internal fun MenuChildSheetGlass(
     CompositionLocalProvider(LocalGlassReveal provides { 1f }, LocalPlaybackGlassOptics provides true) {
         TintedGlassContent {
             Layout(modifier = modifier.onGloballyPositioned { coordinates ->
+                if (!coordinates.isAttached) return@onGloballyPositioned
                 // This owner is never transformed: the child applies the only moving geometry.
                 expansion.updateDestination(Rect(coordinates.localToScreen(Offset.Zero),
                     Size(coordinates.size.width.toFloat(), coordinates.size.height.toFloat())))

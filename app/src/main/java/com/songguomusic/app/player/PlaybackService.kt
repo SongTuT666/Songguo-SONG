@@ -86,6 +86,9 @@ class PlaybackService : MediaSessionService() {
     lateinit var fluidLiveUpdates: FluidLiveUpdateCoordinator
 
     @Inject
+    lateinit var desktopLyricsOverlay: DesktopLyricsOverlayManager
+
+    @Inject
     lateinit var widgetUpdater: SongWidgetUpdater
 
     @Inject
@@ -93,7 +96,10 @@ class PlaybackService : MediaSessionService() {
 
     private var mediaSession: MediaSession? = null
     private var sessionPlayer: MediaSessionPlayer? = null
-    private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
+    private val serviceExceptionHandler = kotlinx.coroutines.CoroutineExceptionHandler { _, error ->
+        android.util.Log.w("PlaybackService", "Background playback service coroutine fault: ${error.javaClass.simpleName}")
+    }
+    private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate + serviceExceptionHandler)
     private var favoriteState = SystemFavoriteState.Empty
     private var liveMetadataState = SystemLiveMetadataState.Empty
     private var favoriteChanging = false
@@ -255,6 +261,7 @@ class PlaybackService : MediaSessionService() {
         }
         fluidLiveUpdates.attachSleepTimer(playerController)
         fluidLiveUpdates.ensureModelResourceObservers()
+        desktopLyricsOverlay.ensureStarted()
     }
 
     /**
@@ -266,19 +273,24 @@ class PlaybackService : MediaSessionService() {
         // vivo / iQOO OriginOS Atomic Island (vivomusicmix) binds with its proprietary action;
         // map it onto Media3's legacy MediaBrowserService binder so Atomic Island obtains the session token.
         if (intent?.action == "com.vivo.musicwidgetmix.support.service") {
-            return super.onBind(Intent("android.media.browse.MediaBrowserService"))
+            return runCatching {
+                super.onBind(Intent("android.media.browse.MediaBrowserService"))
+            }.getOrNull()
         }
         return super.onBind(intent)
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         if (intent?.action == VIVO_ACTION_PLAY_MODE) {
-            val modeRaw = intent.extras?.get(VIVO_LOOP_MODE_KEY)
-            val loopMode = (modeRaw as? Number)?.toInt()
-            if (loopMode != null) {
-                playerController.setPlayMode(vivoLoopModeToPlayMode(loopMode))
-            } else {
-                playerController.cyclePlayMode()
+            runCatching {
+                @Suppress("DEPRECATION")
+                val modeRaw = runCatching { intent.extras?.get(VIVO_LOOP_MODE_KEY) }.getOrNull()
+                val loopMode = (modeRaw as? Number)?.toInt()
+                if (loopMode != null) {
+                    playerController.setPlayMode(vivoLoopModeToPlayMode(loopMode))
+                } else {
+                    playerController.cyclePlayMode()
+                }
             }
             return START_NOT_STICKY
         }
@@ -428,6 +440,7 @@ class PlaybackService : MediaSessionService() {
     override fun onDestroy() {
         startingForegroundPromoted = false
         liveLyricsBridge.detach()
+        desktopLyricsOverlay.onServiceDestroyed()
         fluidLiveUpdates.clearExperimentalLyric()
         pendingArtworkNotificationSession = null
         artworkNotificationHandler.removeCallbacksAndMessages(null)
@@ -623,12 +636,15 @@ class PlaybackService : MediaSessionService() {
                     return Futures.immediateFuture(SessionResult(SessionResult.RESULT_SUCCESS))
                 }
                 VIVO_ACTION_PLAY_MODE -> {
-                    val modeRaw = args.get(VIVO_LOOP_MODE_KEY)
-                    val loopMode = (modeRaw as? Number)?.toInt()
-                    if (loopMode != null) {
-                        playerController.setPlayMode(vivoLoopModeToPlayMode(loopMode))
-                    } else {
-                        playerController.cyclePlayMode()
+                    runCatching {
+                        @Suppress("DEPRECATION")
+                        val modeRaw = runCatching { args.get(VIVO_LOOP_MODE_KEY) }.getOrNull()
+                        val loopMode = (modeRaw as? Number)?.toInt()
+                        if (loopMode != null) {
+                            playerController.setPlayMode(vivoLoopModeToPlayMode(loopMode))
+                        } else {
+                            playerController.cyclePlayMode()
+                        }
                     }
                     return Futures.immediateFuture(SessionResult(SessionResult.RESULT_SUCCESS))
                 }

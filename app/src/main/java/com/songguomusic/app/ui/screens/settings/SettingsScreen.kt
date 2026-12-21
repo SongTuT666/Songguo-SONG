@@ -139,13 +139,20 @@ import com.songguomusic.app.data.prefs.AudioDecoderPreference
 import com.songguomusic.app.data.prefs.AudioTransitionMode
 import com.songguomusic.app.data.prefs.DEFAULT_CROSSFADE_DURATION_SECONDS
 import com.songguomusic.app.data.prefs.DEFAULT_FUSION_CACHE_LIMIT_MB
+import com.songguomusic.app.data.prefs.DesktopLyricsConfig
 import com.songguomusic.app.data.prefs.DisplayRefreshRatePreference
 import com.songguomusic.app.data.prefs.FUSION_CACHE_LIMITS_MB
 import com.songguomusic.app.data.prefs.MAX_CROSSFADE_DURATION_SECONDS
 import com.songguomusic.app.data.prefs.MIN_CROSSFADE_DURATION_SECONDS
 import com.songguomusic.app.displayMaxRefreshRateHz
+import com.songguomusic.app.player.AudiophileAudioSettings
+import com.songguomusic.app.player.DesktopLyricsOverlayManager
 import com.songguomusic.app.player.FluidLiveUpdateCoordinator
+import com.songguomusic.app.player.LoudnessNormalizationMode
+import com.songguomusic.app.player.ParametricEqConfig
 import com.songguomusic.app.player.PlayerController
+import com.songguomusic.app.player.RealAudioStreamInfo
+import com.songguomusic.app.player.UsbBitPerfectStatus
 import com.songguomusic.app.player.formatAudioDecoderStatus
 import com.songguomusic.app.data.prefs.DEFAULT_NEIGHBOR_PREFETCH_COUNT
 import com.songguomusic.app.data.prefs.FontColorPreference
@@ -184,6 +191,7 @@ class SettingsViewModel @Inject constructor(
     private val privateAccounts: PrivatePlaybackAccounts,
     private val playerController: PlayerController,
     private val fluidLiveUpdates: FluidLiveUpdateCoordinator,
+    private val desktopLyricsOverlay: DesktopLyricsOverlayManager,
     records: ListeningRecordRepository,
     plugins: MusicPluginRepository,
 ) : ViewModel() {
@@ -261,10 +269,36 @@ class SettingsViewModel @Inject constructor(
 
     internal val audioDecoderPreference = playerController.audioDecoderPreference
     internal val activeAudioDecoder = playerController.activeAudioDecoder
+    internal val realAudioStreamInfo: StateFlow<RealAudioStreamInfo?> = playerController.realAudioStreamInfo
+    internal val usbBitPerfectStatus: StateFlow<UsbBitPerfectStatus> = playerController.usbBitPerfectStatus
     val isPlaying = playerController.isPlaying
+
+    internal val audiophileAudioSettings: StateFlow<AudiophileAudioSettings> =
+        settingsRepository.audiophileAudioSettings
+            .stateIn(viewModelScope, SharingStarted.Eagerly, AudiophileAudioSettings())
 
     internal fun setAudioDecoderPreference(value: AudioDecoderPreference) {
         viewModelScope.launch { settingsRepository.setAudioDecoderPreference(value) }
+    }
+
+    fun setHighPrecisionFloatOutput(enabled: Boolean) {
+        viewModelScope.launch { settingsRepository.setHighPrecisionFloatOutput(enabled) }
+    }
+
+    fun setUsbBitPerfectEnabled(enabled: Boolean) {
+        viewModelScope.launch { settingsRepository.setUsbBitPerfectEnabled(enabled) }
+    }
+
+    fun setPureSpatialBypassEnabled(enabled: Boolean) {
+        viewModelScope.launch { settingsRepository.setPureSpatialBypassEnabled(enabled) }
+    }
+
+    fun setLoudnessNormalizationMode(mode: LoudnessNormalizationMode) {
+        viewModelScope.launch { settingsRepository.setLoudnessNormalizationMode(mode) }
+    }
+
+    fun setParametricEqConfig(config: ParametricEqConfig) {
+        viewModelScope.launch { settingsRepository.setParametricEqConfig(config) }
     }
 
     internal val audioTransitionMode: StateFlow<AudioTransitionMode?> = settingsRepository.audioTransitionMode
@@ -292,7 +326,7 @@ class SettingsViewModel @Inject constructor(
     }
 
     val autoAdaptQualityByNetwork: StateFlow<Boolean> = settingsRepository.autoAdaptQualityByNetwork
-        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000L), true)
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000L), false)
 
     fun setAutoAdaptQualityByNetwork(enabled: Boolean) {
         viewModelScope.launch { settingsRepository.setAutoAdaptQualityByNetwork(enabled) }
@@ -312,6 +346,39 @@ class SettingsViewModel @Inject constructor(
     val fluidLiveUpdatesFeatures: StateFlow<FluidLiveUpdatesFeatureConfig> =
         settingsRepository.fluidLiveUpdatesFeatureConfig
             .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000L), FluidLiveUpdatesFeatureConfig())
+
+    val desktopLyricsConfig: StateFlow<DesktopLyricsConfig> =
+        settingsRepository.desktopLyricsConfig
+            .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000L), DesktopLyricsConfig())
+
+    fun setDesktopLyricsEnabled(enabled: Boolean) {
+        if (enabled) desktopLyricsOverlay.ensureStarted()
+        viewModelScope.launch { settingsRepository.setDesktopLyricsEnabled(enabled) }
+    }
+
+    fun setDesktopLyricsLocked(locked: Boolean) {
+        viewModelScope.launch { settingsRepository.setDesktopLyricsLocked(locked) }
+    }
+
+    fun setDesktopLyricsShowTranslation(show: Boolean) {
+        viewModelScope.launch { settingsRepository.setDesktopLyricsShowTranslation(show) }
+    }
+
+    fun setDesktopLyricsFontSizeSp(fontSizeSp: Float) {
+        viewModelScope.launch { settingsRepository.setDesktopLyricsFontSizeSp(fontSizeSp) }
+    }
+
+    fun setDesktopLyricsColorPreset(preset: Int) {
+        viewModelScope.launch { settingsRepository.setDesktopLyricsColorPreset(preset) }
+    }
+
+    fun onDesktopLyricsPermissionRechecked() {
+        desktopLyricsOverlay.onOverlayPermissionRechecked()
+    }
+
+    fun setDesktopLyricsPreviewActive(active: Boolean) {
+        desktopLyricsOverlay.setSettingsPreviewActive(active)
+    }
 
     fun setSystemLiveLyricsEnabled(enabled: Boolean) {
         viewModelScope.launch { settingsRepository.setSystemLiveLyricsEnabled(enabled) }
@@ -817,12 +884,26 @@ internal fun SettingsScreen(
                                 }
                             }
                             SettingsSubgroupHeader("解码与音质")
+                            val audiophile by viewModel.audiophileAudioSettings.collectAsStateWithLifecycle()
+                            val liveStreamInfo by viewModel.realAudioStreamInfo.collectAsStateWithLifecycle()
+                            val usbStatus by viewModel.usbBitPerfectStatus.collectAsStateWithLifecycle()
                             settingsSection(selectedCategory, "audio-decoder", 12.dp) {
                                 val mode by viewModel.audioDecoderPreference.collectAsStateWithLifecycle()
                                 val decoder by viewModel.activeAudioDecoder.collectAsStateWithLifecycle()
                                 val playing by viewModel.isPlaying.collectAsStateWithLifecycle()
                                 val selectedMode = mode ?: AudioDecoderPreference.SYSTEM
-                                val decoderDescription = formatAudioDecoderStatus(selectedMode, decoder, playing)
+                                val baseStatus = formatAudioDecoderStatus(selectedMode, decoder, playing)
+                                val streamDesc = liveStreamInfo?.takeIf { playing && it.hasVerifiedStream }?.let { info ->
+                                    listOfNotNull(
+                                        info.formatInputSummary(),
+                                        info.formatOutputSummary(),
+                                    ).joinToString(" → ")
+                                }
+                                val decoderDescription = if (!streamDesc.isNullOrBlank()) {
+                                    "$baseStatus\n$streamDesc"
+                                } else {
+                                    baseStatus
+                                }
                                 PlaybackChoiceSetting(
                                     title = "音频解码",
                                     tag = "settings_audio_decoder",
@@ -835,10 +916,88 @@ internal fun SettingsScreen(
                                     onSelect = viewModel::setAudioDecoderPreference,
                                 )
                             }
+                            settingsSection(selectedCategory, "high-precision-float", 12.dp) {
+                                PlaybackSettingSwitch(
+                                    title = "高精浮点输出（Float32 / 24-bit）",
+                                    description = "解锁 24-bit / 32-bit 浮点管线，避免无损音频被截断为 16-bit",
+                                    checked = audiophile.highPrecisionFloatOutput,
+                                    tag = "settings_high_precision_float",
+                                    palette = palette,
+                                    enabled = detailInteractive,
+                                    onChange = viewModel::setHighPrecisionFloatOutput,
+                                )
+                            }
+                            if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+                                settingsSection(selectedCategory, "usb-bit-perfect", 12.dp) {
+                                    val usbDesc = when {
+                                        usbStatus.bitPerfectActive -> {
+                                            val name = usbStatus.deviceName ?: "USB DAC"
+                                            val spec = listOfNotNull(
+                                                usbStatus.negotiatedBitDepth.takeIf { it > 0 }?.let { "${it}bit" },
+                                                usbStatus.negotiatedSampleRateHz.takeIf { it > 0 }?.let {
+                                                    com.songguomusic.app.player.formatSampleRateKhz(it)
+                                                },
+                                            ).joinToString(" / ")
+                                            if (spec.isNotEmpty()) "已独占直通 $name · $spec" else "已独占直通 $name"
+                                        }
+                                        usbStatus.usbConnected && !usbStatus.bitPerfectSupported ->
+                                            "已连接 ${usbStatus.deviceName ?: "USB 设备"}，当前系统/设备不支持源码独占"
+                                        usbStatus.usbConnected ->
+                                            "已检测到 ${usbStatus.deviceName ?: "USB DAC"}，开启后绕过系统混音器直通"
+                                        else ->
+                                            "插入 USB DAC 音频小尾巴后自动请求 Android 14+ Bit-Perfect 独占直通"
+                                    }
+                                    PlaybackSettingSwitch(
+                                        title = "USB DAC 独占直通 (Bit-Perfect)",
+                                        description = usbDesc,
+                                        checked = audiophile.usbBitPerfectEnabled,
+                                        tag = "settings_usb_bit_perfect",
+                                        palette = palette,
+                                        enabled = detailInteractive,
+                                        onChange = viewModel::setUsbBitPerfectEnabled,
+                                    )
+                                }
+                            }
+                            if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.TIRAMISU) {
+                                settingsSection(selectedCategory, "pure-spatial-bypass", 12.dp) {
+                                    PlaybackSettingSwitch(
+                                        title = "纯净直通（关闭系统空间染音）",
+                                        description = "绕过系统虚拟空间音频与二次声场渲染，还原原生相位",
+                                        checked = audiophile.pureSpatialBypassEnabled,
+                                        tag = "settings_pure_spatial_bypass",
+                                        palette = palette,
+                                        enabled = detailInteractive,
+                                        onChange = viewModel::setPureSpatialBypassEnabled,
+                                    )
+                                }
+                            }
+                            settingsSection(selectedCategory, "loudness-normalization", 12.dp) {
+                                PlaybackChoiceSetting(
+                                    title = "响度均衡",
+                                    tag = "settings_loudness_normalization",
+                                    value = audiophile.loudnessNormalization,
+                                    options = LoudnessNormalizationMode.entries,
+                                    label = { it.label },
+                                    optionId = { it.storedValue },
+                                    description = audiophile.loudnessNormalization.description,
+                                    enabled = detailInteractive,
+                                    menuWidthDp = 152.dp,
+                                    onSelect = viewModel::setLoudnessNormalizationMode,
+                                )
+                            }
+                            settingsSection(selectedCategory, "parametric-eq", 12.dp) {
+                                ParametricEqSettingsCard(
+                                    config = audiophile.eqConfig,
+                                    palette = palette,
+                                    enabled = detailInteractive,
+                                    onConfigChange = viewModel::setParametricEqConfig,
+                                )
+                            }
                             settingsSection(selectedCategory, "auto-adapt-quality", 12.dp) {
                                 val autoAdaptQuality by viewModel.autoAdaptQualityByNetwork.collectAsStateWithLifecycle()
                                 PlaybackSettingSwitch(
                                     title = "根据网络自动调节音质",
+                                    description = "默认关闭；开启后仅在极弱网络下自动降档保流畅",
                                     checked = autoAdaptQuality,
                                     tag = "settings_auto_adapt_quality_by_network",
                                     palette = palette,
@@ -946,7 +1105,23 @@ internal fun SettingsScreen(
                             }
                         }
                         SettingsSubpage.SYSTEM_FLUID_CLOUD -> {
-                            SettingsSubgroupHeader("系统歌词", first = true)
+                            SettingsSubgroupHeader("桌面歌词", first = true)
+                            settingsSection(selectedCategory, "desktop-lyrics", 14.dp) {
+                                val desktopConfig by viewModel.desktopLyricsConfig.collectAsStateWithLifecycle()
+                                DesktopLyricsHierarchyCard(
+                                    config = desktopConfig,
+                                    palette = palette,
+                                    previewActive = pageActive,
+                                    onPreviewActiveChanged = viewModel::setDesktopLyricsPreviewActive,
+                                    onToggleEnabled = viewModel::setDesktopLyricsEnabled,
+                                    onToggleLocked = viewModel::setDesktopLyricsLocked,
+                                    onToggleTranslation = viewModel::setDesktopLyricsShowTranslation,
+                                    onFontSizeChange = viewModel::setDesktopLyricsFontSizeSp,
+                                    onColorPresetChange = viewModel::setDesktopLyricsColorPreset,
+                                    onPermissionRechecked = viewModel::onDesktopLyricsPermissionRechecked,
+                                )
+                            }
+                            SettingsSubgroupHeader("系统歌词")
                             settingsSection(selectedCategory, "system-live-lyrics", 14.dp) {
                                 val channels by viewModel.systemLiveLyricsChannels.collectAsStateWithLifecycle()
                                 SystemLiveLyricsHierarchyCard(
@@ -1026,6 +1201,7 @@ internal fun SettingsScreen(
                                     onPermissionNeeded = updateViewModel::installationPermissionNeeded,
                                     onSettingsUnavailable = updateViewModel::installationSettingsUnavailable,
                                     onOpenNotes = updateViewModel::openNotesDialog,
+                                    glassColor = activeGlassColor.value,
                                 )
                             }
                             settingsSection(selectedCategory, "backup-downloads", 12.dp) {

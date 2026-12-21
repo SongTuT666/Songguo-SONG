@@ -585,21 +585,38 @@ internal class FusionAudioSink(sink: AudioSink, private val port: FusionPort) : 
     private fun interpolateInputSample(input: ByteBuffer, frames: Int, at: Double, channel: Int): Float {
         val clamped = at.coerceIn(0.0, (frames - 1).toDouble())
         val base = clamped.toInt()
-        val frac = (clamped - base).toFloat()
+        val frac = clamped - base
         val width = inputBytes / inputChannels
         val offset = input.position() + channel * width
-        val y1 = sampleInput(input, offset + base * inputBytes)
-        if (frac <= 0f || base + 1 >= frames) return y1
-        val y2 = sampleInput(input, offset + (base + 1) * inputBytes)
-        if (frac >= 1f) return y2
-        val i0 = if (base > 0) base - 1 else 0
-        val i3 = if (base + 2 < frames) base + 2 else frames - 1
-        val y0 = sampleInput(input, offset + i0 * inputBytes)
-        val y3 = sampleInput(input, offset + i3 * inputBytes)
-        val a = -0.5f * y0 + 1.5f * y1 - 1.5f * y2 + 0.5f * y3
-        val b = y0 - 2.5f * y1 + 2f * y2 - 0.5f * y3
-        val c = -0.5f * y0 + 0.5f * y2
-        return (((a * frac + b) * frac + c) * frac + y1).coerceIn(-1f, 1f)
+        if (frac <= 1e-6 || base + 1 >= frames) return sampleInput(input, offset + base * inputBytes)
+        if (frac >= 1.0 - 1e-6) return sampleInput(input, offset + (base + 1) * inputBytes)
+        // 12-tap Blackman-windowed anti-aliased Sinc interpolation (-58 dB stopband, prevents aliasing on 48k -> 44.1k)
+        val ratio = if (inputRate > 0 && sinkRate > 0 && sinkRate < inputRate) {
+            (sinkRate.toDouble() / inputRate.toDouble()).coerceIn(0.25, 0.96)
+        } else {
+            1.0
+        }
+        var sum = 0.0
+        var norm = 0.0
+        val radius = 6
+        for (tap in (1 - radius)..radius) {
+            val idx = (base + tap).coerceIn(0, frames - 1)
+            val dist = tap - frac
+            val x = dist * ratio
+            val sinc = if (kotlin.math.abs(x) < 1e-6) 1.0 else {
+                val px = kotlin.math.PI * x
+                kotlin.math.sin(px) / px
+            }
+            val u = dist / radius
+            val window = if (kotlin.math.abs(u) >= 1.0) 0.0 else {
+                0.42 + 0.5 * kotlin.math.cos(kotlin.math.PI * u) + 0.08 * kotlin.math.cos(2.0 * kotlin.math.PI * u)
+            }
+            val w = sinc * window
+            sum += sampleInput(input, offset + idx * inputBytes) * w
+            norm += w
+        }
+        val out = if (norm > 1e-6) (sum / norm).toFloat() else sampleInput(input, offset + base * inputBytes)
+        return out.coerceIn(-1f, 1f)
     }
 
     private fun putSink(v: Float) {
@@ -684,7 +701,44 @@ internal class FusionAudioSink(sink: AudioSink, private val port: FusionPort) : 
     }
 }
 
-/** 4-tap Catmull-Rom cubic Hermite interpolation for 48 kHz -> device rate resampling (e.g. 44.1 kHz). */
+/** 12-tap Blackman-windowed Sinc interpolation for 48 kHz -> device rate resampling (-58 dB anti-alias). */
+internal fun interpolateFusionSampleRaw(
+    samples: FloatArray,
+    totalFrames: Int,
+    baseFrame: Int,
+    frac: Float,
+    channel: Int,
+    cutoffRatio: Double = 0.91875, // 44.1 / 48 kHz default anti-alias guard
+): Float {
+    val y1 = samples[2 * baseFrame + channel]
+    if (frac <= 1e-6f) return y1
+    if (frac >= 1f - 1e-6f && baseFrame + 1 < totalFrames) {
+        return samples[2 * (baseFrame + 1) + channel]
+    }
+    val ratio = cutoffRatio.coerceIn(0.25, 1.0)
+    var sum = 0.0
+    var norm = 0.0
+    val radius = 6
+    val fFrac = frac.toDouble()
+    for (tap in (1 - radius)..radius) {
+        val idx = (baseFrame + tap).coerceIn(0, totalFrames - 1)
+        val dist = tap - fFrac
+        val x = dist * ratio
+        val sinc = if (kotlin.math.abs(x) < 1e-6) 1.0 else {
+            val px = kotlin.math.PI * x
+            kotlin.math.sin(px) / px
+        }
+        val u = dist / radius
+        val window = if (kotlin.math.abs(u) >= 1.0) 0.0 else {
+            0.42 + 0.5 * kotlin.math.cos(kotlin.math.PI * u) + 0.08 * kotlin.math.cos(2.0 * kotlin.math.PI * u)
+        }
+        val w = sinc * window
+        sum += samples[2 * idx + channel] * w
+        norm += w
+    }
+    return if (norm > 1e-6) (sum / norm).toFloat() else y1
+}
+
 internal fun interpolateFusionSample(
     samples: FloatArray,
     totalFrames: Int,
@@ -692,17 +746,6 @@ internal fun interpolateFusionSample(
     frac: Float,
     channel: Int,
     level: Float = 1f,
-): Float {
-    val y1 = samples[2 * baseFrame + channel]
-    if (frac <= 0f) return y1 * level
-    val y2 = samples[2 * (baseFrame + 1) + channel]
-    if (frac >= 1f) return y2 * level
-    val i0 = if (baseFrame > 0) baseFrame - 1 else 0
-    val i3 = if (baseFrame + 2 < totalFrames) baseFrame + 2 else totalFrames - 1
-    val y0 = samples[2 * i0 + channel]
-    val y3 = samples[2 * i3 + channel]
-    val a = -0.5f * y0 + 1.5f * y1 - 1.5f * y2 + 0.5f * y3
-    val b = y0 - 2.5f * y1 + 2f * y2 - 0.5f * y3
-    val c = -0.5f * y0 + 0.5f * y2
-    return ((((a * frac + b) * frac + c) * frac + y1) * level).coerceIn(-1f, 1f)
-}
+    cutoffRatio: Double = 0.91875,
+): Float = (interpolateFusionSampleRaw(samples, totalFrames, baseFrame, frac, channel, cutoffRatio) * level)
+    .coerceIn(-1f, 1f)

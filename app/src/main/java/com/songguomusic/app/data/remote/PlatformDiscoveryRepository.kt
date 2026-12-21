@@ -1345,6 +1345,7 @@ internal fun parseKugouDiscoverySongs(root: JsonObject): List<Song> {
             ?: audioInfo?.kgLong("duration", "timelength")
             ?: 0L
         val durationMs = if (rawDuration in 1L..3600L) rawDuration * 1000L else rawDuration.coerceAtLeast(0L)
+        val refs = runCatching { parseKugouCatalogReferences(item) }.getOrNull()
         val platformData = linkedMapOf(
             "hash" to hash,
         ).apply {
@@ -1354,8 +1355,8 @@ internal fun parseKugouDiscoverySongs(root: JsonObject): List<Song> {
             hash320?.let { put("hash_320", it); put("hq_hash", it) }
             hashFlac?.let { put("hash_flac", it); put("sq_hash", it) }
             hashHigh?.let { put("hash_high", it); put("res_hash", it) }
+            if (refs?.artistsComplete == true) put("catalog_artists_complete", "true")
         }
-        val refs = runCatching { parseKugouCatalogReferences(item) }.getOrNull()
         Song(
             id = com.songguomusic.app.util.stableSha256Id("KUGOU:${hash.lowercase()}"),
             title = title,

@@ -364,6 +364,7 @@ class DailyRecommendationViewModel @Inject internal constructor(
     internal val paperPosition get() = playerController.positionMs
     internal val dailyCdShelfEnabled by lazy { paperSettings.get().dailyCdShelfEnabled }
     internal val showPaperTranslation get() = paperSettings.get().showLyricsTranslation
+    internal val paperSubtitleMode get() = paperSettings.get().lyricsSubtitleMode
     internal fun paperOffset(key: String) = paperSettings.get().run {
         combine(lyricsOffsetMs, trackLyricOffset(key)) { global, track -> global + track }
     }
@@ -377,7 +378,12 @@ class DailyRecommendationViewModel @Inject internal constructor(
                 recordReadFailure = false, preferTtml = true)
             ?: return null
         val cached = paperEnricher.get().peekCached(song, document) ?: document
-        return PaperLyrics.from(cached)
+        val phonetic = com.songguomusic.app.lyrics.OfflineLyricPhonetics.enrichMissingRomanization(cached)
+        val segments = runCatching { paperSettings.get().trackLyricSegments(song.stableKey).first() }.getOrDefault(emptyList())
+        val finalDoc = if (segments.isNotEmpty()) {
+            com.songguomusic.app.lyrics.LyricFileCodec.applyTimingSegments(phonetic, segments)
+        } else phonetic
+        return PaperLyrics.from(finalDoc)
     }
 
     private fun paperKey(song: Song, owner: String): PaperCommentKey? {

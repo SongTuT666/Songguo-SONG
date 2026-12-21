@@ -178,10 +178,13 @@ data class PlatformSession(
     val avatarUrl: String = "",
     val vipType: Int = 0,
     val vipKnown: Boolean = false,
+    val vipLabel: String = "",
+    val vipTier: Int = 0,
     val kugouEdition: KugouClientEdition? = null,
     val credentialGeneration: String = "",
     val qishuiDirectoryIdVerified: Boolean = false,
     val checkedInToday: Boolean = false,
+    val conceptUpgradedToday: Boolean = false,
     val sessionExpired: Boolean = false,
 )
 
@@ -1329,6 +1332,166 @@ internal fun classifyKugouDailyCheckInResponse(httpOk: Boolean, root: JsonObject
 }
 
 /**
+ * Confirms Kugou Concept daily VIP upgrade (`/youth/v1/listen_song/upgrade_vip_reward`).
+ * Treats explicit success as well as already-upgraded codes (20030 / 131001 / 297002, even on
+ * gateway 502 envelopes) and Chinese already-claimed messages as confirmed, while rejecting 20028
+ * secondary-verification challenges.
+ */
+internal fun classifyKugouConceptUpgradeResponse(httpOk: Boolean, root: JsonObject?): Boolean {
+    if (root == null) return false
+    val statusPrim = root["status"] as? JsonPrimitive
+    val status = statusPrim?.longOrNull ?: statusPrim?.contentOrNull?.toLongOrNull()
+    val code = listOf("error_code", "errcode", "err_code", "errorCode").firstNotNullOfOrNull { key ->
+        val p = root[key] as? JsonPrimitive
+        p?.longOrNull ?: p?.contentOrNull?.toLongOrNull()
+    }
+    if (code == 20028L) return false
+    if (code in setOf(20030L, 131001L, 297002L)) return true
+    val msg = listOf("error_msg", "errmsg", "msg", "message").firstNotNullOfOrNull { key ->
+        (root[key] as? JsonPrimitive)?.contentOrNull?.trim()?.takeIf(String::isNotBlank)
+    }.orEmpty()
+    if (msg.isNotEmpty() && listOf("已升级", "已领取", "已签到", "升级过", "已是", "already").any {
+            msg.contains(it, ignoreCase = true)
+        }
+    ) {
+        return true
+    }
+    return httpOk && status in setOf(1L, 200L) && (code == null || code in setOf(0L, 200L))
+}
+
+internal data class PlatformVipTier(
+    val known: Boolean,
+    val active: Boolean,
+    val vipType: Int = if (active) 1 else 0,
+    val label: String = "",
+    val tier: Int = 0,
+)
+
+/**
+ * Parses Kugou's union_vip / roleinfo payload into an authentic Kugou membership tier:
+ * `超级VIP` (`qvip` / Standard `svip`) > `豪华VIP` (`dvip`) > `概念VIP` (Concept `svip`) > `畅听VIP` (`tvip`) > `音乐包` (`mvip`).
+ */
+internal fun parseKugouVipTier(root: JsonObject, edition: KugouClientEdition): PlatformVipTier {
+    fun JsonObject.num(vararg keys: String): Long? = keys.firstNotNullOfOrNull { key ->
+        val p = this[key] as? JsonPrimitive ?: return@firstNotNullOfOrNull null
+        p.longOrNull ?: p.contentOrNull?.toLongOrNull()
+    }
+    fun JsonObject.str(vararg keys: String): String? = keys.firstNotNullOfOrNull { key ->
+        (this[key] as? JsonPrimitive)?.contentOrNull?.trim()?.takeIf(String::isNotBlank)
+    }
+    val errorCode = root.num("error_code", "errcode")
+    val legacyKnown = root.num("errno") == 0L && (errorCode == null || errorCode == 0L)
+    val mobileKnown = root.num("status") in setOf(1L, 200L) && (errorCode == null || errorCode == 0L)
+    if (!legacyKnown && !mobileKnown) return PlatformVipTier(known = false, active = false)
+
+    val legacyVip = legacyKnown &&
+        (root.num("vipRemains") ?: 0L) > 0L &&
+        (root.num("isExpiredMember") ?: 1L) == 0L &&
+        (root.num("role") ?: 0L) != 0L
+    val data = root["data"] as? JsonObject
+
+    if (edition == KugouClientEdition.STANDARD && mobileKnown) {
+        val busiVip = data?.get("busi_vip") as? JsonArray
+        val flag = data?.str("is_vip") ?: root.str("is_vip")
+        val standardActiveFromFlag = flag in setOf("1", "true")
+        val busiRank = resolveKugouBusiVipBest(busiVip, edition)
+        if (busiRank != null) {
+            return PlatformVipTier(known = true, active = true, vipType = busiRank.third, label = busiRank.first, tier = busiRank.second)
+        }
+        if (flag == null) return PlatformVipTier(known = false, active = false)
+        if (!standardActiveFromFlag) return PlatformVipTier(known = true, active = false)
+        val rawVipType = (data?.num("vip_type", "vipType", "svip_level") ?: root.num("vip_type", "vipType") ?: 0L).toInt()
+        val (label, tier) = if (rawVipType >= 6) "超级VIP" to 3 else "豪华VIP" to 2
+        return PlatformVipTier(known = true, active = true, vipType = rawVipType.coerceAtLeast(1), label = label, tier = tier)
+    }
+
+    val busiVip = data?.get("busi_vip") as? JsonArray
+    if (busiVip != null) {
+        val best = resolveKugouBusiVipBest(busiVip, edition)
+        if (best != null) {
+            return PlatformVipTier(known = true, active = true, vipType = best.third, label = best.first, tier = best.second)
+        }
+        val topIsVip = data.num("is_vip") == 1L || root.num("is_vip") == 1L
+        if (legacyVip || topIsVip) {
+            val rawVipType = (data.num("vip_type", "vipType") ?: root.num("vip_type", "vipType") ?: 0L).toInt()
+            val (label, tier) = when {
+                edition == KugouClientEdition.CONCEPT && rawVipType >= 6 -> "概念VIP" to 2
+                edition == KugouClientEdition.CONCEPT -> "畅听VIP" to 1
+                rawVipType >= 6 -> "超级VIP" to 3
+                else -> "豪华VIP" to 2
+            }
+            return PlatformVipTier(known = true, active = true, vipType = rawVipType.coerceAtLeast(1), label = label, tier = tier)
+        }
+        return PlatformVipTier(known = true, active = false)
+    }
+
+    if (legacyVip) {
+        val role = (root.num("role") ?: 0L).toInt()
+        val (label, tier) = when {
+            role >= 6 -> "超级VIP" to 3
+            edition == KugouClientEdition.CONCEPT -> "概念VIP" to 2
+            else -> "豪华VIP" to 2
+        }
+        return PlatformVipTier(known = true, active = true, vipType = role.coerceAtLeast(1), label = label, tier = tier)
+    }
+
+    val topVipType = (data?.num("vip_type", "vipType", "viptype", "is_vip", "svip", "vip", "vip_level", "music_vip_level", "union_vip_type")
+        ?: root.num("vip_type", "vipType", "viptype", "is_vip", "svip", "vip", "vip_level", "music_vip_level", "union_vip_type")
+        ?: 0L).toInt()
+    val topFlag = (data?.str("isVip", "is_vip", "vipFlag", "vipflag") ?: root.str("isVip", "is_vip", "vipFlag", "vipflag"))?.lowercase()
+    val active = topVipType > 0 || topFlag in setOf("true", "yes", "1")
+    if (!active) return PlatformVipTier(known = true, active = false)
+    val (label, tier) = when {
+        edition == KugouClientEdition.CONCEPT && topVipType >= 6 -> "概念VIP" to 2
+        edition == KugouClientEdition.CONCEPT -> "畅听VIP" to 1
+        topVipType >= 6 -> "超级VIP" to 3
+        else -> "豪华VIP" to 2
+    }
+    return PlatformVipTier(known = true, active = true, vipType = topVipType.coerceAtLeast(1), label = label, tier = tier)
+}
+
+/** Returns Triple(label, badgeTier, vipType) for the highest active Kugou `busi_vip` entry. */
+private fun resolveKugouBusiVipBest(
+    busiVip: JsonArray?,
+    edition: KugouClientEdition,
+): Triple<String, Int, Int>? {
+    if (busiVip == null) return null
+    var bestPriority = -1
+    var best: Triple<String, Int, Int>? = null
+    for (entry in busiVip) {
+        val obj = entry as? JsonObject ?: continue
+        val isVipPrim = obj["is_vip"] as? JsonPrimitive
+        val active = isVipPrim?.longOrNull == 1L ||
+            isVipPrim?.contentOrNull?.equals("1", ignoreCase = true) == true ||
+            isVipPrim?.contentOrNull?.equals("true", ignoreCase = true) == true
+        if (!active) continue
+        val productType = (obj["product_type"] as? JsonPrimitive)?.contentOrNull?.trim()?.lowercase().orEmpty()
+        val entryVipType = (obj["vip_type"] as? JsonPrimitive)?.let { it.longOrNull ?: it.contentOrNull?.toLongOrNull() }?.toInt() ?: 1
+        val (priority, candidate) = when (productType) {
+            "qvip", "super_vip" -> 50 to Triple("超级VIP", 3, entryVipType.coerceAtLeast(6))
+            "dvip", "vip" -> 40 to Triple("豪华VIP", 2, entryVipType.coerceAtLeast(4))
+            "svip" -> if (edition == KugouClientEdition.CONCEPT) {
+                35 to Triple("概念VIP", 2, entryVipType.coerceAtLeast(6))
+            } else {
+                50 to Triple("超级VIP", 3, entryVipType.coerceAtLeast(6))
+            }
+            "tvip" -> 20 to Triple("畅听VIP", 1, entryVipType.coerceAtLeast(1))
+            "mvip", "music_pack" -> 10 to Triple("音乐包", 1, entryVipType.coerceAtLeast(1))
+            else -> if (edition == KugouClientEdition.CONCEPT) {
+                15 to Triple("畅听VIP", 1, entryVipType.coerceAtLeast(1))
+            } else {
+                25 to Triple("豪华VIP", 2, entryVipType.coerceAtLeast(1))
+            }
+        }
+        if (priority > bestPriority) {
+            bestPriority = priority
+            best = candidate
+        }
+    }
+    return best
+}
+
+/**
  * Normalizes Kugou's inconsistent `relate_goods` quality metadata.
  *
  * Different endpoints return bitrate in either kbps (320/835/1920) or bps
@@ -1362,17 +1525,21 @@ internal fun classifyKugouRelatedQuality(
     return when {
         kbps <= 160L -> PlaybackQuality.STANDARD
         kbps <= 400L -> PlaybackQuality.HIGH
-        kbps < 900L -> PlaybackQuality.LOSSLESS
+        // Standard 16-bit/44.1 kHz stereo FLAC commonly spans 800-1411 kbps;
+        // reserve Hi-Res classification for >1550 kbps (24-bit / high sample rate).
+        kbps < 1_550L -> PlaybackQuality.LOSSLESS
         else -> PlaybackQuality.HI_RES
     }
 }
 
 /** QQ's vip_login_base is authoritative only through data.identity. */
-internal fun qqMusicVipState(root: JsonObject): Pair<Boolean, Boolean> {
-    val request = root["req"] as? JsonObject ?: return false to false
-    if (root.qqField("code")?.toLongOrNull() != 0L || request.qqField("code")?.toLongOrNull() != 0L) return false to false
-    val data = request["data"] as? JsonObject ?: return false to false
-    val identity = data["identity"] as? JsonObject ?: return false to false
+internal fun qqMusicVipTier(root: JsonObject): PlatformVipTier {
+    val request = root["req"] as? JsonObject ?: return PlatformVipTier(known = false, active = false)
+    if (root.qqField("code")?.toLongOrNull() != 0L || request.qqField("code")?.toLongOrNull() != 0L) {
+        return PlatformVipTier(known = false, active = false)
+    }
+    val data = request["data"] as? JsonObject ?: return PlatformVipTier(known = false, active = false)
+    val identity = data["identity"] as? JsonObject ?: return PlatformVipTier(known = false, active = false)
     fun enabled(key: String): Boolean? {
         val flag = identity.qqField(key)?.lowercase() ?: return null
         return when (flag) {
@@ -1381,12 +1548,24 @@ internal fun qqMusicVipState(root: JsonObject): Pair<Boolean, Boolean> {
             else -> null
         }
     }
-    val flags = listOf(enabled("HugeVip"), enabled("LMFlag"))
+    val hugeVip = enabled("HugeVip")
+    val lmFlag = enabled("LMFlag")
+    val greenVip = enabled("GreenVip") ?: enabled("Vip") ?: enabled("YearFlag")
+    val musicPkg = enabled("MusicPackage") ?: enabled("PayFlag")
     return when {
-        true in flags -> true to true
-        flags.all { it == false } -> true to false
-        else -> false to false
+        hugeVip == true -> PlatformVipTier(known = true, active = true, vipType = 3, label = "超级会员", tier = 3)
+        lmFlag == true -> PlatformVipTier(known = true, active = true, vipType = 2, label = "豪华绿钻", tier = 2)
+        greenVip == true -> PlatformVipTier(known = true, active = true, vipType = 1, label = "绿钻", tier = 1)
+        musicPkg == true -> PlatformVipTier(known = true, active = true, vipType = 1, label = "音乐包", tier = 1)
+        hugeVip == false && lmFlag == false -> PlatformVipTier(known = true, active = false, vipType = 0, label = "", tier = 0)
+        else -> PlatformVipTier(known = false, active = false)
     }
+}
+
+/** QQ's vip_login_base is authoritative only through data.identity. */
+internal fun qqMusicVipState(root: JsonObject): Pair<Boolean, Boolean> {
+    val tier = qqMusicVipTier(root)
+    return tier.known to tier.active
 }
 
 private val QQ_PERCENT_ESCAPE_REGEX = Regex("%[0-9A-Fa-f]{2}")
@@ -1580,6 +1759,7 @@ class PlatformAccountRepository @Inject internal constructor(
         val KUGOU_STANDARD = stringPreferencesKey("kugou_standard_cookie_encrypted")
         val KUGOU_CONCEPT = stringPreferencesKey("kugou_concept_cookie_encrypted")
         val KUGOU_BENEFIT_ATTEMPTS = stringSetPreferencesKey("kugou_concept_checkin_confirmed_v2")
+        val KUGOU_CONCEPT_VIP_UPGRADE_DAYS = stringSetPreferencesKey("kugou_concept_vip_upgrade_confirmed_v1")
         val QISHUI = stringPreferencesKey("qishui_cookie_encrypted")
         val QISHUI_PROFILE = stringPreferencesKey("qishui_profile_encrypted_v1")
         val BODIAN = stringPreferencesKey("bodian_cookie_encrypted")
@@ -1595,6 +1775,7 @@ class PlatformAccountRepository @Inject internal constructor(
     private val kugouBenefitLock = Mutex()
     private val bodianBenefitLock = Mutex()
     private val kugouBenefitRetryAfterMs = ConcurrentHashMap<String, Long>()
+    private val kugouUpgradeRetryAfterMs = ConcurrentHashMap<String, Long>()
     private val bodianBenefitRetryAfterMs = ConcurrentHashMap<String, Long>()
     private val refreshedSessions = MutableStateFlow<Map<MusicSource, PlatformSession>>(emptyMap())
     private val playlistCache = MutableStateFlow<Map<MusicSource, List<PlatformPlaylist>>>(emptyMap())
@@ -2027,7 +2208,32 @@ class PlatformAccountRepository @Inject internal constructor(
                             "${md5(active.userId)}:$today" in prefs[Keys.BODIAN_CHECKIN_DAYS].orEmpty()
                         else -> false
                     }
-                    if (active.checkedInToday == checkedIn) active else active.copy(checkedInToday = checkedIn)
+                    val conceptUpgraded = source == MusicSource.KUGOU &&
+                        active.kugouEdition == KugouClientEdition.CONCEPT &&
+                        active.userId.isNotBlank() &&
+                        "${md5(active.userId)}:$today" in prefs[Keys.KUGOU_CONCEPT_VIP_UPGRADE_DAYS].orEmpty()
+                    val upgradedLabel = if (conceptUpgraded && active.vipTier < 2 && active.vipLabel.let { it.isBlank() || it == "畅听VIP" }) {
+                        "概念VIP"
+                    } else {
+                        active.vipLabel
+                    }
+                    val upgradedTier = if (conceptUpgraded && active.vipTier < 2) 2 else active.vipTier
+                    if (active.checkedInToday == checkedIn &&
+                        active.conceptUpgradedToday == conceptUpgraded &&
+                        active.vipLabel == upgradedLabel &&
+                        active.vipTier == upgradedTier
+                    ) {
+                        active
+                    } else {
+                        active.copy(
+                            checkedInToday = checkedIn,
+                            conceptUpgradedToday = conceptUpgraded,
+                            vipLabel = upgradedLabel,
+                            vipTier = upgradedTier,
+                            vipType = if (conceptUpgraded && active.vipType == 0) 1 else active.vipType,
+                            vipKnown = active.vipKnown || conceptUpgraded,
+                        )
+                    }
                 }
             }.distinctUntilChanged().flowOn(Dispatchers.IO)
         else -> kotlinx.coroutines.flow.flowOf(null)
@@ -2515,13 +2721,10 @@ class PlatformAccountRepository @Inject internal constructor(
         }
         val day = LocalDate.now(java.time.ZoneId.of("Asia/Shanghai")).toString()
         val marker = "${md5(auth.userId)}:$day"
-        if (marker in prefs[Keys.KUGOU_BENEFIT_ATTEMPTS].orEmpty()) {
-            android.util.Log.i("KugouAccount", "Daily check-in already confirmed for $day")
-            return@withLock
-        }
-        val nowMs = System.currentTimeMillis()
-        if ((kugouBenefitRetryAfterMs[marker] ?: 0L) > nowMs) {
-            android.util.Log.i("KugouAccount", "Daily check-in in retry backoff")
+        var baseClaimed = marker in prefs[Keys.KUGOU_BENEFIT_ATTEMPTS].orEmpty()
+        var upgradedToday = marker in prefs[Keys.KUGOU_CONCEPT_VIP_UPGRADE_DAYS].orEmpty()
+        if (baseClaimed && upgradedToday) {
+            android.util.Log.i("KugouAccount", "Daily check-in and Concept VIP upgrade already confirmed for $day")
             return@withLock
         }
         val network = context.getSystemService(ConnectivityManager::class.java)
@@ -2530,53 +2733,109 @@ class PlatformAccountRepository @Inject internal constructor(
             android.util.Log.w("KugouAccount", "Daily check-in skipped: no active internet capability")
             return@withLock
         }
-        val now = (nowMs / 1000).toString()
-        val params = linkedMapOf(
-            "dfid" to auth.dfid, "mid" to auth.mid, "uuid" to "-", "appid" to edition.appId,
-            "clientver" to edition.clientVersion, "clienttime" to now, "token" to auth.token,
-            "userid" to auth.userId, "source_id" to "90139", "receive_day" to day,
-        )
-        params["signature"] = kugouAndroidSignature(params, "", edition.androidSalt)
-        val url = "https://gateway.kugou.com/youth/v1/recharge/receive_vip_listen_song".toHttpUrl().newBuilder().apply {
-            params.forEach { (name, value) -> addQueryParameter(name, value) }
-        }.build()
-        val request = Request.Builder().url(url).post("".toRequestBody("application/x-www-form-urlencoded".toMediaType()))
-            .header("Cookie", kugouRequestCookie(cookie))
-            .header("User-Agent", KUGOU_ANDROID_UA).header("dfid", auth.dfid).header("mid", auth.mid)
-            .header("clienttime", now).header("kg-rc", "1").header("kg-thash", "5d816a0").header("kg-rec", "1")
-            .header("kg-rf", "B9EDA08A64250DEFFBCADDEE00F8F25F").build()
-        val confirmed = try {
-            withContext(Dispatchers.IO) {
-                albumCollectionWriteClient.newCall(request).execute().use { response ->
-                    val body = response.body?.string().orEmpty()
-                    val root = runCatching { json.parseToJsonElement(body) as? JsonObject }.getOrNull()
-                    val status = root?.firstLong("status")
-                    val code = root?.firstLong("error_code", "errcode", "err_code", "errorCode")
-                    val ok = classifyKugouDailyCheckInResponse(response.isSuccessful, root)
-                    android.util.Log.i("KugouAccount", "Daily check-in http=${response.code} status=$status errorCode=$code confirmed=$ok")
-                    ok
+        var anyConfirmed = false
+        val nowMs = System.currentTimeMillis()
+        if (!baseClaimed && (kugouBenefitRetryAfterMs[marker] ?: 0L) <= nowMs) {
+            val now = (nowMs / 1000).toString()
+            val params = linkedMapOf(
+                "dfid" to auth.dfid, "mid" to auth.mid, "uuid" to "-", "appid" to edition.appId,
+                "clientver" to edition.clientVersion, "clienttime" to now, "token" to auth.token,
+                "userid" to auth.userId, "source_id" to "90139", "receive_day" to day,
+            )
+            params["signature"] = kugouAndroidSignature(params, "", edition.androidSalt)
+            val url = "https://gateway.kugou.com/youth/v1/recharge/receive_vip_listen_song".toHttpUrl().newBuilder().apply {
+                params.forEach { (name, value) -> addQueryParameter(name, value) }
+            }.build()
+            val request = Request.Builder().url(url).post("".toRequestBody("application/x-www-form-urlencoded".toMediaType()))
+                .header("Cookie", kugouRequestCookie(cookie))
+                .header("User-Agent", KUGOU_ANDROID_UA).header("dfid", auth.dfid).header("mid", auth.mid)
+                .header("clienttime", now).header("kg-rc", "1").header("kg-thash", "5d816a0").header("kg-rec", "1")
+                .header("kg-rf", "B9EDA08A64250DEFFBCADDEE00F8F25F").build()
+            val confirmed = try {
+                withContext(Dispatchers.IO) {
+                    albumCollectionWriteClient.newCall(request).execute().use { response ->
+                        val body = response.body?.string().orEmpty()
+                        val root = runCatching { json.parseToJsonElement(body) as? JsonObject }.getOrNull()
+                        val status = root?.firstLong("status")
+                        val code = root?.firstLong("error_code", "errcode", "err_code", "errorCode")
+                        val ok = classifyKugouDailyCheckInResponse(response.isSuccessful, root)
+                        android.util.Log.i("KugouAccount", "Daily check-in http=${response.code} status=$status errorCode=$code confirmed=$ok")
+                        ok
+                    }
                 }
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (failure: Exception) {
+                android.util.Log.w("KugouAccount", "Daily check-in request failed (${failure.javaClass.simpleName})")
+                false
             }
-        } catch (cancelled: CancellationException) {
-            throw cancelled
-        } catch (failure: Exception) {
-            android.util.Log.w("KugouAccount", "Daily check-in request failed (${failure.javaClass.simpleName})")
-            false
+            if (confirmed) {
+                baseClaimed = true
+                anyConfirmed = true
+                kugouBenefitRetryAfterMs.remove(marker)
+                context.platformAccountStore.edit { current ->
+                    val kept = current[Keys.KUGOU_BENEFIT_ATTEMPTS].orEmpty().filterTo(mutableSetOf()) { it.endsWith(":$day") }
+                    kept.add(marker)
+                    current[Keys.KUGOU_BENEFIT_ATTEMPTS] = kept
+                }
+            } else {
+                kugouBenefitRetryAfterMs[marker] = System.currentTimeMillis() + 3 * 60_000L
+            }
         }
-        if (confirmed) {
-            kugouBenefitRetryAfterMs.remove(marker)
-            context.platformAccountStore.edit { current ->
-                val kept = current[Keys.KUGOU_BENEFIT_ATTEMPTS].orEmpty().filterTo(mutableSetOf()) { it.endsWith(":$day") }
-                kept.add(marker)
-                current[Keys.KUGOU_BENEFIT_ATTEMPTS] = kept
+        // Step 2 (Concept double check-in, aligned with md3Music): upgrade today's 畅听VIP into 概念VIP.
+        val upgradeNowMs = System.currentTimeMillis()
+        if (baseClaimed && !upgradedToday && (kugouUpgradeRetryAfterMs[marker] ?: 0L) <= upgradeNowMs) {
+            val now = (upgradeNowMs / 1000).toString()
+            val upgradeParams = linkedMapOf(
+                "dfid" to auth.dfid, "mid" to auth.mid, "uuid" to "-", "appid" to edition.appId,
+                "clientver" to edition.clientVersion, "clienttime" to now, "token" to auth.token,
+                "userid" to auth.userId, "kugouid" to auth.userId, "ad_type" to "1",
+            )
+            upgradeParams["signature"] = kugouAndroidSignature(upgradeParams, "", edition.androidSalt)
+            val upgradeUrl = "https://gateway.kugou.com/youth/v1/listen_song/upgrade_vip_reward".toHttpUrl().newBuilder().apply {
+                upgradeParams.forEach { (name, value) -> addQueryParameter(name, value) }
+            }.build()
+            val upgradeRequest = Request.Builder().url(upgradeUrl)
+                .post("".toRequestBody("application/x-www-form-urlencoded".toMediaType()))
+                .header("Cookie", kugouRequestCookie(cookie))
+                .header("User-Agent", KUGOU_ANDROID_UA).header("dfid", auth.dfid).header("mid", auth.mid)
+                .header("clienttime", now).header("kg-rc", "1").header("kg-thash", "5d816a0").header("kg-rec", "1")
+                .header("kg-rf", "B9EDA08A64250DEFFBCADDEE00F8F25F").build()
+            val upgraded = try {
+                withContext(Dispatchers.IO) {
+                    albumCollectionWriteClient.newCall(upgradeRequest).execute().use { response ->
+                        val body = response.body?.string().orEmpty()
+                        val root = runCatching { json.parseToJsonElement(body) as? JsonObject }.getOrNull()
+                        val status = root?.firstLong("status")
+                        val code = root?.firstLong("error_code", "errcode", "err_code", "errorCode")
+                        val ok = classifyKugouConceptUpgradeResponse(response.isSuccessful, root)
+                        android.util.Log.i("KugouAccount", "Concept VIP upgrade http=${response.code} status=$status errorCode=$code confirmed=$ok")
+                        ok
+                    }
+                }
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (failure: Exception) {
+                android.util.Log.w("KugouAccount", "Concept VIP upgrade request failed (${failure.javaClass.simpleName})")
+                false
             }
-            if (usingActive && sessionGeneration(context.platformAccountStore.data.first(), MusicSource.KUGOU) ==
-                sessionGeneration(prefs, MusicSource.KUGOU)
-            ) {
-                refreshSession(MusicSource.KUGOU)
+            if (upgraded) {
+                upgradedToday = true
+                anyConfirmed = true
+                kugouUpgradeRetryAfterMs.remove(marker)
+                context.platformAccountStore.edit { current ->
+                    val kept = current[Keys.KUGOU_CONCEPT_VIP_UPGRADE_DAYS].orEmpty().filterTo(mutableSetOf()) { it.endsWith(":$day") }
+                    kept.add(marker)
+                    current[Keys.KUGOU_CONCEPT_VIP_UPGRADE_DAYS] = kept
+                }
+            } else {
+                kugouUpgradeRetryAfterMs[marker] = System.currentTimeMillis() + 3 * 60_000L
             }
-        } else {
-            kugouBenefitRetryAfterMs[marker] = System.currentTimeMillis() + 3 * 60_000L
+        }
+        if (anyConfirmed && usingActive && sessionGeneration(context.platformAccountStore.data.first(), MusicSource.KUGOU) ==
+            sessionGeneration(prefs, MusicSource.KUGOU)
+        ) {
+            refreshSession(MusicSource.KUGOU)
         }
     }
 
@@ -5922,6 +6181,7 @@ class PlatformAccountRepository @Inject internal constructor(
             catalogAlbum = catalog.album,
             platformData = buildMap {
                 putAll(hashes); put("album_id", albumId); put("album_audio_id", albumAudioId)
+                if (catalog.artistsComplete) put("catalog_artists_complete", "true")
                 item.firstText("fileid", "file_id")?.let { fid ->
                     put("fileid", fid)
                     if (!fileIdListId.isNullOrBlank()) put("fileid_listid", fileIdListId)
@@ -5953,6 +6213,7 @@ class PlatformAccountRepository @Inject internal constructor(
                 "dfid" to auth.dfid, "mid" to auth.mid, "uuid" to "-", "appid" to auth.edition.appId,
                 "clientver" to auth.edition.clientVersion, "clienttime" to now, "token" to auth.token,
                 "userid" to auth.userId, "busi_type" to "concept",
+                "opt_product_types" to "dvip,qvip", "product_type" to "svip",
             )
             params["signature"] = kugouAndroidSignature(params, "", auth.edition.androidSalt)
             val url = Uri.parse("https://kugouvip.kugou.com/v1/get_union_vip").buildUpon().also { builder ->
@@ -5978,39 +6239,12 @@ class PlatformAccountRepository @Inject internal constructor(
 
     /** first=状态可验证，second=当前为 VIP。 */
     private fun kugouVipState(root: JsonObject, edition: KugouClientEdition): Pair<Boolean, Boolean> {
-        val errorCode = root.firstLong("error_code")
-        val legacyKnown = root.firstLong("errno") == 0L && errorCode == 0L
-        val mobileKnown = root.firstLong("status") in setOf(1L, 200L) && (errorCode == null || errorCode == 0L)
-        val known = legacyKnown || mobileKnown
-        if (!known) return false to false
-        val legacyVip = legacyKnown &&
-            (root.firstLong("vipRemains") ?: 0L) > 0L &&
-            (root.firstLong("isExpiredMember") ?: 1L) == 0L &&
-            (root.firstLong("role") ?: 0L) != 0L
-        if (edition == KugouClientEdition.STANDARD && mobileKnown) {
-            val data = root["data"] as? JsonObject
-            val flag = data?.firstText("is_vip") ?: root.firstText("is_vip")
-            return (flag != null) to (flag in setOf("1", "true"))
-        }
-        val data = root["data"] as? JsonObject
-        val busiVip = data?.array("busi_vip")
-        if (busiVip != null) {
-            // Concept union_vip returns historical expired busi_vip entries carrying vip_type=6 with
-            // is_vip=0. Only count entries that are explicitly active (is_vip == 1).
-            val anyActiveBusi = busiVip.any { entry ->
-                val obj = entry as? JsonObject ?: return@any false
-                obj.firstLong("is_vip") == 1L || obj.firstText("is_vip")?.equals("true", ignoreCase = true) == true
-            }
-            val topIsVip = data.firstLong("is_vip") == 1L || root.firstLong("is_vip") == 1L
-            return true to (legacyVip || topIsVip || anyActiveBusi)
-        }
-        val mobileValue = findMaxLong(root, setOf(
-            "vip_type", "vipType", "viptype", "is_vip", "svip", "vip", "vip_level",
-            "music_vip_level", "union_vip_type",
-        )) ?: 0L
-        val mobileFlag = findText(root, setOf("isVip", "is_vip", "vipFlag", "vipflag"))?.lowercase()
-        return true to (legacyVip || mobileValue > 0L || mobileFlag in setOf("true", "yes"))
+        val resolved = kugouVipTier(root, edition)
+        return resolved.known to resolved.active
     }
+
+    internal fun kugouVipTier(root: JsonObject, edition: KugouClientEdition): PlatformVipTier =
+        parseKugouVipTier(root, edition)
 
     private suspend fun kugouAndroidPost(
         endpoint: String,
@@ -7722,13 +7956,24 @@ class PlatformAccountRepository @Inject internal constructor(
         ))
         val profileVipFlag = findText(root, setOf("isVip", "is_vip", "vipFlag", "vipflag"))
             ?.lowercase()
-        val (vipKnownFromApi, isMusicVip) = vipRoot?.let(::qqMusicVipState) ?: (false to false)
-        val vipKnown = vipKnownFromApi || profileVipValue != null || profileVipFlag != null || base.vipKnown
+        val apiVip = vipRoot?.let(::qqMusicVipTier) ?: PlatformVipTier(known = false, active = false)
+        val vipKnown = apiVip.known || profileVipValue != null || profileVipFlag != null || base.vipKnown
         val vipType = when {
-            vipKnownFromApi -> if (isMusicVip) 1 else 0
+            apiVip.known -> apiVip.vipType
             profileVipValue != null -> profileVipValue.toInt()
             profileVipFlag in setOf("1", "true", "yes") -> 1
             else -> base.vipType
+        }
+        val vipLabel = when {
+            apiVip.known -> apiVip.label
+            vipType > 0 && base.vipLabel.isNotBlank() -> base.vipLabel
+            vipType > 0 -> "绿钻"
+            else -> ""
+        }
+        val vipTier = when {
+            apiVip.known -> apiVip.tier
+            vipType > 0 -> base.vipTier.coerceAtLeast(1)
+            else -> 0
         }
         val currentGen = sessionGeneration(context.platformAccountStore.data.first(), MusicSource.QQ)
             .ifBlank { base.credentialGeneration }
@@ -7741,6 +7986,8 @@ class PlatformAccountRepository @Inject internal constructor(
             avatarUrl = avatar.ifBlank { base.avatarUrl },
             vipType = vipType,
             vipKnown = vipKnown,
+            vipLabel = vipLabel,
+            vipTier = vipTier,
             credentialGeneration = currentGen,
         )
     }
@@ -7846,15 +8093,17 @@ class PlatformAccountRepository @Inject internal constructor(
                 )
             }
         }
-        val (responseKnown, isVip) = kugouVipState(root, KugouClientEdition.fromCookie(effectiveCookie))
+        val kugouTier = kugouVipTier(root, KugouClientEdition.fromCookie(effectiveCookie))
         val currentGen = sessionGeneration(context.platformAccountStore.data.first(), MusicSource.KUGOU)
             .ifBlank { base.credentialGeneration }
         return base.copy(
             writeReady = true,
             sessionExpired = false,
             message = "",
-            vipType = if (isVip) 1 else 0,
-            vipKnown = responseKnown,
+            vipType = kugouTier.vipType,
+            vipKnown = kugouTier.known,
+            vipLabel = kugouTier.label,
+            vipTier = kugouTier.tier,
             credentialGeneration = currentGen,
         )
     }
@@ -7879,14 +8128,30 @@ class PlatformAccountRepository @Inject internal constructor(
             vipExpireSec != null -> vipExpireSec > System.currentTimeMillis() / 1000L
             else -> null
         }
+        val svipRaw = userInfo.bodianLong("svip") ?: data.bodianLong("svip")
+        val bodianSvip = (svipRaw ?: 0L) > 0L
         return base.copy(
             writeReady = true,
             sessionExpired = false,
             message = "",
             nickname = nickname,
             avatarUrl = avatar,
-            vipType = if (vipActive == true) 1 else 0,
-            vipKnown = vipActive != null,
+            vipType = when {
+                bodianSvip -> 2
+                vipActive == true -> 1
+                else -> 0
+            },
+            vipKnown = vipActive != null || bodianSvip,
+            vipLabel = when {
+                bodianSvip -> "SVIP"
+                vipActive == true -> "VIP"
+                else -> ""
+            },
+            vipTier = when {
+                bodianSvip -> 3
+                vipActive == true -> 2
+                else -> 0
+            },
         )
     }
 

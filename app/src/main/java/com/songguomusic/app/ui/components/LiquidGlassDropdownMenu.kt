@@ -133,6 +133,10 @@ fun LiquidGlassDropdownMenu(
     sourceCapsuleMorph: Boolean = false,
     matchSourceCapsuleBackdrop: Boolean = false,
     capsuleOpeningDamping: Float? = null,
+    capsuleClosingDamping: Float? = null,
+    capsuleClosingStiffness: Float? = null,
+    smoothCapsuleClosing: Boolean = false,
+    morphCornerRadiusDp: Float = 30f,
     referenceSourceMaxSize: Dp = 72.dp,
     liveReferenceAnchor: Boolean = false,
     onInputOwnershipChanged: (Boolean) -> Unit = {},
@@ -319,7 +323,10 @@ fun LiquidGlassDropdownMenu(
     val currentOpening by rememberUpdatedState(opening)
     val fluidOpening by rememberUpdatedState(opening && !menuBackInProgress)
     fun menuInMotion() = clock.isRunning || clock.value != (if (currentOpening) 1f else 0f)
-    LaunchedEffect(menuTarget, useFluidButton, elasticOutline, springBackDismissal, capsuleOpeningDamping, motion) {
+    LaunchedEffect(
+        menuTarget, useFluidButton, elasticOutline, springBackDismissal,
+        capsuleOpeningDamping, capsuleClosingDamping, capsuleClosingStiffness, smoothCapsuleClosing, motion,
+    ) {
         if (!opening && backPreviewExit > 0f) {
             // Use the same painted clock value at the handoff from finger to animation.
             backRebound?.cancel()
@@ -339,8 +346,14 @@ fun LiquidGlassDropdownMenu(
                     }
                     tween(motion.durationMillis(millis), easing = LinearEasing)
                 }
-                elasticOutline && capsuleOpeningDamping != null ->
-                    motion.capsuleSurface(opening, capsuleOpeningDamping)
+                elasticOutline && (capsuleOpeningDamping != null || capsuleClosingDamping != null || smoothCapsuleClosing) ->
+                    motion.capsuleSurface(
+                        opening = opening,
+                        openingDamping = capsuleOpeningDamping ?: com.songguomusic.app.ui.motion.AccountCardOpeningDamping,
+                        closingDamping = capsuleClosingDamping ?: if (smoothCapsuleClosing) 1f else com.songguomusic.app.ui.motion.AccountCardClosingDamping,
+                        closingStiffness = capsuleClosingStiffness ?: if (smoothCapsuleClosing) 540f else 300f,
+                        closingThreshold = if (smoothCapsuleClosing) .0005f else .0025f,
+                    )
                 elasticOutline || (!opening && springBackDismissal) -> motion.capsuleSurface(opening)
                 else -> cardSurfaceSpec(motion, opening, SourceSurfaceKind.MENU)
             }
@@ -380,11 +393,11 @@ fun LiquidGlassDropdownMenu(
         }
     }
     val referenceExpansion = remember(useReferenceButtonMorph, motion.spatialMotionEnabled, referenceDensity.density,
-        sourceShadowElevationDp, liveReferenceAnchor, fluid, embeddedIcon, songRowFluidMorph, capsuleSource, sourceStrip) {
+        sourceShadowElevationDp, liveReferenceAnchor, fluid, embeddedIcon, songRowFluidMorph, capsuleSource, sourceStrip, smoothCapsuleClosing, morphCornerRadiusDp) {
         if (!useReferenceButtonMorph || (!motion.spatialMotionEnabled && !capsuleSource)) null else ButtonGlassExpansion(
             readReveal, { if (liveAnchorReader != null) liveAnchorReader.value() else currentAnchor },
             { currentDrawStart.markDrawn() },
-            with(referenceDensity) { 30.dp.toPx() }, referenceDensity.density,
+            with(referenceDensity) { morphCornerRadiusDp.dp.toPx() }, referenceDensity.density,
             profile = if (elasticOutline) ButtonGlassExpansionProfile.POPOVER else ButtonGlassExpansionProfile.DEFAULT,
             expandedElevationDp = 12f,
             sourceShadowElevationDp = sourceShadowElevationDp,
@@ -397,7 +410,8 @@ fun LiquidGlassDropdownMenu(
             alignCarrierToOutline = fluid != null || elasticOutline,
             waitForPose = embeddedIcon && fluid != null,
             rimSoftening = fluid?.let { { accountCardRimSoftening(it.pose?.opticalProgress ?: 0f) } },
-            onDestinationChanged = fluid?.let { { bounds -> it.destination = bounds } })
+            onDestinationChanged = fluid?.let { { bounds -> it.destination = bounds } },
+            softCapsuleContentFade = smoothCapsuleClosing)
     }
     val menuDark = LocalSongChromeDark.current
     SideEffect {

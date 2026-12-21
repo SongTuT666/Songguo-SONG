@@ -33,6 +33,8 @@ import androidx.lifecycle.viewModelScope
 import com.songguomusic.app.data.model.*
 import com.songguomusic.app.data.remote.catalog.CatalogLoadException
 import com.songguomusic.app.data.remote.catalog.MusicCatalogRepository
+import com.songguomusic.app.data.remote.catalog.hasCompleteEmbeddedCatalogArtists
+import com.songguomusic.app.data.remote.catalog.isMissingCatalogArtistPortrait
 import com.songguomusic.app.data.remote.catalog.knownCatalogReferences
 import com.songguomusic.app.data.remote.PlatformPlaylist
 import com.songguomusic.app.data.remote.supportsSongComments
@@ -185,12 +187,31 @@ class CatalogEntryViewModel @Inject constructor(private val repository: MusicCat
                         state.value = state.value.copy(loading = false, destination = CatalogEntryDestination.Album(target))
                     }
                 } else {
-                    val artists = repository.resolveSongArtists(song)
+                    val artists = repository.resolveSongArtists(song, enrichPortraits = false)
                     if (artists.isEmpty()) throw CatalogLoadException("这首歌曲暂未提供可查看的歌手")
                     if (token == generation) {
                         if (artists.size == 1) {
                             state.value = state.value.copy(loading = false, destination = CatalogEntryDestination.Artist(artists.single()))
-                        } else state.value = CatalogEntryState(song = song, artists = artists)
+                        } else {
+                            state.value = CatalogEntryState(song = song, artists = artists)
+                            if (artists.any { isMissingCatalogArtistPortrait(it.source, it.artworkUrl) }) {
+                                job = viewModelScope.launch {
+                                    try {
+                                        val portraits = repository.enrichSongArtistPortraits(artists)
+                                            .associateBy(CatalogArtist::stableKey)
+                                        if (token == generation && state.value.destination == null) {
+                                            state.value = state.value.copy(artists = state.value.artists.map { artist ->
+                                                artist.copy(artworkUrl = portraits[artist.stableKey]?.artworkUrl ?: artist.artworkUrl)
+                                            })
+                                        }
+                                    } catch (cancelled: CancellationException) {
+                                        throw cancelled
+                                    } catch (_: Exception) {
+                                        // Portraits are optional; keep verified choices available.
+                                    }
+                                }
+                            }
+                        }
                     }
                 }
             } catch (cancelled: CancellationException) {
@@ -476,8 +497,7 @@ fun CatalogSongMenuItems(song: Song, onDismiss: () -> Unit, includeComments: Boo
     }
     val known = remember(song) { song.knownCatalogReferences() }
     val links = remember(song, known) { song.catalogSongLinks(known) }
-    val knownArtistsComplete = song.source != MusicSource.KUGOU ||
-        song.platformData["catalog_artists_complete"] == "true"
+    val knownArtistsComplete = song.hasCompleteEmbeddedCatalogArtists(known.artists)
     val sameArtist = knownArtistsComplete &&
         known.artists.singleOrNull()?.stableKey?.let(navigation.isCurrentDetail) == true
     val sameAlbum = known.album?.stableKey?.let(navigation.isCurrentDetail) == true

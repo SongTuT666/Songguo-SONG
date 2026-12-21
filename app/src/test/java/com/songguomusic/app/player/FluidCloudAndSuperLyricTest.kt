@@ -365,4 +365,174 @@ class FluidCloudAndSuperLyricTest {
         assertTrue(enabledPolicy.emitAnyLyricInfo)
         assertTrue(enabledPolicy.emitFrameworkLyrics)
     }
+
+    @Test
+    fun fluidLivePublishModeAndFallbackProtectOriginOsAndKeepColorOsPromoted() {
+        // ColorOS / OPlus on API 36+ attempts promoted Live Updates even before user grants promotion.
+        val colorOsStatus = FluidLiveUpdateStatus(
+            platformSupported = true,
+            notificationsEnabled = true,
+            canPostPromoted = false,
+            isColorOsOrOplus = true,
+        )
+        assertEquals(
+            FluidLivePublishMode.PROMOTED_API36,
+            resolveFluidLivePublishMode(colorOsStatus, promotedDegraded = false),
+        )
+        assertEquals(
+            FluidLivePublishMode.STANDARD_FALLBACK,
+            resolveFluidLivePublishMode(colorOsStatus, promotedDegraded = true),
+        )
+
+        // iQOO / vivo OriginOS 6 without granted Live Updates promotion goes straight to standard notification.
+        val iqooUnpromoted = FluidLiveUpdateStatus(
+            platformSupported = true,
+            notificationsEnabled = true,
+            canPostPromoted = false,
+            isColorOsOrOplus = false,
+        )
+        assertEquals(
+            FluidLivePublishMode.STANDARD_FALLBACK,
+            resolveFluidLivePublishMode(iqooUnpromoted, promotedDegraded = false),
+        )
+
+        // Non-ColorOS ROM with granted promotion tries promoted first and degrades cleanly if OEM throws.
+        val iqooPromoted = iqooUnpromoted.copy(canPostPromoted = true)
+        assertEquals(
+            FluidLivePublishMode.PROMOTED_API36,
+            resolveFluidLivePublishMode(iqooPromoted, promotedDegraded = false),
+        )
+
+        var degraded = false
+        var standardCalled = false
+        val resultAfterOemCrash = executeFluidLiveNotificationWithFallback(
+            initialMode = resolveFluidLivePublishMode(iqooPromoted, promotedDegraded = false),
+            onPromotedFailure = { degraded = true },
+            postPromoted = { throw NullPointerException("OriginOS ProgressStyle icon NPE") },
+            postStandard = {
+                standardCalled = true
+                false
+            },
+        )
+        assertTrue("OEM exception must latch degraded mode", degraded)
+        assertTrue("Standard fallback notification must run after promoted failure", standardCalled)
+        assertFalse(resultAfterOemCrash)
+
+        // Even if standard fallback also throws (e.g., SecurityException), never crash the app.
+        val doubleFailResult = executeFluidLiveNotificationWithFallback(
+            initialMode = FluidLivePublishMode.STANDARD_FALLBACK,
+            onPromotedFailure = { error("Must not attempt promoted when already in fallback mode") },
+            postPromoted = { error("Must not run promoted in fallback mode") },
+            postStandard = { throw SecurityException("OEM blocked notification") },
+        )
+        assertFalse(doubleFailResult)
+    }
+
+    @Test
+    fun nonColorOsEmitPolicyHonorsStandardToggleAndNeverDuplicatesColorOsPayload() {
+        val defaultChannels = com.songguomusic.app.data.prefs.SystemLiveLyricsChannelsConfig(
+            masterEnabled = true,
+            colorOs = true,
+            standard = true,
+            vivo = true,
+            flyme = true,
+            carWith = true,
+            superLyric = true,
+        )
+        // Non-ColorOS with standard ON: emits standard lyricInfo + framework lyrics, NOT ColorOS-duplicated fields.
+        val nonColorOn = resolveSystemLiveLyricEmitPolicy(
+            isColorOs = false,
+            channels = defaultChannels,
+            carConnected = false,
+        )
+        assertFalse("Non-ColorOS must not emit ColorOS-only duplicated payload", nonColorOn.emitColorOsPayload)
+        assertTrue(nonColorOn.emitAnyLyricInfo)
+        assertTrue(nonColorOn.emitFrameworkLyrics)
+        assertFalse(nonColorOn.emitCarWholeLrc)
+
+        // Non-ColorOS with standard OFF (even while hidden colorOs=true): MUST stop emitting lyricInfo & framework lyrics.
+        val nonColorOff = resolveSystemLiveLyricEmitPolicy(
+            isColorOs = false,
+            channels = defaultChannels.copy(standard = false),
+            carConnected = false,
+        )
+        assertFalse(nonColorOff.emitColorOsPayload)
+        assertFalse("Turning off standard toggle on HyperOS/vivo must stop lyricInfo", nonColorOff.emitAnyLyricInfo)
+        assertFalse(nonColorOff.emitFrameworkLyrics)
+
+        // ColorOS behavior remains 100% unchanged.
+        val colorOsOn = resolveSystemLiveLyricEmitPolicy(
+            isColorOs = true,
+            channels = defaultChannels,
+            carConnected = false,
+        )
+        assertTrue(colorOsOn.emitColorOsPayload)
+        assertTrue(colorOsOn.emitAnyLyricInfo)
+        assertTrue(colorOsOn.emitFrameworkLyrics)
+    }
+
+    @Test
+    fun flymeTickerFlagResolutionNeverStampsOnlyUpdateOnFullMediaNotifications() {
+        val always = FlymeLyricBridge.DEFAULT_FLAG_ALWAYS_SHOW_TICKER
+        val onlyUpdate = FlymeLyricBridge.DEFAULT_FLAG_ONLY_UPDATE_TICKER
+        val baseOngoing = 0x00000002 // Notification.FLAG_ONGOING_EVENT
+
+        // Full Media3 createNotification() while showing a lyric: sets ALWAYS, clears ONLY_UPDATE.
+        val attachShow = resolveFlymeTickerFlags(
+            existingFlags = baseOngoing or onlyUpdate,
+            show = true,
+            tickerOnlyUpdate = false,
+            alwaysShowFlag = always,
+            onlyUpdateFlag = onlyUpdate,
+        )
+        assertEquals(baseOngoing or always, attachShow)
+        assertEquals(0, attachShow and onlyUpdate)
+
+        // Full Media3 createNotification() when idle/paused: clears both Flyme flags, keeps base flags.
+        val attachHide = resolveFlymeTickerFlags(
+            existingFlags = baseOngoing or always or onlyUpdate,
+            show = false,
+            tickerOnlyUpdate = false,
+            alwaysShowFlag = always,
+            onlyUpdateFlag = onlyUpdate,
+        )
+        assertEquals(baseOngoing, attachHide)
+
+        // Lyric tick repost: sets BOTH ALWAYS and ONLY_UPDATE.
+        val repostShow = resolveFlymeTickerFlags(
+            existingFlags = baseOngoing,
+            show = true,
+            tickerOnlyUpdate = true,
+            alwaysShowFlag = always,
+            onlyUpdateFlag = onlyUpdate,
+        )
+        assertEquals(baseOngoing or always or onlyUpdate, repostShow)
+
+        // Pause / clear repost: sets ONLY_UPDATE and clears ALWAYS so stale card buttons are never clobbered.
+        val repostClear = resolveFlymeTickerFlags(
+            existingFlags = baseOngoing or always,
+            show = false,
+            tickerOnlyUpdate = true,
+            alwaysShowFlag = always,
+            onlyUpdateFlag = onlyUpdate,
+        )
+        assertEquals(baseOngoing or onlyUpdate, repostClear)
+        assertEquals(0, repostClear and always)
+    }
+
+    @Test
+    fun experimentalLyricShortChipRespectsColorOsAndCompactAospBudgets() {
+        // ColorOS keeps its proven 14cp/12vu pill budget unchanged.
+        assertEquals("就这样阻挡…", formatExperimentalLyricShortChipForDevice("就这样阻挡了我们的去路", isColorOs = true))
+        assertEquals("Smells Lik…", formatExperimentalLyricShortChipForDevice("Smells Like Teen Spirit", isColorOs = true))
+
+        // Non-ColorOS Android 16+ ROMs enforce <= 7 code points compact chip budget.
+        val nonColorCjk = formatExperimentalLyricShortChipForDevice("就这样阻挡了我们的去路", isColorOs = false)
+        assertTrue("Non-ColorOS CJK chip '$nonColorCjk' must be <= 7 code points", nonColorCjk.codePointCount(0, nonColorCjk.length) <= 7)
+        assertTrue(nonColorCjk.endsWith("…"))
+
+        val nonColorAscii = formatExperimentalLyricShortChipForDevice("Smells Like Teen Spirit", isColorOs = false)
+        assertTrue("Non-ColorOS ASCII chip '$nonColorAscii' must be <= 7 code points", nonColorAscii.codePointCount(0, nonColorAscii.length) <= 7)
+        assertTrue(nonColorAscii.endsWith("…"))
+    }
 }

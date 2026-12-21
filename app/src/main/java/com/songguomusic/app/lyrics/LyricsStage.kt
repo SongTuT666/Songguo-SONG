@@ -4,10 +4,12 @@ import androidx.activity.compose.BackHandler
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.expandVertically
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.scaleIn
 import androidx.compose.animation.scaleOut
+import androidx.compose.animation.shrinkVertically
 import androidx.compose.animation.slideInVertically
 import androidx.compose.animation.slideOutVertically
 import androidx.compose.foundation.Canvas
@@ -155,11 +157,26 @@ internal data class PlayerTimingControls(
     val acousticRefinementEnabled: Boolean = true,
     val acousticSummaryBadge: String? = null,
     val onAcousticRefinementChange: ((Boolean) -> Unit)? = null,
+    val dryVocalStemAvailable: Boolean = false,
+    val dryVocalEnhancementEnabled: Boolean = true,
+    val dryVocalActiveBadge: String? = null,
+    val onDryVocalEnhancementChange: ((Boolean) -> Unit)? = null,
+    val segments: List<LyricOffsetSegment> = emptyList(),
+    val currentLineAnchorMs: () -> Long = { 0L },
+    val adjustSegment: ((fromTimeMs: Long, delta: Long?) -> Unit)? = null,
+    val clearSegments: (() -> Unit)? = null,
+    val livePreviewLine: (() -> LyricLine?)? = null,
+    val livePreviewPositionExactMs: (() -> Double)? = null,
     val adjust: (global: Boolean, delta: Long?) -> Unit,
 )
 internal data class PronunciationControls(
-    val available: Boolean, val hasTranslation: Boolean, val selected: Boolean, val select: (Boolean) -> Unit,
-)
+    val available: Boolean,
+    val hasTranslation: Boolean,
+    val mode: com.songguomusic.app.data.model.LyricSubtitleMode,
+    val onSelectMode: (com.songguomusic.app.data.model.LyricSubtitleMode) -> Unit,
+) {
+    val selected: Boolean get() = mode == com.songguomusic.app.data.model.LyricSubtitleMode.ROMANIZATION
+}
 
 /** Only active ink and the optional resting indicator sample the high frequency clock. */
 @Composable
@@ -176,10 +193,12 @@ internal fun LyricsStage(
     offsetMs: Long = 0L,
     fontSizeSp: Float = 26f,
     showTranslation: Boolean = true,
+    subtitleMode: com.songguomusic.app.data.model.LyricSubtitleMode = com.songguomusic.app.data.model.LyricSubtitleMode.TRANSLATION,
     glassColor: Color = Color(0xFF2B3540),
     onSeek: (Long) -> Unit = {},
     onFontSizeChange: (Float) -> Unit = {},
     onShowTranslationChange: (Boolean) -> Unit = {},
+    onSubtitleModeChange: (com.songguomusic.app.data.model.LyricSubtitleMode) -> Unit = {},
     onOpenQueue: () -> Unit = {},
     onRequestArtwork: () -> Unit = {},
     isPlaying: Boolean = false,
@@ -189,17 +208,25 @@ internal fun LyricsStage(
     bodySongKey: String? = song?.stableKey,
     trackTravel: () -> Float = { 0f },
     matchControls: LyricMatchControls? = null,
+    desktopLyricsControls: DesktopLyricsQuickControls? = null,
     audioEnergyFlow: StateFlow<AudioVisualFeatures>? = null,
     paletteColors: List<Color> = emptyList(),
 ) {
     val document = score?.document
-    var roman by rememberSaveable(bodySongKey) { mutableStateOf(false) }
     val hasTranslation = score?.hasTranslation == true
-    val pronunciation = PronunciationControls(document?.hasRomanization == true, hasTranslation,
-        score?.usesRomanization(roman) == true) { roman = it }
+    val effectiveSubtitleMode = score?.effectiveSubtitleMode(subtitleMode) ?: subtitleMode
+    val pronunciation = PronunciationControls(
+        available = document?.hasRomanization == true,
+        hasTranslation = hasTranslation,
+        mode = effectiveSubtitleMode,
+        onSelectMode = onSubtitleModeChange,
+    )
     SideEffect {
         if (settingsEnabled && bodySongKey == song?.stableKey) {
-            bridge.subtitleChoice(bodySongKey, roman)
+            bridge.subtitleChoice(
+                bodySongKey,
+                effectiveSubtitleMode == com.songguomusic.app.data.model.LyricSubtitleMode.ROMANIZATION,
+            )
         }
     }
     Column(
@@ -222,6 +249,7 @@ internal fun LyricsStage(
             onOpenQueue = onOpenQueue,
             onRequestArtwork = onRequestArtwork,
             matchControls = matchControls,
+            desktopLyricsControls = desktopLyricsControls,
         )
 
         Spacer(Modifier.height(8.dp))
@@ -295,7 +323,7 @@ internal fun LyricsStage(
                         vocalGain = vocalGain,
                         audioEnergyFlow = audioEnergyFlow,
                         paletteColors = paletteColors,
-                        roman = pronunciation.selected,
+                        subtitleMode = effectiveSubtitleMode,
                         browsing = browsing,
                         offsetMs = offsetMs + timing.globalMs,
                         fontSizeSp = fontSizeSp,
@@ -336,6 +364,7 @@ private fun LyricsSongHeader(
     onOpenQueue: () -> Unit,
     onRequestArtwork: () -> Unit,
     matchControls: LyricMatchControls? = null,
+    desktopLyricsControls: DesktopLyricsQuickControls? = null,
 ) {
     // Keep the action slots intact; align their glyphs with the host's end gutter.
     val actionGlyphEndOffset = (LyricsActionSlotSize - LyricsActionGlyphSize) / 2
@@ -359,6 +388,7 @@ private fun LyricsSongHeader(
             onFontSizeChange = onFontSizeChange,
             slotSize = LyricsActionSlotSize,
             matchControls = matchControls,
+            desktopLyricsControls = desktopLyricsControls,
         )
         IconButton(onClick = onOpenQueue, modifier = Modifier.size(LyricsActionSlotSize)) {
             QueueListIcon(
@@ -483,7 +513,7 @@ private fun LyricsFlow(
     vocalGain: (Double) -> Float,
     audioEnergyFlow: StateFlow<AudioVisualFeatures>?,
     paletteColors: List<Color>,
-    roman: Boolean,
+    subtitleMode: com.songguomusic.app.data.model.LyricSubtitleMode,
     browsing: MutableState<Boolean>,
     offsetMs: Long,
     fontSizeSp: Float,
@@ -542,7 +572,8 @@ private fun LyricsFlow(
     LaunchedEffect(manualBrowse, selectionMode, browseKey, motion) {
         if (manualBrowse || selectionMode) followMotion.closeWave(motion)
     }
-    LaunchedEffect(currentIndex, manualBrowse, selectionMode, browseKey, motion, fontSizeSp, showTranslation, roman) {
+    val roman = subtitleMode == com.songguomusic.app.data.model.LyricSubtitleMode.ROMANIZATION
+    LaunchedEffect(currentIndex, manualBrowse, selectionMode, browseKey, motion, fontSizeSp, showTranslation, subtitleMode) {
         if (!manualBrowse && !selectionMode) {
             val viewport = snapshotFlow { listState.layoutInfo }
                 .filter { it.viewportSize.height > 0 }
@@ -801,6 +832,55 @@ private fun LyricsFlow(
                     }, typeMotion, visibilityThreshold = .002f, label = "currentLyricLift",
                 )
                 val rowSelected = index in selectedIndices
+                val isAboveFocus = visualIndex >= 0 && index < visualIndex
+                val bgExpanded = if (!line.isBackground) {
+                    true
+                } else {
+                    remember(line, window, playingLine, manualBrowse, selectionMode, rowSelected, isAboveFocus, lyricPositionMs) {
+                        derivedStateOf(structuralEqualityPolicy()) {
+                            isBackgroundVocalExpanded(
+                                line = line,
+                                positionMs = lyricPositionMs(),
+                                singStartMs = window?.start ?: line.sungStartMs,
+                                singEndMs = window?.end,
+                                playingLine = playingLine,
+                                manualBrowse = manualBrowse,
+                                selectionMode = selectionMode,
+                                selected = rowSelected,
+                                isAboveFocus = isAboveFocus,
+                            )
+                        }
+                    }.value
+                }
+                val rowVerticalPad = if (line.isBackground) 8.dp else 14.dp
+                val bgTransformOrigin = TransformOrigin(if (line.isDuet) 1f else 0f, 0.5f)
+                AnimatedVisibility(
+                    visible = bgExpanded,
+                    enter = if (line.isBackground && motion.spatialMotionEnabled) {
+                        expandVertically(
+                            animationSpec = motion.spatialSpring(dampingRatio = 0.86f, stiffness = 280f),
+                            expandFrom = Alignment.Top,
+                        ) + fadeIn(motion.optical(240)) + scaleIn(
+                            motion.optical(260),
+                            initialScale = 0.94f,
+                            transformOrigin = bgTransformOrigin,
+                        )
+                    } else {
+                        fadeIn(motion.optical(0))
+                    },
+                    exit = if (line.isBackground && motion.spatialMotionEnabled) {
+                        shrinkVertically(
+                            animationSpec = motion.spatialSpring(dampingRatio = 0.90f, stiffness = 240f),
+                            shrinkTowards = Alignment.Top,
+                        ) + fadeOut(motion.optical(280)) + scaleOut(
+                            motion.optical(260),
+                            targetScale = 0.94f,
+                            transformOrigin = bgTransformOrigin,
+                        )
+                    } else {
+                        fadeOut(motion.optical(0))
+                    },
+                ) {
                 Box(
                     modifier = Modifier
                         .fillMaxWidth()
@@ -860,18 +940,24 @@ private fun LyricsFlow(
                             },
                         )
                         // Keep exact 0 dp horizontal padding at all times so selection never indents or shifts lyrics.
-                        // Generous vertical breathing room keeps 4.4 dp buoyant lift + 5.4 dp soft halo unclipped.
-                        .padding(vertical = 14.dp),
+                        // Generous vertical breathing room keeps buoyant lift + soft halo unclipped.
+                        .padding(vertical = rowVerticalPad),
                 ) {
                     Column(
                         modifier = Modifier.fillMaxWidth(),
                         horizontalAlignment = Alignment.Start,
                     ) {
-                    val effectiveLineStyle = remember(lineStyle, align, line.isBackground, fontSizeSp) {
+                    val hasRuby = line.rubySpans.isNotEmpty()
+                    val effectiveLineStyle = remember(lineStyle, align, line.isBackground, fontSizeSp, hasRuby) {
+                        val baseSize = if (line.isBackground) fontSizeSp * .84f else reservedFontSize
                         lineStyle.copy(
                             textAlign = align,
-                            fontSize = if (line.isBackground) (fontSizeSp * .84f).sp else lineStyle.fontSize,
-                            lineHeight = if (line.isBackground) (fontSizeSp * 1.06f).sp else lineStyle.lineHeight,
+                            fontSize = if (line.isBackground) baseSize.sp else lineStyle.fontSize,
+                            lineHeight = when {
+                                hasRuby -> (baseSize * 1.48f).sp
+                                line.isBackground -> (fontSizeSp * 1.06f).sp
+                                else -> lineStyle.lineHeight
+                            },
                         )
                     }
                     val displayLine = remember(line, rowWidthPx, effectiveLineStyle) {
@@ -890,6 +976,7 @@ private fun LyricsFlow(
                         style = effectiveLineStyle,
                         modifier = Modifier
                             .fillMaxWidth()
+                            .then(if (hasRuby) Modifier.padding(top = 6.dp) else Modifier)
                             .then(
                                 if (playingLine && isPlaying && motion.animationsEnabled && activeLyricHighHz > 60f) {
                                     Modifier.preferredFrameRate(activeLyricHighHz)
@@ -914,7 +1001,12 @@ private fun LyricsFlow(
                         },
                     )
                     if (showTranslation) {
-                        line.playerSubtitle(roman)?.let { translation ->
+                        val subs = line.playerSubtitles(
+                            mode = subtitleMode,
+                            hasTranslation = score.hasTranslation,
+                            hasRomanization = document.hasRomanization,
+                        )
+                        if (!subs.isEmpty) {
                             val subtitleAlpha = animateFloatAsState(
                                 targetValue = when {
                                     selectionMode -> if (index in selectedIndices) 0.80f else 0.24f
@@ -925,24 +1017,47 @@ private fun LyricsFlow(
                                 animationSpec = motion.optical(220),
                                 label = "lyricSubtitleAlpha",
                             )
-                            Text(
-                                text = translation,
-                                style = LocalTextStyle.current.copy(lineBreak = lyricBreaks),
-                                color = Color.White,
-                                fontSize = (fontSizeSp * 0.62f).coerceAtLeast(14f).sp,
-                                fontWeight = if (singing || focused) FontWeight.Medium else FontWeight.Normal,
-                                lineHeight = (fontSizeSp * 0.82f).sp,
-                                textAlign = align,
-                                softWrap = true,
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .padding(top = 5.dp)
-                                    .graphicsLayer {
-                                        alpha = subtitleAlpha.value
-                                        translationY = lyricLift.value.dp.toPx()
-                                        compositingStrategy = CompositingStrategy.ModulateAlpha
-                                    },
-                            )
+                            val dualMode = subs.romanization != null && subs.translation != null
+                            subs.romanization?.let { romaText ->
+                                Text(
+                                    text = romaText,
+                                    style = LocalTextStyle.current.copy(lineBreak = lyricBreaks),
+                                    color = Color.White,
+                                    fontSize = (fontSizeSp * if (dualMode) 0.54f else 0.62f).coerceAtLeast(13f).sp,
+                                    fontWeight = if (singing || focused) FontWeight.Medium else FontWeight.Normal,
+                                    lineHeight = (fontSizeSp * if (dualMode) 0.72f else 0.82f).sp,
+                                    textAlign = align,
+                                    softWrap = true,
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .padding(top = 4.dp)
+                                        .graphicsLayer {
+                                            alpha = subtitleAlpha.value * if (dualMode) 0.84f else 1f
+                                            translationY = lyricLift.value.dp.toPx()
+                                            compositingStrategy = CompositingStrategy.ModulateAlpha
+                                        },
+                                )
+                            }
+                            subs.translation?.let { translation ->
+                                Text(
+                                    text = translation,
+                                    style = LocalTextStyle.current.copy(lineBreak = lyricBreaks),
+                                    color = Color.White,
+                                    fontSize = (fontSizeSp * 0.62f).coerceAtLeast(14f).sp,
+                                    fontWeight = if (singing || focused) FontWeight.Medium else FontWeight.Normal,
+                                    lineHeight = (fontSizeSp * 0.82f).sp,
+                                    textAlign = align,
+                                    softWrap = true,
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .padding(top = if (dualMode) 3.dp else 5.dp)
+                                        .graphicsLayer {
+                                            alpha = subtitleAlpha.value
+                                            translationY = lyricLift.value.dp.toPx()
+                                            compositingStrategy = CompositingStrategy.ModulateAlpha
+                                        },
+                                )
+                            }
                         }
                     }
                     }
@@ -960,6 +1075,7 @@ private fun LyricsFlow(
                             modifier = Modifier.size(20.dp),
                         )
                     }
+                }
                 }
             }
         }
@@ -1341,3 +1457,30 @@ internal fun lyricSeekPosition(timeMs: Long, offsetMs: Long): Long? =
 
 internal fun lyricBrowseReturnDelayMs(manualBrowse: Boolean, isPlaying: Boolean, isScrolling: Boolean): Long? =
     if (manualBrowse && isPlaying && !isScrolling) 4_000L else null
+
+internal const val BG_VOCAL_REVEAL_LEAD_MS = 620L
+internal const val BG_VOCAL_LINGER_TAIL_MS = 780L
+
+/**
+ * Apple Music Sing / AMLL style breathable background vocal visibility:
+ * - Upcoming background vocal lines collapse cleanly (`0.dp`) and breathe open shortly before vocal entry.
+ * - Already-sung background rows above the current focus (`isAboveFocus == true`) stay quietly expanded
+ *   at dimmed past opacity as they scroll off-screen, preventing sudden vertical layout jumps on the active line.
+ * - Always expanded during manual browse or multi-select so users can read, seek, or share every row.
+ */
+internal fun isBackgroundVocalExpanded(
+    line: LyricLine,
+    positionMs: Long,
+    singStartMs: Long,
+    singEndMs: Long?,
+    playingLine: Boolean,
+    manualBrowse: Boolean,
+    selectionMode: Boolean,
+    selected: Boolean,
+    isAboveFocus: Boolean = false,
+): Boolean {
+    if (!line.isBackground) return true
+    if (manualBrowse || selectionMode || selected || playingLine || isAboveFocus) return true
+    val endMs = singEndMs ?: (singStartMs + (line.durationMs ?: 2_600L).coerceAtLeast(800L))
+    return positionMs in (singStartMs - BG_VOCAL_REVEAL_LEAD_MS)..(endMs + BG_VOCAL_LINGER_TAIL_MS)
+}

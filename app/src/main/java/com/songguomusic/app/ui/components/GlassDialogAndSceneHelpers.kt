@@ -285,9 +285,19 @@ internal fun marqueeUsesOffscreenSubpixelLayer(contentWidthPx: Int, heightPx: In
  */
 internal class SongMarqueeMotionState {
     val offsetPxState = mutableFloatStateOf(0f)
+    private val contentWidthState = mutableIntStateOf(0)
+    private val containerWidthState = mutableIntStateOf(0)
     private var offsetPxAccum: Double = 0.0
-    var contentWidth: Int = 0
-    var containerWidth: Int = 0
+    var contentWidth: Int
+        get() = contentWidthState.intValue
+        set(value) {
+            if (contentWidthState.intValue != value) contentWidthState.intValue = value
+        }
+    var containerWidth: Int
+        get() = containerWidthState.intValue
+        set(value) {
+            if (containerWidthState.intValue != value) containerWidthState.intValue = value
+        }
     var densityPx: Float = 1f
     var completedIterations: Int = 0
     var lastTickNanos: Long = 0L

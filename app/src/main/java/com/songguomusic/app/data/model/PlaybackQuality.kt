@@ -93,12 +93,20 @@ fun normalizePlaybackQuality(source: MusicSource, quality: PlaybackQuality): Pla
         -> PlaybackQuality.HI_RES
         else -> quality
     }
-    MusicSource.QISHUI, MusicSource.BODIAN -> when (quality) {
+    MusicSource.QISHUI -> when (quality) {
         PlaybackQuality.LOSSLESS,
         PlaybackQuality.HIGH,
         PlaybackQuality.STANDARD,
         -> quality
         else -> PlaybackQuality.LOSSLESS
+    }
+    MusicSource.BODIAN -> when (quality) {
+        PlaybackQuality.HI_RES,
+        PlaybackQuality.LOSSLESS,
+        PlaybackQuality.HIGH,
+        PlaybackQuality.STANDARD,
+        -> quality
+        else -> PlaybackQuality.HI_RES
     }
     else -> PlaybackQuality.STANDARD
 }
@@ -160,6 +168,7 @@ fun playbackQualityOptions(source: MusicSource): List<PlaybackQualityOption> = w
         PlaybackQualityOption(PlaybackQuality.STANDARD, "标准", "128kbps AAC"),
     )
     MusicSource.BODIAN -> listOf(
+        PlaybackQualityOption(PlaybackQuality.HI_RES, "Hi-Res音质", "24-bit FLAC"),
         PlaybackQualityOption(PlaybackQuality.LOSSLESS, "无损音质", "FLAC"),
         PlaybackQualityOption(PlaybackQuality.HIGH, "极高 HQ", "320kbps MP3"),
         PlaybackQualityOption(PlaybackQuality.STANDARD, "标准", "128kbps MP3"),
@@ -169,6 +178,18 @@ fun playbackQualityOptions(source: MusicSource): List<PlaybackQualityOption> = w
 
 fun PlaybackQuality.requiresSvipFor(source: MusicSource): Boolean =
     playbackQualityOptions(source).firstOrNull { it.quality == this }?.requiresSvip == true
+
+/**
+ * Source-aware quality rank derived from [playbackQualityOptions] order (top option = highest rank).
+ * Needed because provider hierarchies differ (e.g. Kugou ranks JYMASTER > VIVID > SKY whereas
+ * NetEase ranks SKY > JYMASTER > VIVID).
+ */
+fun playbackQualityRank(source: MusicSource, quality: PlaybackQuality): Int {
+    val normalized = normalizePlaybackQuality(source, quality)
+    val options = playbackQualityOptions(source)
+    val index = options.indexOfFirst { it.quality == normalized }
+    return if (index >= 0) options.size - index else normalized.rank
+}
 
 fun playbackQualityFallbackChain(
     source: MusicSource,
@@ -218,7 +239,14 @@ fun playbackQualityShortLabel(source: MusicSource, quality: PlaybackQuality): St
         PlaybackQuality.STANDARD -> "STD"
         else -> "Hi-Res"
     }
-    MusicSource.QISHUI, MusicSource.BODIAN -> when (normalizePlaybackQuality(source, quality)) {
+    MusicSource.QISHUI -> when (normalizePlaybackQuality(source, quality)) {
+        PlaybackQuality.LOSSLESS -> "SQ"
+        PlaybackQuality.HIGH -> "HQ"
+        PlaybackQuality.STANDARD -> "STD"
+        else -> "HQ"
+    }
+    MusicSource.BODIAN -> when (normalizePlaybackQuality(source, quality)) {
+        PlaybackQuality.HI_RES -> "Hi-Res"
         PlaybackQuality.LOSSLESS -> "SQ"
         PlaybackQuality.HIGH -> "HQ"
         PlaybackQuality.STANDARD -> "STD"
@@ -272,6 +300,8 @@ const val PLAYBACK_QUALITY_BITRATE_KEY = "playback_quality_bitrate"
 const val PLAYBACK_QUALITY_CAP_KEY = "playback_quality_cap"
 const val PLAYBACK_AVAILABLE_QUALITIES_KEY = "playback_available_qualities"
 const val PLAYBACK_UNAVAILABLE_QUALITIES_KEY = "playback_unavailable_qualities"
+/** Per-song, per-account tiers confirmed refused for entitlement/availability (wiped automatically on account change). */
+const val PLAYBACK_ENTITLEMENT_DENIED_KEY = "playback_entitlement_denied_qualities"
 
 val Song.requestedPlaybackQuality: PlaybackQuality?
     get() = PlaybackQuality.fromStored(platformData[PLAYBACK_REQUESTED_QUALITY_KEY])
@@ -294,6 +324,22 @@ val Song.availablePlaybackQualities: Set<PlaybackQuality>?
 
 val Song.unavailablePlaybackQualities: Set<PlaybackQuality>?
     get() = platformData[PLAYBACK_UNAVAILABLE_QUALITIES_KEY]?.let(::decodePlaybackQualities)
+
+val Song.entitlementDeniedPlaybackQualities: Set<PlaybackQuality>
+    get() = platformData[PLAYBACK_ENTITLEMENT_DENIED_KEY]?.let(::decodePlaybackQualities).orEmpty()
+
+fun Song.mergeEntitlementDeniedQualities(
+    denied: Collection<PlaybackQuality> = emptySet(),
+    cleared: Collection<PlaybackQuality> = emptySet(),
+): Song {
+    val normalizedCleared = cleared.map { normalizePlaybackQuality(source, it) }.toSet()
+    val merged = (entitlementDeniedPlaybackQualities + denied.map { normalizePlaybackQuality(source, it) }) - normalizedCleared
+    val updated = platformData.toMutableMap().apply {
+        if (merged.isEmpty()) remove(PLAYBACK_ENTITLEMENT_DENIED_KEY)
+        else put(PLAYBACK_ENTITLEMENT_DENIED_KEY, encodePlaybackQualities(source, merged))
+    }
+    return copy(platformData = updated)
+}
 
 val Song.hasPlaybackQualityAvailability: Boolean
     get() = PLAYBACK_AVAILABLE_QUALITIES_KEY in platformData ||
@@ -332,6 +378,7 @@ fun Song.withPlaybackQuality(
 ): Song {
     val normalizedRequested = normalizePlaybackQuality(source, requested)
     val normalizedResolved = normalizePlaybackQuality(source, resolved)
+    val existingCap = playbackQualityCap
     val updated = platformData.toMutableMap().apply {
         put(PLAYBACK_REQUESTED_QUALITY_KEY, normalizedRequested.name)
         put(PLAYBACK_RESOLVED_QUALITY_KEY, normalizedResolved.name)
@@ -339,6 +386,11 @@ fun Song.withPlaybackQuality(
         put(PLAYBACK_QUALITY_BITRATE_KEY, bitrate.coerceAtLeast(0L).toString())
         if (normalizedResolved != normalizedRequested) {
             put(PLAYBACK_QUALITY_CAP_KEY, normalizedResolved.name)
+        } else if (existingCap != null &&
+            playbackQualityRank(source, normalizedResolved) <= playbackQualityRank(source, existingCap)
+        ) {
+            // Switching down to a lower or equal tier must never erase a previously observed ceiling.
+            put(PLAYBACK_QUALITY_CAP_KEY, existingCap.name)
         } else {
             remove(PLAYBACK_QUALITY_CAP_KEY)
         }
@@ -363,8 +415,18 @@ fun Song.withoutResolvedPlaybackQuality(): Song = copy(
 fun inferPlaybackQuality(level: String?, bitrate: Long, requested: PlaybackQuality): PlaybackQuality {
     PlaybackQuality.fromStored(level)?.let { return it }
     return when {
-        bitrate >= 1_700_000L -> PlaybackQuality.HI_RES
-        bitrate >= 700_000L -> PlaybackQuality.LOSSLESS
+        bitrate >= 1_700_000L -> if (requested.rank >= PlaybackQuality.HI_RES.rank) requested else PlaybackQuality.HI_RES
+        bitrate >= 700_000L -> if (requested in setOf(
+                PlaybackQuality.SKY,
+                PlaybackQuality.JYMASTER,
+                PlaybackQuality.VIVID,
+                PlaybackQuality.JYEFFECT,
+            )
+        ) {
+            requested
+        } else {
+            PlaybackQuality.LOSSLESS
+        }
         bitrate >= 256_000L -> PlaybackQuality.HIGH
         else -> PlaybackQuality.STANDARD
     }

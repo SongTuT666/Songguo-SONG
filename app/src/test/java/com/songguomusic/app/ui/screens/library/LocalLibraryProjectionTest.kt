@@ -25,14 +25,16 @@ class LocalLibraryProjectionTest {
         assertTrue("_display_name" in androidEight)
         assertTrue("_size" in androidEight)
         assertTrue("_data" in androidEight)
+        assertTrue("mime_type" in androidEight)
         assertFalse("relative_path" in androidEight)
         assertFalse("volume_name" in androidEight)
         assertFalse("album_artist" in androidEight)
+        assertFalse("bitrate" in androidEight)
         assertEquals(androidEight, mediaStoreSongProjection(28).toList())
 
         val androidTen = androidEight + listOf("volume_name", "relative_path")
         assertEquals(androidTen, mediaStoreSongProjection(29).toList())
-        val androidEleven = androidTen + "album_artist"
+        val androidEleven = androidTen + listOf("album_artist", "bitrate")
         assertEquals(androidEleven, mediaStoreSongProjection(30).toList())
         assertEquals(androidEleven, mediaStoreSongProjection(37).toList())
     }

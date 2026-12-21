@@ -238,6 +238,12 @@ class MusicPluginRepository @Inject constructor(
         value.text("actualSource")?.let { data["pluginActualSource"] = it }
         value.text("actualTrackId")?.let { data["pluginActualTrackId"] = it }
         value.text("quality")?.let { data["pluginQuality"] = it }
+        val rawBitrate = (value["bitRate"] as? JsonPrimitive)?.contentOrNull?.toLongOrNull()
+            ?: (value["bitrate"] as? JsonPrimitive)?.contentOrNull?.toLongOrNull()
+        if (rawBitrate != null && rawBitrate > 0L) {
+            val bps = if (rawBitrate in 1L..9_999L) rawBitrate * 1_000L else rawBitrate
+            data[PLAYBACK_QUALITY_BITRATE_KEY] = bps.toString()
+        }
         return song.copy(remoteStreamUrl = url, remoteHeaders = headers, platformData = data)
     }
 

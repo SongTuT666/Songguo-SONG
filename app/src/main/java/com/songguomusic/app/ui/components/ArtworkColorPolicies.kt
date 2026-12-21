@@ -17,8 +17,10 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
 import com.songguomusic.app.ui.motion.LocalSongMotion
+import com.songguomusic.app.util.artworkDisplayIdentity
 import com.songguomusic.app.util.loadArtworkPalette
 import com.songguomusic.app.util.loadArtworkStageTint
+import com.songguomusic.app.util.peekCachedArtworkStageTint
 import com.songguomusic.app.visual.immersive.ArtworkSwatch
 import com.songguomusic.app.visual.immersive.artworkHsl
 import java.io.File
@@ -37,10 +39,15 @@ import kotlinx.coroutines.withContext
 @Composable
 fun rememberArtworkGlassColor(artwork: Uri?, fallbackSeed: Any): Color {
     val context = LocalContext.current
-    var color by remember(artwork, fallbackSeed) {
-        mutableStateOf(fallbackArtworkGlassColor(fallbackSeed))
+    val identity = remember(artwork) { artwork?.toString()?.let(::artworkDisplayIdentity) }
+    val cached = remember(identity) {
+        artwork?.let(::peekCachedArtworkStageTint)?.let { deriveBarColor(listOf(Color(it))) }
     }
-    LaunchedEffect(artwork, fallbackSeed) {
+    var color by remember(identity, fallbackSeed) {
+        mutableStateOf(cached ?: fallbackArtworkGlassColor(fallbackSeed))
+    }
+    if (cached != null) return cached
+    LaunchedEffect(identity, fallbackSeed, artwork) {
         if (artwork == null) return@LaunchedEffect
         color = withContext(Dispatchers.IO) {
             try {

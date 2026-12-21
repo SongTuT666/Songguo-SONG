@@ -7,6 +7,7 @@ import com.songguomusic.app.data.model.CatalogArtist
 import com.songguomusic.app.data.model.CatalogArtistDetail
 import com.songguomusic.app.data.model.CatalogPage
 import com.songguomusic.app.data.model.MusicSource
+import com.songguomusic.app.data.model.PlaybackQuality
 import com.songguomusic.app.data.model.QqSongIdentifiers
 import com.songguomusic.app.data.model.Song
 import com.songguomusic.app.data.model.SongCatalogReferences
@@ -14,6 +15,7 @@ import com.songguomusic.app.data.model.platformRowKey
 import com.songguomusic.app.data.model.qqMusicMid as qqMid
 import com.songguomusic.app.data.model.qqSongIdentifiers
 import com.songguomusic.app.data.model.readQqSongIdentifiers
+import com.songguomusic.app.data.model.withPlaybackQualityAvailability
 import com.songguomusic.app.data.remote.PlatformPlaylist
 import com.songguomusic.app.data.remote.QqMusicuRejected
 import com.songguomusic.app.data.remote.qqMusicuData
@@ -401,7 +403,7 @@ internal fun parseQqCatalogSong(raw: JsonObject): Song? {
     val payPlay = layers.asReversed().asSequence()
         .takeWhile { it === item || it.qqWrapperMatchesTrack(identifiers) }
         .firstNotNullOfOrNull { it.qqPayPlayFlag() }
-    return Song(
+    val baseSong = Song(
         id = numericId?.toLongOrNull() ?: qqStableId("QQ:$remoteId"),
         title = title, artist = artistName, album = albumName,
         albumId = albumNumericId?.toLongOrNull() ?: qqStableId("QQ_ALBUM:${albumMid.orEmpty()}"),
@@ -423,6 +425,45 @@ internal fun parseQqCatalogSong(raw: JsonObject): Song? {
         },
         catalogArtists = artists, catalogAlbum = album,
     )
+    return file?.let { applyQqFileQualityAvailability(baseSong, it) } ?: baseSong
+}
+
+private fun applyQqFileQualityAvailability(song: Song, file: JsonObject): Song {
+    fun sizeVal(key: String): Long? = (file[key] as? JsonPrimitive)?.longOrNull
+        ?: (file[key] as? JsonPrimitive)?.contentOrNull?.toLongOrNull()
+    val sizeHires = sizeVal("size_hires")
+    val sizeFlac = sizeVal("size_flac")
+    val size320 = sizeVal("size_320mp3")
+    val size128 = sizeVal("size_128mp3")
+    val sizeAac = sizeVal("size_aac") ?: sizeVal("size_96aac")
+    val sizeOgg = sizeVal("size_ogg") ?: sizeVal("size_192ogg")
+    val sizeNew = file.qqArray("size_new")?.mapNotNull {
+        (it as? JsonPrimitive)?.longOrNull ?: (it as? JsonPrimitive)?.contentOrNull?.toLongOrNull()
+    }.orEmpty()
+    val hasExplicitSizeMetadata = listOfNotNull(sizeHires, sizeFlac, size320, size128).isNotEmpty() || sizeNew.isNotEmpty()
+    if (!hasExplicitSizeMetadata) return song
+
+    val available = linkedSetOf<PlaybackQuality>()
+    val unavailable = linkedSetOf<PlaybackQuality>()
+    val hasMasterOrHiRes = (sizeHires != null && sizeHires > 0L) || sizeNew.take(3).any { it > 0L }
+    if (hasMasterOrHiRes) {
+        available += PlaybackQuality.JYMASTER
+    } else if (sizeHires == 0L && (sizeNew.isEmpty() || sizeNew.take(3).all { it == 0L })) {
+        unavailable += PlaybackQuality.JYMASTER
+    }
+    if (sizeFlac != null) {
+        if (sizeFlac > 0L) available += PlaybackQuality.LOSSLESS else unavailable += PlaybackQuality.LOSSLESS
+    }
+    if (size320 != null || sizeOgg != null) {
+        if ((size320 ?: 0L) > 0L || (sizeOgg ?: 0L) > 0L) available += PlaybackQuality.HIGH
+        else unavailable += PlaybackQuality.HIGH
+    }
+    if (size128 != null || sizeAac != null) {
+        if ((size128 ?: 0L) > 0L || (sizeAac ?: 0L) > 0L) available += PlaybackQuality.STANDARD
+        else unavailable += PlaybackQuality.STANDARD
+    }
+    if (available.isEmpty() && unavailable.isEmpty()) return song
+    return song.withPlaybackQualityAvailability(available = available, unavailable = unavailable)
 }
 
 internal fun parseQqCatalogArtist(item: JsonObject): CatalogArtist? {

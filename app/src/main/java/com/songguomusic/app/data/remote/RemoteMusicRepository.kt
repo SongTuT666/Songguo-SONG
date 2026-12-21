@@ -10,6 +10,7 @@ import com.songguomusic.app.data.model.defaultPlaybackQuality
 import com.songguomusic.app.data.model.availablePlaybackQualities
 import com.songguomusic.app.data.model.hasPlaybackQualityAvailability
 import com.songguomusic.app.data.model.inferPlaybackQuality
+import com.songguomusic.app.data.model.mergeEntitlementDeniedQualities
 import com.songguomusic.app.data.model.mergePlaybackQualityAvailability
 import com.songguomusic.app.data.model.neteaseEncodeType
 import com.songguomusic.app.data.model.neteaseImmerseType
@@ -476,15 +477,27 @@ class RemoteMusicRepository @Inject constructor(
         var bestFullFallback: Pair<PlaybackResolution, PlaybackQuality>? = null
         val observedAvailable = inspectedSong.availablePlaybackQualities.orEmpty().toMutableSet()
         val observedUnavailable = inspectedSong.unavailablePlaybackQualities.orEmpty().toMutableSet()
-        fun Song.withStableObservations(): Song = if (inspectedSong.hasPlaybackQualityAvailability) {
-            mergePlaybackQualityAvailability(
-                available = observedAvailable,
-                unavailable = observedUnavailable,
-            )
-        } else {
-            // A single URL response is partial evidence. Do not mark it as a complete song-detail
-            // inspection or future menu openings would treat every unprobed tier as available.
-            this
+        val observedEntitlementDenied = linkedSetOf<PlaybackQuality>()
+        fun Song.withStableObservations(): Song {
+            val withCatalog = if (inspectedSong.hasPlaybackQualityAvailability) {
+                mergePlaybackQualityAvailability(
+                    available = observedAvailable,
+                    unavailable = observedUnavailable,
+                )
+            } else {
+                // A single URL response is partial evidence. Do not mark it as a complete song-detail
+                // inspection or future menu openings would treat every unprobed tier as available.
+                this
+            }
+            return if (observedEntitlementDenied.isNotEmpty()) {
+                val cleared = resolvedPlaybackQuality?.takeIf { !isTrial }?.let(::setOf).orEmpty()
+                withCatalog.mergeEntitlementDeniedQualities(
+                    denied = observedEntitlementDenied,
+                    cleared = cleared,
+                )
+            } else {
+                withCatalog
+            }
         }
         fun observedSong(): Song = inspectedSong.withStableObservations()
         fun PlaybackResolution.withLatestObservations(): PlaybackResolution {
@@ -512,6 +525,9 @@ class RemoteMusicRepository @Inject constructor(
                     val preQuality = inferPlaybackQuality(preData.level, preData.br, requestedQuality)
                     if (neteaseVividCodecFailure(preQuality, preData.type) == null) {
                         observedAvailable += preQuality
+                        if (preQuality.rank < requestedQuality.rank) {
+                            observedEntitlementDenied += requestedQuality
+                        }
                         val prePlayable = inspectedSong.copy(
                             remoteStreamUrl = httpsUrl(preUrl),
                             durationMs = preData.time.takeIf { it > 0 } ?: song.durationMs,
@@ -569,6 +585,7 @@ class RemoteMusicRepository @Inject constructor(
             }
             val url = data.url?.takeIf(String::isNotBlank)
             if (url == null) {
+                observedEntitlementDenied += candidate
                 lastMessage = data.message?.takeIf(String::isNotBlank)
                     ?: "网易云${playbackQualityLongLabel(MusicSource.NETEASE, candidate)}当前不可用"
                 continue
@@ -592,8 +609,11 @@ class RemoteMusicRepository @Inject constructor(
                     isTrial = trial,
                 )?.let { failure ->
                     if (!trial) observedAvailable += resolvedQuality
-                    return PlaybackResolution(song = null, message = failure)
+                    val annotatedRes = PlaybackResolution(song = null, message = failure)
                         .withLatestObservations()
+                    val deniedObserved = (annotatedRes.observedSong ?: inspectedSong)
+                        .mergeEntitlementDeniedQualities(denied = setOf(requestedQuality))
+                    return annotatedRes.copy(observedSong = deniedObserved)
                 }
             }
             if (!trial) {
@@ -632,10 +652,15 @@ class RemoteMusicRepository @Inject constructor(
             )
             if (strictQuality) return resolution.copy(message = null).withLatestObservations()
             if (trial) {
+                observedEntitlementDenied += candidate
                 if (trialFallback == null) trialFallback = resolution
                 continue
             }
-            if (resolvedQuality.rank >= candidate.rank) return resolution.withLatestObservations()
+            if (resolvedQuality.rank >= candidate.rank) {
+                observedEntitlementDenied -= resolvedQuality
+                return resolution.withLatestObservations()
+            }
+            observedEntitlementDenied += candidate
             if (resolvedQuality == PlaybackQuality.STANDARD && !candidate.requiresSvipFor(MusicSource.NETEASE)) {
                 consecutiveStandardDowngrades++
             }
@@ -847,7 +872,9 @@ class RemoteMusicRepository @Inject constructor(
             // floating confirmation after the current MediaItem is replaced.
             copy(message = null)
         } else {
-            PlaybackResolution(song = null, message = failure)
+            val deniedObserved = (observedSong ?: playable)
+                .mergeEntitlementDeniedQualities(denied = setOf(requested))
+            PlaybackResolution(song = null, message = failure, observedSong = deniedObserved)
         }
     }
 

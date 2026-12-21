@@ -59,6 +59,19 @@ internal fun equalPowerFadeOutGain(progress: Float): Float {
 }
 
 /**
+ * Smooth mid-overlap anti-clip headroom envelope (`-2.16 dB` at `progress = 0.5`, exact `1.0f`
+ * on the outer 10% tails where the quieter track is already `<= -16 dB`).
+ * Protects loud 0 dBFS mastered tracks from `+3.0 dB` equal-power sum clipping in AudioFlinger
+ * when per-track Fusion [OverlapHeadroom] is not active, without dipping late-overlap resume gain.
+ */
+internal fun crossfadeAntiClipHeadroom(progress: Float): Float {
+    val t = if (progress.isFinite()) progress.coerceIn(0f, 1f) else 0f
+    if (t <= 0.10f || t >= 0.90f) return 1f
+    val s = sin(((t - 0.10) / 0.80) * PI)
+    return (1.0 - 0.22 * s * s).toFloat().coerceIn(0.75f, 1f)
+}
+
+/**
  * Perceptual fade-in curve for track introductions starting from silence (`t^2.2`):
  * avoids a sudden initial loudness jump from 0 on linear AudioTrack gain.
  */
@@ -699,7 +712,7 @@ internal class PlaybackAudioFadeController(
             val elapsed = (nowMs() - startTime).coerceAtLeast(0L)
             val progress = (initialProgress + elapsed.toFloat() / durationMs.toFloat()).coerceIn(0f, 1f)
             crossfadeProgress = progress
-            val sharedGain = overlapGain?.at(progress) ?: 1f
+            val sharedGain = overlapGain?.at(progress) ?: crossfadeAntiClipHeadroom(progress)
 
             val outDeck = outgoingPlayer
             if (outDeck != null) {
