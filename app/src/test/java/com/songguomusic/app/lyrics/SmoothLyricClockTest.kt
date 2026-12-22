@@ -95,4 +95,100 @@ class SmoothLyricClockTest {
         }
         assertEquals(1_500.0, last, 1.0)
     }
+
+    @Test
+    fun capsUnderrunExtrapolationAndHoldsInsteadOfRewindingDuringAudioTrackStall() {
+        val clock = SmoothLyricClock()
+        val frameNs = 16_666_667L // ~60 Hz
+        var nowNs = 5_000_000_000L
+
+        var previous = clock.sample(nowNs, 99_000L, isPlaying = true, seekRevision = 1L)
+        assertEquals(99_000.0, previous, 0.001)
+
+        // Simulate 800 ms AudioTrack underrun while ExoPlayer stays STATE_READY with rawPos stuck at 99_000.
+        repeat(48) {
+            nowNs += frameNs
+            val current = clock.sample(nowNs, 99_000L, isPlaying = true, seekRevision = 1L)
+            assertTrue("Must never jump backwards during stall: $previous -> $current", current >= previous)
+            previous = current
+        }
+        // Tight default stale cap (300 ms) prevents 1+ second forward runaway.
+        assertTrue("Expected extrapolation capped near +300 ms, got ${previous - 99_000.0}", previous <= 99_330.0)
+        val peakHeld = previous
+
+        // AudioTrack recovers with `device stall time corrected` reporting 98_850 ms (-450 ms behind peak).
+        nowNs += frameNs
+        val afterCorrection = clock.sample(nowNs, 98_850L, isPlaying = true, seekRevision = 1L)
+        assertEquals("Must hold steady instead of rewinding on underrun correction", peakHeld, afterCorrection, 0.001)
+
+        // As real audio advances back toward peakHeld, clock stays rock-steady without rewinding or racing ahead.
+        for (raw in listOf(98_950L, 99_050L, 99_150L, 99_200L)) {
+            nowNs += frameNs
+            val current = clock.sample(nowNs, raw, isPlaying = true, seekRevision = 1L)
+            assertEquals("Clock should hold while waiting for audio catchup at raw=$raw", peakHeld, current, 0.001)
+        }
+
+        // Once real audio catches up within HOLD_AHEAD_THRESHOLD_MS (80 ms), clock smoothly resumes moving forward.
+        nowNs += frameNs
+        val resumed = clock.sample(nowNs, 99_260L, isPlaying = true, seekRevision = 1L)
+        assertTrue("Clock must resume smoothly once audio catches up: $peakHeld -> $resumed", resumed > peakHeld)
+    }
+
+    @Test
+    fun holdsSteadyAcrossTransientBufferingWithoutJumpingBackwards() {
+        val clock = SmoothLyricClock()
+        val frameNs = 16_666_667L
+        var nowNs = 6_000_000_000L
+
+        var previous = clock.sample(nowNs, 50_000L, isPlaying = true, seekRevision = 3L)
+        // Advance ~200 ms on coarse updates -> displayMs ~50_200.
+        repeat(12) {
+            nowNs += frameNs
+            previous = clock.sample(nowNs, 50_000L, isPlaying = true, seekRevision = 3L)
+        }
+        assertTrue("Expected extrapolated display near 50_200, got $previous", previous >= 50_190.0)
+        val beforeBuffer = previous
+
+        // ExoPlayer enters STATE_BUFFERING (isPlaying = false, isBuffering = true) while rawPos is 50_000.
+        repeat(10) {
+            nowNs += frameNs
+            val current = clock.sample(
+                frameNanos = nowNs,
+                rawPositionMs = 50_000L,
+                isPlaying = false,
+                isBuffering = true,
+                seekRevision = 3L,
+            )
+            assertEquals("Transient rebuffer must not snap lyrics backwards", beforeBuffer, current, 0.001)
+        }
+
+        // Playback resumes at 50_040 -> still holds until audio catches up, never stepping backwards.
+        nowNs += frameNs
+        val resumedLow = clock.sample(nowNs, 50_040L, isPlaying = true, isBuffering = false, seekRevision = 3L)
+        assertEquals(beforeBuffer, resumedLow, 0.001)
+
+        // Audio catches up to 50_160 (within 80 ms) -> resumes forward motion.
+        nowNs += frameNs
+        val resumedCaughtUp = clock.sample(nowNs, 50_160L, isPlaying = true, isBuffering = false, seekRevision = 3L)
+        assertTrue("Expected forward resumption after catchup", resumedCaughtUp > beforeBuffer)
+    }
+
+    @Test
+    fun snapsImmediatelyOnExplicitSeekRevisionEvenForSmallBackwardSeek() {
+        val clock = SmoothLyricClock()
+        val frameNs = 16_666_667L
+        var nowNs = 7_000_000_000L
+
+        clock.sample(nowNs, 60_000L, isPlaying = true, seekRevision = 10L)
+        nowNs += frameNs
+        // Even a small 250 ms backward seek snaps in 1 frame when seekRevision increments.
+        val snapped = clock.sample(
+            frameNanos = nowNs,
+            rawPositionMs = 59_750L,
+            isPlaying = false,
+            isBuffering = true,
+            seekRevision = 11L,
+        )
+        assertEquals(59_750.0, snapped, 0.001)
+    }
 }

@@ -191,6 +191,10 @@ class MusicPluginRepository @Inject constructor(
         it.manifest.id == song.pluginId && it.enabled && (it.capabilities.isEmpty() || "stream" in it.capabilities)
     }
 
+    fun enabledStreamPlugins(): List<String> = store.plugins.value
+        .filter { it.enabled && (it.capabilities.isEmpty() || ("search" in it.capabilities && "stream" in it.capabilities)) }
+        .map { it.manifest.id }
+
     suspend fun searchSongs(query: String, limit: Int = 20, offset: Int = 0): List<Song> {
         initialize()
         return coroutineScope {

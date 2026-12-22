@@ -11,7 +11,6 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
-import androidx.compose.ui.FrameRateCategory
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.composed
 import androidx.compose.ui.graphics.graphicsLayer
@@ -25,6 +24,19 @@ import com.songguomusic.app.LocalDisplayRefreshRatePreference
 import com.songguomusic.app.data.prefs.DisplayRefreshRatePreference
 import com.songguomusic.app.displayMaxRefreshRateHz
 import com.songguomusic.app.requestMotionHighRefreshRate
+
+internal fun resolveMotionModifierFrameRate(
+    preference: DisplayRefreshRatePreference,
+    held: Boolean,
+    highestRefreshRateHz: Float,
+): Float {
+    val high = highestRefreshRateHz.takeIf { it.isFinite() && it > 0f }?.coerceAtLeast(60f) ?: 60f
+    return when (preference) {
+        DisplayRefreshRatePreference.POWER_SAVING_60 -> 0f
+        DisplayRefreshRatePreference.LOCKED_HIGH -> high
+        DisplayRefreshRatePreference.FOLLOW_DISPLAY -> if (held) high else 0f
+    }
+}
 
 /** High follows this drawing owner through its final motion frame. */
 internal fun Modifier.motionFrameRate(moving: () -> Boolean): Modifier {
@@ -48,13 +60,13 @@ internal fun Modifier.motionFrameRate(moving: () -> Boolean): Modifier {
         // transitions always recompose this scope and release the lease promptly when motion stops.
         val activeNow = movingNow
         SideEffect { lease.update(activeNow) }
-        // Request exact numeric highest Hz (e.g. 120f) bound directly to an inner OwnedLayer
-        // so Compose 1.12's AndroidComposeView votes 120f on every dispatchDraw while active.
-        if (held && allowHigh) {
-            val highHz = remember(view) { displayMaxRefreshRateHz(view).toFloat() }
-            if (highHz > 60f) Modifier.preferredFrameRate(highHz).graphicsLayer {}
-            else Modifier.preferredFrameRate(FrameRateCategory.High).graphicsLayer {}
-        } else Modifier
+        // Keep the modifier chain structurally invariant across idle <-> active touch/motion so
+        // Compose never inserts/removes GraphicsLayer/NodeCoordinator wrappers mid-gesture.
+        // Passing 0f clears the OwnedLayer vote (matching FrameRateModifierNode.onDetach) while
+        // keeping exact numeric highest Hz (e.g. 120f) bound to the same stable OwnedLayer.
+        val highHz = remember(view) { displayMaxRefreshRateHz(view).toFloat() }
+        val targetRate = resolveMotionModifierFrameRate(refreshPref, held, highHz)
+        Modifier.preferredFrameRate(targetRate).graphicsLayer {}
     }
 }
 

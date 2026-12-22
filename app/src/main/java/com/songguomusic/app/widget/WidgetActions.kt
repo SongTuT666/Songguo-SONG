@@ -9,6 +9,9 @@ import com.songguomusic.app.MainActivity
 import com.songguomusic.app.R
 import com.songguomusic.app.data.model.MusicSource
 import com.songguomusic.app.data.model.Song
+import com.songguomusic.app.data.model.actualAudioPluginId
+import com.songguomusic.app.data.model.actualAudioSource
+import com.songguomusic.app.data.model.isUsingAlternateAudioSource
 import com.songguomusic.app.player.PlayMode
 import com.songguomusic.app.player.PlaybackService
 import com.songguomusic.app.ui.components.transparentMusicSourceResource
@@ -61,6 +64,16 @@ internal fun resolveWidgetSourceIconRes(source: MusicSource): Int = when (source
 @DrawableRes
 internal fun resolveWidgetSourceIconRes(song: Song?): Int {
     if (song == null) return R.drawable.local_music_source_mark
+    val alternateSource = song.actualAudioSource?.takeIf { song.isUsingAlternateAudioSource }
+    if (alternateSource != null) {
+        if (alternateSource == MusicSource.PLUGIN) {
+            val pid = song.actualAudioPluginId
+            if (!pid.isNullOrBlank()) {
+                transparentMusicSourceResource("plugin:$pid")?.let { return it }
+            }
+        }
+        return resolveWidgetSourceIconRes(alternateSource)
+    }
     if (song.source == MusicSource.PLUGIN) {
         val actualProvider = song.platformData["pluginActualSource"]?.takeIf(String::isNotBlank)
         if (actualProvider.equals("YouTube Music", ignoreCase = true)) {

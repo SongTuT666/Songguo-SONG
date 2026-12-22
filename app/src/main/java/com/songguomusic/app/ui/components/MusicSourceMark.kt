@@ -28,6 +28,10 @@ import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.unit.dp
 import com.songguomusic.app.R
 import com.songguomusic.app.data.model.MusicSource
+import com.songguomusic.app.data.model.actualAudioPluginId
+import com.songguomusic.app.data.model.actualAudioSource
+import com.songguomusic.app.data.model.actualAudioSourceLabel
+import com.songguomusic.app.data.model.isUsingAlternateAudioSource
 import com.songguomusic.app.data.model.Song
 import com.songguomusic.app.util.artworkDisplayIdentity
 
@@ -163,6 +167,17 @@ internal fun MusicSourceAccountMark(
 
 @Composable
 internal fun PlaybackMusicSourceMark(song: Song, modifier: Modifier = Modifier) {
+    val alternateSource = song.actualAudioSource?.takeIf { song.isUsingAlternateAudioSource }
+    if (alternateSource != null) {
+        val label = song.actualAudioSourceLabel ?: alternateSource.displayName
+        val selection = if (alternateSource == MusicSource.PLUGIN) {
+            "plugin:${song.actualAudioPluginId.orEmpty()}"
+        } else {
+            "builtin:${alternateSource.name}"
+        }
+        MusicSourceMark(selection, modifier, label, transparentBackground = true)
+        return
+    }
     val actualProvider = song.platformData["pluginActualSource"]?.takeIf(String::isNotBlank)
         ?.takeIf { song.source == MusicSource.PLUGIN }
     when {

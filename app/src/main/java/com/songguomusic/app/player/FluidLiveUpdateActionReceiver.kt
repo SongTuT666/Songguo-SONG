@@ -25,7 +25,10 @@ class FluidLiveUpdateActionReceiver : BroadcastReceiver() {
         runCatching {
             when (intent?.action) {
                 FLUID_ACTION_SLEEP_EXTEND_15M -> playerController.get().extendSleepTimer(15)
-                FLUID_ACTION_SLEEP_CANCEL -> playerController.get().setSleepTimer(null)
+                FLUID_ACTION_SLEEP_CANCEL -> {
+                    playerController.get().setSleepTimer(null)
+                    FluidLiveUpdatePublisher.cancel(context, FLUID_LIVE_UPDATE_NOTIFICATION_SLEEP_TIMER)
+                }
                 FLUID_ACTION_MODEL_CANCEL -> StemResources.get(context).stop()
                 FLUID_ACTION_UPDATE_CANCEL -> {
                     appUpdateRepository.get().cancelDownload()

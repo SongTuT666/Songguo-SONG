@@ -13,10 +13,16 @@ import androidx.datastore.preferences.preferencesDataStore
 import com.songguomusic.app.data.listening.isOnlineListeningSource
 import com.songguomusic.app.data.model.MusicSource
 import com.songguomusic.app.data.model.PlaybackQuality
+import com.songguomusic.app.data.model.PreferredAudioSourceCodec
+import com.songguomusic.app.data.model.PreferredAudioSourceRecord
 import com.songguomusic.app.data.model.defaultPlaybackQuality
 import com.songguomusic.app.data.model.normalizePlaybackQuality
 import com.songguomusic.app.data.remote.PrivatePlaybackAccounts
+import com.songguomusic.app.player.AUDIO_CACHE_LIMITS_MB
 import com.songguomusic.app.player.AudiophileAudioSettings
+import com.songguomusic.app.player.DEFAULT_AUDIO_CACHE_LIMIT_MB
+import com.songguomusic.app.player.DeviceAcousticProfile
+import com.songguomusic.app.player.DeviceAcousticProfileCodec
 import com.songguomusic.app.player.LoudnessNormalizationMode
 import com.songguomusic.app.player.ParametricEqConfig
 import com.songguomusic.app.ui.components.PlayerMenuMaterialMode
@@ -172,6 +178,14 @@ class SettingsRepository internal constructor(
         val PURE_SPATIAL_BYPASS_ENABLED = booleanPreferencesKey("pure_spatial_bypass_enabled_v1")
         val LOUDNESS_NORMALIZATION_MODE = stringPreferencesKey("loudness_normalization_mode_v1")
         val PARAMETRIC_EQ_CONFIG = stringPreferencesKey("parametric_eq_config_v1")
+        val DEVICE_AUTO_PROFILE_ENABLED = booleanPreferencesKey("device_auto_profile_enabled_v1")
+        val DEVICE_ACOUSTIC_PROFILES = stringPreferencesKey("device_acoustic_profiles_v1")
+        val SMART_SOURCE_FALLBACK_ENABLED = booleanPreferencesKey("smart_source_fallback_v1")
+        val SMART_SOURCE_FALLBACK_ON_TRIAL = booleanPreferencesKey("smart_source_fallback_on_trial_v1")
+        val PREFERRED_AUDIO_SOURCES = stringPreferencesKey("preferred_audio_sources_v1")
+        val LISTEN_AND_CACHE_ENABLED = booleanPreferencesKey("listen_and_cache_enabled_v1")
+        val AUDIO_CACHE_WIFI_ONLY = booleanPreferencesKey("audio_cache_wifi_only_v1")
+        val AUDIO_CACHE_LIMIT_MB = intPreferencesKey("audio_cache_limit_mb_v1")
         // Retain the existing on/off choice across the expansion to all unplayable tracks.
         val AUTO_SKIP_UNAVAILABLE_SONGS = booleanPreferencesKey("auto_skip_vip_songs_v1")
         val AUDIO_DECODER = stringPreferencesKey("audio_decoder_preference_v1")
@@ -358,6 +372,139 @@ class SettingsRepository internal constructor(
 
     internal suspend fun setParametricEqConfig(config: ParametricEqConfig) {
         store.edit { it[Keys.PARAMETRIC_EQ_CONFIG] = config.serialize() }
+    }
+
+    /** Atomically applies a saved per-device acoustic profile without firing intermediate or no-op emissions. */
+    internal suspend fun applyDeviceAcousticProfile(profile: DeviceAcousticProfile): Boolean {
+        var changed = false
+        val targetEq = profile.eqConfig
+        val targetLoudness = profile.loudnessMode
+        store.edit {
+            val curEq = ParametricEqConfig.parse(it[Keys.PARAMETRIC_EQ_CONFIG])
+            val curLoudness = LoudnessNormalizationMode.fromStored(it[Keys.LOUDNESS_NORMALIZATION_MODE])
+            val curSpatial = it[Keys.PURE_SPATIAL_BYPASS_ENABLED] ?: false
+            if (curEq == targetEq && curLoudness == targetLoudness && curSpatial == profile.pureSpatialBypass) {
+                return@edit
+            }
+            changed = true
+            it[Keys.PARAMETRIC_EQ_CONFIG] = profile.eqSerialized
+            it[Keys.LOUDNESS_NORMALIZATION_MODE] = profile.loudnessStored
+            it[Keys.PURE_SPATIAL_BYPASS_ENABLED] = profile.pureSpatialBypass
+        }
+        return changed
+    }
+
+    val deviceAutoProfileEnabled: Flow<Boolean> = store.data.map { preferences ->
+        preferences.asMap()[Keys.DEVICE_AUTO_PROFILE_ENABLED] as? Boolean ?: true
+    }.catch { error ->
+        if (error is java.io.IOException) emit(true) else throw error
+    }.distinctUntilChanged()
+
+    suspend fun setDeviceAutoProfileEnabled(enabled: Boolean) {
+        store.edit { it[Keys.DEVICE_AUTO_PROFILE_ENABLED] = enabled }
+    }
+
+    internal val deviceAcousticProfiles: Flow<Map<String, DeviceAcousticProfile>> = store.data.map { preferences ->
+        DeviceAcousticProfileCodec.decode(preferences.asMap()[Keys.DEVICE_ACOUSTIC_PROFILES] as? String)
+    }.catch { error ->
+        if (error is java.io.IOException) emit(emptyMap()) else throw error
+    }.distinctUntilChanged()
+
+    internal suspend fun saveDeviceAcousticProfile(profile: DeviceAcousticProfile) {
+        store.edit { prefs ->
+            val current = DeviceAcousticProfileCodec.decode(prefs[Keys.DEVICE_ACOUSTIC_PROFILES]).toMutableMap()
+            current[profile.profileKey] = profile
+            val encoded = DeviceAcousticProfileCodec.encode(current)
+            if (encoded.isEmpty()) prefs.remove(Keys.DEVICE_ACOUSTIC_PROFILES)
+            else prefs[Keys.DEVICE_ACOUSTIC_PROFILES] = encoded
+        }
+    }
+
+    internal suspend fun removeDeviceAcousticProfile(profileKey: String) {
+        store.edit { prefs ->
+            val current = DeviceAcousticProfileCodec.decode(prefs[Keys.DEVICE_ACOUSTIC_PROFILES]).toMutableMap()
+            if (current.remove(profileKey) != null) {
+                val encoded = DeviceAcousticProfileCodec.encode(current)
+                if (encoded.isEmpty()) prefs.remove(Keys.DEVICE_ACOUSTIC_PROFILES)
+                else prefs[Keys.DEVICE_ACOUSTIC_PROFILES] = encoded
+            }
+        }
+    }
+
+    val smartSourceFallbackEnabled: Flow<Boolean> = store.data.map { preferences ->
+        preferences.asMap()[Keys.SMART_SOURCE_FALLBACK_ENABLED] as? Boolean ?: true
+    }.catch { error ->
+        if (error is java.io.IOException) emit(true) else throw error
+    }.distinctUntilChanged()
+
+    suspend fun setSmartSourceFallbackEnabled(enabled: Boolean) {
+        store.edit { it[Keys.SMART_SOURCE_FALLBACK_ENABLED] = enabled }
+    }
+
+    val smartSourceFallbackOnTrial: Flow<Boolean> = store.data.map { preferences ->
+        preferences.asMap()[Keys.SMART_SOURCE_FALLBACK_ON_TRIAL] as? Boolean ?: true
+    }.catch { error ->
+        if (error is java.io.IOException) emit(true) else throw error
+    }.distinctUntilChanged()
+
+    suspend fun setSmartSourceFallbackOnTrial(enabled: Boolean) {
+        store.edit { it[Keys.SMART_SOURCE_FALLBACK_ON_TRIAL] = enabled }
+    }
+
+    internal val preferredAudioSources: Flow<Map<String, PreferredAudioSourceRecord>> = store.data.map { preferences ->
+        PreferredAudioSourceCodec.decode(preferences.asMap()[Keys.PREFERRED_AUDIO_SOURCES] as? String)
+    }.catch { error ->
+        if (error is java.io.IOException) emit(emptyMap()) else throw error
+    }.distinctUntilChanged()
+
+    internal suspend fun preferredAudioSource(hostStableKey: String): PreferredAudioSourceRecord? =
+        preferredAudioSources.first()[hostStableKey]
+
+    internal suspend fun setPreferredAudioSource(hostStableKey: String, record: PreferredAudioSourceRecord?) {
+        if (hostStableKey.isBlank()) return
+        store.edit { prefs ->
+            val current = PreferredAudioSourceCodec.decode(prefs[Keys.PREFERRED_AUDIO_SOURCES]).toMutableMap()
+            if (record == null) {
+                current.remove(hostStableKey)
+            } else {
+                current[hostStableKey] = record
+            }
+            val encoded = PreferredAudioSourceCodec.encode(current)
+            if (encoded.isEmpty()) prefs.remove(Keys.PREFERRED_AUDIO_SOURCES)
+            else prefs[Keys.PREFERRED_AUDIO_SOURCES] = encoded
+        }
+    }
+
+    val listenAndCacheEnabled: Flow<Boolean> = store.data.map { preferences ->
+        preferences.asMap()[Keys.LISTEN_AND_CACHE_ENABLED] as? Boolean ?: true
+    }.catch { error ->
+        if (error is java.io.IOException) emit(true) else throw error
+    }.distinctUntilChanged()
+
+    suspend fun setListenAndCacheEnabled(enabled: Boolean) {
+        store.edit { it[Keys.LISTEN_AND_CACHE_ENABLED] = enabled }
+    }
+
+    val audioCacheWifiOnly: Flow<Boolean> = store.data.map { preferences ->
+        preferences.asMap()[Keys.AUDIO_CACHE_WIFI_ONLY] as? Boolean ?: false
+    }.catch { error ->
+        if (error is java.io.IOException) emit(false) else throw error
+    }.distinctUntilChanged()
+
+    suspend fun setAudioCacheWifiOnly(enabled: Boolean) {
+        store.edit { it[Keys.AUDIO_CACHE_WIFI_ONLY] = enabled }
+    }
+
+    val audioCacheLimitMb: Flow<Int> = store.data.map { preferences ->
+        (preferences.asMap()[Keys.AUDIO_CACHE_LIMIT_MB] as? Int)
+            ?.takeIf { it in AUDIO_CACHE_LIMITS_MB } ?: DEFAULT_AUDIO_CACHE_LIMIT_MB
+    }.catch { error ->
+        if (error is java.io.IOException) emit(DEFAULT_AUDIO_CACHE_LIMIT_MB) else throw error
+    }.distinctUntilChanged()
+
+    suspend fun setAudioCacheLimitMb(limitMb: Int) {
+        if (limitMb !in AUDIO_CACHE_LIMITS_MB) return
+        store.edit { it[Keys.AUDIO_CACHE_LIMIT_MB] = limitMb }
     }
 
     internal val audioDecoderPreference: Flow<AudioDecoderPreference> = store.data.map { preferences ->

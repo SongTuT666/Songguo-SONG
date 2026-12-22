@@ -92,9 +92,10 @@ internal fun ArchiveRecordsContent(
     var searchOpen by rememberSaveable { mutableStateOf(false) }
     val searchMotion = remember { ArchiveSearchMotion(if (searchOpen) 1f else 0f) }
     val rootBodyActivity = com.songguomusic.app.ui.components.LocalRootBodyActivityTracker.current
-    DisposableEffect(rootBodyActivity, recordsScroll, searchScroll, searchMotion) {
+    DisposableEffect(rootBodyActivity, recordsScroll, searchScroll, searchMotion, details) {
         val unregister = rootBodyActivity?.registerBusySource {
-            recordsScroll.isScrollInProgress || searchScroll.isScrollInProgress || searchMotion.progress.isRunning
+            recordsScroll.isScrollInProgress || searchScroll.isScrollInProgress ||
+                searchMotion.progress.isRunning || details.owner != null
         }
         onDispose { unregister?.invoke() }
     }

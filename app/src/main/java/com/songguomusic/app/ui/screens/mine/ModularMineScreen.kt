@@ -81,6 +81,7 @@ import kotlinx.coroutines.flow.first
 @Composable
 fun MineScreen(
     onOpenLibrary: () -> Unit,
+    onOpenOfflineCache: () -> Unit = {},
     onOpenLocalAlbum: (CatalogAlbum) -> Unit,
     onOpenLocalArtist: (CatalogArtist) -> Unit,
     onOpenPlaylist: (Long) -> Unit,
@@ -207,6 +208,8 @@ fun MineScreen(
             if (qishuiCollection?.refresh?.isRefreshing == true) add(MusicSource.QISHUI)
         }
     }
+    val offlineCachedEntries by viewModel.offlineCachedEntries.collectAsStateWithLifecycle()
+    val offlineStorageUsage by viewModel.offlineStorageUsage.collectAsStateWithLifecycle()
     val baselinePlaylists = remember(
         localSongCount,
         localPlaylists,
@@ -216,6 +219,8 @@ fun MineScreen(
         platformSessions,
         platformPlaylists,
         qishuiCollection?.rows,
+        offlineCachedEntries.size,
+        offlineStorageUsage.audioCacheBytes,
     ) {
         buildUnifiedPlaylistModels(
             localSongCount = localSongCount,
@@ -226,6 +231,8 @@ fun MineScreen(
             platformSessions = platformSessions,
             platformPlaylists = platformPlaylists,
             qishuiCollection = qishuiCollection,
+            offlineCachedCount = offlineCachedEntries.size,
+            offlineCachedBytes = offlineStorageUsage.audioCacheBytes,
         )
     }
     val pluginStateCurrent = activePlugin?.let { source ->
@@ -578,6 +585,7 @@ fun MineScreen(
                     fun open() {
                         when (destination) {
                             PlaylistDestination.LocalLibrary -> onOpenLibrary()
+                            PlaylistDestination.OfflineCache -> onOpenOfflineCache()
                             is PlaylistDestination.LocalPlaylist -> if (needsLocalPermission) requestAudioPermission() else onOpenPlaylist(destination.id)
                             is PlaylistDestination.NeteasePlaylist -> onOpenNeteasePlaylist(destination.id)
                             is PlaylistDestination.Platform -> onOpenPlatformPlaylist(destination.playlist)

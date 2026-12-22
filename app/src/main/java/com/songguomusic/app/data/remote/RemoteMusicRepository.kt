@@ -3,6 +3,13 @@ package com.songguomusic.app.data.remote
 import android.util.Log
 import com.songguomusic.app.data.model.MusicSource
 import com.songguomusic.app.data.model.CatalogPage
+import com.songguomusic.app.data.model.CrossSourceMatchCandidate
+import com.songguomusic.app.data.model.PLAYBACK_ACTUAL_MODE_MANUAL
+import com.songguomusic.app.data.model.effectiveAudioSource
+import com.songguomusic.app.data.model.isUsingAlternateAudioSource
+import com.songguomusic.app.data.model.withAlternateAudioFrom
+import com.songguomusic.app.player.OfflineAudioCacheIndex
+import com.songguomusic.app.player.isOfflineCachedPlaybackStream
 import com.songguomusic.app.data.plugins.MusicPluginRepository
 import com.songguomusic.app.data.model.PlaybackQuality
 import com.songguomusic.app.data.model.Song
@@ -64,6 +71,8 @@ class RemoteMusicRepository @Inject constructor(
     private val platformAccounts: PlatformAccountRepository,
     private val musicPlugins: MusicPluginRepository,
     private val networkQualityAdvisor: NetworkQualityAdvisor,
+    private val crossSourceResolver: CrossSourcePlaybackResolver,
+    private val offlineAudioCacheIndex: OfflineAudioCacheIndex,
     private val json: Json,
 ) {
 
@@ -218,6 +227,10 @@ class RemoteMusicRepository @Inject constructor(
         playbackResolutionCache.removeAll { it.song.stableKey == songKey }
     }
 
+    internal fun invalidatePlaybackCacheForSource(source: MusicSource) {
+        playbackResolutionCache.removeAll { it.song.source == source }
+    }
+
     /** Only after an actual stream failure, never for proactive URL renewal. */
     internal fun reportFailedPlaybackNode(song: Song) {
         if (song.source == MusicSource.QQ) experimentalProviders.reportFailedQqNode(song)
@@ -225,30 +238,125 @@ class RemoteMusicRepository @Inject constructor(
 
     private val pluginPlaybackRequests = PlaybackRequestCoordinator<String, PlaybackResolution>()
 
+    internal suspend fun searchCrossSourceCandidates(
+        hostSong: Song,
+        customQuery: String? = null,
+    ): List<CrossSourceMatchCandidate> = crossSourceResolver.searchCandidates(
+        hostSong = hostSong,
+        customQuery = customQuery,
+        includeUnauthenticatedForManual = true,
+        searchRemotePage = { source, query, limit -> searchSongPage(source, query, limit, 0) },
+    )
+
+    internal suspend fun resolveCrossSourceCandidateStream(
+        hostSong: Song,
+        candidate: Song,
+    ): PlaybackResolution {
+        if (candidate.isLocal) {
+            return PlaybackResolution(hostSong.withAlternateAudioFrom(candidate, mode = PLAYBACK_ACTUAL_MODE_MANUAL))
+        }
+        val direct = resolveCandidateDirect(candidate)
+        val resolved = direct.song ?: return PlaybackResolution(
+            song = null,
+            message = direct.message ?: "${candidate.sourceDisplayName}暂时无法播放该候选",
+            failureKind = direct.failureKind,
+        )
+        if (resolved.remoteStreamUrl.isNullOrBlank()) {
+            return PlaybackResolution(null, "${candidate.sourceDisplayName}未返回有效音频地址")
+        }
+        return PlaybackResolution(hostSong.withAlternateAudioFrom(resolved, mode = PLAYBACK_ACTUAL_MODE_MANUAL))
+    }
+
+    /** Resolves a single candidate directly on its native source without recursive cross-source fallback. */
+    internal suspend fun resolveCandidateDirect(candidate: Song): PlaybackResolution {
+        if (candidate.isLocal) return PlaybackResolution(candidate)
+        if (candidate.source == MusicSource.PLUGIN) {
+            return try {
+                PlaybackResolution(musicPlugins.resolvePlayback(candidate, null))
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (error: Exception) {
+                PlaybackResolution(null, error.message ?: "插件播放地址读取失败")
+            }
+        }
+        if (candidate.source == MusicSource.SPOTIFY) return PlaybackResolution(null, "不支持跨源直连")
+        return resolvePlaybackUncoordinated(
+            song = candidate.withoutAccountPlaybackResolution(),
+            qualityOverride = null,
+            snapshot = null,
+            allowCrossSourceFallback = false,
+        )
+    }
+
+    internal suspend fun resolveOriginalSourceWithoutFallback(song: Song): PlaybackResolution {
+        val clean = song.withoutAccountPlaybackResolution()
+        if (clean.source == MusicSource.PLUGIN) {
+            return resolvePluginDirect(clean, qualityOverride = null)
+        }
+        if (clean.isLocal || clean.source == MusicSource.SPOTIFY) {
+            return resolvePlayback(clean, qualityOverride = null)
+        }
+        return resolvePlaybackUncoordinated(
+            song = clean,
+            qualityOverride = null,
+            snapshot = null,
+            allowCrossSourceFallback = false,
+        )
+    }
+
+    private suspend fun resolvePluginDirect(
+        song: Song,
+        qualityOverride: PlaybackQuality?,
+    ): PlaybackResolution {
+        val quality = when (qualityOverride) {
+            null -> null
+            PlaybackQuality.STANDARD -> "standard"
+            PlaybackQuality.LOSSLESS, PlaybackQuality.HI_RES -> "lossless"
+            else -> "high"
+        }
+        val flightKey = "${song.pluginId.orEmpty()}:${song.stableKey}:${quality.orEmpty()}"
+        return pluginPlaybackRequests.execute(flightKey) {
+            try {
+                PlaybackResolution(musicPlugins.resolvePlayback(song, quality))
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (error: Exception) {
+                PlaybackResolution(null, error.message ?: "插件播放地址读取失败")
+            }
+        }
+    }
+
     suspend fun resolvePlayback(
         song: Song,
         qualityOverride: PlaybackQuality? = null,
+        allowOfflineCacheFallback: Boolean = true,
     ): PlaybackResolution {
         if (song.source == MusicSource.PLUGIN) {
-            val quality = when (qualityOverride) {
-                null -> null
-                PlaybackQuality.STANDARD -> "standard"
-                PlaybackQuality.LOSSLESS, PlaybackQuality.HI_RES -> "lossless"
-                else -> "high"
-            }
-            val flightKey = "${song.pluginId.orEmpty()}:${song.stableKey}:${quality.orEmpty()}"
-            return pluginPlaybackRequests.execute(flightKey) {
-                try {
-                    PlaybackResolution(musicPlugins.resolvePlayback(song, quality))
-                } catch (cancelled: CancellationException) {
-                    throw cancelled
-                } catch (error: Exception) {
-                    PlaybackResolution(null, error.message ?: "插件播放地址读取失败")
+            if (qualityOverride == null) {
+                val pinned = crossSourceResolver.resolvePinnedFallback(song.withoutAccountPlaybackResolution()) { candidate ->
+                    resolveCandidateDirect(candidate)
                 }
+                if (pinned != null) return PlaybackResolution(pinned)
             }
+            val direct = resolvePluginDirect(song, qualityOverride)
+            if (qualityOverride == null && direct.song == null &&
+                settingsRepository.smartSourceFallbackEnabled.first()
+            ) {
+                val rescued = crossSourceResolver.resolveAutoFallback(
+                    hostSong = song.withoutAccountPlaybackResolution(),
+                    searchRemotePage = { source, query, limit -> searchSongPage(source, query, limit, 0) },
+                    resolveCandidate = { candidate -> resolveCandidateDirect(candidate) },
+                )
+                if (rescued != null) return PlaybackResolution(rescued)
+            }
+            return direct
         }
         // Spotify playback is an external side effect and must never be folded into a URL cache.
-        if (song.source == MusicSource.SPOTIFY || song.isLocal) return resolvePlaybackUncoordinated(song, qualityOverride)
+        if (song.source == MusicSource.SPOTIFY || song.isLocal) return resolvePlaybackUncoordinated(
+            song = song,
+            qualityOverride = qualityOverride,
+            allowOfflineCacheFallback = allowOfflineCacheFallback,
+        )
         return playbackRequests.executeCurrent(
             capture = { capturePlaybackSnapshot(song, qualityOverride) },
             keyOf = { it.identity },
@@ -259,7 +367,12 @@ class RemoteMusicRepository @Inject constructor(
                 // playback_available_qualities / netease_quality_catalog_*), while keeping
                 // `identity.song` (stripped) solely for stable cache/dedup key equality.
                 val resolveInput = if (song.usesPrivatePlaybackAccount) identity.song else song.withoutResolvedPlaybackQuality()
-                resolvePlaybackUncoordinated(resolveInput, qualityOverride, snapshot).also { resolved ->
+                resolvePlaybackUncoordinated(
+                    song = resolveInput,
+                    qualityOverride = qualityOverride,
+                    snapshot = snapshot,
+                    allowOfflineCacheFallback = allowOfflineCacheFallback,
+                ).also { resolved ->
                     val resolvedSong = resolved.song
                     // Verify the account/settings identity did not change mid-flight before
                     // recording observations or caching a URL under the captured scope.
@@ -269,6 +382,10 @@ class RemoteMusicRepository @Inject constructor(
                         qqBadgeObservations.record(snapshot.primaryAccount, snapshot.platformCredentialGeneration, identity.song, resolved)
                     }
                     if (resolvedSong != null && !resolvedSong.isTrial && resolvedSong.qishuiPlayback == null &&
+                        !resolvedSong.usesPrivatePlaybackAccount &&
+                        !resolvedSong.isUsingAlternateAudioSource &&
+                        !resolvedSong.isOfflineCachedPlaybackStream() &&
+                        resolvedSong.effectiveAudioSource != MusicSource.PLUGIN &&
                         !resolvedSong.remoteStreamUrl.isNullOrBlank()) {
                         playbackResolutionCache.put(identity, resolved)
                     }
@@ -323,6 +440,12 @@ class RemoteMusicRepository @Inject constructor(
         val platformDailyCheckIn = activePlatform?.takeIf {
             it.source == MusicSource.KUGOU || it.source == MusicSource.BODIAN
         }?.checkedInToday
+        val smartFallbackEnabled = if (qualityOverride == null) settingsRepository.smartSourceFallbackEnabled.first() else false
+        val smartFallbackOnTrial = if (qualityOverride == null) settingsRepository.smartSourceFallbackOnTrial.first() else false
+        val pinnedRecord = if (qualityOverride == null) settingsRepository.preferredAudioSource(clean.stableKey) else null
+        val smartFallbackScope = if (qualityOverride == null) {
+            "$smartFallbackEnabled:$smartFallbackOnTrial:${pinnedRecord?.source.orEmpty()}:${pinnedRecord?.remoteId.orEmpty()}:${pinnedRecord?.localId ?: ""}"
+        } else null
         val identity = PlaybackRequestIdentity(clean, quality, qualityOverride != null,
             PlaybackAuthorizationScope(primaryAccount, primaryCookie, primarySvip, privateEnabled,
                 privateCredential?.userId, privateCredential?.cookie,
@@ -330,7 +453,8 @@ class RemoteMusicRepository @Inject constructor(
                 platformVipType = platformVipType,
                 primaryVipType = primaryVipType,
                 platformEdition = platformEdition,
-                platformDailyCheckIn = platformDailyCheckIn))
+                platformDailyCheckIn = platformDailyCheckIn,
+                smartFallbackScope = smartFallbackScope))
         return PlaybackResolutionSnapshot(identity, primaryAccount, primaryCookie, primarySvip, generation,
             platformVipType, privateEnabled, privateCredential)
     }
@@ -339,12 +463,39 @@ class RemoteMusicRepository @Inject constructor(
         song: Song,
         qualityOverride: PlaybackQuality?,
         snapshot: PlaybackResolutionSnapshot? = null,
+        allowCrossSourceFallback: Boolean = true,
+        allowOfflineCacheFallback: Boolean = true,
     ): PlaybackResolution {
         val enabled = snapshot?.privateEnabled ?: settingsRepository.privatePlaybackAccountEnabled.first()
         val clean = if (song.usesPrivatePlaybackAccount) song.withoutAccountPlaybackResolution()
             else song.copy(remoteStreamUrl = null)
+        val allowOfflineFallback = allowOfflineCacheFallback &&
+            qualityOverride == null && !clean.isLocal && clean.source != MusicSource.SPOTIFY
+        if (allowOfflineFallback && !networkQualityAdvisor.isConnected()) {
+            // Honor a zero-network user-pinned LOCAL alternate source before falling back to older online cache.
+            if (allowCrossSourceFallback &&
+                settingsRepository.preferredAudioSource(clean.stableKey)?.musicSource == MusicSource.LOCAL
+            ) {
+                val pinnedLocal = crossSourceResolver.resolvePinnedFallback(clean) { candidate ->
+                    resolveCandidateDirect(candidate)
+                }
+                if (pinnedLocal != null) return PlaybackResolution(pinnedLocal)
+            }
+            offlineAudioCacheIndex.findCompleteEntry(clean.stableKey)
+                ?.toOfflinePlayableSong(clean)
+                ?.let { return PlaybackResolution(it) }
+        }
+        // 1. Honor a user-pinned alternate source first when no strict quality override is requested.
+        if (allowCrossSourceFallback && qualityOverride == null && !clean.isLocal && clean.source != MusicSource.SPOTIFY) {
+            val pinned = crossSourceResolver.resolvePinnedFallback(clean) { candidate ->
+                resolveCandidateDirect(candidate)
+            }
+            if (pinned != null) {
+                return PlaybackResolution(pinned)
+            }
+        }
         val primary = resolvePrimaryPlayback(clean, qualityOverride, snapshot)
-        return resolvePrivatePlaybackFallback(clean, enabled, primary) {
+        val afterPrivate = resolvePrivatePlaybackFallback(clean, enabled, primary) {
             val credential = (if (snapshot != null) snapshot.privateCredential else privateAccounts.credential(song.source))
                 ?: return@resolvePrivatePlaybackFallback null
             val primaryId = if (snapshot != null) snapshot.primaryAccount
@@ -363,6 +514,45 @@ class RemoteMusicRepository @Inject constructor(
             // A setting change while the request is in flight cannot publish a private URL.
             if (settingsRepository.privatePlaybackAccountEnabled.first()) backup else null
         }
+        if (!allowCrossSourceFallback || qualityOverride != null || afterPrivate.externalStarted ||
+            clean.isLocal || clean.source == MusicSource.SPOTIFY
+        ) {
+            if (allowOfflineFallback && afterPrivate.song == null && !afterPrivate.externalStarted) {
+                offlineAudioCacheIndex.findCompleteEntry(clean.stableKey)
+                    ?.toOfflinePlayableSong(clean)
+                    ?.let { return PlaybackResolution(it) }
+            }
+            return afterPrivate
+        }
+        val autoFallbackEnabled = settingsRepository.smartSourceFallbackEnabled.first()
+        if (!autoFallbackEnabled) {
+            if (allowOfflineFallback && afterPrivate.song == null && !afterPrivate.externalStarted) {
+                offlineAudioCacheIndex.findCompleteEntry(clean.stableKey)
+                    ?.toOfflinePlayableSong(clean)
+                    ?.let { return PlaybackResolution(it) }
+            }
+            return afterPrivate
+        }
+        val fallbackOnTrial = settingsRepository.smartSourceFallbackOnTrial.first()
+        val needsRescue = when {
+            afterPrivate.song == null -> afterPrivate.failureKind != PlaybackFailureKind.SESSION &&
+                afterPrivate.failureKind != PlaybackFailureKind.RATE_LIMIT
+            afterPrivate.song.isTrial -> fallbackOnTrial
+            else -> false
+        }
+        if (!needsRescue) return afterPrivate
+        val rescued = crossSourceResolver.resolveAutoFallback(
+            hostSong = clean,
+            searchRemotePage = { source, query, limit -> searchSongPage(source, query, limit, 0) },
+            resolveCandidate = { candidate -> resolveCandidateDirect(candidate) },
+        )
+        if (rescued != null) return PlaybackResolution(rescued)
+        if (allowOfflineFallback && afterPrivate.song == null && !afterPrivate.externalStarted) {
+            offlineAudioCacheIndex.findCompleteEntry(clean.stableKey)
+                ?.toOfflinePlayableSong(clean)
+                ?.let { return PlaybackResolution(it) }
+        }
+        return afterPrivate
     }
 
     internal suspend fun resolvePrivateAccount(

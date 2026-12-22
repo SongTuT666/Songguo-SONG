@@ -36,18 +36,22 @@ internal class AudiophileDspAudioSink(
     private var inputSampleRate: Int = 0
     private var inputChannels: Int = 0
     private var isPcmStream: Boolean = false
-    private var bitPerfectActive: Boolean = false
+    @Volatile private var bitPerfectActive: Boolean = false
     private var pendingInputRef: ByteBuffer? = null
     private var pendingPtsUs: Long = Long.MIN_VALUE
     private var pendingOutput: ByteBuffer? = null
+    private val pendingTrackResetGeneration = java.util.concurrent.atomic.AtomicLong(0L)
+    private var appliedTrackResetGeneration: Long = 0L
 
     fun updateReplayGain(parsed: ParsedReplayGain?) {
         dsp.updateReplayGain(parsed?.trackGainDb, parsed?.trackPeak)
     }
 
+    /** Thread-safe signal from Main thread; consumed on ExoPlayer's playback thread without racing handleBuffer(). */
     fun resetForNewTrack() {
-        clearPendingBuffer()
-        dsp.resetForNewTrack()
+        lastConfiguredInputFormat = null
+        dsp.updateReplayGain(null, null)
+        pendingTrackResetGeneration.incrementAndGet()
     }
 
     private fun clearPendingBuffer() {
@@ -60,7 +64,9 @@ internal class AudiophileDspAudioSink(
         if (bitPerfectActive) return null
         val settings = settingsProvider()
         val parts = buildList {
-            if (settings.eqConfig.hasNonZeroGain) add("10段EQ")
+            if (settings.eqConfig.hasNonZeroGain) {
+                add(if (settings.eqConfig.usesAutoEqParametricBands) "AutoEQ" else "10段EQ")
+            }
             when (settings.loudnessNormalization) {
                 LoudnessNormalizationMode.REPLAY_GAIN -> if (dsp.activeReplayGainDb != null) add("RG响度")
                 LoudnessNormalizationMode.SMART_LEVELER -> add("响度均衡")
@@ -113,9 +119,15 @@ internal class AudiophileDspAudioSink(
     ): Boolean {
         val activeDeck = isActiveDeck()
         val isNewBuffer = buffer !== pendingInputRef || presentationTimeUs != pendingPtsUs
-        val bufferToSend: ByteBuffer = if (!isNewBuffer && pendingOutput != null) {
-            pendingOutput!!
+        val cachedPending = pendingOutput
+        val bufferToSend: ByteBuffer = if (!isNewBuffer && cachedPending != null) {
+            cachedPending
         } else {
+            val resetGen = pendingTrackResetGeneration.get()
+            if (resetGen != appliedTrackResetGeneration) {
+                appliedTrackResetGeneration = resetGen
+                dsp.resetPlaybackStateForNewTrack()
+            }
             val settings = settingsProvider()
             val effectiveBitPerfect = settings.usbBitPerfectEnabled && usbBitPerfect.status.value.bitPerfectActive
             bitPerfectActive = effectiveBitPerfect

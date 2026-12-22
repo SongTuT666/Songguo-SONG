@@ -118,6 +118,11 @@ internal class DeckOutputDiagnostics(
     @Volatile var lastTrackConfig: AudioSink.AudioTrackConfig? = null
         private set
 
+    fun reset() {
+        lastInputFormat = null
+        lastTrackConfig = null
+    }
+
     override fun onAudioInputFormatChanged(
         eventTime: AnalyticsListener.EventTime,
         format: Format,

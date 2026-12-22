@@ -39,13 +39,16 @@ internal enum class SettingsCategory(
 ) {
     PLAYBACK(
         title = "播放与搜索",
-        description = "音频过渡、解码、后台与搜索",
+        description = "音频过渡、解码、缓存、换源与搜索",
         sectionKeys = setOf(
             "audio-fade", "audio-crossfade-duration", "ai-stems", "fusion-cache-limit", "fusion-cache-clear",
             "audio-decoder", "high-precision-float", "usb-bit-perfect", "pure-spatial-bypass",
+            "device-acoustic-profile", "bluetooth-codec-status",
             "loudness-normalization", "parametric-eq", "auto-adapt-quality", "lyric-alignment-model",
             "auto-play-on-launch", "resume-after-interruption", "concurrent-playback", "background-playback",
-            "neighbor-prefetch", "auto-skip-unavailable-songs",
+            "neighbor-prefetch", "smart-source-fallback", "smart-source-fallback-trial",
+            "auto-skip-unavailable-songs",
+            "audio-cache-enabled", "audio-cache-wifi-only", "audio-cache-limit", "audio-cache-storage",
             "logged-in-sources", "private-playback",
         ),
     ),
@@ -106,9 +109,15 @@ internal enum class SettingsSubpage(
     ),
     PLAYBACK_BEHAVIOR(
         parent = SettingsCategory.PLAYBACK,
-        title = "播放行为与后台",
-        description = "打开自动播放、打断续播、后台保活与相邻预加载",
+        title = "播放行为与换源",
+        description = "打开自动播放、智能跨源换源、打断续播与预加载",
         glyph = SoftLiquidGlyph.QUEUE,
+    ),
+    PLAYBACK_CACHE(
+        parent = SettingsCategory.PLAYBACK,
+        title = "边听边存与离线缓存",
+        description = "整曲离线缓存、缓存上限、已缓存歌曲与存储清理",
+        glyph = SoftLiquidGlyph.LIBRARY,
     ),
     APPEARANCE_VISUAL(
         parent = SettingsCategory.APPEARANCE,

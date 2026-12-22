@@ -409,6 +409,8 @@ fun Song.withoutResolvedPlaybackQuality(): Song = copy(
         PLAYBACK_QUALITY_LABEL_KEY,
         PLAYBACK_QUALITY_BITRATE_KEY,
         PLAYBACK_QUALITY_CAP_KEY,
+        "playback_offline_cache_key",
+        "playback_offline_cache_bytes",
     ),
 )
 

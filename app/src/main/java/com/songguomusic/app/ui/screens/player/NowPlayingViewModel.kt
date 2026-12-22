@@ -51,6 +51,7 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.async
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.currentCoroutineContext
@@ -144,7 +145,21 @@ class NowPlayingViewModel @Inject constructor(
     val playbackError = playerController.playbackError
     val playbackQualityPreferences = playerController.playbackQualityPreferences
     val qualitySwitching = playerController.qualitySwitching
+    val audioSourceSwitching = playerController.audioSourceSwitching
     internal val realAudioStreamInfo = playerController.realAudioStreamInfo
+
+    internal suspend fun searchCrossSourceCandidates(
+        customQuery: String? = null,
+        expectedHostSong: Song? = null,
+    ) = playerController.searchCurrentTrackCrossSourceCandidates(customQuery, expectedHostSong)
+
+    internal suspend fun switchAudioSource(
+        candidate: Song?,
+        rememberForTrack: Boolean = true,
+        expectedHostStableKey: String? = null,
+    ): String? = viewModelScope.async {
+        playerController.switchCurrentAudioSource(candidate, rememberForTrack, expectedHostStableKey)
+    }.await()
     /** `null` means the account membership endpoint has not answered authoritatively yet. */
     val neteaseSvipActive: StateFlow<Boolean?> = neteaseAccountRepository.svipActive
 

@@ -88,6 +88,7 @@ internal sealed interface PlaylistDestination {
     data class Album(val album: CatalogAlbum) : PlaylistDestination
     data class Artist(val artist: CatalogArtist) : PlaylistDestination
     data object LocalLibrary : PlaylistDestination
+    data object OfflineCache : PlaylistDestination
     data class LocalPlaylist(val id: Long) : PlaylistDestination
     data class NeteasePlaylist(val id: Long) : PlaylistDestination
     data class Platform(val playlist: PlatformPlaylist) : PlaylistDestination
@@ -528,6 +529,8 @@ internal fun buildUnifiedPlaylistModels(
     platformSessions: Map<MusicSource, PlatformSession?>,
     platformPlaylists: Map<MusicSource, List<PlatformPlaylist>>,
     qishuiCollection: QishuiLibraryCollectionState? = null,
+    offlineCachedCount: Int = 0,
+    offlineCachedBytes: Long = 0L,
 ): List<UnifiedPlaylistUiModel> {
     val raw = buildList {
         add(
@@ -542,6 +545,23 @@ internal fun buildUnifiedPlaylistModels(
                 countsAsPlaylist = false,
             ),
         )
+        if (offlineCachedCount > 0) {
+            add(
+                UnifiedPlaylistUiModel(
+                    stableKey = "LOCAL:offline_cache",
+                    source = MusicSource.LOCAL,
+                    name = "已缓存歌曲",
+                    songCount = offlineCachedCount,
+                    detail = if (offlineCachedBytes > 0L) {
+                        "离线可播 · ${com.songguomusic.app.player.OfflineAudioCacheIndex.formatByteSize(offlineCachedBytes)}"
+                    } else {
+                        "离线可播"
+                    },
+                    destination = PlaylistDestination.OfflineCache,
+                    countsAsPlaylist = false,
+                ),
+            )
+        }
         add(
             UnifiedPlaylistUiModel(
                 stableKey = "LOCAL:$FAVORITES_PLAYLIST_ID",

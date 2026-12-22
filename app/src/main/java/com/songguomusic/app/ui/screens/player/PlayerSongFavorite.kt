@@ -1,8 +1,9 @@
 package com.songguomusic.app.ui.screens.player
 
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.getValue
+import androidx.compose.runtime.State
 import androidx.compose.runtime.key
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.songguomusic.app.data.model.Song
@@ -59,11 +60,14 @@ internal suspend fun whilePlayerTarget(current: Flow<Boolean>, action: suspend (
 }
 
 @Composable
-internal fun rememberPlayerSongFavorite(song: Song?, viewModel: NowPlayingViewModel): QueueSongFavorite? {
-    if (song == null) return null
+internal fun rememberPlayerSongFavoriteState(song: Song?, viewModel: NowPlayingViewModel): State<QueueSongFavorite?> {
+    if (song == null) return remember { mutableStateOf(null) }
     return key(viewModel, song.platformRowKey()) {
         val states = remember { viewModel.songFavorite(song) }
-        val favorite by states.collectAsStateWithLifecycle(initialValue = null)
-        favorite
+        states.collectAsStateWithLifecycle(initialValue = null)
     }
 }
+
+@Composable
+internal fun rememberPlayerSongFavorite(song: Song?, viewModel: NowPlayingViewModel): QueueSongFavorite? =
+    rememberPlayerSongFavoriteState(song, viewModel).value

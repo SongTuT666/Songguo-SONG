@@ -2,6 +2,7 @@ package com.songguomusic.app.ui.screens.player
 
 import android.os.Build
 import android.net.Uri
+import com.songguomusic.app.data.model.isUsingAlternateAudioSource
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
@@ -122,6 +123,7 @@ internal fun ImmersivePlaybackCard(
     var showTimerSheet by rememberSaveable { mutableStateOf(false) }
     var showEmilySettingsSheet by rememberSaveable { mutableStateOf(false) }
     var showCommentsSheet by rememberSaveable { mutableStateOf(false) }
+    var showSourceSwitchSheet by rememberSaveable { mutableStateOf(false) }
     var addTarget by remember(song?.platformRowKey(), active) { mutableStateOf<Song?>(null) }
     val currentArtworkGeometry by rememberUpdatedState(onArtworkGeometry)
     val currentExpandStart by rememberUpdatedState(onExpandDragStart)
@@ -152,13 +154,14 @@ internal fun ImmersivePlaybackCard(
         compactCorners.bottomEnd, compactCorners.bottomStart).map { it.toPx(compactSize, density) }
 
     var menuBottomLimitPx by remember { mutableStateOf<Int?>(null) }
-    val qualitySource = song?.source?.takeIf { it.supportsPlaybackQuality() }
+    val qualitySource = song?.let { s -> s.source.takeIf { it.supportsPlaybackQuality() && !s.isUsingAlternateAudioSource } }
     val displayedQuality = actualPlaybackQualityForUi(song) ?: song?.requestedPlaybackQuality
     val activeStreamInfo = realAudioStreamInfo?.takeIf { it.songKey == song?.stableKey }
 
     LaunchedEffect(song?.stableKey, active) {
         if (!active) return@LaunchedEffect
         qualityMenuOpen = false
+        showSourceSwitchSheet = false
         viewModel.refreshPlaybackAvailability()
         if (showCommentsSheet) {
             val current = song
@@ -472,6 +475,9 @@ internal fun ImmersivePlaybackCard(
                             anchoredButtonMorph = true,
                             onOpenEmilySettings = { qualityMenuOpen = false; showEmilySettingsSheet = true },
                             onOpenSleepTimer = { qualityMenuOpen = false; showTimerSheet = true },
+                            onOpenSourceSwitcher = if (song?.let { !it.isLocal } == true) {
+                                { qualityMenuOpen = false; showSourceSwitchSheet = true }
+                            } else null,
                             timerActive = sleepTimerState.isActive,
                             onOpenComments = {
                                 qualityMenuOpen = false
@@ -533,11 +539,13 @@ internal fun ImmersivePlaybackCard(
         sleepTimerState = sleepTimerState,
         showTimerSheet = showTimerSheet,
         showCommentsSheet = showCommentsSheet,
+        showSourceSwitchSheet = showSourceSwitchSheet,
         addTarget = addTarget,
         glassColor = playerGlassColor,
         viewModel = viewModel,
         onDismissTimer = { showTimerSheet = false },
         onDismissComments = { showCommentsSheet = false },
+        onDismissSourceSwitch = { showSourceSwitchSheet = false },
         onDismissAddTarget = { addTarget = null },
         commentsViewModelKeyPrefix = "immersive",
     )

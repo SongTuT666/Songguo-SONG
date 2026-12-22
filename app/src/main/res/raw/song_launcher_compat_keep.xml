@@ -1,4 +1,4 @@
 <?xml version="1.0" encoding="utf-8"?>
 <!-- Existing launcher entries can still refer to the old resource names and IDs. -->
 <resources xmlns:tools="http://schemas.android.com/tools"
-    tools:keep="@mipmap/ic_launcher,@mipmap/ic_launcher_round" />
+    tools:keep="@mipmap/ic_launcher,@mipmap/ic_launcher_round,@mipmap/song_launcher_light,@mipmap/song_launcher_light_round,@mipmap/song_launcher_squirrel,@mipmap/song_launcher_squirrel_round" />

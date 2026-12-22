@@ -33,6 +33,7 @@ internal class UsbBitPerfectController(
     private val mutableStatus = MutableStateFlow(UsbBitPerfectStatus())
     val status: StateFlow<UsbBitPerfectStatus> = mutableStatus.asStateFlow()
 
+    private val lock = Any()
     @Volatile private var enabled = false
     @Volatile private var lastRequestedSampleRate = 48_000
     @Volatile private var lastRequestedChannels = 2
@@ -60,12 +61,14 @@ internal class UsbBitPerfectController(
     }
 
     fun setEnabled(enable: Boolean, pureSpatialBypass: Boolean) {
-        enabled = enable
-        lastPureSpatialBypass = pureSpatialBypass
-        if (!enable) {
-            clearPreferredAttributes()
+        synchronized(lock) {
+            enabled = enable
+            lastPureSpatialBypass = pureSpatialBypass
+            if (!enable) {
+                clearPreferredAttributes()
+            }
+            refreshDeviceState()
         }
-        refreshDeviceState()
     }
 
     /**
@@ -77,7 +80,7 @@ internal class UsbBitPerfectController(
         channelCount: Int,
         preferredBitDepth: Int,
         pureSpatialBypass: Boolean,
-    ): UsbBitPerfectStatus {
+    ): UsbBitPerfectStatus = synchronized(lock) {
         lastRequestedSampleRate = sampleRateHz.coerceAtLeast(8_000)
         lastRequestedChannels = channelCount.coerceIn(1, 8)
         lastPureSpatialBypass = pureSpatialBypass
@@ -85,35 +88,41 @@ internal class UsbBitPerfectController(
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.UPSIDE_DOWN_CAKE || audioManager == null) {
             val empty = UsbBitPerfectStatus()
             mutableStatus.value = empty
-            return empty
+            return@synchronized empty
         }
-        return configureApi34(audioManager, sampleRateHz, channelCount, preferredBitDepth, pureSpatialBypass)
+        configureApi34(audioManager, sampleRateHz, channelCount, preferredBitDepth, pureSpatialBypass)
     }
 
     fun refreshDeviceState() {
-        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.UPSIDE_DOWN_CAKE || audioManager == null) {
-            mutableStatus.value = UsbBitPerfectStatus()
-            return
+        synchronized(lock) {
+            if (Build.VERSION.SDK_INT < Build.VERSION_CODES.UPSIDE_DOWN_CAKE || audioManager == null) {
+                mutableStatus.value = UsbBitPerfectStatus()
+                return
+            }
+            configureApi34(
+                audioManager,
+                lastRequestedSampleRate,
+                lastRequestedChannels,
+                preferredBitDepth = 24,
+                pureSpatialBypass = lastPureSpatialBypass,
+            )
         }
-        configureApi34(
-            audioManager,
-            lastRequestedSampleRate,
-            lastRequestedChannels,
-            preferredBitDepth = 24,
-            pureSpatialBypass = lastPureSpatialBypass,
-        )
     }
 
     fun clearPreferredAttributes() {
-        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.UPSIDE_DOWN_CAKE || audioManager == null) return
-        clearPreferredAttributesApi34(audioManager)
+        synchronized(lock) {
+            if (Build.VERSION.SDK_INT < Build.VERSION_CODES.UPSIDE_DOWN_CAKE || audioManager == null) return
+            clearPreferredAttributesApi34(audioManager)
+        }
     }
 
     fun release() {
-        clearPreferredAttributes()
-        val cb = registeredCallback ?: return
-        registeredCallback = null
-        runCatching { audioManager?.unregisterAudioDeviceCallback(cb) }
+        synchronized(lock) {
+            clearPreferredAttributes()
+            val cb = registeredCallback ?: return
+            registeredCallback = null
+            runCatching { audioManager?.unregisterAudioDeviceCallback(cb) }
+        }
     }
 
     @RequiresApi(Build.VERSION_CODES.UPSIDE_DOWN_CAKE)

@@ -31,6 +31,7 @@ import com.songguomusic.app.data.remote.QishuiVerificationException
 import com.songguomusic.app.data.model.MusicSource
 import com.songguomusic.app.data.model.LibraryCategory
 import com.songguomusic.app.data.plugins.PluginAppRepository
+import com.songguomusic.app.player.OfflineAudioCacheIndex
 import com.songguomusic.app.ui.VisibilityWorkGate
 import com.songguomusic.app.ui.components.AppNoticeCenter
 import dagger.hilt.android.lifecycle.HiltViewModel
@@ -83,7 +84,10 @@ class MineViewModel @Inject constructor(
     private val platformAccountRepository: PlatformAccountRepository,
     private val platformQrLoginRepository: PlatformQrLoginRepository,
     private val pluginAppRepository: PluginAppRepository,
+    offlineAudioCacheIndex: OfflineAudioCacheIndex,
 ) : ViewModel() {
+    internal val offlineCachedEntries = offlineAudioCacheIndex.completeEntries
+    internal val offlineStorageUsage = offlineAudioCacheIndex.storageUsage
 
     private enum class AccountWork(val catalog: MusicSource? = null, val profile: MusicSource? = null) {
         NETEASE_SESSION, NETEASE_PLAYLISTS(catalog = MusicSource.NETEASE), NETEASE_LIKES,

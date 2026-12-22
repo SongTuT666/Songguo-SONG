@@ -1,7 +1,5 @@
 package com.songguomusic.app.lyrics
 
-import kotlin.math.abs
-
 /**
  * Frame-paced monotonic clock for word-by-word lyric ink rendering.
  *
@@ -21,6 +19,8 @@ internal class SmoothLyricClock(
     private var lastRawMs = 0L
     private var lastRawChangeNanos = 0L
     private var pendingDriftMs = 0.0
+    private var lastSeekRevision = Long.MIN_VALUE
+    private var holdingForAudioCatchup = false
 
     fun reset() {
         anchored = false
@@ -29,6 +29,8 @@ internal class SmoothLyricClock(
         lastRawMs = 0L
         lastRawChangeNanos = 0L
         pendingDriftMs = 0.0
+        lastSeekRevision = Long.MIN_VALUE
+        holdingForAudioCatchup = false
     }
 
     fun sample(
@@ -36,16 +38,43 @@ internal class SmoothLyricClock(
         rawPositionMs: Long,
         isPlaying: Boolean,
         playbackSpeed: Float = 1f,
+        isBuffering: Boolean = false,
+        seekRevision: Long = 0L,
     ): Double {
         val clampedRaw = rawPositionMs.coerceAtLeast(0L)
         val rawDouble = clampedRaw.toDouble()
-        if (!isPlaying || !anchored) {
+        val seekChanged = anchored && seekRevision != lastSeekRevision
+        if (!anchored || seekChanged) {
             anchored = true
             displayMs = rawDouble
             lastFrameNanos = frameNanos
             lastRawMs = clampedRaw
             lastRawChangeNanos = frameNanos
             pendingDriftMs = 0.0
+            lastSeekRevision = seekRevision
+            holdingForAudioCatchup = false
+            return displayMs
+        }
+        if (!isPlaying) {
+            lastFrameNanos = frameNanos
+            lastRawMs = clampedRaw
+            lastRawChangeNanos = frameNanos
+            pendingDriftMs = 0.0
+            if (isBuffering) {
+                // Transient mid-song rebuffer: hold the lyric clock steady instead of snapping
+                // backwards when AudioTrack stalled or extrapolated slightly ahead.
+                if (rawDouble < displayMs - backwardSnapThresholdMs || rawDouble > displayMs + snapThresholdMs) {
+                    displayMs = rawDouble
+                    holdingForAudioCatchup = false
+                } else if (rawDouble < displayMs - HOLD_AHEAD_THRESHOLD_MS) {
+                    holdingForAudioCatchup = true
+                } else if (rawDouble < displayMs) {
+                    pendingDriftMs = rawDouble - displayMs
+                }
+                return displayMs
+            }
+            displayMs = rawDouble
+            holdingForAudioCatchup = false
             return displayMs
         }
 
@@ -58,10 +87,33 @@ internal class SmoothLyricClock(
         if (rawChanged) {
             lastRawMs = clampedRaw
             lastRawChangeNanos = frameNanos
+        }
+
+        if (holdingForAudioCatchup) {
+            if (rawDouble < displayMs - backwardSnapThresholdMs || rawDouble >= displayMs + snapThresholdMs) {
+                displayMs = rawDouble
+                pendingDriftMs = 0.0
+                holdingForAudioCatchup = false
+                return displayMs
+            }
+            if (rawDouble < displayMs - HOLD_AHEAD_THRESHOLD_MS) {
+                // Keep lyrics rock-steady until real AudioTrack playback catches up.
+                return displayMs
+            }
+            holdingForAudioCatchup = false
+            pendingDriftMs = rawDouble - displayMs
+        } else if (rawChanged) {
             val predictedMs = displayMs + baseStep
             val errorMs = rawDouble - predictedMs
-            if (abs(errorMs) >= snapThresholdMs || rawDouble < displayMs - backwardSnapThresholdMs) {
+            if (errorMs >= snapThresholdMs || rawDouble < displayMs - backwardSnapThresholdMs) {
                 displayMs = rawDouble
+                pendingDriftMs = 0.0
+                return displayMs
+            }
+            if (rawDouble < displayMs - HOLD_AHEAD_THRESHOLD_MS) {
+                // AudioTrack underrun / stall timestamp correction reported behind our extrapolated
+                // clock: hold steady rather than jumping lyrics backwards.
+                holdingForAudioCatchup = true
                 pendingDriftMs = 0.0
                 return displayMs
             }
@@ -84,8 +136,9 @@ internal class SmoothLyricClock(
 
     companion object {
         internal const val DEFAULT_SNAP_THRESHOLD_MS = 220.0
-        internal const val DEFAULT_BACKWARD_SNAP_THRESHOLD_MS = 180.0
-        internal const val DEFAULT_MAX_STALE_EXTRAPOLATION_MS = 1_200.0
+        internal const val DEFAULT_BACKWARD_SNAP_THRESHOLD_MS = 1_500.0
+        internal const val DEFAULT_MAX_STALE_EXTRAPOLATION_MS = 300.0
+        internal const val HOLD_AHEAD_THRESHOLD_MS = 80.0
         private const val MAX_FRAME_DELTA_MS = 100.0
         private const val MAX_SLOWDOWN_RATIO = 0.18
         private const val MAX_SPEEDUP_RATIO = 0.22

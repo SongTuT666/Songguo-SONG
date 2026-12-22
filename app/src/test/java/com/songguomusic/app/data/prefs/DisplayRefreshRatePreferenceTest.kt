@@ -11,6 +11,8 @@ import com.songguomusic.app.resolveViewRequestedFrameRate
 import com.songguomusic.app.resolveWindowPreferredDisplayModeId
 import com.songguomusic.app.resolveWindowPreferredRefreshRate
 import com.songguomusic.app.selectDisplayRefreshMode
+import com.songguomusic.app.ui.motion.resolveMotionModifierFrameRate
+import com.songguomusic.app.ui.screens.home.HomeEdgeBounceState
 import com.songguomusic.app.ui.screens.settings.SettingsCategory
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -43,20 +45,20 @@ class DisplayRefreshRatePreferenceTest {
     }
 
     @Test fun dynamicAndLockedHighRequest120HzForActiveLyricsWhilePowerSavingCaps60Hz() {
-        // API 35-37 (e.g. OnePlus 13 where FrameRateCategory.HIGH is 90Hz and hasArrSupport=false):
-        // Dynamic requests explicit 120Hz + exact display mode + powerSavingsBalanced=false while
-        // lyrics/motion are active, and releases back to 0 / balanced=true when idle for LTPO power saving.
-        assertEquals(120f, resolveWindowPreferredRefreshRate(DisplayRefreshRatePreference.FOLLOW_DISPLAY, 120f, 60f, hasActiveMotion = true, sdk = 37), 0.01f)
+        // API 35-37: FOLLOW_DISPLAY keeps window.attributes invariant (no mid-touch relayoutWindow
+        // or display-mode switch) and drives explicit 120Hz through View.requestedFrameRate and
+        // structurally stable Compose preferredFrameRate when active.
+        assertEquals(0f, resolveWindowPreferredRefreshRate(DisplayRefreshRatePreference.FOLLOW_DISPLAY, 120f, 60f, hasActiveMotion = true, sdk = 37), 0.01f)
         assertEquals(0f, resolveWindowPreferredRefreshRate(DisplayRefreshRatePreference.FOLLOW_DISPLAY, 120f, 60f, hasActiveMotion = false, sdk = 37), 0.01f)
         assertEquals(120f, resolveWindowPreferredRefreshRate(DisplayRefreshRatePreference.LOCKED_HIGH, 120f, 60f, hasActiveMotion = false, sdk = 37), 0.01f)
         assertEquals(60f, resolveWindowPreferredRefreshRate(DisplayRefreshRatePreference.POWER_SAVING_60, 120f, 60f, hasActiveMotion = true, sdk = 37), 0.01f)
 
-        assertEquals(1, resolveWindowPreferredDisplayModeId(DisplayRefreshRatePreference.FOLLOW_DISPLAY, highestModeId = 1, capped60ModeId = 2, hasActiveMotion = true, sdk = 37))
+        assertEquals(0, resolveWindowPreferredDisplayModeId(DisplayRefreshRatePreference.FOLLOW_DISPLAY, highestModeId = 1, capped60ModeId = 2, hasActiveMotion = true, sdk = 37))
         assertEquals(0, resolveWindowPreferredDisplayModeId(DisplayRefreshRatePreference.FOLLOW_DISPLAY, highestModeId = 1, capped60ModeId = 2, hasActiveMotion = false, sdk = 37))
         assertEquals(1, resolveWindowPreferredDisplayModeId(DisplayRefreshRatePreference.LOCKED_HIGH, highestModeId = 1, capped60ModeId = 2, hasActiveMotion = false, sdk = 37))
         assertEquals(2, resolveWindowPreferredDisplayModeId(DisplayRefreshRatePreference.POWER_SAVING_60, highestModeId = 1, capped60ModeId = 2, hasActiveMotion = true, sdk = 37))
 
-        assertEquals(false, resolveFrameRatePowerSavingsBalanced(DisplayRefreshRatePreference.FOLLOW_DISPLAY, hasActiveMotion = true))
+        assertEquals(true, resolveFrameRatePowerSavingsBalanced(DisplayRefreshRatePreference.FOLLOW_DISPLAY, hasActiveMotion = true))
         assertEquals(true, resolveFrameRatePowerSavingsBalanced(DisplayRefreshRatePreference.FOLLOW_DISPLAY, hasActiveMotion = false))
         assertEquals(false, resolveFrameRatePowerSavingsBalanced(DisplayRefreshRatePreference.LOCKED_HIGH, hasActiveMotion = false))
         assertEquals(true, resolveFrameRatePowerSavingsBalanced(DisplayRefreshRatePreference.POWER_SAVING_60, hasActiveMotion = true))
@@ -64,15 +66,38 @@ class DisplayRefreshRatePreferenceTest {
         assertEquals(true, resolveFrameRateBoostOnTouchEnabled(DisplayRefreshRatePreference.LOCKED_HIGH))
         assertEquals(false, resolveFrameRateBoostOnTouchEnabled(DisplayRefreshRatePreference.POWER_SAVING_60))
 
-        // View frame rate uses explicit 120f (not 90Hz category) when active or locked high, 60f in power saving.
+        // View and Compose modifier frame rates use explicit 120f when active or locked high,
+        // and release cleanly to DEFAULT / 0f when idle without mutating the modifier NodeChain.
         assertEquals(120f, resolveViewRequestedFrameRate(DisplayRefreshRatePreference.FOLLOW_DISPLAY, 120f, moving = true, defaultCategory = -1f, highCategory = -4f), 0.01f)
         assertEquals(-1f, resolveViewRequestedFrameRate(DisplayRefreshRatePreference.FOLLOW_DISPLAY, 120f, moving = false, defaultCategory = -1f, highCategory = -4f), 0.01f)
         assertEquals(120f, resolveViewRequestedFrameRate(DisplayRefreshRatePreference.LOCKED_HIGH, 120f, moving = false, defaultCategory = -1f, highCategory = -4f), 0.01f)
         assertEquals(60f, resolveViewRequestedFrameRate(DisplayRefreshRatePreference.POWER_SAVING_60, 120f, moving = true, defaultCategory = -1f, highCategory = -4f), 0.01f)
 
+        assertEquals(120f, resolveMotionModifierFrameRate(DisplayRefreshRatePreference.FOLLOW_DISPLAY, held = true, highestRefreshRateHz = 120f), 0.01f)
+        assertEquals(0f, resolveMotionModifierFrameRate(DisplayRefreshRatePreference.FOLLOW_DISPLAY, held = false, highestRefreshRateHz = 120f), 0.01f)
+        assertEquals(120f, resolveMotionModifierFrameRate(DisplayRefreshRatePreference.LOCKED_HIGH, held = false, highestRefreshRateHz = 120f), 0.01f)
+        assertEquals(0f, resolveMotionModifierFrameRate(DisplayRefreshRatePreference.POWER_SAVING_60, held = true, highestRefreshRateHz = 120f), 0.01f)
+
         // API 34 and below keep native 120Hz in both dynamic and locked high, 60Hz in power saving.
         assertEquals(120f, resolveWindowPreferredRefreshRate(DisplayRefreshRatePreference.FOLLOW_DISPLAY, 120f, 60f, hasActiveMotion = false, sdk = 34), 0.01f)
         assertEquals(60f, resolveWindowPreferredRefreshRate(DisplayRefreshRatePreference.POWER_SAVING_60, 120f, 60f, hasActiveMotion = true, sdk = 34), 0.01f)
+    }
+
+    @Test fun edgeBounceRespondsToBothDirectionsOnZeroScrollRangeFreshPages() {
+        val bounce = HomeEdgeBounceState(limitPx = 108f)
+        bounce.pointerDown()
+        val downUsed = bounce.onPostScroll(deltaY = 60f, userInput = true, atTop = true, atBottom = true)
+        assertEquals(60f, downUsed, 0.01f)
+        org.junit.Assert.assertTrue(bounce.displacementPx > 0f)
+        val reversed = bounce.consumeReverse(deltaY = -80f)
+        assertEquals(-60f, reversed, 0.01f)
+        assertEquals(0f, bounce.displacementPx, 0.01f)
+        val upUsed = bounce.onPostScroll(deltaY = -40f, userInput = true, atTop = true, atBottom = true)
+        assertEquals(-40f, upUsed, 0.01f)
+        org.junit.Assert.assertTrue(bounce.displacementPx < 0f)
+        val token = bounce.beginReturn(remainingVelocity = 0f, motionEnabled = true)
+        bounce.step(seconds = 1.0, token = token)
+        assertEquals(0f, bounce.displacementPx, 0.01f)
     }
 
     @Test fun refreshRatePreferencePersistsSafelyAndLivesInAppearanceSettings() = runBlocking {

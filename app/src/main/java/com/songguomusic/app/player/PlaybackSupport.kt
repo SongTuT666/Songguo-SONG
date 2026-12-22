@@ -37,6 +37,8 @@ import com.songguomusic.app.BuildConfig
 import com.songguomusic.app.data.model.MusicSource
 import com.songguomusic.app.data.model.Song
 import com.songguomusic.app.data.model.QishuiPlaybackSession
+import com.songguomusic.app.data.model.actualAudioSource
+import com.songguomusic.app.data.model.isUsingAlternateAudioSource
 import com.songguomusic.app.data.model.hasPlatformFavoriteKey
 import com.songguomusic.app.data.model.isQishuiCatalogId
 import com.songguomusic.app.data.model.platformRowKey
@@ -518,9 +520,19 @@ internal fun queuePlaybackUnavailableReason(song: Song, conflictingQishuiSource:
     if (conflictingQishuiSource) "歌曲来源与已保存的汽水歌单不一致，请从歌曲原音源重新选择"
     else QishuiSongProvider.playbackUnavailableReason(song)
 
+internal fun Song.isOfflineCachedPlaybackStream(): Boolean =
+    remoteStreamUrl?.startsWith("$OFFLINE_CACHE_URI_SCHEME://") == true &&
+        isAudioDiskCacheKey(platformData[PLAYBACK_OFFLINE_CACHE_KEY])
+
+internal fun Song.isLocalOrOfflineCachedPlayback(): Boolean =
+    isLocal || isOfflineCachedPlaybackStream() ||
+        (isUsingAlternateAudioSource && actualAudioSource == MusicSource.LOCAL)
+
 /** Keep the saved occurrence and position. A named Qishui playlist cannot authenticate another source's audio. */
 internal fun Song.restoredQueueMetadata(playlistKey: String? = null): Song =
-    if (source == MusicSource.QQ || source == MusicSource.QISHUI || conflictsWithQishuiPlaylist(playlistKey)) {
+    if (isOfflineCachedPlaybackStream() && !conflictsWithQishuiPlaylist(playlistKey)) {
+        this
+    } else if (source == MusicSource.QQ || source == MusicSource.QISHUI || conflictsWithQishuiPlaylist(playlistKey)) {
         withoutAccountPlaybackResolution().copy(remoteHeaders = emptyMap(), externalPlaybackUri = null)
     } else this
 
@@ -568,9 +580,21 @@ internal fun inAppQueueSelection(
     } to newIndex
 }
 
+internal fun Song.hasAuthorizedStreamUrl(): Boolean {
+    val raw = remoteStreamUrl ?: return false
+    if (raw.toHttpUrlOrNull() != null) return true
+    if (raw.startsWith("$OFFLINE_CACHE_URI_SCHEME://") &&
+        !platformData[PLAYBACK_OFFLINE_CACHE_KEY].isNullOrBlank()
+    ) return true
+    if (isUsingAlternateAudioSource && actualAudioSource == MusicSource.LOCAL &&
+        raw.startsWith("content://")
+    ) return true
+    return false
+}
+
 /** A QQ metadata row without a stream would otherwise fall back to a local MediaStore URI. */
 internal fun authorizedQqQueueSong(row: Song, resolved: Song, queue: List<Song>): Song? =
-    resolved.takeIf { row.source == MusicSource.QQ && it.remoteStreamUrl?.toHttpUrlOrNull() != null }
+    resolved.takeIf { row.source == MusicSource.QQ && it.hasAuthorizedStreamUrl() }
         ?.let { resolvedQueueSong(row, it, queue) }
 
 internal fun PlaybackResolution.qqVipDeniedMetadata(row: Song, queue: List<Song>): Song? {
@@ -1127,15 +1151,18 @@ internal fun playbackMediaSourceFactory(context: Context, clients: SongHttpClien
             val cacheKey = configuration?.customCacheKey?.takeIf(::isAudioDiskCacheKey)
             if (transport == null && cacheKey == null) return defaults.createMediaSource(mediaItem)
 
-            val upstream = if (transport == null) playbackDataSourceFactory(context, clients) else {
+            val httpFactory = if (transport == null) {
+                OkHttpDataSource.Factory(clients.playback)
+            } else {
                 val client = scopedPlaybackRequestClient(clients, transport.headers.keys)
-                DefaultDataSource.Factory(context, OkHttpDataSource.Factory(client)
-                    .setDefaultRequestProperties(transport.headers))
+                OkHttpDataSource.Factory(client).setDefaultRequestProperties(transport.headers)
             }
+            val upstream = if (cacheKey != null) httpFactory else DefaultDataSource.Factory(context, httpFactory)
             transport?.qishuiPlayback?.let {
-                return TransportScopedMediaSource(authorizedQishuiMediaSource(mediaItem, upstream, it), transport)
+                val drmUpstream = DefaultDataSource.Factory(context, httpFactory)
+                return TransportScopedMediaSource(authorizedQishuiMediaSource(mediaItem, drmUpstream, it), transport)
             }
-            val source = if (cacheKey == null) upstream else neighborCachedPlaybackSource(context, cacheKey, upstream)
+            val source = if (cacheKey == null) upstream else neighborCachedPlaybackSource(context, cacheKey, httpFactory)
             val created = ProgressiveMediaSource.Factory(source, extractorsFactory)
                 .setLoadErrorHandlingPolicy(loadErrorPolicy)
                 .createMediaSource(mediaItem)
@@ -1220,15 +1247,21 @@ private val playbackRedirectCodes = setOf(300, 301, 302, 303, 307, 308)
 private fun sameOrigin(first: HttpUrl, second: HttpUrl): Boolean =
     first.scheme == second.scheme && first.host == second.host && first.port == second.port
 
-internal fun pluginStreamMimeType(type: String?): String? = when (type?.lowercase()) {
-    "mp3" -> MimeTypes.AUDIO_MPEG
-    "flac" -> MimeTypes.AUDIO_FLAC
-    "ogg" -> MimeTypes.AUDIO_OGG
-    "wav" -> MimeTypes.AUDIO_WAV
-    "m4a" -> MimeTypes.AUDIO_MP4
-    "aac" -> MimeTypes.AUDIO_AAC
-    "webm" -> MimeTypes.AUDIO_WEBM
-    else -> null
+internal fun pluginStreamMimeType(type: String?): String? {
+    val normalized = type?.trim()?.lowercase()?.takeIf(String::isNotEmpty) ?: return null
+    if (normalized.startsWith("audio/")) {
+        return normalized.substringBefore(';').trim().takeIf { it.length > 6 }
+    }
+    return when (normalized) {
+        "mp3" -> MimeTypes.AUDIO_MPEG
+        "flac" -> MimeTypes.AUDIO_FLAC
+        "ogg" -> MimeTypes.AUDIO_OGG
+        "wav" -> MimeTypes.AUDIO_WAV
+        "m4a" -> MimeTypes.AUDIO_MP4
+        "aac" -> MimeTypes.AUDIO_AAC
+        "webm" -> MimeTypes.AUDIO_WEBM
+        else -> null
+    }
 }
 
 /**

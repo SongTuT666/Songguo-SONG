@@ -701,6 +701,13 @@ private fun RealAudioStreamHeader(
         info.usbBitPerfectActive -> if (glassDark) Color(0xFFFFDE82) else Color(0xFF9E6200)
         else -> if (glassDark) Color(0xFF8DF5C6) else Color(0xFF0F7A4D)
     }
+    val bluetoothAccent = if (glassDark) Color(0xFFAEC8FF) else Color(0xFF2E56B2)
+    val bluetoothPrimary = info.formatBluetoothSummary().orEmpty()
+    val bluetoothSecondary = if (info.bluetoothCodec != null && !info.outputDeviceName.isNullOrBlank()) {
+        info.outputDeviceName
+    } else {
+        ""
+    }
 
     val inputPrimary = buildList {
         info.codecLabel?.let(::add)
@@ -755,12 +762,18 @@ private fun RealAudioStreamHeader(
             horizontalArrangement = Arrangement.SpaceBetween,
         ) {
             Text(
-                text = "真实信号链",
+                text = if (!info.actualAudioSourceLabel.isNullOrBlank()) {
+                    "真实信号链 · ${info.actualAudioSourceLabel}"
+                } else {
+                    "真实信号链"
+                },
                 color = contentTint.copy(alpha = 0.54f),
                 fontSize = 9.5.sp,
                 lineHeight = 11.sp,
                 fontWeight = FontWeight.SemiBold,
                 maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.weight(1f, fill = false),
             )
             val badgeText = when {
                 info.usbBitPerfectActive -> "USB 独占"
@@ -801,6 +814,15 @@ private fun RealAudioStreamHeader(
                 accent = outputAccent,
                 primary = outputPrimary,
                 secondary = outputSecondary,
+                glassDark = glassDark,
+            )
+        }
+        if (bluetoothPrimary.isNotEmpty()) {
+            StreamChainLine(
+                tag = "蓝",
+                accent = bluetoothAccent,
+                primary = bluetoothPrimary,
+                secondary = bluetoothSecondary,
                 glassDark = glassDark,
             )
         }

@@ -145,13 +145,19 @@ import com.songguomusic.app.data.prefs.FUSION_CACHE_LIMITS_MB
 import com.songguomusic.app.data.prefs.MAX_CROSSFADE_DURATION_SECONDS
 import com.songguomusic.app.data.prefs.MIN_CROSSFADE_DURATION_SECONDS
 import com.songguomusic.app.displayMaxRefreshRateHz
+import com.songguomusic.app.player.AUDIO_CACHE_LIMITS_MB
+import com.songguomusic.app.player.AudioOutputDeviceInfo
 import com.songguomusic.app.player.AudiophileAudioSettings
+import com.songguomusic.app.player.DEFAULT_AUDIO_CACHE_LIMIT_MB
 import com.songguomusic.app.player.DesktopLyricsOverlayManager
+import com.songguomusic.app.player.DeviceAcousticProfile
 import com.songguomusic.app.player.FluidLiveUpdateCoordinator
 import com.songguomusic.app.player.LoudnessNormalizationMode
+import com.songguomusic.app.player.OfflineAudioCacheIndex
 import com.songguomusic.app.player.ParametricEqConfig
 import com.songguomusic.app.player.PlayerController
 import com.songguomusic.app.player.RealAudioStreamInfo
+import com.songguomusic.app.player.StorageUsageBreakdown
 import com.songguomusic.app.player.UsbBitPerfectStatus
 import com.songguomusic.app.player.formatAudioDecoderStatus
 import com.songguomusic.app.data.prefs.DEFAULT_NEIGHBOR_PREFETCH_COUNT
@@ -271,11 +277,74 @@ class SettingsViewModel @Inject constructor(
     internal val activeAudioDecoder = playerController.activeAudioDecoder
     internal val realAudioStreamInfo: StateFlow<RealAudioStreamInfo?> = playerController.realAudioStreamInfo
     internal val usbBitPerfectStatus: StateFlow<UsbBitPerfectStatus> = playerController.usbBitPerfectStatus
+    internal val activeAudioOutputDevice: StateFlow<AudioOutputDeviceInfo> = playerController.activeAudioOutputDevice
+    internal val storageUsageBreakdown: StateFlow<StorageUsageBreakdown> = playerController.storageUsageBreakdown
     val isPlaying = playerController.isPlaying
 
     internal val audiophileAudioSettings: StateFlow<AudiophileAudioSettings> =
         settingsRepository.audiophileAudioSettings
             .stateIn(viewModelScope, SharingStarted.Eagerly, AudiophileAudioSettings())
+
+    val deviceAutoProfileEnabled: StateFlow<Boolean> = settingsRepository.deviceAutoProfileEnabled
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000L), true)
+
+    internal val deviceAcousticProfiles: StateFlow<Map<String, DeviceAcousticProfile>> =
+        settingsRepository.deviceAcousticProfiles
+            .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000L), emptyMap())
+
+    val smartSourceFallbackEnabled: StateFlow<Boolean> = settingsRepository.smartSourceFallbackEnabled
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000L), true)
+
+    val smartSourceFallbackOnTrial: StateFlow<Boolean> = settingsRepository.smartSourceFallbackOnTrial
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000L), true)
+
+    val listenAndCacheEnabled: StateFlow<Boolean> = settingsRepository.listenAndCacheEnabled
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000L), true)
+
+    val audioCacheWifiOnly: StateFlow<Boolean> = settingsRepository.audioCacheWifiOnly
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000L), false)
+
+    val audioCacheLimitMb: StateFlow<Int> = settingsRepository.audioCacheLimitMb
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000L), DEFAULT_AUDIO_CACHE_LIMIT_MB)
+
+    fun setDeviceAutoProfileEnabled(enabled: Boolean) {
+        viewModelScope.launch { settingsRepository.setDeviceAutoProfileEnabled(enabled) }
+    }
+
+    internal fun applyDeviceAcousticProfile(profile: DeviceAcousticProfile) {
+        viewModelScope.launch { playerController.applyDeviceAcousticProfile(profile) }
+    }
+
+    fun removeDeviceAcousticProfile(profileKey: String) {
+        viewModelScope.launch { settingsRepository.removeDeviceAcousticProfile(profileKey) }
+    }
+
+    fun refreshAudioOutputDevice() = playerController.refreshAudioOutputDevice()
+
+    fun setSmartSourceFallbackEnabled(enabled: Boolean) {
+        viewModelScope.launch { settingsRepository.setSmartSourceFallbackEnabled(enabled) }
+    }
+
+    fun setSmartSourceFallbackOnTrial(enabled: Boolean) {
+        viewModelScope.launch { settingsRepository.setSmartSourceFallbackOnTrial(enabled) }
+    }
+
+    fun setListenAndCacheEnabled(enabled: Boolean) {
+        viewModelScope.launch { settingsRepository.setListenAndCacheEnabled(enabled) }
+    }
+
+    fun setAudioCacheWifiOnly(enabled: Boolean) {
+        viewModelScope.launch { settingsRepository.setAudioCacheWifiOnly(enabled) }
+    }
+
+    fun setAudioCacheLimitMb(limitMb: Int) {
+        viewModelScope.launch { settingsRepository.setAudioCacheLimitMb(limitMb) }
+    }
+
+    internal suspend fun refreshStorageUsage(): StorageUsageBreakdown = playerController.refreshStorageUsageBreakdown()
+    internal suspend fun clearOfflineAudioCache(): Long = playerController.clearOfflineAudioCache()
+    internal suspend fun clearArtworkDiskCache(): Long = playerController.clearArtworkDiskCache()
+    internal suspend fun clearLyricsAndMetadataDiskCache(): Long = playerController.clearLyricsAndMetadataDiskCache()
 
     internal fun setAudioDecoderPreference(value: AudioDecoderPreference) {
         viewModelScope.launch { settingsRepository.setAudioDecoderPreference(value) }
@@ -503,6 +572,7 @@ internal fun SettingsScreen(
     onScrollAtTopChanged: (Boolean) -> Unit = {},
     topLevelOverviewIdle: MutableState<State<Boolean>?>? = null,
     onOpenWidgetStudio: ((WidgetConfigureKind) -> Unit)? = null,
+    onOpenOfflineCache: (() -> Unit)? = null,
 ) {
     val context = LocalContext.current
     val rootCardSlot = LocalRootCardSlotBridge.current.takeUnless { topLevelPage }
@@ -796,6 +866,7 @@ internal fun SettingsScreen(
                                 subpages = listOf(
                                     SettingsSubpage.PLAYBACK_AUDIO,
                                     SettingsSubpage.PLAYBACK_BEHAVIOR,
+                                    SettingsSubpage.PLAYBACK_CACHE,
                                 ),
                                 glassShape = glassShape,
                                 enabled = detailInteractive,
@@ -887,6 +958,9 @@ internal fun SettingsScreen(
                             val audiophile by viewModel.audiophileAudioSettings.collectAsStateWithLifecycle()
                             val liveStreamInfo by viewModel.realAudioStreamInfo.collectAsStateWithLifecycle()
                             val usbStatus by viewModel.usbBitPerfectStatus.collectAsStateWithLifecycle()
+                            val outputDevice by viewModel.activeAudioOutputDevice.collectAsStateWithLifecycle()
+                            val deviceAutoProfile by viewModel.deviceAutoProfileEnabled.collectAsStateWithLifecycle()
+                            val savedDeviceProfiles by viewModel.deviceAcousticProfiles.collectAsStateWithLifecycle()
                             settingsSection(selectedCategory, "audio-decoder", 12.dp) {
                                 val mode by viewModel.audioDecoderPreference.collectAsStateWithLifecycle()
                                 val decoder by viewModel.activeAudioDecoder.collectAsStateWithLifecycle()
@@ -897,6 +971,7 @@ internal fun SettingsScreen(
                                     listOfNotNull(
                                         info.formatInputSummary(),
                                         info.formatOutputSummary(),
+                                        info.formatBluetoothSummary()?.let { "蓝牙 $it" },
                                     ).joinToString(" → ")
                                 }
                                 val decoderDescription = if (!streamDesc.isNullOrBlank()) {
@@ -985,12 +1060,26 @@ internal fun SettingsScreen(
                                     onSelect = viewModel::setLoudnessNormalizationMode,
                                 )
                             }
+                            settingsSection(selectedCategory, "device-acoustic-profile", 12.dp) {
+                                DeviceAcousticProfileCard(
+                                    activeDevice = outputDevice,
+                                    autoProfileEnabled = deviceAutoProfile,
+                                    savedProfiles = savedDeviceProfiles,
+                                    palette = palette,
+                                    enabled = detailInteractive,
+                                    onToggleAutoProfile = viewModel::setDeviceAutoProfileEnabled,
+                                    onApplyProfile = viewModel::applyDeviceAcousticProfile,
+                                    onDeleteProfile = viewModel::removeDeviceAcousticProfile,
+                                    onRefreshOutputDevice = viewModel::refreshAudioOutputDevice,
+                                )
+                            }
                             settingsSection(selectedCategory, "parametric-eq", 12.dp) {
                                 ParametricEqSettingsCard(
                                     config = audiophile.eqConfig,
                                     palette = palette,
                                     enabled = detailInteractive,
                                     onConfigChange = viewModel::setParametricEqConfig,
+                                    activeDeviceName = outputDevice.displayName,
                                 )
                             }
                             settingsSection(selectedCategory, "auto-adapt-quality", 12.dp) {
@@ -1068,6 +1157,33 @@ internal fun SettingsScreen(
                                     enabled = detailInteractive,
                                 )
                             }
+                            settingsSection(selectedCategory, "smart-source-fallback", 12.dp) {
+                                val smartFallback by viewModel.smartSourceFallbackEnabled.collectAsStateWithLifecycle()
+                                PlaybackSettingSwitch(
+                                    title = "灰歌与不可播曲目自动跨源补全",
+                                    description = "优先从本地曲库与已登录的其他音源匹配同曲播放，保留原歌单与收藏归属",
+                                    checked = smartFallback,
+                                    tag = "settings_smart_source_fallback",
+                                    palette = palette,
+                                    enabled = detailInteractive,
+                                    onChange = viewModel::setSmartSourceFallbackEnabled,
+                                )
+                            }
+                            val smartFallbackActive by viewModel.smartSourceFallbackEnabled.collectAsStateWithLifecycle()
+                            if (smartFallbackActive) {
+                                settingsSection(selectedCategory, "smart-source-fallback-trial", 12.dp) {
+                                    val fallbackOnTrial by viewModel.smartSourceFallbackOnTrial.collectAsStateWithLifecycle()
+                                    PlaybackSettingSwitch(
+                                        title = "30 秒试听片段自动换源播完整版",
+                                        description = "检测到 VIP 30 秒试听时自动尝试使用本地或其他已登录音源播放完整曲目",
+                                        checked = fallbackOnTrial,
+                                        tag = "settings_smart_source_fallback_trial",
+                                        palette = palette,
+                                        enabled = detailInteractive,
+                                        onChange = viewModel::setSmartSourceFallbackOnTrial,
+                                    )
+                                }
+                            }
                             settingsSection(selectedCategory, "auto-skip-unavailable-songs", 0.dp) {
                                 val autoSkipUnavailableSongs by viewModel.autoSkipUnavailableSongs.collectAsStateWithLifecycle()
                                 PlaybackSettingSwitch(
@@ -1076,6 +1192,64 @@ internal fun SettingsScreen(
                                     tag = "settings_auto_skip_unavailable_songs",
                                     palette = palette,
                                     onChange = viewModel::setAutoSkipUnavailableSongs,
+                                )
+                            }
+                        }
+                        SettingsSubpage.PLAYBACK_CACHE -> {
+                            SettingsSubgroupHeader("边听边存", first = true)
+                            val listenCacheOn by viewModel.listenAndCacheEnabled.collectAsStateWithLifecycle()
+                            val wifiOnly by viewModel.audioCacheWifiOnly.collectAsStateWithLifecycle()
+                            val cacheLimitMb by viewModel.audioCacheLimitMb.collectAsStateWithLifecycle()
+                            val usage by viewModel.storageUsageBreakdown.collectAsStateWithLifecycle()
+                            settingsSection(selectedCategory, "audio-cache-enabled", 12.dp) {
+                                PlaybackSettingSwitch(
+                                    title = "边听边存（整曲离线缓存）",
+                                    description = "在线播放时自动写入本地缓存，切歌回听或地铁/飞行模式断网时直接离线播放",
+                                    checked = listenCacheOn,
+                                    tag = "settings_listen_and_cache",
+                                    palette = palette,
+                                    enabled = detailInteractive,
+                                    onChange = viewModel::setListenAndCacheEnabled,
+                                )
+                            }
+                            if (listenCacheOn) {
+                                settingsSection(selectedCategory, "audio-cache-wifi-only", 12.dp) {
+                                    PlaybackSettingSwitch(
+                                        title = "仅 Wi-Fi 下写入音频缓存",
+                                        description = "移动网络播放时仍优先读取已有本地缓存，不额外写入新文件",
+                                        checked = wifiOnly,
+                                        tag = "settings_audio_cache_wifi_only",
+                                        palette = palette,
+                                        enabled = detailInteractive,
+                                        onChange = viewModel::setAudioCacheWifiOnly,
+                                    )
+                                }
+                            }
+                            settingsSection(selectedCategory, "audio-cache-limit", 12.dp) {
+                                PlaybackChoiceSetting(
+                                    title = "离线音频缓存上限",
+                                    tag = "settings_audio_cache_limit",
+                                    value = cacheLimitMb,
+                                    options = AUDIO_CACHE_LIMITS_MB,
+                                    label = OfflineAudioCacheIndex::formatAudioCacheLimitLabel,
+                                    optionId = Int::toString,
+                                    description = "超出上限时按最近最少播放自动清理旧缓存",
+                                    enabled = detailInteractive,
+                                    onSelect = viewModel::setAudioCacheLimitMb,
+                                )
+                            }
+                            SettingsSubgroupHeader("离线曲库与存储管理")
+                            settingsSection(selectedCategory, "audio-cache-storage", 0.dp) {
+                                OfflineCacheStorageCard(
+                                    usage = usage,
+                                    palette = palette,
+                                    enabled = detailInteractive,
+                                    onRefreshUsage = viewModel::refreshStorageUsage,
+                                    onOpenOfflineCache = onOpenOfflineCache,
+                                    onClearAudioCache = viewModel::clearOfflineAudioCache,
+                                    onClearFusionCache = viewModel::clearFusionCache,
+                                    onClearArtworkCache = viewModel::clearArtworkDiskCache,
+                                    onClearLyricsMetadataCache = viewModel::clearLyricsAndMetadataDiskCache,
                                 )
                             }
                         }
@@ -1315,6 +1489,13 @@ private fun SettingsTopLevelFrame(
         } catch (_: CancellationException) {
             expansion.cancelBackPreview()
         }
+    }
+    val rootBodyActivity = com.songguomusic.app.ui.components.LocalRootBodyActivityTracker.current
+    DisposableEffect(rootBodyActivity, pageScroll) {
+        val unregister = rootBodyActivity?.registerBusySource {
+            pageScroll.isScrollInProgress || expansion.progress > 0.001f
+        }
+        onDispose { unregister?.invoke() }
     }
     CompositionLocalProvider(LocalRootCardSlotBridge provides null, LocalGlassPanelMotion provides null,
         LocalGlassDarkInk provides true, LocalPlaybackGlassOptics provides false) {

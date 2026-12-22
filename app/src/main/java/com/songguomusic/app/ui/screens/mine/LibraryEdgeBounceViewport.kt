@@ -63,7 +63,6 @@ internal fun LibraryEdgeBounceViewport(
     val currentEnabled = rememberUpdatedState(enabled)
     val motion = rememberUpdatedState(LocalSongMotion.current)
     var heightPx by remember { mutableFloatStateOf(0f) }
-    val canScroll = state.canScrollBackward || state.canScrollForward
 
     fun motionAllowed(): Boolean = currentEnabled.value &&
         motion.value.spatialMotionEnabled && motion.value.manualDurationScale > 0f
@@ -106,8 +105,7 @@ internal fun LibraryEdgeBounceViewport(
             }
 
             override fun onPostScroll(consumed: Offset, available: Offset, source: NestedScrollSource): Offset {
-                if (!motionAllowed() || heightPx <= 0f ||
-                    !state.canScrollBackward && !state.canScrollForward) return Offset.Zero
+                if (!motionAllowed() || heightPx <= 0f) return Offset.Zero
                 val atTop = !state.canScrollBackward
                 val atBottom = !state.canScrollForward
                 val edge = available.y > .5f && atTop || available.y < -.5f && atBottom
@@ -139,8 +137,8 @@ internal fun LibraryEdgeBounceViewport(
         }
     }
 
-    LaunchedEffect(bounce, enabled, canScroll, motion.value.spatialMotionEnabled, motion.value.manualDurationScale) {
-        if (!motionAllowed() || !canScroll) {
+    LaunchedEffect(bounce, enabled, motion.value.spatialMotionEnabled, motion.value.manualDurationScale) {
+        if (!motionAllowed()) {
             cancelJob()
             bounce.reset()
         }

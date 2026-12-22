@@ -29,38 +29,42 @@ import kotlin.math.tanh
  * [isActive] returns false and buffers pass through untouched with zero allocations.
  */
 internal class ParametricEqDsp {
-    private val bandCount = PARAMETRIC_EQ_BAND_FREQUENCIES_HZ.size
-    private val b0 = FloatArray(bandCount) { 1f }
-    private val b1 = FloatArray(bandCount)
-    private val b2 = FloatArray(bandCount)
-    private val a1 = FloatArray(bandCount)
-    private val a2 = FloatArray(bandCount)
-    private val bandActive = BooleanArray(bandCount)
+    private var bandCount = PARAMETRIC_EQ_BAND_FREQUENCIES_HZ.size
+    private var b0 = DoubleArray(bandCount) { 1.0 }
+    private var b1 = DoubleArray(bandCount)
+    private var b2 = DoubleArray(bandCount)
+    private var a1 = DoubleArray(bandCount)
+    private var a2 = DoubleArray(bandCount)
+    private var bandActive = BooleanArray(bandCount)
+    private var lastFilterTopologyKey: Long = 0L
 
-    // Up to 8 channels * 10 bands TDF-II state
+    // Up to 8 channels * bandCount TDF-II Double state (prevents Float32 pole truncation at 384 kHz)
     private var maxChannels = 2
-    private var z1 = FloatArray(bandCount * 2)
-    private var z2 = FloatArray(bandCount * 2)
+    private var z1 = DoubleArray(bandCount * 2)
+    private var z2 = DoubleArray(bandCount * 2)
 
     private var sampleRate = 48_000
     private var channels = 2
+    private var unsupportedChannelCount = false
     private var config = ParametricEqConfig()
-    private var loudnessMode = LoudnessNormalizationMode.OFF
-    private var replayGainDb: Float? = null
-    private var replayGainPeak: Float? = null
+    @Volatile private var loudnessMode = LoudnessNormalizationMode.OFF
+    @Volatile private var replayGainDb: Float? = null
+    @Volatile private var replayGainPeak: Float? = null
 
     private var preampLinear = 1f
     private var smoothedGain = 1f
     private var smoothedRmsSq = TARGET_RMS_SQ
-    private var levelerLinear = 1f
+    @Volatile private var levelerLinear = 1f
     private var ditherState: Int = 0x5A17_9C3B
 
     private var outputBuffer: ByteBuffer = ByteBuffer.allocateDirect(0).order(ByteOrder.nativeOrder())
 
     val isActive: Boolean
-        get() = config.hasNonZeroGain ||
-            (loudnessMode == LoudnessNormalizationMode.REPLAY_GAIN && replayGainDb != null) ||
-            loudnessMode == LoudnessNormalizationMode.SMART_LEVELER
+        get() = !unsupportedChannelCount && (
+            config.hasNonZeroGain ||
+                (loudnessMode == LoudnessNormalizationMode.REPLAY_GAIN && replayGainDb != null) ||
+                loudnessMode == LoudnessNormalizationMode.SMART_LEVELER
+            )
 
     val activeReplayGainDb: Float?
         get() = when (loudnessMode) {
@@ -71,14 +75,15 @@ internal class ParametricEqDsp {
 
     fun configure(sampleRateHz: Int, channelCount: Int) {
         val safeRate = sampleRateHz.coerceIn(8_000, 384_000)
+        unsupportedChannelCount = channelCount !in 1..8
         val safeChannels = channelCount.coerceIn(1, 8)
         val changed = safeRate != sampleRate || safeChannels != channels
         sampleRate = safeRate
         channels = safeChannels
         if (safeChannels > maxChannels) {
             maxChannels = safeChannels
-            z1 = FloatArray(bandCount * maxChannels)
-            z2 = FloatArray(bandCount * maxChannels)
+            z1 = DoubleArray(bandCount * maxChannels)
+            z2 = DoubleArray(bandCount * maxChannels)
         } else if (changed) {
             resetFilterState()
         }
@@ -103,52 +108,81 @@ internal class ParametricEqDsp {
     }
 
     fun resetForNewTrack() {
-        resetFilterState()
         replayGainDb = null
         replayGainPeak = null
+        resetPlaybackStateForNewTrack()
+    }
+
+    /** Playback-thread-only reset preserving any ReplayGain tags already parsed for the incoming track. */
+    fun resetPlaybackStateForNewTrack() {
+        resetFilterState()
         smoothedRmsSq = TARGET_RMS_SQ
         levelerLinear = 1f
         smoothedGain = targetCombinedGain()
     }
 
     fun resetFilterState() {
-        z1.fill(0f)
-        z2.fill(0f)
+        z1.fill(0.0)
+        z2.fill(0.0)
+    }
+
+    private fun ensureBandCapacity(targetBandCount: Int) {
+        val safeBands = targetBandCount.coerceIn(1, MAX_CUSTOM_PARAMETRIC_BANDS)
+        if (safeBands == bandCount && z1.size >= safeBands * maxChannels) return
+        bandCount = safeBands
+        b0 = DoubleArray(bandCount) { 1.0 }
+        b1 = DoubleArray(bandCount)
+        b2 = DoubleArray(bandCount)
+        a1 = DoubleArray(bandCount)
+        a2 = DoubleArray(bandCount)
+        bandActive = BooleanArray(bandCount)
+        z1 = DoubleArray(bandCount * maxChannels)
+        z2 = DoubleArray(bandCount * maxChannels)
     }
 
     private fun recomputeCoefficients() {
-        val gains = config.sanitizedGains
         preampLinear = if (config.hasNonZeroGain) dbToLinear(config.autoPreampDb) else 1f
         val sr = sampleRate.toDouble()
+        val customBands = if (config.enabled) config.effectiveParametricBands else emptyList()
+        val activeSpecs = if (customBands.isNotEmpty()) {
+            customBands
+        } else {
+            val gains = config.sanitizedGains
+            List(PARAMETRIC_EQ_BAND_FREQUENCIES_HZ.size) { idx ->
+                ParametricEqBand(
+                    type = EqFilterType.PEAKING,
+                    freqHz = PARAMETRIC_EQ_BAND_FREQUENCIES_HZ[idx].toFloat(),
+                    gainDb = if (config.enabled) gains[idx] else 0f,
+                    q = 1.41421356f,
+                    enabled = config.enabled,
+                )
+            }
+        }
+        var topologyKey = activeSpecs.size.toLong()
+        for (spec in activeSpecs) {
+            topologyKey = topologyKey * 31L + spec.type.ordinal
+            topologyKey = topologyKey * 31L + (spec.sanitizedFreqHz * 10f).roundToInt()
+        }
+        val topologyChanged = lastFilterTopologyKey != 0L && topologyKey != lastFilterTopologyKey
+        lastFilterTopologyKey = topologyKey
+        ensureBandCapacity(activeSpecs.size)
+        if (topologyChanged) {
+            resetFilterState()
+        }
         for (band in 0 until bandCount) {
-            val gainDb = if (config.enabled) gains[band] else 0f
-            val freq = PARAMETRIC_EQ_BAND_FREQUENCIES_HZ[band].toDouble()
-            if (abs(gainDb) < 0.05f || freq >= sr * 0.48) {
+            val spec = activeSpecs.getOrNull(band)
+            val coeffs = spec?.let { AutoEqParser.computeRbjBiquad(it, sr) }
+            if (coeffs == null) {
                 bandActive[band] = false
-                b0[band] = 1f; b1[band] = 0f; b2[band] = 0f; a1[band] = 0f; a2[band] = 0f
+                b0[band] = 1.0; b1[band] = 0.0; b2[band] = 0.0; a1[band] = 0.0; a2[band] = 0.0
                 continue
             }
             bandActive[band] = true
-            // Classic Robert Bristow-Johnson (RBJ) Audio EQ Cookbook peaking filter, Q = 1.414 (1 octave)
-            val a = 10.0.pow(gainDb / 40.0)
-            val w0 = 2.0 * PI * freq / sr
-            val cosW0 = cos(w0)
-            val sinW0 = sin(w0)
-            val q = 1.4142135623730951
-            val alpha = sinW0 / (2.0 * q)
-
-            val rawB0 = 1.0 + alpha * a
-            val rawB1 = -2.0 * cosW0
-            val rawB2 = 1.0 - alpha * a
-            val rawA0 = 1.0 + alpha / a
-            val rawA1 = -2.0 * cosW0
-            val rawA2 = 1.0 - alpha / a
-
-            b0[band] = (rawB0 / rawA0).toFloat()
-            b1[band] = (rawB1 / rawA0).toFloat()
-            b2[band] = (rawB2 / rawA0).toFloat()
-            a1[band] = (rawA1 / rawA0).toFloat()
-            a2[band] = (rawA2 / rawA0).toFloat()
+            b0[band] = coeffs.b0
+            b1[band] = coeffs.b1
+            b2[band] = coeffs.b2
+            a1[band] = coeffs.a1
+            a2[band] = coeffs.a2
         }
     }
 
@@ -247,15 +281,24 @@ internal class ParametricEqDsp {
             for (ch in 0 until channels) {
                 var s = readSample(input, frameOffset + ch * bps, encoding) * currentGain
                 if (applyEq) {
+                    var sd = s.toDouble()
                     val chBase = ch * bandCount
                     for (band in 0 until bandCount) {
                         if (!bandActive[band]) continue
                         val stateIdx = chBase + band
-                        val y = b0[band] * s + z1[stateIdx]
-                        z1[stateIdx] = b1[band] * s - a1[band] * y + z2[stateIdx]
-                        z2[stateIdx] = b2[band] * s - a2[band] * y
-                        s = y
+                        val y = b0[band] * sd + z1[stateIdx]
+                        val nextZ1 = b1[band] * sd - a1[band] * y + z2[stateIdx]
+                        val nextZ2 = b2[band] * sd - a2[band] * y
+                        if (y.isFinite() && nextZ1.isFinite() && nextZ2.isFinite()) {
+                            z1[stateIdx] = nextZ1
+                            z2[stateIdx] = nextZ2
+                            sd = y
+                        } else {
+                            z1[stateIdx] = 0.0
+                            z2[stateIdx] = 0.0
+                        }
                     }
+                    s = sd.toFloat()
                 }
                 // Soft-knee safety limiter above -1.0 dBFS (0.891) smoothly asymptotic to -0.3 dBFS (0.966)
                 val mag = abs(s)

@@ -2,6 +2,7 @@ package com.songguomusic.app.player
 
 import android.Manifest
 import android.annotation.SuppressLint
+import android.app.KeyguardManager
 import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
@@ -442,17 +443,24 @@ class DesktopLyricsOverlayManager @Inject constructor(
         }
     }
 
+    private fun isDeviceKeyguardLocked(): Boolean = runCatching {
+        context.getSystemService(KeyguardManager::class.java)?.isKeyguardLocked == true
+    }.getOrDefault(false)
+
     private val screenReceiver = object : BroadcastReceiver() {
         override fun onReceive(ctx: Context?, intent: Intent?) {
             when (intent?.action) {
                 Intent.ACTION_SCREEN_OFF -> {
                     screenInteractive = false
                     stopChoreographerAndClockLease()
+                    reconcileOverlayPresence(updateY = false)
                 }
                 Intent.ACTION_SCREEN_ON, Intent.ACTION_USER_PRESENT -> {
-                    screenInteractive = true
+                    screenInteractive = runCatching {
+                        context.getSystemService(PowerManager::class.java)?.isInteractive != false
+                    }.getOrDefault(true)
                     lyricClock.reset()
-                    refreshOverlayState()
+                    reconcileOverlayPresence(updateY = false)
                 }
             }
         }
@@ -460,7 +468,18 @@ class DesktopLyricsOverlayManager @Inject constructor(
 
     /** Starts lightweight observation of [SettingsRepository.desktopLyricsConfig] once per process. */
     fun ensureStarted() {
-        if (!started.compareAndSet(false, true)) return
+        if (!started.compareAndSet(false, true)) {
+            // PlaybackService may have been destroyed while paused and later recreated in the
+            // same process; ensure the active pipeline and lock notification revive cleanly.
+            mainHandler.post {
+                if (currentConfig.enabled && DesktopLyricsPermissions.canDrawOverlays(context)) {
+                    startActivePipelineIfNeeded()
+                    reconcileOverlayPresence(updateY = false)
+                    if (currentConfig.locked) postLockNotification()
+                }
+            }
+            return
+        }
         screenInteractive = runCatching {
             context.getSystemService(PowerManager::class.java)?.isInteractive != false
         }.getOrDefault(true)
@@ -544,9 +563,14 @@ class DesktopLyricsOverlayManager @Inject constructor(
     }
 
     private fun reconcileOverlayPresence(updateY: Boolean = false) {
-        val visible = shouldDisplayDesktopLyricsOverlay(
+        val canDraw = DesktopLyricsPermissions.canDrawOverlays(context)
+        if (currentConfig.enabled && canDraw) {
+            startActivePipelineIfNeeded()
+        }
+        val lockedOrScreenOff = !settingsPreviewActive && (!screenInteractive || isDeviceKeyguardLocked())
+        val visible = !lockedOrScreenOff && shouldDisplayDesktopLyricsOverlay(
             enabled = currentConfig.enabled,
-            canDrawOverlays = DesktopLyricsPermissions.canDrawOverlays(context),
+            canDrawOverlays = canDraw,
             pausedHidden = pausedHidden,
             appInForeground = appInForeground,
             settingsPreviewActive = settingsPreviewActive,
@@ -973,7 +997,7 @@ class DesktopLyricsOverlayManager @Inject constructor(
             song.displayArtist.isNotBlank() -> "${song.title} - ${song.displayArtist}"
             else -> song.title
         }
-        val shouldTick = currentPlaying && screenInteractive && !pausedHidden
+        val shouldTick = currentPlaying && screenInteractive && !isDeviceKeyguardLocked() && !pausedHidden
         view.updateLyricsSource(
             lines = currentNormalizedLines,
             offsetMs = currentOffsetMs,
@@ -1020,13 +1044,25 @@ class DesktopLyricsOverlayManager @Inject constructor(
                 rawPositionMs = clockSample.positionMs,
                 isPlaying = clockSample.isActuallyPlaying,
                 playbackSpeed = clockSample.playbackSpeed,
+                isBuffering = clockSample.isBuffering,
+                seekRevision = clockSample.seekRevision,
             )
         } else {
             val active = ctrl.activePlayerOrNull()
             val rawPos = active?.currentPosition?.coerceAtLeast(0L) ?: ctrl.positionMs.value.coerceAtLeast(0L)
             val playingNow = active?.isPlaying == true
+            val bufferingNow = active?.playWhenReady == true &&
+                active.playbackState == androidx.media3.common.Player.STATE_BUFFERING &&
+                active.playerError == null
             val speed = active?.playbackParameters?.speed ?: 1f
-            lyricClock.sample(frameNanos, rawPos, playingNow, speed)
+            lyricClock.sample(
+                frameNanos = frameNanos,
+                rawPositionMs = rawPos,
+                isPlaying = playingNow,
+                playbackSpeed = speed,
+                isBuffering = bufferingNow,
+                seekRevision = ctrl.lyricClockSeekRevision,
+            )
         }
         return sampled
     }
@@ -1459,14 +1495,14 @@ private class DesktopLyricsOverlayView(
         playing: Boolean,
         exactPositionMs: Double,
     ) {
-        val hadTranslation = this.lines.any { !it.translation.isNullOrBlank() }
+        val hadSubtitle = songHasAnyTranslation()
         this.lines = lines
         this.offsetMs = offsetMs
         this.fallbackText = fallbackText
         this.playing = playing
         this.exactPositionMs = exactPositionMs
-        val hasTranslationNow = lines.any { !it.translation.isNullOrBlank() }
-        if (hadTranslation != hasTranslationNow) {
+        val hasSubtitleNow = songHasAnyTranslation()
+        if (hadSubtitle != hasSubtitleNow) {
             requestLayout()
         }
         invalidate()

@@ -1,442 +1,78 @@
 package com.songguomusic.app.ui.screens.player
 
-import com.songguomusic.app.ui.components.ProvideGlassArtworkBackdrop
-import com.songguomusic.app.ui.components.onboardingAnchor
-import com.songguomusic.app.ui.components.demoLiquidGlass
-import com.songguomusic.app.ui.QueueSongFavorite
-import com.songguomusic.app.ui.components.SoftLiquidFavoriteButton
-import com.songguomusic.app.ui.components.demoGlassForegroundColor
-import com.songguomusic.app.ui.glass.*
-import com.songguomusic.app.ui.components.LocalLiquidGlassMaterialMode
-import com.songguomusic.app.ui.components.LocalPlaybackLight
-import com.songguomusic.app.ui.components.PlaybackProgressBrushCache
-import com.songguomusic.app.ui.components.drawPlaybackProgress
-import com.songguomusic.app.ui.components.PlaybackMetadataLabel
-import com.songguomusic.app.ui.components.PlaybackMusicSourceMark
-import com.songguomusic.app.ui.components.CustomPageBackgroundImage
-import com.songguomusic.app.ui.components.LocalCustomPageBackground
-import com.songguomusic.app.ui.components.pageSceneBackground
-import com.songguomusic.app.ui.components.LocalArtworkDiffusion
-import com.songguomusic.app.ui.motion.PlaybackMetadataValue
-import com.songguomusic.app.ui.motion.rememberPlaybackMetadata
-
 import androidx.activity.compose.BackHandler
-import androidx.compose.animation.AnimatedContent
-import androidx.compose.animation.EnterTransition
-import androidx.compose.animation.ExitTransition
-import androidx.compose.animation.fadeIn
-import androidx.compose.animation.fadeOut
-import androidx.compose.animation.slideInVertically
-import androidx.compose.animation.slideOutVertically
-import androidx.compose.animation.togetherWith
-import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.animateFloat
-import androidx.compose.animation.core.animateFloatAsState
-import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.updateTransition
-import androidx.compose.foundation.Canvas
-import androidx.compose.foundation.background
-import androidx.compose.foundation.clickable
-import androidx.compose.foundation.gestures.awaitEachGesture
-import androidx.compose.foundation.gestures.awaitFirstDown
-import androidx.compose.foundation.gestures.detectDragGestures
-import androidx.compose.foundation.gestures.detectTapGestures
-import androidx.compose.foundation.shape.CircleShape
-import androidx.compose.foundation.interaction.MutableInteractionSource
-import androidx.compose.foundation.layout.Arrangement
-import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
-import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.navigationBarsPadding
-import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
-import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
-import androidx.compose.foundation.layout.width
-import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.filled.Add
-import androidx.compose.material.icons.filled.Close
-import androidx.compose.material.icons.filled.Lyrics
-import androidx.compose.material.icons.filled.Timer
-import androidx.compose.material.icons.filled.Tune
-import androidx.compose.material.icons.filled.ChatBubbleOutline
-import androidx.compose.material.icons.rounded.MoreHoriz
-import com.songguomusic.app.ui.components.GlassDropdownMenuItem as DropdownMenuItem
-import androidx.compose.material3.Icon
-import com.songguomusic.app.ui.components.GlassIconButton as IconButton
-import androidx.compose.material3.MaterialTheme
-import com.songguomusic.app.ui.theme.SongText as Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
-import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
-import androidx.compose.runtime.SideEffect
-import androidx.compose.runtime.State
 import androidx.compose.runtime.MutableState
-import androidx.compose.runtime.derivedStateOf
+import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.key
-import androidx.compose.runtime.mutableDoubleStateOf
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
-import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
-import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
-import androidx.compose.runtime.structuralEqualityPolicy
-import androidx.compose.runtime.withFrameNanos
-import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.draw.drawBehind
-import androidx.compose.ui.draw.drawWithCache
-import androidx.compose.ui.draw.drawWithContent
-import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
-import androidx.compose.ui.geometry.Size
-import androidx.compose.ui.graphics.Brush
-import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.graphics.drawscope.DrawScope
-import androidx.compose.ui.graphics.drawscope.Stroke
-import androidx.compose.ui.graphics.drawscope.clipRect
-import androidx.compose.ui.graphics.drawscope.translate
-import androidx.compose.ui.graphics.toArgb
-import androidx.compose.ui.semantics.semantics
-import androidx.compose.ui.semantics.contentDescription
-import androidx.compose.ui.semantics.progressBarRangeInfo
-import androidx.compose.ui.semantics.setProgress
-import com.songguomusic.app.ui.motion.NowPlayingArtworkIdentity
-import com.songguomusic.app.ui.motion.NowPlayingArtworkIdentityKey
 import androidx.compose.ui.graphics.graphicsLayer
-import androidx.compose.ui.input.pointer.PointerEventPass
-import androidx.compose.ui.input.pointer.pointerInput
-import androidx.compose.ui.platform.testTag
-import androidx.compose.ui.input.pointer.util.VelocityTracker
+import androidx.compose.ui.graphics.toArgb
 import androidx.compose.ui.layout.LayoutCoordinates
 import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.layout.onSizeChanged
-import androidx.compose.ui.hapticfeedback.HapticFeedbackType
-import androidx.compose.ui.platform.LocalContext
-import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalConfiguration
-import androidx.compose.ui.platform.LocalHapticFeedback
-import androidx.compose.ui.res.stringResource
-import androidx.compose.ui.text.font.FontWeight
-import androidx.compose.ui.text.style.TextOverflow
-import androidx.compose.ui.unit.Dp
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
-import androidx.compose.ui.unit.sp
 import androidx.hilt.navigation.compose.hiltViewModel
-import androidx.lifecycle.Lifecycle
-import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
-import androidx.lifecycle.compose.currentStateAsState
-import androidx.lifecycle.repeatOnLifecycle
-import com.songguomusic.app.R
-import com.songguomusic.app.data.model.LyricLine
 import com.songguomusic.app.data.model.MusicSource
-import com.songguomusic.app.data.model.PlaybackQuality
 import com.songguomusic.app.data.model.Song
 import com.songguomusic.app.data.model.platformRowKey
-import com.songguomusic.app.data.model.hasPlaybackQualityAvailability
-import com.songguomusic.app.data.model.availablePlaybackQualities
-import com.songguomusic.app.data.model.entitlementDeniedPlaybackQualities
-import com.songguomusic.app.data.model.playbackQualityCap
-import com.songguomusic.app.data.model.requestedPlaybackQuality
-import com.songguomusic.app.data.model.resolvedPlaybackQuality
-import com.songguomusic.app.data.model.supportsPlaybackQuality
-import com.songguomusic.app.data.model.unavailablePlaybackQualities
-import com.songguomusic.app.player.RealAudioStreamInfo
-import com.songguomusic.app.lyrics.AcousticLyricTimingRefiner
-import com.songguomusic.app.lyrics.CoverSingleLineLyricPreview
-import com.songguomusic.app.lyrics.DesktopLyricsQuickControls
-import com.songguomusic.app.lyrics.LyricMatchControls
-import com.songguomusic.app.lyrics.LyricsStage
-import com.songguomusic.app.lyrics.PlayerTimingControls
-import com.songguomusic.app.lyrics.PlayerLyricBridge
-import com.songguomusic.app.lyrics.BridgeSong
-import com.songguomusic.app.lyrics.PlayerLyricScore
-import com.songguomusic.app.visual.emily.rememberSongVocalCurve
-import com.songguomusic.app.lyrics.alignment.rememberAlignedPage
+import com.songguomusic.app.data.remote.supportsSongComments
 import com.songguomusic.app.lyrics.LyricsStageHeaderHeight
 import com.songguomusic.app.lyrics.LyricsStageTopPadding
-import com.songguomusic.app.lyrics.SmoothLyricClock
-import com.songguomusic.app.lyrics.VocalGuidedWordTiming
-import com.songguomusic.app.player.PlayMode
 import com.songguomusic.app.ui.PlayerViewModel
-import com.songguomusic.app.ui.components.AddToPlaylistDialog
-import com.songguomusic.app.ui.components.CommentListIcon
-import com.songguomusic.app.ui.components.ImmersiveArtworkBackground
-import com.songguomusic.app.ui.components.LiquidGlassDropdownMenu
-import com.songguomusic.app.ui.components.PlayerMenuMaterialMode
-import com.songguomusic.app.ui.components.NeteaseCommentsSheet
-import com.songguomusic.app.data.remote.supportsSongComments
-import com.songguomusic.app.ui.components.AudioStreamSpecChip
-import com.songguomusic.app.ui.components.PlaybackModeIcon
-import com.songguomusic.app.ui.components.PlaybackQualityChip
-import com.songguomusic.app.ui.components.PlaybackQualityMenu
-import com.songguomusic.app.ui.components.localOrPluginStreamBadge
-import com.songguomusic.app.ui.components.QueueListIcon
-import com.songguomusic.app.ui.components.NowPlayingQueueStage
-import com.songguomusic.app.ui.components.QueuePlayerDragHorizontalOutset
-import com.songguomusic.app.ui.components.clipReorderViewport
-import com.songguomusic.app.ui.components.SleepTimerSheet
-import com.songguomusic.app.ui.components.SoftLiquidActiveTint
-import com.songguomusic.app.ui.components.SoftLiquidGlyph
-import com.songguomusic.app.ui.components.SoftLiquidIcon
-import com.songguomusic.app.ui.components.SoftLiquidPearlWhite
-import com.songguomusic.app.ui.components.SongRowMoreGlyph
-import com.songguomusic.app.ui.components.SongVipBadge
+import com.songguomusic.app.ui.components.LocalGlassBackgroundBackdrop
+import com.songguomusic.app.ui.components.LocalPopupCoverBackdrop
+import com.songguomusic.app.ui.components.ProvideGlassArtworkBackdrop
 import com.songguomusic.app.ui.components.deriveBarColor
-import com.songguomusic.app.ui.components.requiresVipBadge
-import com.songguomusic.app.ui.components.songMetadataMarquee
+import com.songguomusic.app.ui.glass.GlassComponent
+import com.songguomusic.app.ui.glass.LocalGlassComponent
+import com.songguomusic.app.ui.motion.LocalPlayerCoverPresentation
 import com.songguomusic.app.ui.motion.LocalSongMotion
 import com.songguomusic.app.ui.motion.LocalSurfaceOwner
 import com.songguomusic.app.ui.motion.LocalSurfaceSource
-import com.songguomusic.app.ui.motion.motionFrameRate
-import com.songguomusic.app.ui.components.LocalGlassBackgroundBackdrop
-import com.songguomusic.app.ui.components.LocalPopupCoverBackdrop
-import com.songguomusic.app.ui.motion.LocalPlayerCoverPresentation
+import com.songguomusic.app.ui.motion.NowPlayingArtworkIdentity
+import com.songguomusic.app.ui.motion.NowPlayingArtworkIdentityKey
 import com.songguomusic.app.ui.motion.immersiveFullControlsAlpha
-import com.songguomusic.app.ui.motion.armSurfaceVisualOnTouch
-import com.songguomusic.app.ui.motion.rememberSurfaceVisual
-import com.songguomusic.app.ui.motion.referenceCardSmoothPhase
-import com.songguomusic.app.ui.motion.surfaceControlSource
-import com.songguomusic.app.ui.motion.surfaceReturnTarget
-import com.songguomusic.app.ui.screens.catalog.catalogArtistLink
-import com.songguomusic.app.ui.components.OfficialTrackMenuItems
-import com.songguomusic.app.ui.screens.catalog.CatalogSongMenuItems
 import com.songguomusic.app.ui.theme.DeepBackground
-import com.songguomusic.app.ui.theme.NeonCyan
-import com.songguomusic.app.util.formatTime
-import kotlinx.coroutines.delay
-import kotlin.math.abs
-
-private enum class PlayerUpperStage {
-    ARTWORK,
-    LYRICS,
-    QUEUE_FROM_ARTWORK,
-    QUEUE_FROM_LYRICS,
-}
-
-private const val LyricsArtworkBlendMillis = 290
-private const val LyricsExitMillis = 135
-private const val ArtworkReturnMillis = 255
-
-/** Draw only the prior diffuse layer over an opaque new background, avoiding a brightness dip. */
-@Composable
-private fun PlayerTrackAmbient() {
-    val next by rememberUpdatedState(LocalArtworkDiffusion.current)
-    val motion = LocalSongMotion.current
-    var current by remember { mutableStateOf(next) }
-    var outgoing by remember { mutableStateOf<android.graphics.Bitmap?>(null) }
-    val fade = remember { Animatable(0f) }
-    // The queue and lyrics share one opaque ambient scene. Finish a visible
-    // pair before taking the latest prepared bitmap during a rapid skip.
-    LaunchedEffect(motion) {
-        if (outgoing != null) {
-            fade.animateTo(0f, motion.optical(390))
-            outgoing = null
-        }
-        androidx.compose.runtime.snapshotFlow { next }.collect { incoming ->
-            if (incoming !== current) {
-                val previous = current.takeIf { motion.animationsEnabled && incoming != null }
-                fade.snapTo(1f)
-                outgoing = previous
-                current = incoming
-                if (previous != null) {
-                    fade.animateTo(0f, motion.optical(390))
-                    outgoing = null
-                }
-            }
-        }
-    }
-    CompositionLocalProvider(LocalArtworkDiffusion provides current) {
-        Box(Modifier.fillMaxSize().pageSceneBackground(null))
-    }
-    outgoing?.let { old ->
-        CompositionLocalProvider(LocalArtworkDiffusion provides old) {
-            Box(Modifier.fillMaxSize().graphicsLayer { alpha = fade.value }.pageSceneBackground(null))
-        }
-    }
-}
-
-/** Both player modes use the same sheet. The outgoing list never reads the next song's clock. */
-private data class PlayerLyricSheet(val songKey: String?, val score: PlayerLyricScore?, val loading: Boolean) {
-    val document get() = score?.source
-    // Presentation-only values, read on exit. Never observe the per-word clock in composition.
-    var lastIndex = -1
-    var lastPositionMs = 0.0
-    var lastCoverLine: com.songguomusic.app.data.model.LyricLine? = null
-}
-
-private class PlayerLyricHandoff(initial: PlayerLyricSheet) {
-    var shown by mutableStateOf(initial)
-    val travel = Animatable(0f)
-
-    val readTravel = { travel.value }
-    fun layer(distance: Dp) = Modifier.graphicsLayer {
-        val phase = travel.value.coerceIn(-1f, 1f)
-        alpha = 1f - phase * phase
-        translationY = distance.toPx() * phase
-    }
-}
-
-@Composable
-private fun rememberPlayerLyricHandoff(
-    request: PlayerLyricSheet, alreadyAudible: Boolean, singleIncoming: Boolean,
-): PlayerLyricHandoff {
-    val motion = LocalSongMotion.current
-    val handoff = remember { PlayerLyricHandoff(request) }
-    LaunchedEffect(request, motion, alreadyAudible, singleIncoming) {
-        val travel = handoff.travel
-        if (alreadyAudible || !motion.animationsEnabled || request.songKey == null || handoff.shown.songKey == null) {
-            handoff.shown = request
-            travel.snapTo(0f)
-            return@LaunchedEffect
-        }
-        if (handoff.shown != request) {
-            // In-place timing upgrade (e.g. cross-source KRC/QRC enrichment) keeps identical rows:
-            // swap directly without fading out or sliding the sheet.
-            val sameBrowseLayout = request.songKey == handoff.shown.songKey &&
-                !request.loading &&
-                !handoff.shown.loading &&
-                request.score != null &&
-                request.score.browseKey == handoff.shown.score?.browseKey
-            if (sameBrowseLayout) {
-                handoff.shown = request
-                if (travel.value != 0f) travel.animateTo(0f, motion.optical(365))
-                return@LaunchedEffect
-            }
-            // The mixed audio continues across a title change even when it lacks separate
-            // meters. Wait briefly for the real B sheet, then hand off one readable list
-            // at a time. Never guess its position or keep stale text over a loading label.
-            val atSplit = singleIncoming && request.songKey != handoff.shown.songKey
-            if (atSplit && request.loading) delay(motion.delayMillis(65).toLong())
-            val seamless = atSplit && !request.loading && !request.document?.lines.isNullOrEmpty() &&
-                !handoff.shown.document?.lines.isNullOrEmpty() && abs(travel.value) < .64f
-            val edge = if (seamless) .64f else 1f
-            // A fast skip interrupts at the current opacity, without stacking extra lists.
-            val remaining = edge - abs(travel.value)
-            if (remaining > 0f) {
-                travel.animateTo(if (travel.value > 0f) edge else -edge, motion.optical((165 * remaining).toInt()))
-            }
-            // A cache hit can arrive a frame after the song. Suppress transient "loading" labels.
-            if (request.loading) delay(motion.delayMillis(145).toLong())
-            handoff.shown = request
-            travel.snapTo(edge)
-        }
-        if (travel.value != 0f) travel.animateTo(0f, motion.optical(365))
-    }
-    return handoff
-}
-
-private val PlayerUpperStage.isQueue: Boolean
-    get() = this == PlayerUpperStage.QUEUE_FROM_ARTWORK ||
-        this == PlayerUpperStage.QUEUE_FROM_LYRICS
-
-private val PlayerUpperStage.lyricsModeSelected: Boolean
-    get() = this == PlayerUpperStage.LYRICS || this == PlayerUpperStage.QUEUE_FROM_LYRICS
-
-private val PlayerUpperStage.usesHomeBackground: Boolean
-    get() = this != PlayerUpperStage.ARTWORK
-
-internal const val PLAYER_EDGE_ACTION_SLOT_DP = 48f
-internal const val PLAYER_TRANSPORT_ACTION_SLOT_DP = 58f
-internal const val PLAYER_CONTROL_GLYPH_DP = 27f
-internal const val PLAYER_EDGE_GLYPH_INSET_DP =
-    (PLAYER_EDGE_ACTION_SLOT_DP - PLAYER_CONTROL_GLYPH_DP) / 2f
-
-internal fun actualPlaybackQualityForUi(song: Song?): PlaybackQuality? =
-    song?.resolvedPlaybackQuality
-
-internal fun playerQueueTitle(queueSource: String, song: Song, playlistKey: String? = null): String? {
-    val label = queueSource.trim().takeIf(String::isNotEmpty) ?: return null
-    val sourceName = if (song.source == MusicSource.PLUGIN) {
-        song.platformData["pluginName"]?.takeIf(String::isNotBlank) ?: song.pluginId
-    } else song.source.displayName
-    if (sourceName.isNullOrBlank()) return label
-    if (playlistKey != null) return when {
-        playlistKey.startsWith("PLUGIN:") -> label.removePrefix("$sourceName · ")
-        // The plugin management queue stores only the provider for its preview playback.
-        song.source == MusicSource.PLUGIN && playlistKey.startsWith("plugin:") && label == sourceName -> null
-        // Native playlist queues already store the actual title.
-        else -> label
-    }
-    return when (val suffix = label.removePrefix(sourceName)) {
-        "" -> null
-        "每日推荐", "私人雷达", "搜索" -> suffix
-        else -> label.removePrefix("$sourceName · ")
-    }
-}
-
-private val PlayerEdgeActionSlotSize = PLAYER_EDGE_ACTION_SLOT_DP.dp
-private val PlayerTransportActionSlotSize = PLAYER_TRANSPORT_ACTION_SLOT_DP.dp
-private val PlayerControlGlyphSize = PLAYER_CONTROL_GLYPH_DP.dp
-private val PlayerEdgeGlyphInset = PLAYER_EDGE_GLYPH_INSET_DP.dp
-
-private fun Modifier.alignToPlayerStartEdge(): Modifier = offset(x = -PlayerEdgeGlyphInset)
-
-private fun Modifier.alignToPlayerEndEdge(): Modifier = offset(x = PlayerEdgeGlyphInset)
-
-internal const val ARTWORK_DISMISS_DIRECTION_DOMINANCE = 1.2f
-
-internal enum class ArtworkDismissDirection {
-    PENDING,
-    VERTICAL_DOWN,
-    VERTICAL_UP,
-    REJECTED,
-}
-
-/** Stable Full accepts a downward drag; a moving surface can be caught in either vertical direction. */
-internal fun classifyArtworkDismissDirection(
-    totalX: Float,
-    totalY: Float,
-    touchSlop: Float,
-    allowUpward: Boolean = false,
-): ArtworkDismissDirection {
-    val horizontal = abs(totalX)
-    val vertical = abs(totalY)
-    if (maxOf(horizontal, vertical) < touchSlop) return ArtworkDismissDirection.PENDING
-
-    return when {
-        horizontal >= vertical * ARTWORK_DISMISS_DIRECTION_DOMINANCE ->
-            ArtworkDismissDirection.REJECTED
-        totalY < 0f && vertical >= horizontal * ARTWORK_DISMISS_DIRECTION_DOMINANCE ->
-            if (allowUpward) ArtworkDismissDirection.VERTICAL_UP else ArtworkDismissDirection.REJECTED
-        totalY > 0f && vertical >= horizontal * ARTWORK_DISMISS_DIRECTION_DOMINANCE ->
-            ArtworkDismissDirection.VERTICAL_DOWN
-        else -> ArtworkDismissDirection.PENDING
-    }
-}
-
-/** Any real drag must cancel the artwork tap, even when it is horizontal or upward. */
-internal fun shouldConsumeArtworkDrag(
-    totalX: Float,
-    totalY: Float,
-    touchSlop: Float,
-): Boolean = maxOf(abs(totalX), abs(totalY)) >= touchSlop
-
-private class LyricsFooterGeometry {
-    var lyricStageTopPx by mutableFloatStateOf(Float.NaN)
-    var footerTopPx by mutableFloatStateOf(Float.NaN)
-    var footerBottomPx by mutableFloatStateOf(Float.NaN)
-}
+import java.util.UUID
 
 /**
  * 静态沉浸式正在播放页。
  *
  * 封面只作为上半屏的沉浸背景，不运行粒子、频谱、漂移、呼吸或封面轮播动画；
  * 底部控制从上到下依次为歌曲信息、进度、核心播放控制和工具栏。
+ *
+ * 职责已拆分为独立同包组件：
+ * - [PlayerAmbientStage.kt]：背景弥散层、封面裁切与下滑手势物理
+ * - [PlayerUpperStage.kt]：歌词时钟/声学对齐、队列舞台、逐字舞台与歌曲信息行
+ * - [PlayerTransportBar.kt]：进度条、核心播控、救火换源条、底部工具栏与附属弹窗
  */
 @Composable
 fun NowPlayingScreen(
@@ -453,8 +89,12 @@ fun NowPlayingScreen(
     playerViewModel: PlayerViewModel = hiltViewModel(),
     immersiveButtonScale: () -> Float = { 1f },
     immersiveControlsProgress: (() -> Float)? = null,
-    observeImmersiveTransportViewport: ((songKey: String?, artworkUri: String?,
-        viewport: IntSize, clearancePx: Float) -> Unit)? = null,
+    observeImmersiveTransportViewport: ((
+        songKey: String?,
+        artworkUri: String?,
+        viewport: IntSize,
+        clearancePx: Float,
+    ) -> Unit)? = null,
     calibrateImmersiveTransportViewport: Boolean = false,
     immersiveLyricsFooterOffset: ((footerTopPx: Float, footerBottomPx: Float, headerBottomPx: Float) -> Offset)? = null,
 ) {
@@ -462,41 +102,10 @@ fun NowPlayingScreen(
     LaunchedEffect(song?.stableKey) {
         viewModel.refreshPlaybackAvailability()
     }
-    val isPlaying by viewModel.isPlaying.collectAsStateWithLifecycle()
-    val playbackControlShowsPause = viewModel.playbackControlShowsPause.collectAsStateWithLifecycle()
-    val positionState = viewModel.positionMs.collectAsStateWithLifecycle()
-    val durationMs by viewModel.durationMs.collectAsStateWithLifecycle()
-    val playMode by viewModel.playMode.collectAsStateWithLifecycle()
-    val sleepTimerState by viewModel.sleepTimerState.collectAsStateWithLifecycle()
-    val displayedSong = song
-    val favorite = rememberPlayerSongFavorite(displayedSong, viewModel)
-    val queueSource by viewModel.queueSource.collectAsStateWithLifecycle()
-    val queuePlaylistKey by viewModel.queuePlaylistKey.collectAsStateWithLifecycle()
-    val lyricsState by viewModel.lyricsState.collectAsStateWithLifecycle()
-    val lyricsSongKey = song?.stableKey
-    val lyricsMatchSong = lyricsState.songKey == lyricsSongKey
-    val score = lyricsState.score.takeIf { lyricsMatchSong }
-    val lyrics = score?.source
-    val lyricsLoading = lyricsSongKey != null && (!lyricsMatchSong || lyricsState.loading)
-    val lyricsEnrichmentPending = lyricsMatchSong && lyricsState.enrichmentPending
-    val showLyricsTranslation by viewModel.showLyricsTranslation.collectAsStateWithLifecycle()
-    val lyricsSubtitleMode by viewModel.lyricsSubtitleMode.collectAsStateWithLifecycle()
-    val acousticLyricRefinementEnabled by viewModel.acousticLyricRefinementEnabled.collectAsStateWithLifecycle()
-    val dryVocalEnhancementEnabled by viewModel.dryVocalLyricEnhancementEnabled.collectAsStateWithLifecycle()
-    val dryVocalRev by com.songguomusic.app.visual.emily.DryVocalStemCurveStore.revision.collectAsStateWithLifecycle()
-    val appContext = LocalContext.current.applicationContext
-    val globalOffset by viewModel.lyricsOffsetMs.collectAsStateWithLifecycle()
-    val trackTiming by viewModel.playerTiming.collectAsStateWithLifecycle()
-    val trackSegmentsPair by viewModel.playerTimingSegments.collectAsStateWithLifecycle()
-    val trackOffset = if (trackTiming.first == lyricsSongKey) trackTiming.second else 0L
-    val trackSegments = if (trackSegmentsPair.first == lyricsSongKey) trackSegmentsPair.second else emptyList()
-    val lyricOffsetMs = globalOffset + trackOffset
-    val lyricFontSizeSp by viewModel.lyricsFontSizeSp.collectAsStateWithLifecycle()
+    val favoriteState = rememberPlayerSongFavoriteState(song, viewModel)
     val palette by viewModel.paletteColors.collectAsStateWithLifecycle()
-    val playbackError by viewModel.playbackError.collectAsStateWithLifecycle()
-    val qualitySwitching by viewModel.qualitySwitching.collectAsStateWithLifecycle()
-    val neteaseSvipActive by viewModel.neteaseSvipActive.collectAsStateWithLifecycle()
-    val realAudioStreamInfo by viewModel.realAudioStreamInfo.collectAsStateWithLifecycle()
+    val barPalette by playerViewModel.paletteColors.collectAsStateWithLifecycle()
+    val playerGlassColor = remember(barPalette) { deriveBarColor(barPalette) }
 
     var upperStage by rememberSaveable { mutableStateOf(if (initialLyricsSelected) PlayerUpperStage.LYRICS else PlayerUpperStage.ARTWORK) }
     val showLyrics = upperStage == PlayerUpperStage.LYRICS
@@ -518,12 +127,6 @@ fun NowPlayingScreen(
         },
         label = "playerHomeBackgroundProgress",
     ) { stage -> if (stage.usesHomeBackground) 1f else 0f }
-    val queueTransitionOffsetPx = with(LocalDensity.current) { 12.dp.roundToPx() }
-    val currentDragStart by rememberUpdatedState(onDismissDragStart)
-    val currentDrag by rememberUpdatedState(onDismissDrag)
-    val currentDragEnd by rememberUpdatedState(onDismissDragEnd)
-    val currentCanReverseDismissGesture by rememberUpdatedState(canReverseDismissGesture)
-    val dismissHaptics by rememberUpdatedState(LocalHapticFeedback.current)
 
     // Only the internal queue consumes Back. Lyrics and artwork both dismiss the player host;
     // the host retains the chosen viewing mode for the next opening.
@@ -539,28 +142,20 @@ fun NowPlayingScreen(
         }
     }
 
-    val barPalette by playerViewModel.paletteColors.collectAsStateWithLifecycle()
-    val playerGlassColor = remember(barPalette) { deriveBarColor(barPalette) }
-    val accent = palette.firstOrNull() ?: NeonCyan
-    val qualitySource = song?.source?.takeIf { it.supportsPlaybackQuality() }
-    // A platform preference is only the next request target. The chip and popup selection must
-    // represent the stream that this song actually resolved to, falling back to its stored request
-    // while paused/restored so users can still inspect or switch quality before pressing play.
-    val displayedQuality = actualPlaybackQualityForUi(song) ?: song?.requestedPlaybackQuality
-    val activeStreamInfo = realAudioStreamInfo?.takeIf { it.songKey == song?.stableKey }
-
     val localMenuOpenState = remember { mutableStateOf(false) }
     var menuOpen by (moreMenuOpenState ?: localMenuOpenState)
     var qualityMenuOpen by remember { mutableStateOf(false) }
     var showTimerSheet by rememberSaveable { mutableStateOf(false) }
     var showCommentsSheet by rememberSaveable { mutableStateOf(false) }
+    var showSourceSwitchSheet by rememberSaveable { mutableStateOf(false) }
     var addTarget by remember(song?.platformRowKey()) { mutableStateOf<Song?>(null) }
+
     // NavHost can dispose the retained destination while its catalog child is open.
     // Keep the measured artwork anchor in the existing owner's saveable state so
     // returning to Full does not draw one frame with the fallback artwork layout.
     var playerRootHeightPx by rememberSaveable { mutableIntStateOf(0) }
-    val playerCoordinates = remember { arrayOfNulls<androidx.compose.ui.layout.LayoutCoordinates>(1) }
-    val gestureCoordinates = remember { arrayOfNulls<androidx.compose.ui.layout.LayoutCoordinates>(1) }
+    val playerCoordinates = remember { arrayOfNulls<LayoutCoordinates>(1) }
+    val gestureCoordinates = remember { arrayOfNulls<LayoutCoordinates>(1) }
     var songInformationTopPx by rememberSaveable { mutableFloatStateOf(Float.NaN) }
     val configuration = LocalConfiguration.current
     val density = LocalDensity.current
@@ -617,6 +212,7 @@ fun NowPlayingScreen(
     }
     LaunchedEffect(song?.stableKey) {
         qualityMenuOpen = false
+        showSourceSwitchSheet = false
         if (showCommentsSheet) {
             val current = song
             if (current?.supportsSongComments() == true) {
@@ -632,2243 +228,233 @@ fun NowPlayingScreen(
     } else {
         0.68f
     }
-    val lyricsLifecycle = LocalLifecycleOwner.current.lifecycle
-    val lyricsLifecycleState by lyricsLifecycle.currentStateAsState()
-    // Gate on Activity RESUMED lifecycle rather than transient LocalWindowInfo.isWindowFocused:
-    // system overlays like ColorOS screenshot preview, volume HUD, or notification pills steal
-    // window focus for 3-5 s while the lyrics page remains fully visible — previously dropping
-    // the 120 Hz lyric clock to 2 fps and resetting SongVocalCurve mid-song.
-    val lyricsResumed = lyricsLifecycleState.isAtLeast(Lifecycle.State.RESUMED)
-    val visibleLyrics = showLyrics && lyricsResumed &&
-        !showCommentsSheet && !showTimerSheet && addTarget == null
-    val visibleCoverLyric = upperStage == PlayerUpperStage.ARTWORK && lyricsResumed &&
-        !showCommentsSheet && !showTimerSheet && addTarget == null &&
-        !lyrics?.lines.isNullOrEmpty() && !lyricsLoading
-    val bridgeScope = androidx.compose.runtime.rememberCoroutineScope()
-    val bridge = remember(viewModel) { PlayerLyricBridge(bridgeScope, viewModel::loadBridgeSong) }
-    val readLyricFrames = visibleLyrics && isPlaying &&
-        bridge.needsClock(lyricsSongKey, !lyrics?.lines.isNullOrEmpty(), lyricsLoading)
-    val readCoverLyricFrames = visibleCoverLyric && isPlaying
-    val readClockFrames = readLyricFrames || readCoverLyricFrames
-    val canAlign = showLyrics && score?.canAlign == true
-    val lighting = rememberSongVocalCurve(
-        song,
-        (visibleLyrics || visibleCoverLyric) && !lyrics?.lines.isNullOrEmpty(),
-        canAlign,
-        illumination = motion.spatialMotionEnabled || acousticLyricRefinementEnabled,
-    )
-    val curveBlend = remember(lyricsSongKey) { Animatable(0f) }
-    LaunchedEffect(lighting, curveBlend) {
-        curveBlend.snapTo(0f)
-        if (lighting != null) curveBlend.animateTo(1f, motion.optical(320))
-    }
-    val latestGlobal by rememberUpdatedState(globalOffset)
-    LaunchedEffect(readLyricFrames, bridge, lyricsSongKey) {
-        if (!readLyricFrames) bridge.clear()
-    }
-    DisposableEffect(viewModel, readClockFrames) {
-        if (readClockFrames) {
-            viewModel.acquireWordTimedLyricsClock()
-            onDispose { viewModel.releaseWordTimedLyricsClock() }
-        } else {
-            onDispose {}
-        }
-    }
-    // Read current StateFlow value without subscribing NowPlayingScreen's root composition to positionMs ticks.
-    val lyricClock = remember(lyricsSongKey, readClockFrames) { SmoothLyricClock() }
-    val lyricFramePositionExact = remember(lyricsSongKey, readClockFrames) {
-        mutableDoubleStateOf(viewModel.positionMs.value.toDouble())
-    }
-    // Discrete boundary-driven clock for composition/timeline consumers (focus, active row set,
-    // cover lyric index, interlude): stays silent between lyric boundaries so 120 Hz singing frames
-    // invalidate ONLY draw-phase word illumination, not the Recomposer.
-    val lyricFramePositionDiscrete = remember(lyricsSongKey, readClockFrames) {
-        mutableLongStateOf(viewModel.positionMs.value)
-    }
-    val lyricPositionExactMs = remember(readClockFrames, lyricFramePositionExact, lyricOffsetMs, positionState) {
-        {
-            val position = if (readClockFrames) lyricFramePositionExact.doubleValue else positionState.value.toDouble()
-            (position + lyricOffsetMs.toDouble()).coerceAtLeast(0.0)
-        }
-    }
-    val lyricPositionMs = remember(readClockFrames, lyricFramePositionDiscrete, lyricOffsetMs, positionState) {
-        {
-            val position = if (readClockFrames) lyricFramePositionDiscrete.longValue else positionState.value
-            (position + lyricOffsetMs).coerceAtLeast(0L)
-        }
-    }
-    val alignment = rememberAlignedPage(
-        song, score?.document, lighting?.curve, lyricPositionMs,
-        canAlign && visibleLyrics && lyricsSongKey == song?.stableKey,
-        allowNewWork = bridge.rows == null,
-    )
-    val stemModelInstalled = remember(appContext, showLyrics) {
-        com.songguomusic.app.lyrics.alignment.DryVocalStemEnhancer.isStemModelInstalled(appContext)
-    }
-    LaunchedEffect(
-        song?.stableKey,
-        score?.document,
-        lighting?.curve,
-        visibleLyrics,
-        acousticLyricRefinementEnabled,
-        dryVocalEnhancementEnabled,
-        stemModelInstalled,
-    ) {
-        val activeSong = song ?: return@LaunchedEffect
-        val doc = score?.document ?: return@LaunchedEffect
-        val baseCurve = lighting?.curve ?: return@LaunchedEffect
-        if (!visibleLyrics || !acousticLyricRefinementEnabled || !dryVocalEnhancementEnabled || !stemModelInstalled) {
-            return@LaunchedEffect
-        }
-        val vocalCurveService = runCatching {
-            dagger.hilt.android.EntryPointAccessors.fromApplication(
-                appContext,
-                com.songguomusic.app.visual.emily.VocalCurveEntryPoint::class.java,
-            ).songVocalCurveService()
-        }.getOrNull() ?: return@LaunchedEffect
-        delay(2_500L)
-        com.songguomusic.app.lyrics.alignment.DryVocalStemEnhancer.enhanceIfEligible(
-            context = appContext,
-            song = activeSong,
-            document = doc,
-            curve = baseCurve,
-            vocalCurveService = vocalCurveService,
-        )
-    }
-    // Layer 2 (50 Hz Acoustic Refiner for native/CTC lyrics) + Layer 3 (Onset + Sustain DP fallback
-    // for remaining line-only / estimated lines), computed off the Main thread on Dispatchers.Default
-    // so 120 Hz singing frames never stutter when vocal telemetry arrives.
-    val acousticAndFallback by androidx.compose.runtime.produceState<
-        Pair<com.songguomusic.app.lyrics.alignment.AlignedPage?, Pair<com.songguomusic.app.lyrics.alignment.AlignedPage, com.songguomusic.app.lyrics.AcousticRefinementSummary>?>
-    >(
-        initialValue = alignment to null,
-        keys = arrayOf(
-            score, alignment, lighting?.curve, durationMs, song?.durationMs,
-            lyricsEnrichmentPending, acousticLyricRefinementEnabled,
-            dryVocalEnhancementEnabled, dryVocalRev, trackSegments,
-        ),
-    ) {
-        val doc = score?.document
-        if (doc == null || lyricsEnrichmentPending) {
-            value = alignment to null
-            return@produceState
-        }
-        // Clear any stale overlay from a previous song/document immediately before background work.
-        if (value.first?.original !== doc) {
-            value = alignment to null
-        }
-        val trackDur = durationMs.takeIf { it > 0L } ?: song?.durationMs ?: 0L
-        val curve = if (dryVocalEnhancementEnabled) {
-            com.songguomusic.app.visual.emily.DryVocalStemCurveStore.enhance(song?.stableKey, lighting?.curve)
-        } else {
-            lighting?.curve
-        }
-        val baseDisplay = alignment?.takeIf { it.original === doc }?.display ?: doc
-        val computed = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Default) {
-            val refinedPair = if (acousticLyricRefinementEnabled && curve != null) {
-                AcousticLyricTimingRefiner.buildOverlay(
-                    original = doc,
-                    baseDisplay = baseDisplay,
-                    curve = curve,
-                    trackDurationMs = trackDur,
-                )
-            } else null
-            val afterRefinePage = refinedPair?.first ?: alignment
-            val afterRefineDisplay = afterRefinePage?.takeIf { it.original === doc }?.display ?: doc
-            val fallbackPage = VocalGuidedWordTiming.buildOverlay(
-                original = doc,
-                baseDisplay = afterRefineDisplay,
-                curve = curve,
-                trackDurationMs = trackDur,
-            )
-            val preSegmentPage = fallbackPage ?: afterRefinePage
-            val finalPage = if (trackSegments.isNotEmpty()) {
-                val srcDisplay = preSegmentPage?.takeIf { it.original === doc }?.display ?: doc
-                val shiftedDoc = com.songguomusic.app.lyrics.LyricFileCodec.applyTimingSegments(srcDisplay, trackSegments)
-                if (shiftedDoc !== srcDisplay) {
-                    com.songguomusic.app.lyrics.alignment.AlignedPage(
-                        original = doc,
-                        display = shiftedDoc,
-                        timeline = com.songguomusic.app.lyrics.LyricTimeline(shiftedDoc),
-                        commitBeforeMs = Long.MAX_VALUE,
-                        changed = IntArray(shiftedDoc.lines.size) { it },
-                    )
-                } else preSegmentPage
-            } else preSegmentPage
-            finalPage to refinedPair
-        }
-        value = computed
-    }
-    val effectiveAlignment = acousticAndFallback.first?.takeIf { it.original === score?.document } ?: alignment
-    val acousticRefinementPair = acousticAndFallback.second?.takeIf { it.first.original === score?.document }
-    val acousticSummaryBadge = acousticRefinementPair?.second?.compactBadge()
-    var publishedRefinedForSong by remember(lyricsSongKey) { mutableStateOf(false) }
-    LaunchedEffect(lyricsSongKey, acousticRefinementPair, trackSegments, effectiveAlignment) {
-        val key = lyricsSongKey ?: return@LaunchedEffect
-        val effectiveDoc = effectiveAlignment?.takeIf { it.original === score?.document }?.display
-            ?: score?.document
-            ?: return@LaunchedEffect
-        val hasAcousticChange = acousticRefinementPair?.second?.changed == true
-        if (hasAcousticChange || trackSegments.isNotEmpty()) {
-            viewModel.publishRefinedSystemLyrics(key, effectiveDoc)
-            publishedRefinedForSong = true
-        } else if (publishedRefinedForSong) {
-            viewModel.publishRefinedSystemLyrics(key, effectiveDoc)
-            publishedRefinedForSong = false
-        }
-    }
-    val bridgeSong = remember(score, trackOffset, trackTiming.first, lyricsSongKey, showLyrics, effectiveAlignment) {
-        if (showLyrics && score != null && trackTiming.first == lyricsSongKey) {
-            BridgeSong(score, trackOffset, effectiveAlignment)
-        } else null
-    }
-    val coverLyricDoc = remember(score, effectiveAlignment) {
-        effectiveAlignment?.takeIf { it.original === score?.document }?.display ?: score?.document ?: score?.source
-    }
-    val coverLyricTimeline = remember(score, effectiveAlignment) {
-        effectiveAlignment?.takeIf { it.original === score?.document }?.timeline ?: score?.timeline
-    }
-    val latestTimeline by rememberUpdatedState(coverLyricTimeline)
-    val latestLyricOffsetMs by rememberUpdatedState(lyricOffsetMs)
-    val latestSong by rememberUpdatedState(bridgeSong)
-    val latestSampleBridge by rememberUpdatedState(readLyricFrames)
-    LaunchedEffect(viewModel, lyricsLifecycle, lyricsSongKey, readClockFrames) {
-        if (readClockFrames && lyricsSongKey != null) {
-            lyricsLifecycle.repeatOnLifecycle(Lifecycle.State.RESUMED) {
-                lyricClock.reset()
-                val sample = com.songguomusic.app.player.MutableLyricPlaybackClockSample()
-                var lastTimeline: com.songguomusic.app.lyrics.LyricTimeline? = null
-                var lastOffset = Long.MIN_VALUE
-                var boundStart = Long.MAX_VALUE
-                var boundEnd = Long.MIN_VALUE
-                while (true) {
-                    withFrameNanos { frameNanos ->
-                        if (viewModel.readLyricPlaybackClockSample(lyricsSongKey, sample)) {
-                            if (latestSampleBridge && viewModel.shouldSampleBridge(bridge)) {
-                                viewModel.sampleBridge(
-                                    bridge,
-                                    lyricsSongKey,
-                                    latestSong,
-                                    latestGlobal,
-                                    sample.isActuallyPlaying,
-                                )
-                            }
-                            val exact = lyricClock.sample(
-                                frameNanos = frameNanos,
-                                rawPositionMs = sample.positionMs,
-                                isPlaying = sample.isActuallyPlaying,
-                                playbackSpeed = sample.playbackSpeed,
-                            )
-                            lyricFramePositionExact.doubleValue = exact
-                            val tl = latestTimeline
-                            val off = latestLyricOffsetMs
-                            val shifted = (exact + off.toDouble()).toLong().coerceAtLeast(0L)
-                            if (tl == null) {
-                                val rawMs = exact.toLong()
-                                if (kotlin.math.abs(rawMs - lyricFramePositionDiscrete.longValue) >= 120L) {
-                                    lyricFramePositionDiscrete.longValue = rawMs
-                                }
-                            } else if (tl !== lastTimeline || off != lastOffset || shifted < boundStart || shifted >= boundEnd) {
-                                lastTimeline = tl
-                                lastOffset = off
-                                val idx = tl.intervalIndexAt(shifted)
-                                boundStart = tl.intervalStartMs(idx)
-                                var nextEnd = tl.intervalEndMs(idx)
-                                val rest = tl.stateAtIndex(idx).interludeState
-                                if (rest != null && rest.kind != com.songguomusic.app.lyrics.LyricRest.END) {
-                                    val preEntryAt = (rest.endMs - 1_550L).coerceAtLeast(0L)
-                                    if (shifted < preEntryAt && preEntryAt < nextEnd) nextEnd = preEntryAt
-                                    val dotStep = if ((rest.endMs - 900L) - shifted in 0L..650L || shifted - rest.startMs <= 460L) 16L else 33L
-                                    if (shifted + dotStep < nextEnd) nextEnd = shifted + dotStep
-                                }
-                                boundEnd = nextEnd
-                                lyricFramePositionDiscrete.longValue = exact.toLong()
-                            }
-                        }
-                    }
-                }
-            }
-        }
-    }
-    val currentLyricIndexState = remember(coverLyricDoc, coverLyricTimeline, lyricPositionMs) {
-        derivedStateOf(structuralEqualityPolicy()) {
-            val pos = lyricPositionMs()
-            val tl = coverLyricTimeline
-            if (tl != null) {
-                val st = tl.at(pos)
-                st.voiceIndex ?: st.activeLineIndices.firstOrNull { idx ->
-                    coverLyricDoc?.lines?.getOrNull(idx)?.let { !it.isBackground && it.text.isNotBlank() } == true
-                } ?: st.focusIndex.takeIf { it >= 0 } ?: -1
-            } else {
-                coverLyricDoc?.indexAt(pos) ?: -1
-            }
-        }
-    }
-    val lyricsLoadingLabel = stringResource(R.string.lyrics_loading)
-    val noLyricsLabel = stringResource(R.string.no_lyrics)
-    val lyricRequest = remember(lyricsSongKey, score, lyricsLoading) {
-        PlayerLyricSheet(lyricsSongKey, score, lyricsLoading).apply {
-            lastPositionMs = androidx.compose.runtime.snapshots.Snapshot.withoutReadObservation { lyricPositionExactMs() }
-        }
-    }
-    // Capture once at the ownership change, before the audible bridge is released.
-    // B may have been singing for several seconds. Never fade A back in over that voice.
-    val alreadyAudible = remember(lyricsSongKey, bridge) { bridge.heardIncoming(lyricsSongKey) }
-    val singleIncoming = remember(lyricsSongKey, bridge) { bridge.singleIncoming(lyricsSongKey) }
-    val lyricHandoff = rememberPlayerLyricHandoff(lyricRequest, alreadyAudible, singleIncoming)
 
     val coverPresentation = LocalPlayerCoverPresentation.current
     val playerPopupBackdrop = LocalPopupCoverBackdrop.current
     ProvideGlassArtworkBackdrop { artworkCapture ->
-    val commentSurfaceSource = LocalSurfaceSource.current
-    val commentOwner = LocalSurfaceOwner.current
-    val commentsButtonSourceKey = remember(commentOwner) {
-        "player-comments:$commentOwner:${java.util.UUID.randomUUID()}"
-    }
-    val commentsBodyBackdrop = LocalGlassBackgroundBackdrop.current
-    val openComments: () -> Unit = {
-        qualityMenuOpen = false
-        val current = song
-        if (current?.supportsSongComments() == true) {
-            if (current.source == MusicSource.NETEASE) viewModel.ensureComments(current)
-            showCommentsSheet = true
+        val commentSurfaceSource = LocalSurfaceSource.current
+        val commentOwner = LocalSurfaceOwner.current
+        val commentsButtonSourceKey = remember(commentOwner) {
+            "player-comments:$commentOwner:${UUID.randomUUID()}"
         }
-    }
-    val openCommentsFromButton: () -> Unit = {
-        val current = song
-        if (current?.supportsSongComments() == true) {
-            commentSurfaceSource.returnAnchor(commentsButtonSourceKey)?.let { live ->
-                commentSurfaceSource.recordAnchor(live) {
-                    commentSurfaceSource.returnAnchor(commentsButtonSourceKey)
+        val commentsBodyBackdrop = LocalGlassBackgroundBackdrop.current
+        val openComments: () -> Unit = {
+            qualityMenuOpen = false
+            val current = song
+            if (current?.supportsSongComments() == true) {
+                if (current.source == MusicSource.NETEASE) viewModel.ensureComments(current)
+                showCommentsSheet = true
+            }
+        }
+        val openCommentsFromButton: () -> Unit = {
+            val current = song
+            if (current?.supportsSongComments() == true) {
+                commentSurfaceSource.returnAnchor(commentsButtonSourceKey)?.let { live ->
+                    commentSurfaceSource.recordAnchor(live) {
+                        commentSurfaceSource.returnAnchor(commentsButtonSourceKey)
+                    }
+                    val childKey = "menu-child:$commentOwner:comments:${current.stableKey}"
+                    val incoming = commentSurfaceSource.beginHandoff(
+                        returnAnchor = { commentSurfaceSource.returnAnchor(commentsButtonSourceKey) },
+                        referenceChildCard = true,
+                        referenceChildKey = childKey,
+                        referenceChildBackdrop = commentsBodyBackdrop,
+                        entryAnchorOverride = live,
+                    ) {}
+                    commentSurfaceSource.reopenReferenceChild(childKey, incoming)
                 }
-                val childKey = "menu-child:$commentOwner:comments:${current.stableKey}"
-                val incoming = commentSurfaceSource.beginHandoff(
-                    returnAnchor = { commentSurfaceSource.returnAnchor(commentsButtonSourceKey) },
-                    referenceChildCard = true,
-                    referenceChildKey = childKey,
-                    referenceChildBackdrop = commentsBodyBackdrop,
-                    entryAnchorOverride = live,
-                ) {}
-                commentSurfaceSource.reopenReferenceChild(childKey, incoming)
             }
+            openComments()
         }
-        openComments()
-    }
-    val openCommentsFromMenu: () -> Unit = {
-        // The menu row has already supplied its precise source and parent token.
-        if (song?.supportsSongComments() != true) commentSurfaceSource.claimHandoff()?.complete()
-        openComments()
-    }
-    Box(
-        modifier = Modifier
-            .fillMaxSize()
-            .drawBehind {
-                // Prepared artwork already supplies the single fading opaque backdrop.
-                // A second fading DeepBackground would compound that fade before the handoff.
-                if (coverPresentation?.artworkOnlyScaled != true &&
-                    (coverPresentation?.wholePageScaled == true || coverPresentation?.active?.value != true))
-                    drawRect(DeepBackground)
-            }
-            .semantics {
-                this[NowPlayingArtworkIdentityKey] = NowPlayingArtworkIdentity(
-                    song?.stableKey, song?.albumArtUri?.toString(),
-                    palette.firstOrNull()?.toArgb(), barPalette.firstOrNull()?.toArgb(),
-                )
-            }
-            // Mirror extensions deliberately extend beyond the artwork viewport. They must
-            // never paint outside the moving page and cover the revealed destination below.
-            .graphicsLayer { clip = true }
-            .onSizeChanged { playerRootHeightPx = it.height }
-            .onGloballyPositioned { playerCoordinates[0] = it },
-    ) {
+        val openCommentsFromMenu: () -> Unit = {
+            // The menu row has already supplied its precise source and parent token.
+            if (song?.supportsSongComments() != true) commentSurfaceSource.claimHandoff()?.complete()
+            openComments()
+        }
+
         Box(
-            Modifier
-                .fillMaxSize()
-                .drawWithContent {
-                    // Flatten static multi-layer artwork + mirrors + scrims into one GPU texture while settled.
-                    val artworkSettledOffscreen = upperStage == PlayerUpperStage.ARTWORK &&
-                        !upperStageTransition.isRunning &&
-                        coverPresentation?.active?.value != true &&
-                        homeBackgroundProgress.value <= 0.001f
-                    val layer = commentsBodyBackdrop?.layer
-                    if (layer != null && !layer.isReleased) {
-                        val w = size.width
-                        val h = size.height
-                        val bounded = w.isFinite() && h.isFinite() && w > 0f && h > 0f &&
-                            w <= 4096f && h <= 4096f &&
-                            kotlin.math.ceil(w.toDouble()).toLong() * kotlin.math.ceil(h.toDouble()).toLong() * 4L <= 20L * 1024L * 1024L
-                        val target = if (artworkSettledOffscreen && bounded) {
-                            androidx.compose.ui.graphics.layer.CompositingStrategy.Offscreen
-                        } else {
-                            androidx.compose.ui.graphics.layer.CompositingStrategy.Auto
-                        }
-                        if (layer.compositingStrategy != target) layer.compositingStrategy = target
-                    }
-                    drawContent()
-                }
-                .then(artworkCapture),
-        ) {
-            if (upperStageTransition.currentState.usesHomeBackground || upperStage.usesHomeBackground) {
-                val customBackground = LocalCustomPageBackground.current
-                Box(Modifier.matchParentSize().testTag("player_lyrics_home_background")) {
-                    if (customBackground == null) {
-                        PlayerTrackAmbient()
-                    } else {
-                        Box(Modifier.matchParentSize().pageSceneBackground(customBackground)) {
-                            customBackground?.let { CustomPageBackgroundImage(it) }
-                        }
-                    }
-                }
-            }
-            // Fade the complete artwork scene over the shared page background, keeping both
-            // mirror seams in the same layer as the sharp cover throughout the handoff.
-            ImmersiveArtworkBackground(
-                uri = song?.albumArtUri,
-                modifier = Modifier.fillMaxSize().graphicsLayer {
-                    alpha = 1f - homeBackgroundProgress.value.coerceIn(0f, 1f)
-                },
-                fallbackSeed = song?.albumId ?: 0,
-                artworkAreaEndFraction = artworkAreaEndFraction,
-                transitionGeometryReady = upperStage != PlayerUpperStage.ARTWORK || artworkGeometryReady,
-                backgroundOnly = upperStage != PlayerUpperStage.ARTWORK,
-                // Lyrics and both in-player queue entries use the same scene fade.
-                backgroundOnlyProgress = 0f,
-            )
-        }
-        if (upperStage == PlayerUpperStage.ARTWORK) {
-            // Zero-input anchor matching the sharp square album artwork area for onboarding spotlight.
-            Box(
-                Modifier
-                    .align(Alignment.TopCenter)
-                    .statusBarsPadding()
-                    .padding(top = 18.dp, start = 24.dp, end = 24.dp)
-                    .fillMaxWidth()
-                    .aspectRatio(1f)
-                    .onboardingAnchor("player_cover"),
-            )
-            // Preserve the original artwork tap target exactly; only the layer behind it changed.
-            Box(
-                Modifier
-                    .align(Alignment.TopCenter)
-                    .fillMaxWidth()
-                    .fillMaxHeight(0.72f)
-                    .graphicsLayer {
-                        transformOrigin = androidx.compose.ui.graphics.TransformOrigin(0f, 0f)
-                        scaleX = 1f
-                        scaleY = 1f
-                        translationX = 0f
-                        translationY = 0f
-                        val bounds = coverPresentation?.artworkGestureBounds()
-                        if (bounds != null && size.width > 0f && size.height > 0f) {
-                            translationX = bounds.left
-                            translationY = bounds.top
-                            scaleX = bounds.width / size.width
-                            scaleY = bounds.height / size.height
-                        }
-                    }
-                    .onGloballyPositioned { gestureCoordinates[0] = it }
-                    .then(Modifier.testTag("player_artwork_gesture"))
-                    .pointerInput(Unit) {
-                        awaitEachGesture {
-                            val down = awaitFirstDown(
-                                requireUnconsumed = false,
-                                pass = PointerEventPass.Initial,
-                            )
-                            val trackedPointer = down.id
-                            var completionSent = false
-                            try {
-                                // Freeze eligibility before grabbing the running session. A stable
-                                // Full still reserves upward swipes; a moving Full can be caught
-                                // in either vertical direction without restarting its gesture node.
-                                val allowUpward = currentCanReverseDismissGesture()
-                                currentDragStart()
-                                fun rootPosition(position: androidx.compose.ui.geometry.Offset) =
-                                    gestureCoordinates[0]?.localToRoot(position) ?: position
-                                var previousRoot = rootPosition(down.position)
-                                val velocityTracker = VelocityTracker().apply {
-                                    addPosition(down.uptimeMillis, previousRoot)
-                                }
-                                var totalX = 0f
-                                var totalY = 0f
-                                var direction = ArtworkDismissDirection.PENDING
-                                var cancelled = false
-                                var pointerReleased = false
-                                var dismissDetentFired = false
-                                val dismissThresholdPx = ((playerRootHeightPx.takeIf { it > 0 } ?: 1800) * 0.72f *
-                                    com.songguomusic.app.ui.glass.UiLayerSpec.PlayerPullDismissThresholdFraction)
-                                    .coerceAtLeast(1f)
-
-                                do {
-                                    val event = awaitPointerEvent(PointerEventPass.Initial)
-                                    if (event.changes.count { it.pressed } > 1) {
-                                        cancelled = true
-                                    }
-                                    val change = event.changes.firstOrNull { it.id == trackedPointer }
-                                    if (change == null) {
-                                        cancelled = true
-                                        break
-                                    }
-                                    // Compose turns native ACTION_CANCEL into a consumed synthetic
-                                    // release. Observe it before this detector consumes its own drag.
-                                    if (!change.pressed && change.isConsumed) cancelled = true
-
-                                    val root = rootPosition(change.position)
-                                    val delta = root - previousRoot
-                                    previousRoot = root
-                                    totalX += delta.x
-                                    totalY += delta.y
-                                    velocityTracker.addPosition(change.uptimeMillis, root)
-
-                                    if (!cancelled && direction == ArtworkDismissDirection.PENDING) {
-                                        direction = classifyArtworkDismissDirection(
-                                            totalX = totalX,
-                                            totalY = totalY,
-                                            touchSlop = viewConfiguration.touchSlop,
-                                            allowUpward = allowUpward,
-                                        )
-                                    }
-
-                                    // The transparent artwork layer is also the tap target for lyrics.
-                                    // Consume every established drag so a rejected horizontal/upward
-                                    // swipe cannot turn into a false click when the finger is released.
-                                    if (!cancelled && shouldConsumeArtworkDrag(
-                                            totalX = totalX,
-                                            totalY = totalY,
-                                            touchSlop = viewConfiguration.touchSlop,
-                                        )
-                                    ) {
-                                        change.consume()
-                                    }
-
-                                    if (!cancelled && (direction == ArtworkDismissDirection.VERTICAL_DOWN ||
-                                            direction == ArtworkDismissDirection.VERTICAL_UP)) {
-                                        currentDrag(totalY)
-                                        if (direction == ArtworkDismissDirection.VERTICAL_DOWN) {
-                                            if (!dismissDetentFired && totalY >= dismissThresholdPx) {
-                                                dismissDetentFired = true
-                                                dismissHaptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                                            } else if (dismissDetentFired && totalY < dismissThresholdPx * 0.72f) {
-                                                dismissDetentFired = false
-                                            }
-                                        }
-                                    }
-                                    pointerReleased = !change.pressed
-                                } while (!pointerReleased && !cancelled)
-
-                                if (!cancelled &&
-                                    pointerReleased &&
-                                    (direction == ArtworkDismissDirection.VERTICAL_DOWN ||
-                                        direction == ArtworkDismissDirection.VERTICAL_UP)
-                                ) {
-                                    val velocity = velocityTracker.calculateVelocity()
-                                    completionSent = true
-                                    currentDragEnd(velocity.y, false)
-                                } else {
-                                    completionSent = true
-                                    currentDragEnd(0f, true)
-                                }
-                            } finally {
-                                // Density, mode or node disposal can cancel awaitPointerEvent
-                                // directly. Release its session once even without a final event.
-                                if (!completionSent) currentDragEnd(0f, true)
-                            }
-                        }
-                    }
-                    .clickable(
-                        interactionSource = remember { MutableInteractionSource() },
-                        indication = null,
-                    ) { upperStage = PlayerUpperStage.LYRICS },
-            )
-        }
-
-        Column(
             modifier = Modifier
                 .fillMaxSize()
-                .statusBarsPadding()
-                .navigationBarsPadding()
-                .padding(horizontal = 24.dp)
-                .testTag("player_controls")
-                .graphicsLayer {
-                    alpha = immersiveControlsProgress?.let { immersiveFullControlsAlpha(it()) }
-                        ?: coverPresentation?.bodyAlpha() ?: 1f
-                    translationY = coverPresentation?.controlsOffset()?.y ?: 0f
-                },
+                .drawBehind {
+                    // Prepared artwork already supplies the single fading opaque backdrop.
+                    // A second fading DeepBackground would compound that fade before the handoff.
+                    if (coverPresentation?.artworkOnlyScaled != true &&
+                        (coverPresentation?.wholePageScaled == true || coverPresentation?.active?.value != true))
+                        drawRect(DeepBackground)
+                }
+                .semantics {
+                    this[NowPlayingArtworkIdentityKey] = NowPlayingArtworkIdentity(
+                        song?.stableKey, song?.albumArtUri?.toString(),
+                        palette.firstOrNull()?.toArgb(), barPalette.firstOrNull()?.toArgb(),
+                    )
+                }
+                // Mirror extensions deliberately extend beyond the artwork viewport. They must
+                // never paint outside the moving page and cover the revealed destination below.
+                .graphicsLayer { clip = true }
+                .onSizeChanged { playerRootHeightPx = it.height }
+                .onGloballyPositioned { playerCoordinates[0] = it },
         ) {
-            upperStageTransition.AnimatedContent(
-                transitionSpec = {
-                    when {
-                        !initialState.isQueue && targetState.isQueue -> {
-                            val enter = fadeIn(
-                                animationSpec = motion.fade(),
-                            ) + if (motion.spatialMotionEnabled) {
-                                slideInVertically(
-                                    animationSpec = motion.surface(),
-                                    initialOffsetY = { queueTransitionOffsetPx },
-                                )
-                            } else {
-                                EnterTransition.None
-                            }
-                            val exit = fadeOut(
-                                animationSpec = motion.fade(),
-                            )
-                            (enter togetherWith exit).using(null)
-                        }
-
-                        initialState.isQueue && !targetState.isQueue -> {
-                            val enter = fadeIn(
-                                animationSpec = motion.fade(),
-                            )
-                            val exit = fadeOut(
-                                animationSpec = motion.fade(),
-                            ) + if (motion.spatialMotionEnabled) {
-                                slideOutVertically(
-                                    animationSpec = motion.surface(),
-                                    targetOffsetY = { queueTransitionOffsetPx },
-                                )
-                            } else {
-                                ExitTransition.None
-                            }
-                            (enter togetherWith exit).using(null)
-                        }
-
-                        // Keep only one readable text plane on the way back. The
-                        // diffuse artwork holds until the large lyrics leave.
-                        initialState == PlayerUpperStage.LYRICS && targetState == PlayerUpperStage.ARTWORK -> (
-                            fadeIn(motion.optical(ArtworkReturnMillis, delayMillis = LyricsExitMillis)) togetherWith
-                                fadeOut(motion.optical(LyricsExitMillis))
-                            ).using(null)
-
-                        !initialState.isQueue && !targetState.isQueue && initialState != targetState -> (
-                            fadeIn(motion.optical(LyricsArtworkBlendMillis)) togetherWith
-                                fadeOut(motion.optical(LyricsArtworkBlendMillis))
-                            ).using(null)
-
-                        else -> (EnterTransition.None togetherWith ExitTransition.None).using(null)
-                    }
-                },
-                contentAlignment = Alignment.TopCenter,
-                modifier = Modifier
-                    .weight(1f)
-                    .fillMaxWidth()
-                    .then(
-                        if (upperStageTransition.currentState.isQueue || upperStageTransition.targetState.isQueue) {
-                            Modifier.clipReorderViewport(QueuePlayerDragHorizontalOutset)
-                        } else Modifier.clipToBounds(),
-                    ),
-            ) { targetStage ->
-                val sheet = if (alreadyAudible) lyricRequest else lyricHandoff.shown
-                val live = sheet == lyricRequest
-                when {
-                    targetStage.isQueue -> {
-                        val queue by viewModel.queue.collectAsStateWithLifecycle()
-                        val favoriteFrame = viewModel.favoriteFrame.collectAsStateWithLifecycle().value
-                        val currentIndex by viewModel.currentQueuePosition.collectAsStateWithLifecycle()
-                        NowPlayingQueueStage(
-                            queue = queue,
-                            currentIndex = currentIndex,
-                            isPlaying = isPlaying,
-                            playbackControlShowsPause = playbackControlShowsPause.value,
-                            barColor = playerGlassColor,
-                            favoriteKeys = favoriteFrame.known,
-                            onPauseToggle = viewModel::togglePlayAt,
-                            onToggleFavorite = { track -> favoriteFrame[track]?.let { viewModel.toggleQueueFavorite(track, it) } },
-                            onRemove = { viewModel.removeAt(it) },
-                            onMove = viewModel::moveAt,
-                            onDismiss = {
-                                upperStage = when (targetStage) {
-                                    PlayerUpperStage.QUEUE_FROM_LYRICS -> PlayerUpperStage.LYRICS
-                                    else -> PlayerUpperStage.ARTWORK
-                                }
-                            },
-                            modifier = Modifier.fillMaxSize().testTag("player_queue_stage"),
-                        )
-                    }
-
-                    targetStage == PlayerUpperStage.LYRICS -> {
-                        val lyricsCrop = if (lyricsFooter == null) Modifier else Modifier
-                            .onGloballyPositioned { lyricsFooter.lyricStageTopPx = nativeTopInPlayer(it) }
-                            .drawWithContent {
-                                val offset = lyricsFooterOffset().y
-                                if (offset == 0f) {
-                                    drawContent()
-                                } else {
-                                    // Keep title and artwork above the protected floor.
-                                    val limit = lyricsFooter.footerTopPx + offset - lyricsFooter.lyricStageTopPx
-                                    clipRect(bottom = limit.coerceIn(0f, size.height)) {
-                                        this@drawWithContent.drawContent()
-                                    }
-                                }
-                            }
-                        Box(
-                            Modifier
-                                .fillMaxSize()
-                                .motionFrameRate { (readLyricFrames && motion.animationsEnabled) || upperStageTransition.isRunning }
-                                .then(lyricsCrop),
-                        ) {
-                            val sheetPosition = remember(sheet, live, lyricPositionExactMs) {
-                                {
-                                    if (live) sheet.lastPositionMs = lyricPositionExactMs()
-                                    sheet.lastPositionMs
-                                }
-                            }
-                            val sheetPositionMs = remember(sheet, live, lyricPositionMs) {
-                                {
-                                    if (live) lyricPositionMs() else sheet.lastPositionMs.toLong()
-                                }
-                            }
-                            val dryVocalBadge = remember(lyricsSongKey, dryVocalRev, live) {
-                                if (!live || lyricsSongKey == null) null
-                                else com.songguomusic.app.visual.emily.DryVocalStemCurveStore.publishedCount(lyricsSongKey)
-                                    .takeIf { it > 0 }
-                                    ?.let { "已融合 SCNet 人声干声（$it 段）" }
-                            }
-                            val timingControls = remember(
-                                globalOffset, live, canAlign, lyricsSongKey, viewModel,
-                                acousticLyricRefinementEnabled, acousticSummaryBadge,
-                                stemModelInstalled, dryVocalEnhancementEnabled, dryVocalBadge,
-                                trackSegments, sheet, coverLyricDoc, coverLyricTimeline,
-                                lyricPositionMs, lyricPositionExactMs,
-                            ) {
-                                PlayerTimingControls(
-                                    globalMs = globalOffset,
-                                    canAlign = live && canAlign,
-                                    acousticRefinementEnabled = acousticLyricRefinementEnabled,
-                                    acousticSummaryBadge = if (live) acousticSummaryBadge else null,
-                                    onAcousticRefinementChange = viewModel::setAcousticLyricRefinementEnabled,
-                                    dryVocalStemAvailable = stemModelInstalled,
-                                    dryVocalEnhancementEnabled = dryVocalEnhancementEnabled,
-                                    dryVocalActiveBadge = dryVocalBadge,
-                                    onDryVocalEnhancementChange = viewModel::setDryVocalLyricEnhancementEnabled,
-                                    segments = if (live) trackSegments else emptyList(),
-                                    currentLineAnchorMs = {
-                                        val nowMs = lyricPositionMs()
-                                        val baseDoc = sheet.score?.document
-                                        val baseTimeline = sheet.score?.timeline
-                                        if (baseDoc != null && baseTimeline != null && baseDoc.lines.isNotEmpty()) {
-                                            val focusIdx = baseTimeline.at(nowMs).focusIndex.coerceIn(baseDoc.lines.indices)
-                                            baseDoc.lines[focusIdx].sungStartMs
-                                        } else nowMs
-                                    },
-                                    adjustSegment = if (live && lyricsSongKey != null) {
-                                        { fromTimeMs, delta ->
-                                            viewModel.adjustTrackLyricSegment(lyricsSongKey, fromTimeMs, delta)
-                                        }
-                                    } else null,
-                                    clearSegments = if (live && lyricsSongKey != null) {
-                                        { viewModel.clearTrackLyricSegments(lyricsSongKey) }
-                                    } else null,
-                                    livePreviewLine = if (live) {
-                                        {
-                                            val now = lyricPositionMs()
-                                            val doc = coverLyricDoc
-                                            val tl = coverLyricTimeline
-                                            if (doc != null && tl != null && doc.lines.isNotEmpty()) {
-                                                val st = tl.at(now)
-                                                doc.lines.getOrNull(st.voiceIndex ?: st.focusIndex)
-                                            } else null
-                                        }
-                                    } else null,
-                                    livePreviewPositionExactMs = if (live) lyricPositionExactMs else null,
-                                ) { global, delta ->
-                                    if (global) viewModel.adjustPlayerTiming(null, delta)
-                                    else if (live && lyricsSongKey != null) viewModel.adjustPlayerTiming(lyricsSongKey, delta)
-                                }
-                            }
-                            // Lightweight real-time PCM vocal-energy breathing fallback while the separated
-                            // 50 Hz SongVocalCurve is still warming up; automatically unsubscribes once curve is ready.
-                            val livePcmVocalGain = remember(lyricsSongKey) { floatArrayOf(1f) }
-                            LaunchedEffect(visibleLyrics, isPlaying, lighting == null, lyricsSongKey) {
-                                if (!visibleLyrics || !isPlaying || lighting != null) {
-                                    livePcmVocalGain[0] = 1f
-                                    return@LaunchedEffect
-                                }
-                                viewModel.audioEnergyFeatures.collect { features ->
-                                    val e = features.energy.coerceIn(0f, 1f)
-                                    val target = 0.88f + 0.36f * e
-                                    livePcmVocalGain[0] += (target - livePcmVocalGain[0]) * 0.22f
-                                }
-                            }
-                            val vocalGainReader = remember(lighting, curveBlend, live, lyricOffsetMs, livePcmVocalGain) {
-                                { positionMs: Double ->
-                                    if (!live) {
-                                        1f
-                                    } else if (lighting == null) {
-                                        livePcmVocalGain[0]
-                                    } else {
-                                        val blend = curveBlend.value.coerceIn(0f, 1f)
-                                        val fallback = livePcmVocalGain[0]
-                                        val stem = lighting.light(positionMs - lyricOffsetMs)
-                                        fallback + (stem - fallback) * blend
-                                    }
-                                }
-                            }
-                            val onLyricSeek = remember(sheet, lyricRequest, viewModel, lyricFramePositionExact, lyricFramePositionDiscrete, lyricClock) {
-                                { targetMs: Long ->
-                                    if (sheet == lyricRequest && sheet.songKey == viewModel.currentSong.value?.stableKey) {
-                                        // Snap the lyric clock immediately so browse-tap exit never jumps back 1 frame.
-                                        lyricClock.reset()
-                                        lyricFramePositionExact.doubleValue = targetMs.toDouble()
-                                        lyricFramePositionDiscrete.longValue = targetMs
-                                        viewModel.seekTo(targetMs)
-                                    }
-                                }
-                            }
-                            val lyricMatchMode by viewModel.lyricMatchModeLabel.collectAsStateWithLifecycle()
-                            val lyricMatchSource by viewModel.lyricMatchActiveSource.collectAsStateWithLifecycle()
-                            val matchControls = remember(
-                                song?.stableKey, song?.title, song?.displayArtist,
-                                lyricMatchMode, lyricMatchSource, viewModel, coverLyricDoc, lyricOffsetMs,
-                            ) {
-                                val boundKey = song?.stableKey
-                                val exportTitle = song?.title.orEmpty()
-                                val exportArtist = song?.displayArtist.orEmpty()
-                                LyricMatchControls(
-                                    songKey = boundKey.orEmpty(),
-                                    modeLabel = lyricMatchMode,
-                                    activeSource = lyricMatchSource,
-                                    onSearch = { query -> viewModel.searchLyricMatchCandidates(boundKey, query) },
-                                    onSelect = { id, cand -> viewModel.selectLyricMatchCandidate(boundKey, id, cand) },
-                                    onImportLyrics = { rawText, fileName ->
-                                        viewModel.importExternalLyrics(boundKey, rawText, fileName)
-                                    },
-                                    onBuildExportTtml = {
-                                        val exportDoc = coverLyricDoc?.takeIf { it.lines.isNotEmpty() }
-                                        if (exportDoc == null) null else {
-                                            val safeName = exportTitle.replace(Regex("""[\\/:*?"<>|]"""), "_").trim().ifBlank { "lyrics" }
-                                            "$safeName.ttml" to com.songguomusic.app.lyrics.LyricFileCodec.exportDocumentAsTtml(
-                                                document = exportDoc,
-                                                title = exportTitle,
-                                                artist = exportArtist,
-                                                netOffsetMs = lyricOffsetMs,
-                                            )
-                                        }
-                                    },
-                                    onBuildExportLrc = {
-                                        val exportDoc = coverLyricDoc?.takeIf { it.lines.isNotEmpty() }
-                                        if (exportDoc == null) null else {
-                                            val safeName = exportTitle.replace(Regex("""[\\/:*?"<>|]"""), "_").trim().ifBlank { "lyrics" }
-                                            "$safeName.lrc" to com.songguomusic.app.lyrics.LyricFileCodec.exportDocumentAsLrc(
-                                                document = exportDoc,
-                                                title = exportTitle,
-                                                artist = exportArtist,
-                                                netOffsetMs = lyricOffsetMs,
-                                            )
-                                        }
-                                    },
-                                )
-                            }
-                            val desktopLyricsCfg by viewModel.desktopLyricsConfig.collectAsStateWithLifecycle()
-                            val desktopLyricsControls = remember(desktopLyricsCfg.enabled, desktopLyricsCfg.locked, viewModel) {
-                                DesktopLyricsQuickControls(
-                                    enabled = desktopLyricsCfg.enabled,
-                                    locked = desktopLyricsCfg.locked,
-                                    onToggleEnabled = viewModel::setDesktopLyricsEnabled,
-                                    onUnlock = { viewModel.setDesktopLyricsLocked(false) },
-                                    onPermissionRechecked = viewModel::onDesktopLyricsPermissionRechecked,
-                                )
-                            }
-                            LyricsStage(
-                                song = song,
-                                score = sheet.score,
-                                alignment = effectiveAlignment.takeIf { live },
-                                timing = timingControls,
-                                bridge = bridge,
-                                vocalGain = vocalGainReader,
-                                matchControls = matchControls,
-                                desktopLyricsControls = desktopLyricsControls,
-                                audioEnergyFlow = viewModel.audioEnergyFeatures,
-                                paletteColors = palette,
-                                modifier = Modifier.fillMaxSize().graphicsLayer {
-                                    val hidden = 1f - homeBackgroundProgress.value.coerceIn(0f, 1f)
-                                    translationY = 18.dp.toPx() * hidden
-                                    scaleX = 1f - .025f * hidden
-                                    scaleY = scaleX
-                                },
-                                bodyModifier = lyricHandoff.layer(if (singleIncoming) 16.dp else 32.dp),
-                                trackTravel = lyricHandoff.readTravel,
-                                bodySongKey = sheet.songKey,
-                                loading = sheet.loading,
-                                settingsEnabled = showLyrics,
-                                offsetMs = trackOffset,
-                                fontSizeSp = lyricFontSizeSp,
-                                showTranslation = showLyricsTranslation,
-                                subtitleMode = lyricsSubtitleMode,
-                                glassColor = playerGlassColor,
-                                onSeek = onLyricSeek,
-                                onFontSizeChange = viewModel::setLyricsFontSizeSp,
-                                onShowTranslationChange = viewModel::setShowLyricsTranslation,
-                                onSubtitleModeChange = viewModel::setLyricsSubtitleMode,
-                                onOpenQueue = {
-                                    upperStage = PlayerUpperStage.QUEUE_FROM_LYRICS
-                                },
-                                onRequestArtwork = {
-                                    upperStage = PlayerUpperStage.ARTWORK
-                                },
-                                isPlaying = live && isPlaying && visibleLyrics,
-                                lyricPositionMs = sheetPositionMs,
-                                lyricPositionExactMs = sheetPosition,
-                            )
-                        }
-                    }
-
-                    else -> {
-                        Column(modifier = Modifier.fillMaxSize()) {
-                            Spacer(Modifier.weight(1f))
-                            // Only the artwork summary needs the original single-line index.
-                            val visibleIndex = if (live) currentLyricIndexState.value else sheet.lastIndex
-                            val rawCoverLine = when {
-                                sheet.songKey == null || sheet.loading -> null
-                                live -> coverLyricDoc?.lines?.getOrNull(visibleIndex)
-                                else -> sheet.lastCoverLine ?: sheet.document?.lines?.getOrNull(visibleIndex)
-                            }
-                            if (live) SideEffect {
-                                sheet.lastIndex = visibleIndex
-                                sheet.lastCoverLine = rawCoverLine
-                            }
-                            val coverLyricLine = remember(rawCoverLine) {
-                                rawCoverLine?.takeIf { it.text.isNotBlank() }?.let { line ->
-                                    if ('\n' !in line.text) line
-                                    else line.copy(
-                                        text = line.text.replace('\n', ' '),
-                                        words = line.words.map { w ->
-                                            if ('\n' in w.text) w.copy(text = w.text.replace('\n', ' ')) else w
-                                        },
-                                    )
-                                }
-                            }
-                            val compactLyricText = when {
-                                sheet.songKey == null -> ""
-                                sheet.loading -> lyricsLoadingLabel
-                                else -> coverLyricLine?.text
-                                    ?: if (sheet.document == null) noLyricsLabel else "…"
-                            }
-                            val coverPositionExact: () -> Double = remember(live, lyricPositionExactMs, sheet) {
-                                {
-                                    if (live) {
-                                        lyricPositionExactMs().also { sheet.lastPositionMs = it }
-                                    } else {
-                                        sheet.lastPositionMs
-                                    }
-                                }
-                            }
-                            SongInformationRow(
-                                song = song,
-                                currentLyric = compactLyricText,
-                                currentLyricLine = coverLyricLine,
-                                lyricPositionExactMs = coverPositionExact,
-                                lyricModifier = lyricHandoff.layer(8.dp),
-                                qualitySource = qualitySource,
-                                selectedQuality = displayedQuality,
-                                displayedQuality = displayedQuality,
-                                qualityCap = song?.playbackQualityCap,
-                                unavailableQualities = song?.unavailablePlaybackQualities.orEmpty() +
-                                    song?.entitlementDeniedPlaybackQualities.orEmpty(),
-                                qualityAvailabilityKnown = song?.hasPlaybackQualityAvailability == true,
-                                neteaseSvipActive = neteaseSvipActive,
-                                qualitySwitching = qualitySwitching,
-                                qualityMenuOpen = qualityMenuOpen,
-                                qualityGlassColor = playerGlassColor,
-                                realStreamInfo = activeStreamInfo,
-                                onQualityMenuChange = {
-                                    if (it) menuOpen = false
-                                    qualityMenuOpen = it
-                                },
-                                onChangePlaybackQuality = viewModel::changePlaybackQuality,
-                                onOpenComments = openCommentsFromButton,
-                                commentsSourceKey = commentsButtonSourceKey,
-                                onOpenQueue = {
-                                    qualityMenuOpen = false
-                                    upperStage = PlayerUpperStage.QUEUE_FROM_ARTWORK
-                                },
-                                modifier = Modifier.testTag("player_song_information").onGloballyPositioned { coordinates ->
-                                    val root = playerCoordinates[0]
-                                    if (root != null && root.isAttached && coordinates.isAttached) {
-                                        // Navigation translates the entire page. Screen coordinates
-                                        // would feed that translation back into the artwork layout,
-                                        // moving the sharp cover away and exposing its blurred base.
-                                        // Exclude the exact controls-only drawing translation from
-                                        // layout measurement to keep the artwork anchor stationary.
-                                        songInformationTopPx = root.localPositionOf(coordinates,
-                                            androidx.compose.ui.geometry.Offset.Zero).y -
-                                            (coverPresentation?.controlsOffset()?.y ?: 0f)
-                                    }
-                                },
-                            )
-                        }
-                    }
-                }
-            }
-            Spacer(Modifier.height(14.dp))
-            CompositionLocalProvider(LocalGlassComponent provides GlassComponent.PLAYER_CONTROLS) {
-            Column(Modifier.fillMaxWidth()) {
-            val seekAndTransport: @Composable () -> Unit = {
-                LiveNowPlayingSeekArea(
-                    viewModel = viewModel,
-                    position = positionState,
-                    durationMs = durationMs,
-                    onSeek = viewModel::seekTo,
-                )
-                Spacer(Modifier.height(12.dp))
-                CorePlaybackControls(
-                    songAvailable = song != null,
-                    isPlaying = playbackControlShowsPause.value,
-                    favorite = favorite,
-                    playMode = playMode,
-                    onCyclePlayMode = viewModel::cyclePlayMode,
-                    onPrevious = viewModel::previous,
-                    onTogglePlay = viewModel::togglePlay,
-                    onNext = viewModel::next,
-                    onToggleFavorite = { displayedSong?.let { viewModel.togglePlayerFavorite(it, favorite) } },
-                    observePrimaryGlyph = transportGlyphObserver,
-                    favoriteSongKey = song?.platformRowKey(),
-                )
-            }
-            if (lyricsFooter == null) {
-                seekAndTransport()
-            } else {
-                Box(Modifier.fillMaxWidth().onGloballyPositioned {
-                    // Measure this fixed wrapper so the geometry stays in the original local space.
-                    val top = nativeTopInPlayer(it)
-                    lyricsFooter.footerTopPx = top
-                    lyricsFooter.footerBottomPx = top + it.size.height
-                }) {
-                    Column(Modifier.fillMaxWidth().graphicsLayer {
-                        val offset = lyricsFooterOffset()
-                        translationX = offset.x
-                        translationY = offset.y
-                    }) {
-                        seekAndTransport()
-                    }
-                }
-            }
-            Spacer(Modifier.height(6.dp))
-
-            playbackError?.let { error ->
-                Text(
-                    text = "播放出错：$error",
-                    style = MaterialTheme.typography.labelSmall,
-                    color = Color(0xFFFF7B7B),
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(bottom = 4.dp),
-                )
-            }
-
-            // The More host draws outside this capture. It can transmit the full player,
-            // and its child cards can reuse that same scene as their parent fades.
-            CompositionLocalProvider(LocalPopupCoverBackdrop provides (playerPopupBackdrop ?: commentsBodyBackdrop)) {
-            BottomPlayerToolbar(
-                queueTitle = song?.let { playerQueueTitle(queueSource, it, queuePlaylistKey) },
-                timerActive = sleepTimerState.isActive,
-                menuGlassColor = playerGlassColor,
-                menuOpen = menuOpen,
-                showLyrics = lyricsModeSelected,
+            PlayerBackdropLayer(
                 song = song,
-                onOpenTimer = { showTimerSheet = true },
-                onOpenImmersive = onOpenImmersive,
-                immersiveButtonScale = immersiveButtonScale,
-                onMenuChange = {
-                    if (it) qualityMenuOpen = false
-                    menuOpen = it
-                },
-                onAddToPlaylist = { addTarget = displayedSong },
-                onToggleLyrics = {
-                    upperStage = if (lyricsModeSelected) {
-                        PlayerUpperStage.ARTWORK
-                    } else {
-                        PlayerUpperStage.LYRICS
-                    }
-                },
-                onRemoveCurrent = viewModel::removeCurrentSong,
-                onOpenComments = openCommentsFromMenu,
+                upperStage = upperStage,
+                upperStageTransition = upperStageTransition,
+                homeBackgroundProgress = homeBackgroundProgress,
+                coverPresentation = coverPresentation,
+                commentsBodyBackdrop = commentsBodyBackdrop,
+                artworkCapture = artworkCapture,
+                artworkAreaEndFraction = artworkAreaEndFraction,
+                artworkGeometryReady = artworkGeometryReady,
             )
+            if (upperStage == PlayerUpperStage.ARTWORK) {
+                PlayerArtworkDismissGestureLayer(
+                    coverPresentation = coverPresentation,
+                    gestureCoordinates = gestureCoordinates,
+                    playerRootHeightPxProvider = { playerRootHeightPx },
+                    onDismissDragStart = onDismissDragStart,
+                    onDismissDrag = onDismissDrag,
+                    onDismissDragEnd = onDismissDragEnd,
+                    canReverseDismissGesture = canReverseDismissGesture,
+                    onTapArtwork = { upperStage = PlayerUpperStage.LYRICS },
+                )
             }
+
+            Column(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .statusBarsPadding()
+                    .navigationBarsPadding()
+                    .padding(horizontal = 24.dp)
+                    .testTag("player_controls")
+                    .graphicsLayer {
+                        alpha = immersiveControlsProgress?.let { immersiveFullControlsAlpha(it()) }
+                            ?: coverPresentation?.bodyAlpha() ?: 1f
+                        translationY = coverPresentation?.controlsOffset()?.y ?: 0f
+                    },
+            ) {
+                PlayerUpperStageHost(
+                    song = song,
+                    palette = palette,
+                    playerGlassColor = playerGlassColor,
+                    upperStage = upperStage,
+                    upperStageTransition = upperStageTransition,
+                    homeBackgroundProgress = homeBackgroundProgress,
+                    overlayBlocksLyrics = showCommentsSheet || showTimerSheet || showSourceSwitchSheet || addTarget != null,
+                    qualityMenuOpen = qualityMenuOpen,
+                    onQualityMenuChange = {
+                        if (it) menuOpen = false
+                        qualityMenuOpen = it
+                    },
+                    onUpperStageChange = { upperStage = it },
+                    onOpenCommentsFromButton = openCommentsFromButton,
+                    commentsButtonSourceKey = commentsButtonSourceKey,
+                    playerCoordinates = playerCoordinates,
+                    coverPresentation = coverPresentation,
+                    lyricsFooter = lyricsFooter,
+                    nativeTopInPlayer = ::nativeTopInPlayer,
+                    lyricsFooterOffset = ::lyricsFooterOffset,
+                    onSongInformationTopChanged = { songInformationTopPx = it },
+                    viewModel = viewModel,
+                    modifier = Modifier.weight(1f),
+                )
+                Spacer(Modifier.height(14.dp))
+                CompositionLocalProvider(LocalGlassComponent provides GlassComponent.PLAYER_CONTROLS) {
+                    Column(Modifier.fillMaxWidth()) {
+                        val seekAndTransport: @Composable () -> Unit = {
+                            NowPlayingSeekSection(viewModel = viewModel)
+                            Spacer(Modifier.height(12.dp))
+                            NowPlayingCoreControlsSection(
+                                song = song,
+                                favoriteState = favoriteState,
+                                transportGlyphObserver = transportGlyphObserver,
+                                viewModel = viewModel,
+                            )
+                        }
+                        if (lyricsFooter == null) {
+                            seekAndTransport()
+                        } else {
+                            Box(
+                                Modifier.fillMaxWidth().onGloballyPositioned {
+                                    // Measure this fixed wrapper so the geometry stays in the original local space.
+                                    val top = nativeTopInPlayer(it)
+                                    lyricsFooter.footerTopPx = top
+                                    lyricsFooter.footerBottomPx = top + it.size.height
+                                },
+                            ) {
+                                Column(
+                                    Modifier.fillMaxWidth().graphicsLayer {
+                                        val offset = lyricsFooterOffset()
+                                        translationX = offset.x
+                                        translationY = offset.y
+                                    },
+                                ) {
+                                    seekAndTransport()
+                                }
+                            }
+                        }
+                        Spacer(Modifier.height(6.dp))
+
+                        NowPlayingPlaybackStatusBanner(
+                            song = song,
+                            viewModel = viewModel,
+                            onOpenSourceSwitcher = {
+                                menuOpen = false
+                                qualityMenuOpen = false
+                                showSourceSwitchSheet = true
+                            },
+                        )
+
+                        // The More host draws outside this capture. It can transmit the full player,
+                        // and its child cards can reuse that same scene as their parent fades.
+                        CompositionLocalProvider(LocalPopupCoverBackdrop provides (playerPopupBackdrop ?: commentsBodyBackdrop)) {
+                            NowPlayingBottomToolbarSection(
+                                song = song,
+                                playerGlassColor = playerGlassColor,
+                                menuOpen = menuOpen,
+                                lyricsModeSelected = lyricsModeSelected,
+                                onOpenTimer = { showTimerSheet = true },
+                                onOpenImmersive = onOpenImmersive,
+                                immersiveButtonScale = immersiveButtonScale,
+                                onMenuChange = {
+                                    if (it) qualityMenuOpen = false
+                                    menuOpen = it
+                                },
+                                onAddToPlaylist = { addTarget = song },
+                                onToggleLyrics = {
+                                    upperStage = if (lyricsModeSelected) {
+                                        PlayerUpperStage.ARTWORK
+                                    } else {
+                                        PlayerUpperStage.LYRICS
+                                    }
+                                },
+                                onRemoveCurrent = viewModel::removeCurrentSong,
+                                onOpenComments = openCommentsFromMenu,
+                                onOpenSourceSwitcher = if (song?.let { !it.isLocal } == true) {
+                                    {
+                                        qualityMenuOpen = false
+                                        showSourceSwitchSheet = true
+                                    }
+                                } else null,
+                                viewModel = viewModel,
+                            )
+                        }
+                    }
+                }
+                Spacer(Modifier.height(40.dp))
             }
-            }
-            Spacer(Modifier.height(40.dp))
         }
     }
-
-    }
-    PlayerAuxiliarySheets(
+    NowPlayingAuxiliarySheetsHost(
         song = song,
-        favorite = favorite,
-        sleepTimerState = sleepTimerState,
+        favoriteState = favoriteState,
         showTimerSheet = showTimerSheet,
         showCommentsSheet = showCommentsSheet,
+        showSourceSwitchSheet = showSourceSwitchSheet,
         addTarget = addTarget,
         glassColor = playerGlassColor,
         viewModel = viewModel,
         onDismissTimer = { showTimerSheet = false },
         onDismissComments = { showCommentsSheet = false },
+        onDismissSourceSwitch = { showSourceSwitchSheet = false },
         onDismissAddTarget = { addTarget = null },
-        rasterizeRepliesBackdrop = true,
     )
-}
-
-@Composable
-internal fun SongInformationRow(
-    song: Song?,
-    currentLyric: String,
-    qualitySource: MusicSource?,
-    selectedQuality: PlaybackQuality?,
-    displayedQuality: PlaybackQuality?,
-    qualityCap: PlaybackQuality?,
-    unavailableQualities: Set<PlaybackQuality>,
-    qualityAvailabilityKnown: Boolean,
-    neteaseSvipActive: Boolean?,
-    qualitySwitching: Boolean,
-    qualityMenuOpen: Boolean,
-    qualityGlassColor: Color,
-    onQualityMenuChange: (Boolean) -> Unit,
-    onChangePlaybackQuality: (MusicSource, PlaybackQuality) -> Unit,
-    onOpenComments: () -> Unit,
-    onOpenQueue: () -> Unit,
-    modifier: Modifier = Modifier,
-    showInlineActions: Boolean = true,
-    compact: Boolean = false,
-    titleActions: (@Composable () -> Unit)? = null,
-    titleModifier: Modifier = Modifier,
-    artistModifier: Modifier = Modifier,
-    metadataMotionAllowed: Boolean = true,
-    commentsSourceKey: String? = null,
-    lyricModifier: Modifier = Modifier,
-    currentLyricLine: LyricLine? = null,
-    lyricPositionExactMs: () -> Double = { 0.0 },
-    realStreamInfo: RealAudioStreamInfo? = null,
-) {
-    val showVipBadge = song?.requiresVipBadge() == true
-    val qualityMenuKey = LocalSurfaceOwner.current?.let { "playback-quality:$it:$compact" }
-    val metadata = rememberPlaybackMetadata(PlaybackMetadataValue(
-        song?.stableKey, song?.title ?: "未在播放", song?.displayArtist ?: "",
-    ), metadataMotionAllowed)
-    Box(
-        modifier = modifier.fillMaxWidth(),
-    ) {
-        Column(modifier = Modifier.fillMaxWidth()) {
-            if (showInlineActions) {
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                CoverSingleLineLyricPreview(
-                    fallbackText = currentLyric,
-                    line = currentLyricLine,
-                    lyricPositionExactMs = lyricPositionExactMs,
-                    style = MaterialTheme.typography.bodyMedium,
-                    modifier = Modifier
-                        .weight(1f)
-                        .then(lyricModifier)
-                        .padding(end = 8.dp),
-                )
-                IconButton(onClick = onOpenQueue, modifier = Modifier.size(48.dp)) {
-                    QueueListIcon(
-                        contentDescription = stringResource(R.string.queue_title),
-                        tint = SoftLiquidPearlWhite.copy(alpha = 0.88f),
-                        modifier = Modifier
-                            .size(PlayerControlGlyphSize)
-                            .alignToPlayerEndEdge()
-                            .onboardingAnchor("player_queue_btn"),
-                    )
-                }
-            }
-            }
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                Column(
-                    modifier = Modifier
-                        .weight(1f)
-                        .padding(end = if (titleActions == null) 8.dp else 0.dp),
-                ) {
-                    Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-                    PlaybackMetadataLabel(metadata, song?.title ?: "未在播放", { it.title },
-                        Modifier.weight(1f)) { text, textModifier ->
-                    Text(
-                        text = text,
-                        style = MaterialTheme.typography.headlineSmall,
-                        fontSize = if (compact) 16.sp else 23.sp,
-                        lineHeight = if (compact) 20.sp else MaterialTheme.typography.headlineSmall.lineHeight,
-                        fontWeight = FontWeight.Bold,
-                        color = Color.White,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                        modifier = textModifier.fillMaxWidth().then(titleModifier)
-                            .songMetadataMarquee(enabled = metadataMotionAllowed),
-                    )
-                    }
-                    titleActions?.invoke()
-                    }
-                    Row(verticalAlignment = Alignment.CenterVertically) {
-                        PlaybackMetadataLabel(metadata, song?.displayArtist ?: "", { it.artist },
-                            Modifier.weight(1f, fill = false).catalogArtistLink(song)) { text, textModifier ->
-                        Text(
-                            text = text,
-                            style = MaterialTheme.typography.titleMedium,
-                            fontSize = if (compact) 12.sp else 16.sp,
-                            lineHeight = if (compact) 16.sp else MaterialTheme.typography.titleMedium.lineHeight,
-                            color = Color.White.copy(alpha = 0.72f),
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
-                            modifier = textModifier.then(artistModifier)
-                                .songMetadataMarquee(enabled = metadataMotionAllowed),
-                        )
-                        }
-                        if (song != null) {
-                            Spacer(Modifier.width(4.dp))
-                            PlaybackMusicSourceMark(
-                                song = song,
-                                modifier = Modifier.size(if (compact) 12.dp else 14.dp)
-                                    .testTag(if (compact) "immersive_player_source_mark" else "player_source_mark"),
-                            )
-                        }
-                        if (
-                            qualitySource != null &&
-                            selectedQuality != null &&
-                            displayedQuality != null
-                        ) {
-                            Spacer(Modifier.width(if (showVipBadge) 5.dp else 2.dp))
-                            Box {
-                                Row(verticalAlignment = Alignment.CenterVertically) {
-                                    if (showVipBadge) {
-                                        SongVipBadge(song = song)
-                                        Spacer(Modifier.width(2.dp))
-                                    }
-                                    PlaybackQualityChip(
-                                        source = qualitySource,
-                                        quality = displayedQuality,
-                                        switching = qualitySwitching,
-                                        onClick = { onQualityMenuChange(true) },
-                                        modifier = Modifier.testTag(if (compact) "immersive_playback_quality_chip" else "playback_quality_chip"),
-                                        returnTargetKey = qualityMenuKey,
-                                        lightweightSurface = compact,
-                                    )
-                                }
-                                PlaybackQualityMenu(
-                                    expanded = qualityMenuOpen,
-                                    source = qualitySource,
-                                    selectedQuality = selectedQuality,
-                                    qualityCap = qualityCap,
-                                    unavailableQualities = unavailableQualities,
-                                    qualityAvailabilityKnown = qualityAvailabilityKnown,
-                                    availableQualities = song?.availablePlaybackQualities.orEmpty() +
-                                        listOfNotNull(song?.resolvedPlaybackQuality),
-                                    neteaseSvipActive = neteaseSvipActive,
-                                    switching = qualitySwitching,
-                                    glassColor = qualityGlassColor,
-                                    harmonizeWithArtwork = compact,
-                                    returnTargetKey = qualityMenuKey,
-                                    realStreamInfo = realStreamInfo,
-                                    onDismissRequest = { onQualityMenuChange(false) },
-                                    onQualitySelected = { quality ->
-                                        onQualityMenuChange(false)
-                                        onChangePlaybackQuality(qualitySource, quality)
-                                    },
-                                )
-                            }
-                        } else if (song != null && (song.source == MusicSource.LOCAL || song.source == MusicSource.PLUGIN)) {
-                            val localBadge = remember(song, realStreamInfo) {
-                                localOrPluginStreamBadge(song, realStreamInfo)
-                            }
-                            if (localBadge != null) {
-                                Spacer(Modifier.width(if (showVipBadge) 5.dp else 2.dp))
-                                Row(verticalAlignment = Alignment.CenterVertically) {
-                                    if (showVipBadge) {
-                                        SongVipBadge(song = song)
-                                        Spacer(Modifier.width(2.dp))
-                                    }
-                                    AudioStreamSpecChip(
-                                        badgeLabel = localBadge,
-                                        realStreamInfo = realStreamInfo,
-                                        song = song,
-                                        glassColor = qualityGlassColor,
-                                        expanded = qualityMenuOpen,
-                                        onExpandedChange = onQualityMenuChange,
-                                        modifier = Modifier.testTag(if (compact) "immersive_local_spec_chip" else "local_spec_chip"),
-                                        returnTargetKey = qualityMenuKey,
-                                        lightweightSurface = compact,
-                                    )
-                                }
-                            } else if (showVipBadge) {
-                                Spacer(Modifier.width(5.dp))
-                                SongVipBadge(song = song)
-                            }
-                        } else if (showVipBadge) {
-                            Spacer(Modifier.width(5.dp))
-                            SongVipBadge(song = song)
-                        }
-                    }
-                }
-                if (showInlineActions && song?.supportsSongComments() == true) {
-                    val commentVisual = rememberSurfaceVisual(commentGlyph = true, recordOnDemand = true)
-                    IconButton(onClick = onOpenComments, modifier = Modifier.size(48.dp).armSurfaceVisualOnTouch(commentVisual), trackSource = false) {
-                        Box(Modifier.size(PlayerControlGlyphSize).alignToPlayerEndEdge()) {
-                            val glyphModifier = Modifier.surfaceControlSource(
-                                commentVisual,
-                                listOf(commentsSourceKey ?: "comments:${song.stableKey}"),
-                                PlayerControlGlyphSize / 2,
-                                embeddedIcon = true,
-                            ).graphicsLayer {
-                                val body = commentVisual.commentGlassProgress?.invoke() ?: 0f
-                                alpha = 1f - referenceCardSmoothPhase(body, .025f, .14f)
-                                val scale = playerCommentGlyphScale(body)
-                                scaleX = scale
-                                scaleY = scale
-                            }
-                            CommentListIcon(
-                                contentDescription = "评论区",
-                                tint = SoftLiquidPearlWhite.copy(alpha = 0.82f),
-                                modifier = Modifier.fillMaxSize().then(glyphModifier),
-                            )
-                        }
-                    }
-                } else if (showInlineActions) {
-                    Spacer(Modifier.size(48.dp))
-                }
-            }
-        }
-
-    }
-}
-
-/** The bubble catches the last of the glass, then follows the closing spring past rest. */
-internal fun playerCommentGlyphScale(bodyProgress: Float): Float {
-    val gathering = referenceCardSmoothPhase(bodyProgress, 0f, .045f) *
-        (1f - referenceCardSmoothPhase(bodyProgress, .045f, .14f))
-    val compression = referenceCardSmoothPhase(-bodyProgress, 0f, .019f)
-    return 1f + .12f * gathering - .14f * compression
-}
-
-@Composable
-internal fun CorePlaybackControls(
-    songAvailable: Boolean,
-    isPlaying: Boolean,
-    favorite: QueueSongFavorite?,
-    playMode: PlayMode,
-    onCyclePlayMode: () -> Unit,
-    onPrevious: () -> Unit,
-    onTogglePlay: () -> Unit,
-    onNext: () -> Unit,
-    onToggleFavorite: () -> Unit,
-    modifier: Modifier = Modifier,
-    compact: Boolean = false,
-    observePrimaryGlyph: ((LayoutCoordinates) -> Unit)? = null,
-    favoriteSongKey: String? = null,
-) {
-    val controlInk = demoGlassForegroundColor(SoftLiquidPearlWhite)
-    Row(
-        modifier = modifier.fillMaxWidth().then(if (compact) Modifier.height(40.dp) else Modifier),
-        horizontalArrangement = Arrangement.SpaceBetween,
-        verticalAlignment = Alignment.CenterVertically,
-    ) {
-        PlayerEdgeActionSlot(if (compact) 40.dp else PlayerEdgeActionSlotSize) {
-            IconButton(onClick = onCyclePlayMode, elasticTap = true, modifier = Modifier.fillMaxSize()) {
-                PlaybackModeIcon(
-                    mode = playMode,
-                    contentDescription = stringResource(R.string.play_mode),
-                    tint = if (playMode == PlayMode.LIST_LOOP) {
-                        controlInk.copy(alpha = 0.72f)
-                    } else {
-                        SoftLiquidActiveTint
-                    },
-                    modifier = Modifier
-                        .size(if (compact) 22.dp else PlayerControlGlyphSize)
-                        .then(if (compact) Modifier.offset(x = (-9).dp) else Modifier.alignToPlayerStartEdge()),
-                )
-            }
-        }
-        IconButton(
-            onClick = onPrevious,
-            elasticTap = true,
-            enabled = songAvailable,
-            modifier = Modifier.size(if (compact) 40.dp else PlayerTransportActionSlotSize),
-        ) {
-            SoftLiquidIcon(
-                glyph = SoftLiquidGlyph.PREVIOUS,
-                contentDescription = "上一首",
-                tint = controlInk.copy(alpha = if (songAvailable) 1f else 0.25f),
-                modifier = Modifier.size(if (compact) 22.dp else PlayerControlGlyphSize),
-            )
-        }
-        IconButton(
-            onClick = onTogglePlay,
-            elasticTap = true,
-            enabled = songAvailable,
-            modifier = Modifier.size(if (compact) 40.dp else PlayerTransportActionSlotSize),
-        ) {
-            SoftLiquidIcon(
-                glyph = if (isPlaying) SoftLiquidGlyph.PAUSE else SoftLiquidGlyph.PLAY,
-                contentDescription = if (isPlaying) "暂停" else "播放",
-                tint = controlInk.copy(alpha = if (songAvailable) 1f else 0.25f),
-                modifier = Modifier.size(if (compact) 22.dp else PlayerControlGlyphSize)
-                    .then(if (observePrimaryGlyph == null) Modifier else Modifier.onGloballyPositioned(observePrimaryGlyph)),
-            )
-        }
-        IconButton(
-            onClick = onNext,
-            elasticTap = true,
-            enabled = songAvailable,
-            modifier = Modifier.size(if (compact) 40.dp else PlayerTransportActionSlotSize),
-        ) {
-            SoftLiquidIcon(
-                glyph = SoftLiquidGlyph.NEXT,
-                contentDescription = "下一首",
-                tint = controlInk.copy(alpha = if (songAvailable) 1f else 0.25f),
-                modifier = Modifier.size(if (compact) 22.dp else PlayerControlGlyphSize),
-            )
-        }
-        PlayerEdgeActionSlot(if (compact) 40.dp else PlayerEdgeActionSlotSize) {
-            key(favorite?.owner, favorite?.credentialGeneration) {
-                SoftLiquidFavoriteButton(
-                    songKey = favoriteSongKey,
-                    isFavorite = favorite?.liked,
-                    enabled = songAvailable && favorite != null,
-                    idleTint = controlInk.copy(alpha = if (songAvailable) .74f else .25f),
-                    onToggleFavorite = onToggleFavorite,
-                    modifier = Modifier.fillMaxSize(),
-                    iconModifier = Modifier
-                        .size(if (compact) 22.dp else PlayerControlGlyphSize)
-                        .then(if (compact) Modifier.offset(x = 2.dp) else Modifier.alignToPlayerEndEdge()),
-                )
-            }
-        }
-    }
-}
-
-@Composable
-private fun PlayerEdgeActionSlot(
-    size: Dp = PlayerEdgeActionSlotSize,
-    content: @Composable () -> Unit,
-) {
-    Box(
-        modifier = Modifier.size(size),
-        contentAlignment = Alignment.Center,
-    ) {
-        content()
-    }
-}
-
-@Composable
-private fun BottomPlayerToolbar(
-    queueTitle: String?,
-    timerActive: Boolean,
-    menuGlassColor: Color,
-    menuOpen: Boolean,
-    showLyrics: Boolean,
-    song: Song?,
-    onOpenTimer: () -> Unit,
-    onOpenImmersive: () -> Unit,
-    immersiveButtonScale: () -> Float,
-    onMenuChange: (Boolean) -> Unit,
-    onAddToPlaylist: () -> Unit,
-    onToggleLyrics: () -> Unit,
-    onRemoveCurrent: () -> Unit,
-    onOpenComments: (() -> Unit)? = null,
-) {
-    val materialMode = LocalLiquidGlassMaterialMode.current
-    val toolbarInk = demoGlassForegroundColor(SoftLiquidPearlWhite)
-    Row(
-        modifier = Modifier
-            .fillMaxWidth()
-            .height(52.dp)
-            .testTag("player_bottom_toolbar"),
-        verticalAlignment = Alignment.CenterVertically,
-    ) {
-        PlayerEdgeActionSlot {
-            IconButton(
-                onClick = onOpenImmersive,
-                modifier = Modifier.fillMaxSize().onboardingAnchor("player_immersive").surfaceReturnTarget("immersive:player"),
-            ) {
-                SoftLiquidIcon(
-                    glyph = SoftLiquidGlyph.IMMERSIVE,
-                    contentDescription = "进入沉浸",
-                    tint = toolbarInk.copy(alpha = 0.88f),
-                    modifier = Modifier
-                        .size(PlayerControlGlyphSize)
-                        .alignToPlayerStartEdge()
-                        .graphicsLayer {
-                            val scale = immersiveButtonScale()
-                            scaleX = scale
-                            scaleY = scale
-                        },
-                )
-            }
-        }
-
-        Row(
-            modifier = Modifier.weight(1f),
-            horizontalArrangement = Arrangement.spacedBy(5.dp, Alignment.CenterHorizontally),
-            verticalAlignment = Alignment.CenterVertically,
-        ) {
-            if (song != null) {
-                Text(
-                    text = stringResource(R.string.playing_from),
-                    style = MaterialTheme.typography.labelSmall,
-                    color = toolbarInk.copy(alpha = 0.50f),
-                )
-                PlaybackMusicSourceMark(song, Modifier.size(15.dp).testTag("player_toolbar_source_icon"))
-                if (queueTitle != null) {
-                    Text(
-                        text = queueTitle,
-                        style = MaterialTheme.typography.bodySmall,
-                        color = toolbarInk.copy(alpha = 0.76f),
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                        modifier = Modifier.weight(1f, fill = false).songMetadataMarquee().testTag("player_toolbar_queue_title"),
-                    )
-                }
-            }
-        }
-
-        PlayerMoreAction(menuGlassColor, menuOpen, showLyrics, song,
-            onMenuChange, onAddToPlaylist, onToggleLyrics, onRemoveCurrent,
-            onOpenSleepTimer = onOpenTimer, timerActive = timerActive,
-            onOpenComments = onOpenComments,
-            retainMoreOnReturn = true,
-            playerMenuMaterial = materialMode ?: PlayerMenuMaterialMode.OFF)
-    }
-}
-
-@Composable
-internal fun PlayerMoreAction(
-    menuGlassColor: Color, menuOpen: Boolean, showLyrics: Boolean, song: Song?,
-    onMenuChange: (Boolean) -> Unit, onAddToPlaylist: () -> Unit,
-    onToggleLyrics: () -> Unit, onRemoveCurrent: () -> Unit,
-    startAligned: Boolean = false,
-    openPlayerAction: Boolean = false,
-    compact: Boolean = false,
-    menuBottomLimitPx: Int? = null,
-    onOpenSleepTimer: (() -> Unit)? = null,
-    timerActive: Boolean = false,
-    onOpenComments: (() -> Unit)? = null,
-    playerMenuMaterial: PlayerMenuMaterialMode? = null,
-    anchoredButtonMorph: Boolean = false,
-    retainMoreOnReturn: Boolean = false,
-    onOpenEmilySettings: (() -> Unit)? = null,
-) {
-        val actionInk = demoGlassForegroundColor(Color.White)
-        val owner = LocalSurfaceOwner.current
-        val moreReturnKey = remember(owner, compact, startAligned, openPlayerAction) {
-            owner?.let { "player-more:$it:$compact:$startAligned:$openPlayerAction" }
-        }
-        val moreVisual = if (moreReturnKey != null) rememberSurfaceVisual(recordOnDemand = true) else null
-        SideEffect {
-            moreVisual?.foreground = moreVisual
-            if (menuOpen) moreVisual?.captureArmed = true
-        }
-        val glyphSize = if (compact) 22.dp else PlayerControlGlyphSize
-        val slotSize = if (compact) 36.dp else PlayerEdgeActionSlotSize
-        val timerKey = "sleep-timer"
-        val commentsKey = "comments:${song?.stableKey.orEmpty()}"
-        val playlistKey = "collect:${song?.stableKey.orEmpty()}"
-        val emilyKey = com.songguomusic.app.ui.components.EmilySettingsReturnKey
-        val childReturnKeys = remember(commentsKey, playlistKey) {
-            setOf(timerKey, commentsKey, playlistKey, emilyKey)
-        }
-        PlayerEdgeActionSlot(slotSize) {
-            IconButton(
-                onClick = { onMenuChange(true) },
-                trackSource = moreVisual == null,
-                modifier = Modifier.fillMaxSize()
-                    .then(if (moreVisual != null) Modifier.armSurfaceVisualOnTouch(moreVisual) else Modifier)
-                    .then(if (compact && moreVisual != null && moreReturnKey != null)
-                        Modifier.surfaceControlSource(moreVisual, listOf(moreReturnKey), 24.dp, embeddedIcon = true) else Modifier),
-            ) {
-                val modifier = Modifier.size(glyphSize)
-                    .then(if (compact) Modifier else if (startAligned) Modifier.alignToPlayerStartEdge() else Modifier.alignToPlayerEndEdge())
-                val tint = actionInk.copy(alpha = 0.76f)
-                if (moreVisual != null && moreReturnKey != null) {
-                    Box(modifier) {
-                        val glyphSource = if (compact) Modifier else Modifier.surfaceControlSource(
-                            moreVisual, listOf(moreReturnKey), glyphSize / 2, embeddedIcon = true)
-                        SongRowMoreGlyph(moreVisual, "更多", Modifier.fillMaxSize().then(glyphSource),
-                            tint = tint, horizontal = true)
-                    }
-                } else Icon(Icons.Rounded.MoreHoriz, contentDescription = "更多", tint = tint, modifier = modifier)
-            }
-            LiquidGlassDropdownMenu(
-                expanded = menuOpen,
-                onDismissRequest = { onMenuChange(false) },
-                glassColor = menuGlassColor,
-                bottomLimitPx = if (anchoredButtonMorph) null else menuBottomLimitPx,
-                playerMenuMaterial = playerMenuMaterial,
-                playbackBarMaterial = true,
-                returnTargetKey = moreReturnKey,
-                anchorToReturnTarget = anchoredButtonMorph,
-                ownerInline = true,
-                songRowFluidMorph = true,
-                stableEmbeddedGlyphReturn = true,
-                embeddedGlyphMorphScale = if (compact) glyphSize / slotSize else 1f,
-                referenceChildCards = true,
-                retainMenuOnChildReturn = retainMoreOnReturn,
-                retainChildReturnKeys = childReturnKeys,
-            ) {
-                val retainMenu = com.songguomusic.app.ui.components.LocalGlassMenuRetainsChildren.current
-                val retainedChildren = com.songguomusic.app.ui.components.LocalGlassMenuRetainedChildKeys.current
-                fun openChild(key: String, action: () -> Unit) {
-                    if (!retainMenu && key !in retainedChildren) onMenuChange(false)
-                    action()
-                }
-                onOpenEmilySettings?.let { openSettings ->
-                    DropdownMenuItem(text = { Text("沉浸舞台调参") },
-                        opensChildSurface = true,
-                        childSurfaceKey = emilyKey,
-                        leadingIcon = { Icon(Icons.Filled.Tune, contentDescription = null) },
-                        onClick = { openChild(emilyKey, openSettings) })
-                }
-                onOpenSleepTimer?.let { openTimer ->
-                    DropdownMenuItem(text = { Text(if (timerActive) "定时关闭 · 已开启" else "定时关闭") },
-                        opensChildSurface = true,
-                        childSurfaceKey = timerKey,
-                        leadingIcon = { Icon(Icons.Filled.Timer, contentDescription = null) },
-                        onClick = { openChild(timerKey, openTimer) })
-                }
-                onOpenComments?.takeIf { song?.supportsSongComments() == true }?.let { openComments ->
-                    DropdownMenuItem(text = { Text("评论区") },
-                        opensChildSurface = true,
-                        childSurfaceKey = commentsKey,
-                        leadingIcon = { Icon(Icons.Filled.ChatBubbleOutline, contentDescription = null) },
-                        onClick = { openChild(commentsKey, openComments) })
-                }
-                if (song != null) {
-                    CatalogSongMenuItems(song = song, onDismiss = { onMenuChange(false) },
-                        includeComments = onOpenComments == null && song.supportsSongComments())
-                    DropdownMenuItem(
-                        text = { Text(stringResource(R.string.add_to_playlist)) },
-                        opensChildSurface = true,
-                        childSurfaceKey = playlistKey,
-                        leadingIcon = { Icon(Icons.Filled.Add, contentDescription = null) },
-                        onClick = { openChild(playlistKey, onAddToPlaylist) },
-                    )
-                    com.songguomusic.app.ui.components.SaveSongCoverMenuItem(
-                        song = song,
-                        onDismiss = { onMenuChange(false) },
-                    )
-                    OfficialTrackMenuItems(song, onDismiss = { onMenuChange(false) })
-                }
-                if (openPlayerAction) {
-                    DropdownMenuItem(
-                        text = { Text("打开完整播放器") },
-                        leadingIcon = { Icon(Icons.Filled.Lyrics, contentDescription = null) },
-                        onClick = {
-                            onMenuChange(false)
-                            onToggleLyrics()
-                        },
-                    )
-                }
-                if (song != null) {
-                    DropdownMenuItem(
-                        text = { Text(stringResource(R.string.remove_from_playlist)) },
-                        leadingIcon = { Icon(Icons.Filled.Close, contentDescription = null) },
-                        onClick = {
-                            onMenuChange(false)
-                            onRemoveCurrent()
-                        },
-                    )
-                }
-            }
-        }
-}
-
-@Composable
-private fun LiveNowPlayingSeekArea(
-    viewModel: NowPlayingViewModel,
-    position: State<Long>,
-    durationMs: Long,
-    onSeek: (Long) -> Unit,
-) {
-    SeekArea(positionProvider = { position.value }, durationMs = durationMs, onSeek = onSeek) {
-        PlayerMixCue(viewModel)
-    }
-}
-
-@Composable
-internal fun SeekArea(
-    positionMs: Long,
-    durationMs: Long,
-    onSeek: (Long) -> Unit,
-    compact: Boolean = false,
-) {
-    val latestPosition by rememberUpdatedState(positionMs)
-    SeekArea(positionProvider = { latestPosition }, durationMs = durationMs, onSeek = onSeek, compact = compact)
-}
-
-@Composable
-private fun SeekArea(
-    positionProvider: () -> Long,
-    durationMs: Long,
-    onSeek: (Long) -> Unit,
-    compact: Boolean = false,
-    centerLabel: (@Composable () -> Unit)? = null,
-) {
-    val timeInk = demoGlassForegroundColor(Color.White)
-    var isDragging by remember { mutableStateOf(false) }
-    var dragValue by remember { mutableFloatStateOf(0f) }
-    val durationKnown = durationMs > 0L
-    val maxValue = durationMs.coerceAtLeast(1L).toFloat()
-    val latestPositionProvider by rememberUpdatedState(positionProvider)
-    val shownProvider = remember(durationKnown, maxValue) {
-        {
-            if (isDragging && durationKnown) dragValue.coerceIn(0f, maxValue)
-            else if (durationKnown) latestPositionProvider().toFloat().coerceIn(0f, maxValue)
-            else latestPositionProvider().coerceAtLeast(0L).toFloat()
-        }
-    }
-    val progressValueProvider = remember(durationKnown, shownProvider) {
-        { if (durationKnown) shownProvider() else 0f }
-    }
-    val timeColor = timeInk.copy(alpha = if (isDragging) 0.84f else 0.64f)
-    val timeStyle = MaterialTheme.typography.labelSmall.copy(fontFeatureSettings = "tnum")
-
-    if (compact) {
-        Row(Modifier.fillMaxWidth().height(24.dp), verticalAlignment = Alignment.CenterVertically) {
-            SeekElapsedLabel(shownProvider, timeColor, fontSize = 10.sp)
-            AppleMusicProgressBar(progressValueProvider, maxValue, isDragging,
-                onDragStart = { if (durationKnown) isDragging = true }, onValueChange = { if (durationKnown) dragValue = it },
-                onCommit = { if (durationKnown) onSeek(dragValue.toLong()); isDragging = false },
-                onCancel = { isDragging = false },
-                modifier = Modifier.weight(1f).padding(horizontal = 8.dp))
-            SeekRemainingLabel(shownProvider, durationMs, durationKnown, timeColor, fontSize = 10.sp)
-        }
-        return
-    }
-
-    Column {
-        AppleMusicProgressBar(
-            valueProvider = progressValueProvider,
-            max = maxValue,
-            isDragging = isDragging,
-            onDragStart = { if (durationKnown) isDragging = true },
-            onValueChange = { if (durationKnown) dragValue = it },
-            onCommit = {
-                if (durationKnown) onSeek(dragValue.toLong())
-                isDragging = false
-            },
-            onCancel = { isDragging = false },
-            modifier = Modifier.fillMaxWidth(),
-        )
-        Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-            SeekElapsedLabel(shownProvider, timeColor, style = timeStyle)
-            Box(Modifier.weight(1f).padding(horizontal = 6.dp), contentAlignment = Alignment.Center) {
-                if (!isDragging) centerLabel?.invoke()
-            }
-            SeekRemainingLabel(shownProvider, durationMs, durationKnown, timeColor, style = timeStyle)
-        }
-    }
-}
-
-@Composable
-private fun SeekElapsedLabel(
-    shownProvider: () -> Float,
-    color: Color,
-    style: androidx.compose.ui.text.TextStyle = androidx.compose.ui.text.TextStyle(fontFeatureSettings = "tnum"),
-    fontSize: androidx.compose.ui.unit.TextUnit = androidx.compose.ui.unit.TextUnit.Unspecified,
-) {
-    val shownSec by remember(shownProvider) { derivedStateOf { (shownProvider().toLong().coerceAtLeast(0L)) / 1000L } }
-    Text(
-        text = formatTime(shownSec * 1000L),
-        style = style,
-        color = color,
-        fontSize = fontSize,
-        maxLines = 1,
-    )
-}
-
-@Composable
-private fun SeekRemainingLabel(
-    shownProvider: () -> Float,
-    durationMs: Long,
-    durationKnown: Boolean,
-    color: Color,
-    style: androidx.compose.ui.text.TextStyle = androidx.compose.ui.text.TextStyle(fontFeatureSettings = "tnum"),
-    fontSize: androidx.compose.ui.unit.TextUnit = androidx.compose.ui.unit.TextUnit.Unspecified,
-) {
-    val remSec by remember(shownProvider, durationMs, durationKnown) {
-        derivedStateOf {
-            if (!durationKnown) 0L else ((durationMs - shownProvider().toLong()).coerceAtLeast(0L)) / 1000L
-        }
-    }
-    Text(
-        text = "-${formatTime(remSec * 1000L)}",
-        style = style,
-        color = color,
-        fontSize = fontSize,
-        maxLines = 1,
-    )
-}
-
-/** Contact lifts the handle; the existing drag detector owns progress and commits. */
-@Composable
-private fun AppleMusicProgressBar(
-    valueProvider: () -> Float,
-    max: Float,
-    isDragging: Boolean,
-    onDragStart: () -> Unit,
-    onValueChange: (Float) -> Unit,
-    onCommit: () -> Unit,
-    onCancel: () -> Unit,
-    modifier: Modifier = Modifier,
-) {
-    val progressHue = LocalPlaybackLight.current
-    val progressInk = demoGlassForegroundColor(Color.White)
-    val materialMode = LocalLiquidGlassMaterialMode.current
-    val haptic = LocalHapticFeedback.current
-    val safeMax = max.coerceAtLeast(1f)
-    val latestValueProvider by rememberUpdatedState(valueProvider)
-    val motion = LocalSongMotion.current
-    var isTouched by remember { mutableStateOf(false) }
-    val lifted = isTouched || isDragging
-    val sliderParameters = LocalGlassConfiguration.current?.effective(GlassComponent.SLIDER)
-    val stableLensParameters = remember(sliderParameters) {
-        sliderParameters?.copy(
-            // Clear optical lens: crisp refraction & rim specular rather than heavy frost.
-            blurDp = sliderParameters.blurDp.coerceAtMost(2.5f),
-            extraBlurMix = 0f,
-            refractionDp = (sliderParameters.refractionDp * 1.15f).coerceAtLeast(36f),
-            highlightIntensity = (sliderParameters.highlightIntensity * 1.15f).coerceAtMost(1.4f),
-            cornerRadiusDp = 12f,
-        )
-    }
-    var slotWidth by remember { mutableIntStateOf(0) }
-    var slideSpeed by remember { mutableFloatStateOf(0f) }
-    var boundaryPush by remember { mutableFloatStateOf(0f) }
-    val sliderDensity = LocalDensity.current
-    val grab = remember { SeekHandleGrabContact() }
-    val handle = animateFloatAsState(
-        targetValue = if (lifted) 1f else 0f,
-        animationSpec = if (!motion.animationsEnabled) motion.direct() else spring(
-            dampingRatio = if (lifted) 0.62f else 0.72f,
-            stiffness = if (lifted) 440f else 360f,
-            visibilityThreshold = 0.001f,
-        ),
-        label = "seekHandleLift",
-    )
-    val smoothSpeed = animateFloatAsState(
-        targetValue = if (isDragging) slideSpeed else 0f,
-        animationSpec = if (!motion.animationsEnabled) motion.direct() else spring(
-            dampingRatio = 0.78f,
-            stiffness = 340f,
-        ),
-        label = "seekHandleVelocity",
-    )
-    val smoothBoundary = animateFloatAsState(
-        targetValue = if (isDragging) boundaryPush else 0f,
-        animationSpec = if (!motion.animationsEnabled) motion.direct() else spring(
-            dampingRatio = 0.65f,
-            stiffness = 420f,
-        ),
-        label = "seekHandleBoundary",
-    )
-    val baseLensWidthDp = 40.dp
-    val baseLensHeightDp = 24.dp
-    val baseLensWidthPx = with(sliderDensity) { baseLensWidthDp.toPx() }
-    val startDrag by rememberUpdatedState(onDragStart)
-    val changeValue by rememberUpdatedState(onValueChange)
-    val commit by rememberUpdatedState(onCommit)
-    val cancel by rememberUpdatedState(onCancel)
-    val latestSafeMax by rememberUpdatedState(safeMax)
-
-    Box(
-        modifier = modifier
-            .height(28.dp)
-            .onSizeChanged { slotWidth = it.width }
-            .semantics {
-                contentDescription = "播放进度"
-                val quantizedMs = ((latestValueProvider().coerceIn(0f, safeMax) / 1000f).toInt() * 1000f).coerceIn(0f, safeMax)
-                progressBarRangeInfo = androidx.compose.ui.semantics.ProgressBarRangeInfo(quantizedMs, 0f..safeMax)
-                setProgress { next -> startDrag(); changeValue(next.coerceIn(0f, safeMax)); commit(); true }
-            }
-            .pointerInput(Unit) {
-                // Feedback begins immediately at contact without blocking parent vertical swipe-to-dismiss.
-                try {
-                    awaitEachGesture {
-                        val down = awaitFirstDown(requireUnconsumed = false, pass = PointerEventPass.Final)
-                        isTouched = true
-                        grab.begin(down.id.value, down.position, size.width, size.height)
-                        do {
-                            val event = awaitPointerEvent(PointerEventPass.Final)
-                            val primary = event.changes.firstOrNull { it.id == down.id }
-                            val ended = primary == null || !primary.pressed ||
-                                event.changes.count { it.pressed } > 1
-                            val claimedMovement = primary != null && primary.isConsumed &&
-                                primary.position != primary.previousPosition
-                            if (ended || claimedMovement) break
-                        } while (true)
-                        isTouched = false
-                        grab.clearContact()
-                    }
-                } finally { isTouched = false; grab.clearContact() }
-            }
-            .pointerInput(Unit) {
-                detectTapGestures(
-                    onTap = { offset ->
-                        if (size.width <= 0) return@detectTapGestures
-                        val maxNow = latestSafeMax
-                        val target = (offset.x / size.width * maxNow).coerceIn(0f, maxNow)
-                        haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                        startDrag()
-                        changeValue(target)
-                        commit()
-                    },
-                )
-            }
-            .pointerInput(Unit) {
-                var grabbedPointer = Long.MIN_VALUE
-                var pointerToLogicalX = 0f
-                var lastLogicalX = 0f
-                var previousDragTime = 0L
-                var wasAtEdge = false
-                var dragActive = false
-                fun valueAt(x: Float): Float {
-                    val maxNow = latestSafeMax
-                    val rawX = x - pointerToLogicalX
-                    val clamped = rawX.coerceIn(0f, size.width.toFloat())
-                    val over = rawX - clamped
-                    val edgeRatio = (abs(over) / (48f * sliderDensity.density)).coerceIn(0f, 1f)
-                    boundaryPush = if (over != 0f) edgeRatio * kotlin.math.sign(over) else 0f
-                    val atEdge = rawX <= 0f || rawX >= size.width.toFloat()
-                    if (atEdge && !wasAtEdge) {
-                        haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                    }
-                    wasAtEdge = atEdge
-                    val next = (clamped / size.width * maxNow).coerceIn(0f, maxNow)
-                    lastLogicalX = next / maxNow * size.width
-                    return next
-                }
-                try {
-                    detectDragGestures(
-                        onDragStart = { offset ->
-                            dragActive = true
-                            slideSpeed = 0f
-                            boundaryPush = 0f
-                            wasAtEdge = false
-                            previousDragTime = 0L
-                            grabbedPointer = grab.pointerId
-                            pointerToLogicalX = if (grab.hasContact) grab.pointerToLogicalX else 0f
-                            haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                            startDrag()
-                            changeValue(valueAt(offset.x))
-                        },
-                        onDragEnd = {
-                            dragActive = false
-                            slideSpeed = 0f; boundaryPush = 0f; wasAtEdge = false
-                            grabbedPointer = Long.MIN_VALUE; pointerToLogicalX = 0f; lastLogicalX = 0f
-                            commit()
-                        },
-                        onDragCancel = {
-                            dragActive = false
-                            slideSpeed = 0f; boundaryPush = 0f; wasAtEdge = false
-                            grabbedPointer = Long.MIN_VALUE; pointerToLogicalX = 0f; lastLogicalX = 0f
-                            cancel()
-                        },
-                    ) { change, _ ->
-                        if (previousDragTime > 0L) {
-                            val elapsed = (change.uptimeMillis - previousDragTime).coerceAtLeast(1L)
-                            val measured = (change.position.x - change.previousPosition.x) / sliderDensity.density * 1000f / elapsed
-                            slideSpeed += (measured - slideSpeed) * .36f
-                        }
-                        previousDragTime = change.uptimeMillis
-                        change.consume()
-                        if (grabbedPointer == Long.MIN_VALUE) {
-                            grabbedPointer = change.id.value
-                        } else if (change.id.value != grabbedPointer) {
-                            pointerToLogicalX = change.previousPosition.x - lastLogicalX
-                            grabbedPointer = change.id.value
-                        }
-                        changeValue(valueAt(change.position.x))
-                    }
-                } finally {
-                    if (dragActive) {
-                        dragActive = false
-                        slideSpeed = 0f; boundaryPush = 0f; wasAtEdge = false
-                        cancel()
-                    }
-                }
-            },
-        contentAlignment = Alignment.Center,
-    ) {
-        val progressBrushCache = remember { PlaybackProgressBrushCache() }
-        val fallbackLensCache = remember { SeekHandleLensBrushCache() }
-        Canvas(Modifier.fillMaxWidth().height(28.dp)) {
-            val fraction = (latestValueProvider() / safeMax).coerceIn(0f, 1f)
-            val lift = handle.value.coerceIn(0f, 1.15f)
-            val trackHeight = (5f + 3.5f * lift.coerceIn(0f, 1f)).dp.toPx()
-            drawPlaybackProgress(fraction, progressHue, trackHeight, foregroundInk = progressInk, cache = progressBrushCache)
-            if (stableLensParameters == null) drawSeekHandleLens(fraction, lift.coerceIn(0f, 1f), materialMode, grab, fallbackLensCache)
-            else {
-                grab.width = size.width; grab.height = size.height
-                grab.logicalX = size.width * fraction
-                grab.geometryReady = size.width > 0f && size.height > 0f
-                grab.halfWidth = (baseLensWidthPx / 2f).coerceAtMost(size.width / 2f)
-                grab.paintedCenterX = grab.logicalX.coerceIn(grab.halfWidth, (size.width - grab.halfWidth).coerceAtLeast(grab.halfWidth))
-            }
-        }
-        val showDroplet by remember { derivedStateOf { handle.value > 0.002f } }
-        if (stableLensParameters != null && slotWidth > 0 && showDroplet) {
-            if (true) {
-                CompositionLocalProvider(LocalGlassComponent provides GlassComponent.SLIDER) {
-                    val dropletOverlayModifier = remember(progressHue, progressInk) {
-                        Modifier.drawWithCache {
-                            val radius = size.height * 0.5f
-                            val strokePx = 0.9.dp.toPx()
-                            val trackColors = listOf(
-                                progressHue.copy(alpha = 0.42f),
-                                progressInk.copy(alpha = 0.72f),
-                            )
-                            val specularBrush = Brush.verticalGradient(
-                                0.0f to Color.White.copy(alpha = 0.48f),
-                                0.26f to Color.White.copy(alpha = 0.14f),
-                                0.55f to Color.Transparent,
-                                0.84f to progressHue.copy(alpha = 0.10f),
-                                1.0f to Color.White.copy(alpha = 0.24f),
-                            )
-                            val rimStrokeBrush = Brush.verticalGradient(
-                                0.0f to Color.White.copy(alpha = 0.78f),
-                                0.45f to Color.White.copy(alpha = 0.16f),
-                                1.0f to Color.White.copy(alpha = 0.52f),
-                            )
-                            var cachedSplitBucket = -1
-                            var cachedTrackBrush: Brush? = null
-                            onDrawWithContent {
-                                drawContent()
-                                val clampedLift = handle.value.coerceIn(0f, 1f)
-                                if (clampedLift <= 0.01f) return@onDrawWithContent
-                                // Magnified refracted track inside the liquid droplet lens.
-                                val lensTrackH = 10.5.dp.toPx() * (0.82f + 0.18f * clampedLift)
-                                val trackTop = (size.height - lensTrackH) * 0.5f
-                                val innerSplitX = (grab.logicalX - (grab.paintedCenterX - size.width * 0.5f))
-                                    .coerceIn(0f, size.width)
-                                clipRect(0f, 0f, size.width, size.height) {
-                                    if (innerSplitX > 0.5f) {
-                                        val splitBucket = kotlin.math.round(innerSplitX).toInt()
-                                        val trackBrush = cachedTrackBrush?.takeIf { cachedSplitBucket == splitBucket }
-                                            ?: Brush.horizontalGradient(trackColors, startX = 0f, endX = innerSplitX).also {
-                                                cachedSplitBucket = splitBucket
-                                                cachedTrackBrush = it
-                                            }
-                                        drawRoundRect(
-                                            brush = trackBrush,
-                                            topLeft = Offset(-radius * 0.4f, trackTop),
-                                            size = Size(innerSplitX + radius * 0.4f, lensTrackH),
-                                            cornerRadius = CornerRadius(lensTrackH * 0.5f, lensTrackH * 0.5f),
-                                            alpha = clampedLift,
-                                        )
-                                    }
-                                    if (innerSplitX < size.width - 0.5f) {
-                                        drawRoundRect(
-                                            color = progressInk.copy(alpha = 0.16f * clampedLift),
-                                            topLeft = Offset(innerSplitX, trackTop),
-                                            size = Size(size.width - innerSplitX + radius * 0.4f, lensTrackH),
-                                            cornerRadius = CornerRadius(lensTrackH * 0.5f, lensTrackH * 0.5f),
-                                        )
-                                    }
-                                }
-                                // Top specular crescent + bottom caustic tint for clear droplet optics.
-                                drawRoundRect(
-                                    brush = specularBrush,
-                                    cornerRadius = CornerRadius(radius, radius),
-                                    alpha = clampedLift,
-                                )
-                                drawRoundRect(
-                                    brush = rimStrokeBrush,
-                                    topLeft = Offset(strokePx * 0.5f, strokePx * 0.5f),
-                                    size = Size(size.width - strokePx, size.height - strokePx),
-                                    cornerRadius = CornerRadius(radius - strokePx * 0.5f, radius - strokePx * 0.5f),
-                                    style = Stroke(strokePx),
-                                    alpha = clampedLift,
-                                )
-                            }
-                        }
-                    }
-                    Box(
-                        Modifier
-                            .align(Alignment.CenterStart)
-                            .width(baseLensWidthDp)
-                            .height(baseLensHeightDp)
-                            .graphicsLayer {
-                                val lift = handle.value.coerceAtLeast(0f)
-                                val clampedLift = lift.coerceIn(0f, 1f)
-                                val velStretch = if (motion.spatialMotionEnabled) {
-                                    (abs(smoothSpeed.value) * 0.00028f).coerceAtMost(0.24f) * clampedLift
-                                } else 0f
-                                val edgeSquish = if (motion.spatialMotionEnabled) {
-                                    abs(smoothBoundary.value) * 0.13f * clampedLift
-                                } else 0f
-                                val sx = (0.38f + 0.62f * lift) * (1f + velStretch - edgeSquish)
-                                val sy = (0.34f + 0.66f * lift) / kotlin.math.sqrt(1f + velStretch) * (1f + edgeSquish * 0.65f)
-                                val effectiveHalf = (baseLensWidthPx * sx * 0.5f).coerceAtMost(slotWidth * 0.5f)
-                                val fraction = (latestValueProvider() / safeMax).coerceIn(0f, 1f)
-                                val centerX = (slotWidth * fraction).coerceIn(
-                                    effectiveHalf,
-                                    (slotWidth - effectiveHalf).coerceAtLeast(effectiveHalf),
-                                )
-                                translationX = centerX - baseLensWidthPx * 0.5f + smoothBoundary.value * 2.5.dp.toPx() * clampedLift
-                                scaleX = sx
-                                scaleY = sy
-                                alpha = (clampedLift * 1.25f).coerceIn(0f, 1f)
-                            }
-                            .drawWithContent {
-                                if (handle.value > 0.001f) drawContent()
-                            }
-                            .demoLiquidGlass(CircleShape, stableLensParameters)
-                            .then(dropletOverlayModifier),
-                    )
-                }
-            }
-        }
-    }
-}
-
-/** Main-thread primitive receipt of the last Canvas geometry; no observable frame state. */
-private class SeekHandleGrabContact {
-    var width = 0f
-    var height = 0f
-    var logicalX = 0f
-    var paintedCenterX = 0f
-    var halfWidth = 0f
-    var geometryReady = false
-    var pointerId = Long.MIN_VALUE
-    var pointerToLogicalX = 0f
-    var hasContact = false
-    fun begin(id: Long, point: Offset, currentWidth: Int, currentHeight: Int) {
-        clearContact()
-        if (!geometryReady || width != currentWidth.toFloat() || height != currentHeight.toFloat() ||
-            !point.x.isFinite() || !point.y.isFinite() || point.y !in 0f..height ||
-            abs(point.x - paintedCenterX) > halfWidth) return
-        pointerId = id
-        // Hit classification uses painted geometry; mapping preserves logicalValueAtDown
-        // plus pointer delta, including the lens's endpoint paint clamp.
-        pointerToLogicalX = point.x - logicalX
-        hasContact = true
-    }
-    fun clearContact() { pointerId = Long.MIN_VALUE; pointerToLogicalX = 0f; hasContact = false }
-}
-
-private class SeekHandleLensBrushCache {
-    private var heightBucket = -1
-    private var reflectionBucket = -1
-    lateinit var film: Brush
-    lateinit var reflection: Brush
-    lateinit var rim: Brush
-
-    fun ensure(lensHeight: Float, reflectionFraction: Float) {
-        val hBucket = kotlin.math.round(lensHeight * 2f).toInt()
-        val rBucket = kotlin.math.round(reflectionFraction * 1000f).toInt()
-        if (heightBucket == hBucket && reflectionBucket == rBucket) return
-        heightBucket = hBucket
-        reflectionBucket = rBucket
-        film = Brush.verticalGradient(
-            colors = listOf(
-                Color.White.copy(alpha = .07f),
-                Color.White.copy(alpha = .018f),
-                Color.Black.copy(alpha = .018f),
-            ),
-            startY = 0f,
-            endY = lensHeight,
-        )
-        reflection = Brush.verticalGradient(
-            0f to Color.White.copy(alpha = .14f),
-            reflectionFraction * .22f to Color.White.copy(alpha = .035f),
-            reflectionFraction to Color.Transparent,
-            (1f - reflectionFraction) to Color.Transparent,
-            (1f - reflectionFraction * .22f) to Color.White.copy(alpha = .024f),
-            1f to Color.White.copy(alpha = .105f),
-            startY = 0f,
-            endY = lensHeight,
-        )
-        rim = Brush.verticalGradient(
-            colors = listOf(
-                Color.White.copy(alpha = .52f),
-                Color.White.copy(alpha = .08f),
-                Color.Black.copy(alpha = .12f),
-                Color.White.copy(alpha = .42f),
-            ),
-            startY = 0f,
-            endY = lensHeight,
-        )
-    }
-}
-
-/** Local transparent thumb; the original track stays visible without another backdrop pass. */
-private fun DrawScope.drawSeekHandleLens(
-    fraction: Float,
-    lift: Float,
-    materialMode: PlayerMenuMaterialMode?,
-    grab: SeekHandleGrabContact,
-    brushCache: SeekHandleLensBrushCache,
-) {
-    grab.width = size.width
-    grab.height = size.height
-    grab.logicalX = size.width * fraction
-    grab.geometryReady = size.width > 0f && size.height > 0f
-    if (lift <= .001f) {
-        // At neutral there is no painted thumb. Protect a DOWN near the fill endpoint
-        // using the full lens's 15dp half-width; this does not draw an invisible entity.
-        grab.paintedCenterX = grab.logicalX
-        grab.halfWidth = 15.dp.toPx().coerceAtMost(size.width / 2f)
-        return
-    }
-
-    // Keep the existing OFF (and unread/null mode) circle exactly, including its endpoint.
-    if (materialMode == null || materialMode == PlayerMenuMaterialMode.OFF) {
-        grab.paintedCenterX = grab.logicalX
-        grab.halfWidth = 5.5.dp.toPx() * lift
-        drawCircle(
-            color = Color.White.copy(alpha = lift),
-            radius = 5.5.dp.toPx() * lift,
-            center = Offset(size.width * fraction, size.height / 2f),
-        )
-        return
-    }
-
-    if (size.width <= 0f || size.height <= 0f) return
-    val lensWidth = (30.dp.toPx() * lift).coerceAtMost(size.width)
-    val lensHeight = (18.dp.toPx() * lift).coerceAtMost(size.height)
-    val halfWidth = lensWidth / 2f
-    val halfHeight = lensHeight / 2f
-    // Only painted geometry is clamped. The caller's fraction, pointer and seek value stay direct.
-    val centerX = (size.width * fraction).coerceIn(halfWidth, size.width - halfWidth)
-    grab.paintedCenterX = centerX
-    grab.halfWidth = halfWidth
-    val topLeft = Offset(centerX - halfWidth, size.height / 2f - halfHeight)
-    val lensSize = Size(lensWidth, lensHeight)
-    val reflectionDepth = minOf(4.5.dp.toPx(), lensHeight * .22f)
-    val reflectionFraction = (reflectionDepth / lensHeight).coerceIn(.001f, .25f)
-    brushCache.ensure(lensHeight, reflectionFraction)
-    val rimWidth = (.8.dp.toPx() * lift).coerceAtMost(minOf(lensWidth, lensHeight) * .25f)
-    val inset = rimWidth / 2f
-    val innerRadius = (halfHeight - inset).coerceAtLeast(0f)
-
-    translate(topLeft.x, topLeft.y) {
-        // Both BASIC and LIGHT_REFRACTION share this local transparent film. The original track
-        // remains below it and is never redrawn, sampled, displaced or replaced by an opaque fill.
-        drawRoundRect(
-            brush = brushCache.film,
-            topLeft = Offset.Zero,
-            size = lensSize,
-            cornerRadius = CornerRadius(halfHeight, halfHeight),
-            alpha = lift,
-        )
-
-        // Keep the paired reflections close to this small thumb's top/bottom shoulders.
-        // This is local decoration: the existing track and grab geometry stay direct.
-        drawRoundRect(
-            brush = brushCache.reflection,
-            topLeft = Offset.Zero,
-            size = lensSize,
-            cornerRadius = CornerRadius(halfHeight, halfHeight),
-            alpha = lift,
-        )
-
-        // One thin rim, kept inside the lens so the 24dp vertical slot and narrow widths are safe.
-        drawRoundRect(
-            brush = brushCache.rim,
-            topLeft = Offset(inset, inset),
-            size = Size(lensWidth - rimWidth, lensHeight - rimWidth),
-            cornerRadius = CornerRadius(innerRadius, innerRadius),
-            style = Stroke(rimWidth),
-            alpha = lift,
-        )
-    }
 }

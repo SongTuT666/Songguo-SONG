@@ -214,6 +214,7 @@ internal fun UnifiedPlaylistRow(
         is PlaylistDestination.NeteasePlaylist -> playlistCardSourceKey(MusicSource.NETEASE.name, target.id.toString())
         is PlaylistDestination.Platform -> playlistCardSourceKey(target.playlist.source.name, target.playlist.id)
         PlaylistDestination.LocalLibrary -> LibraryCardSourceKey
+        PlaylistDestination.OfflineCache -> com.songguomusic.app.ui.screens.library.OfflineCacheCardSourceKey
         else -> null
     }
     val catalogKey = when (val target = item.destination) {
@@ -266,6 +267,7 @@ internal fun UnifiedPlaylistRow(
                     is PlaylistDestination.Artist -> "artist"
                     is PlaylistDestination.Album -> "album"
                     PlaylistDestination.LocalLibrary -> "library"
+                    PlaylistDestination.OfflineCache -> "offline_cache"
                     else -> "playlist"
                 }}_$index")
                 .clickable(enabled = enabled) { onOpen(item) }

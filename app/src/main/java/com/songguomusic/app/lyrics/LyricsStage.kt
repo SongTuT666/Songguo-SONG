@@ -211,6 +211,7 @@ internal fun LyricsStage(
     desktopLyricsControls: DesktopLyricsQuickControls? = null,
     audioEnergyFlow: StateFlow<AudioVisualFeatures>? = null,
     paletteColors: List<Color> = emptyList(),
+    realStreamInfo: com.songguomusic.app.player.RealAudioStreamInfo? = null,
 ) {
     val document = score?.document
     val hasTranslation = score?.hasTranslation == true
@@ -323,6 +324,8 @@ internal fun LyricsStage(
                         vocalGain = vocalGain,
                         audioEnergyFlow = audioEnergyFlow,
                         paletteColors = paletteColors,
+                        glassColor = glassColor,
+                        realStreamInfo = realStreamInfo,
                         subtitleMode = effectiveSubtitleMode,
                         browsing = browsing,
                         offsetMs = offsetMs + timing.globalMs,
@@ -513,6 +516,8 @@ private fun LyricsFlow(
     vocalGain: (Double) -> Float,
     audioEnergyFlow: StateFlow<AudioVisualFeatures>?,
     paletteColors: List<Color>,
+    glassColor: Color,
+    realStreamInfo: com.songguomusic.app.player.RealAudioStreamInfo?,
     subtitleMode: com.songguomusic.app.data.model.LyricSubtitleMode,
     browsing: MutableState<Boolean>,
     offsetMs: Long,
@@ -550,7 +555,7 @@ private fun LyricsFlow(
     var manualBrowse by browsing
     var selectedIndices by remember(browseKey) { mutableStateOf<Set<Int>>(emptySet()) }
     val selectionMode = selectedIndices.isNotEmpty()
-    var sharingCard by remember(browseKey) { mutableStateOf(false) }
+    var showSharePosterSheet by remember(browseKey) { mutableStateOf(false) }
     val haptic = LocalHapticFeedback.current
     val context = LocalContext.current
     val actionScope = rememberCoroutineScope()
@@ -1194,7 +1199,16 @@ private fun LyricsFlow(
                 ) {
                     IconButton(
                         onClick = {
-                            if (copyLyricsToClipboard(context, song, orderedSelected, showTranslation, roman)) {
+                            if (copyLyricsToClipboard(
+                                    context = context,
+                                    song = song,
+                                    lines = orderedSelected,
+                                    includeSubtitle = showTranslation,
+                                    subtitleMode = subtitleMode,
+                                    hasTranslation = score.hasTranslation,
+                                    hasRomanization = document.hasRomanization,
+                                )
+                            ) {
                                 haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
                                 Toast.makeText(context, "已复制 ${orderedSelected.size} 句歌词", Toast.LENGTH_SHORT).show()
                                 selectedIndices = emptySet()
@@ -1214,39 +1228,26 @@ private fun LyricsFlow(
                     }
                     IconButton(
                         onClick = {
-                            if (orderedSelected.isEmpty() || sharingCard) return@IconButton
-                            sharingCard = true
-                            actionScope.launch {
-                                val ok = shareLyricsCard(
-                                    context = context,
-                                    song = song,
-                                    lines = orderedSelected,
-                                    includeSubtitle = showTranslation,
-                                    roman = roman,
-                                    paletteColors = paletteColors,
-                                )
-                                sharingCard = false
-                                if (ok) {
-                                    selectedIndices = emptySet()
-                                } else {
-                                    Toast.makeText(context, "歌词卡片生成失败", Toast.LENGTH_SHORT).show()
-                                }
-                            }
+                            if (orderedSelected.isEmpty()) return@IconButton
+                            showSharePosterSheet = true
                         },
-                        enabled = orderedSelected.isNotEmpty() && !sharingCard,
+                        enabled = orderedSelected.isNotEmpty(),
                         trackSource = false,
                         elasticTap = true,
                         modifier = Modifier.size(44.dp).testTag("lyrics_selection_share"),
                     ) {
                         Icon(
                             imageVector = Icons.Rounded.Share,
-                            contentDescription = "分享歌词卡片",
-                            tint = SoftLiquidPearlWhite.copy(alpha = if (sharingCard) 0.45f else 1f),
+                            contentDescription = "分享歌词海报",
+                            tint = SoftLiquidPearlWhite,
                             modifier = Modifier.size(20.dp),
                         )
                     }
                     IconButton(
-                        onClick = { selectedIndices = emptySet() },
+                        onClick = {
+                            showSharePosterSheet = false
+                            selectedIndices = emptySet()
+                        },
                         trackSource = false,
                         elasticTap = true,
                         modifier = Modifier.size(44.dp).testTag("lyrics_selection_close"),
@@ -1259,6 +1260,24 @@ private fun LyricsFlow(
                         )
                     }
                 }
+            }
+            if (showSharePosterSheet && orderedSelected.isNotEmpty()) {
+                LyricsShareSheet(
+                    song = song,
+                    lines = orderedSelected,
+                    initialIncludeSubtitle = showTranslation,
+                    subtitleMode = subtitleMode,
+                    hasTranslation = score.hasTranslation,
+                    hasRomanization = document.hasRomanization,
+                    realStreamInfo = realStreamInfo,
+                    paletteColors = paletteColors,
+                    glassColor = glassColor,
+                    onCompleted = {
+                        showSharePosterSheet = false
+                        selectedIndices = emptySet()
+                    },
+                    onDismiss = { showSharePosterSheet = false },
+                )
             }
         }
         AnimatedVisibility(

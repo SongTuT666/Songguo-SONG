@@ -183,6 +183,7 @@ internal fun resolvedQueueSong(row: Song, playable: Song, queue: List<Song> = em
     return row.copy(
         durationMs = playable.durationMs.takeIf { it > 0L } ?: row.durationMs,
         remoteStreamUrl = playable.remoteStreamUrl, remoteHeaders = playable.remoteHeaders,
+        qishuiPlayback = playable.qishuiPlayback,
         isTrial = playable.isTrial, externalPlaybackUri = playable.externalPlaybackUri,
         platformData = buildMap {
             putAll(row.withoutAccountPlaybackResolution().platformData)

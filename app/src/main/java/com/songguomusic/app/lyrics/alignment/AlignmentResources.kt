@@ -169,9 +169,11 @@ internal class AlignmentResources private constructor(private val app: Context) 
                     } catch (cancelled: DownloadCancelledException) {
                         throw cancelled
                     } catch (e: Exception) {
+                        if (cancelRequested.get()) throw DownloadCancelledException()
                         lastFailure = e
                     }
                 }
+                if (cancelRequested.get()) throw DownloadCancelledException()
                 throw lastFailure ?: IOException("download failed")
             } finally {
                 activeCall.set(null)
@@ -241,7 +243,11 @@ internal class AlignmentResources private constructor(private val app: Context) 
                 }
             } catch (_: DownloadCancelledException) {
                 lastError.value = null
-                if (archive.isFile) State.READY else State.ABSENT
+                if (archive.isFile) {
+                    if (runCatching { verify() }.isSuccess) State.READY else State.FAILED
+                } else {
+                    State.ABSENT
+                }
             } catch (_: Exception) {
                 lastError.value = defaultError
                 State.FAILED

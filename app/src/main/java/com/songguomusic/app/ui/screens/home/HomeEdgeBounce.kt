@@ -246,7 +246,7 @@ internal fun HomeEdgeBounceColumn(
             }
 
             override fun onPostScroll(consumed: Offset, available: Offset, source: NestedScrollSource): Offset {
-                if (!currentEnabled.value || !motion.value.spatialMotionEnabled || heightPx <= 0f || state.maxValue <= 0) return Offset.Zero
+                if (!currentEnabled.value || !motion.value.spatialMotionEnabled || heightPx <= 0f) return Offset.Zero
                 val atTop = state.value == 0
                 val atBottom = state.value == state.maxValue
                 val edge = available.y > .5f && atTop || available.y < -.5f && atBottom

@@ -19,6 +19,11 @@ class QishuiPlaybackSession private constructor(
     internal fun matches(mediaId: String, url: String?): Boolean =
         item == mediaId && stream == url && System.currentTimeMillis() < untilMs
 
+    /** Rebinds this in-memory temporary session to a host track's mediaId during cross-source fallback. */
+    internal fun boundToMediaId(hostMediaId: String): QishuiPlaybackSession =
+        if (hostMediaId.isBlank() || hostMediaId == item) this
+        else QishuiPlaybackSession(hostMediaId, stream, keyId, wrapped, untilMs)
+
     /** Answer only a temporary, single-key system request for the exact authorized item. */
     internal fun respond(mediaId: String, url: String?, kid: String): ByteArray? {
         if (!matches(mediaId, url) || kid != keyId) return null

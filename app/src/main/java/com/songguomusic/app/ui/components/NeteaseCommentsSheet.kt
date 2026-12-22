@@ -2073,7 +2073,7 @@ private fun CommentEmptyState(errorMessage: String?, onRetry: (() -> Unit)?) {
 
 /** One backdrop lens for the whole sheet; rows and editor remain sharp above it. */
 @Composable
-private fun CommentsGlassSheet(
+internal fun CommentsGlassSheet(
     shape: Shape,
     heightFraction: Float,
     glassColor: Color,
@@ -2134,7 +2134,7 @@ private fun commentSheetSurfaceTint(glassColor: Color, lightGlass: Boolean, isSe
     }
 
 @Composable
-private fun CommentGlassBackground(
+internal fun CommentGlassBackground(
     shape: Shape,
     modifier: Modifier,
     glassColor: Color,

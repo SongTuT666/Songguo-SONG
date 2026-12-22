@@ -236,6 +236,13 @@ class LocalBackupRepository @Inject constructor(
                                 }
                                 entry.copy(value = com.songguomusic.app.data.musicarchive.ArchiveCollectionCodec.encode(sanitized))
                             }
+                            !sameDevice && name == "settings" && key == "preferred_audio_sources_v1" -> {
+                                val decoded = com.songguomusic.app.data.model.PreferredAudioSourceCodec.decode(entry.value)
+                                val sanitized = decoded.filterValues {
+                                    it.musicSource != com.songguomusic.app.data.model.MusicSource.LOCAL
+                                }
+                                entry.copy(value = com.songguomusic.app.data.model.PreferredAudioSourceCodec.encode(sanitized))
+                            }
                             else -> entry
                         }
                         put(prefs, key, local)
@@ -436,6 +443,12 @@ class LocalBackupRepository @Inject constructor(
                 "high_precision_float_output_v1" to "boolean",
                 "usb_bit_perfect_enabled_v1" to "boolean",
                 "pure_spatial_bypass_enabled_v1" to "boolean",
+                "device_auto_profile_enabled_v1" to "boolean",
+                "smart_source_fallback_v1" to "boolean",
+                "smart_source_fallback_on_trial_v1" to "boolean",
+                "listen_and_cache_enabled_v1" to "boolean",
+                "audio_cache_wifi_only_v1" to "boolean",
+                "audio_cache_limit_mb_v1" to "int",
                 "auto_skip_vip_songs_v1" to "boolean",
                 "audio_fade_enabled_v1" to "boolean",
                 "audio_crossfade_duration_sec_v1" to "int",
@@ -476,6 +489,7 @@ class LocalBackupRepository @Inject constructor(
                 "qishui_playback_quality", "bodian_playback_quality",
                 "audio_decoder_preference_v1", "audio_transition_mode_v1", "display_refresh_rate_v1",
                 "loudness_normalization_mode_v1", "parametric_eq_config_v1",
+                "device_acoustic_profiles_v1", "preferred_audio_sources_v1",
                 "seen_onboarding_scenes_v1",
                 "listening_calendar_excluded_sources_v1", "player_menu_material_mode_v1",
                 "liquid_glass_configuration_v1", "animation_speed_v1", "emily_visual_settings_v1",

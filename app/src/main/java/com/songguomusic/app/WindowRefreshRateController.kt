@@ -161,7 +161,7 @@ internal fun resolveWindowPreferredRefreshRate(
     preference: DisplayRefreshRatePreference,
     highestRefreshRateHz: Float,
     capped60Hz: Float,
-    hasActiveMotion: Boolean,
+    @Suppress("UNUSED_PARAMETER") hasActiveMotion: Boolean,
     sdk: Int,
 ): Float {
     val high = highestRefreshRateHz.takeIf { it.isFinite() && it > 0f } ?: 0f
@@ -170,7 +170,12 @@ internal fun resolveWindowPreferredRefreshRate(
         return when (preference) {
             DisplayRefreshRatePreference.POWER_SAVING_60 -> cap60
             DisplayRefreshRatePreference.LOCKED_HIGH -> high
-            DisplayRefreshRatePreference.FOLLOW_DISPLAY -> if (hasActiveMotion) high else 0f
+            // Keep window.attributes invariant under FOLLOW_DISPLAY on API 35+: mutating
+            // preferredRefreshRate/preferredDisplayModeId mid-touch triggers WMS relayoutWindow
+            // and display-mode renegotiation on OEM panels, stalling drags across all pages.
+            // High Hz during touch/scroll/lyrics is driven via frameRateBoostOnTouchEnabled,
+            // View.requestedFrameRate and Compose Modifier.preferredFrameRate instead.
+            DisplayRefreshRatePreference.FOLLOW_DISPLAY -> 0f
         }
     }
     return when (preference) {
@@ -184,14 +189,14 @@ internal fun resolveWindowPreferredDisplayModeId(
     preference: DisplayRefreshRatePreference,
     highestModeId: Int,
     capped60ModeId: Int,
-    hasActiveMotion: Boolean,
+    @Suppress("UNUSED_PARAMETER") hasActiveMotion: Boolean,
     sdk: Int,
 ): Int {
     if (sdk >= 35) {
         return when (preference) {
             DisplayRefreshRatePreference.POWER_SAVING_60 -> capped60ModeId
             DisplayRefreshRatePreference.LOCKED_HIGH -> highestModeId
-            DisplayRefreshRatePreference.FOLLOW_DISPLAY -> if (hasActiveMotion) highestModeId else 0
+            DisplayRefreshRatePreference.FOLLOW_DISPLAY -> 0
         }
     }
     if (sdk == 34) {
@@ -206,11 +211,11 @@ internal fun resolveWindowPreferredDisplayModeId(
 
 internal fun resolveFrameRatePowerSavingsBalanced(
     preference: DisplayRefreshRatePreference,
-    hasActiveMotion: Boolean,
+    @Suppress("UNUSED_PARAMETER") hasActiveMotion: Boolean,
 ): Boolean = when (preference) {
     DisplayRefreshRatePreference.POWER_SAVING_60 -> true
     DisplayRefreshRatePreference.LOCKED_HIGH -> false
-    DisplayRefreshRatePreference.FOLLOW_DISPLAY -> !hasActiveMotion
+    DisplayRefreshRatePreference.FOLLOW_DISPLAY -> true
 }
 
 internal fun resolveFrameRateBoostOnTouchEnabled(
@@ -362,7 +367,8 @@ internal class WindowRefreshRateController private constructor(
     internal fun refreshMotionViewRates(owner: View) {
         if (active && (owner.rootView === decor.rootView ||
                 (!owner.isAttachedToWindow && originalViewRates.containsKey(owner)))) {
-            updateWindowRate()
+            // Never mutate window.attributes mid-touch/motion; drive dynamic high Hz via
+            // View.requestedFrameRate and Compose preferredFrameRate only.
             if (Build.VERSION.SDK_INT >= 35) updateViewRates(decor)
         }
     }

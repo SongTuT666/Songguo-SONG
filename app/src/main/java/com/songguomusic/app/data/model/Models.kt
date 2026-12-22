@@ -99,10 +99,16 @@ data class Song(
 
     val sourceDisplayName: String
         get() {
-            if (source != MusicSource.PLUGIN) return source.displayName
-            val name = platformData["pluginName"] ?: pluginId ?: source.displayName
+            val baseName = if (source == MusicSource.PLUGIN) {
+                platformData["pluginName"] ?: pluginId ?: source.displayName
+            } else {
+                source.displayName
+            }
+            val alternateLabel = actualAudioSourceLabel?.takeIf { isUsingAlternateAudioSource }
+            if (alternateLabel != null) return "$baseName · 音频来自 $alternateLabel"
+            if (source != MusicSource.PLUGIN) return baseName
             val actualSource = platformData["pluginActualSource"]?.takeIf(String::isNotBlank)
-            return if (actualSource == null) name else "$name · 音频来自 $actualSource"
+            return if (actualSource == null) baseName else "$baseName · 音频来自 $actualSource"
         }
 
     val displayArtist: String

@@ -218,6 +218,7 @@ internal class PlaybackAuthorizationScope(
     primaryVipType: Int? = null,
     platformEdition: String? = null,
     platformDailyCheckIn: Boolean? = null,
+    smartFallbackScope: String? = null,
 ) {
     private val proof: ByteArray = MessageDigest.getInstance("SHA-256").run {
         update(playbackScopeNonce)
@@ -234,6 +235,7 @@ internal class PlaybackAuthorizationScope(
         field(privateEnabled.toString()); field(privateAccount); field(privateCookie)
         field(platformCredentialGeneration); field(platformVipType?.toString())
         field(primaryVipType?.toString()); field(platformEdition); field(platformDailyCheckIn?.toString())
+        field(smartFallbackScope)
         digest()
     }
 

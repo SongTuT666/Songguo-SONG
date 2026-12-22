@@ -480,6 +480,19 @@ class SongVocalCurveService @Inject constructor(
                             }
                             if (!valid(source)) return@withTimeoutOrNull
                         }
+                        // Non-interactive online prewarm must never starve a live seek or rebuffer.
+                        if (!source.interactiveStage && !song.isLocal &&
+                            !player.hasBackgroundAnalysisHeadroom(seekCooldownMs = 5_000L)
+                        ) {
+                            val bufferWaitDeadline = SystemClock.elapsedRealtime() + 12_000L
+                            while (!player.hasBackgroundAnalysisHeadroom(seekCooldownMs = 5_000L) &&
+                                SystemClock.elapsedRealtime() < bufferWaitDeadline &&
+                                valid(source)
+                            ) {
+                                delay(250L)
+                            }
+                            if (!valid(source)) return@withTimeoutOrNull
+                        }
                         // If /emily/native-stage/ already kicked off an interactive native flight for
                         // this exact song, let that single flight finish instead of duplicating work.
                         val alreadyRunningInteractive = stageOnly &&
@@ -546,10 +559,61 @@ class SongVocalCurveService @Inject constructor(
                     val begin = SystemClock.elapsedRealtime()
                     val cpu = android.os.Debug.threadCpuTimeNanos()
                     val usedPlaybackCache = java.util.concurrent.atomic.AtomicBoolean(false)
+                    fun releaseStageFlightNow() {
+                        if (stageFlight != null) {
+                            stageFlight.wirePayload.set(null)
+                            stageFlight.finishPreview()
+                            stageFlight.latch.countDown()
+                            synchronized(stageFlightLock) {
+                                if (activeStageFlight === stageFlight) activeStageFlight = null
+                            }
+                        }
+                    }
                     val analyzed = try {
                         runInterruptible {
                             analyze(input, call, capture, pendingAudio, usedPlaybackCache, stageFlight) {
                                 owner.isActive && valid(source)
+                            }
+                        }
+                    } catch (_: PlaybackYieldException) {
+                        // Release any waiting StageFlight BEFORE sleeping so interactive Stage entry
+                        // never stalls behind a yielded background prewarm.
+                        releaseStageFlightNow()
+                        if (cacheOnly || source.song.isLocal || !owner.isActive || !valid(source)) {
+                            null
+                        } else {
+                            // Cold mid-track seek yielded background analysis; wait until seek cools
+                            // down and buffer recovers, then retry once cleanly before giving up.
+                            Log.i(TAG, "remote-yield=deferred-retry")
+                            val waitDeadline = SystemClock.elapsedRealtime() + 20_000L
+                            while (!player.hasBackgroundAnalysisHeadroom(seekCooldownMs = 5_000L) &&
+                                SystemClock.elapsedRealtime() < waitDeadline &&
+                                owner.isActive && valid(source)
+                            ) {
+                                delay(300L)
+                            }
+                            if (!owner.isActive || !valid(source) || !player.hasBackgroundAnalysisHeadroom(seekCooldownMs = 5_000L)) {
+                                null
+                            } else {
+                                try {
+                                    runInterruptible {
+                                        analyze(input, call, capture, pendingAudio, usedPlaybackCache, stageFlight = null) {
+                                            owner.isActive && valid(source)
+                                        }
+                                    }
+                                } catch (_: PlaybackYieldException) {
+                                    // Yielded a second time during another seek — bail cleanly instead of
+                                    // hanging indefinitely on awaitCompleteAnalysisAudio().
+                                    null
+                                } catch (e: java.io.IOException) {
+                                    if (!owner.isActive || !valid(source) || usedPlaybackCache.get()) null
+                                    else if (!awaitCompleteAnalysisAudio(context, source.item) || !owner.isActive || !valid(source)) null
+                                    else runInterruptible {
+                                        analyze(source.copy(allowStageSource = false), call, capture, pendingAudio) {
+                                            owner.isActive && valid(source)
+                                        }
+                                    }
+                                }
                             }
                         }
                     } catch (e: java.io.IOException) {
@@ -558,16 +622,9 @@ class SongVocalCurveService @Inject constructor(
                         ) {
                             throw e
                         }
-                        // For an active interactive stage request, fail fast on the stage latch so
-                        // WebView never blocks 30s waiting for a multi-minute playback-cache fill.
-                        if (stageFlight != null && source.interactiveStage) {
-                            stageFlight.wirePayload.set(null)
-                            stageFlight.finishPreview()
-                            stageFlight.latch.countDown()
-                            synchronized(stageFlightLock) {
-                                if (activeStageFlight === stageFlight) activeStageFlight = null
-                            }
-                        }
+                        // Fail fast on ANY waiting StageFlight (interactive or prewarm) so WebView
+                        // never blocks 30s waiting for a multi-minute passive playback-cache fill.
+                        releaseStageFlightNow()
                         // Remote stream failed (e.g. expired signed URL after long pause or CDN hiccup):
                         // wait passively for Media3's own playback cache instead of giving up permanently.
                         Log.i(TAG, "remote-fallback=${e.javaClass.simpleName}:${e.message?.take(48)}")
@@ -893,6 +950,9 @@ class SongVocalCurveService @Inject constructor(
                 current = {
                     if (!s.interactiveStage && SystemClock.elapsedRealtime() >= nextNetworkCheck) {
                         check((s.allowMeteredStage || unmetered()) && !powerConstrained())
+                        if (!player.hasBackgroundAnalysisHeadroom(seekCooldownMs = 3_000L)) {
+                            throw PlaybackYieldException()
+                        }
                         nextNetworkCheck = SystemClock.elapsedRealtime() + 500L
                     }
                     current()
@@ -920,6 +980,9 @@ class SongVocalCurveService @Inject constructor(
             )
         }
         if (!canUseNetwork) return null
+        if (!s.interactiveStage && !player.hasBackgroundAnalysisHeadroom(seekCooldownMs = 4_000L)) {
+            throw PlaybackYieldException()
+        }
         // Pillar 1: For uncached Lossless/Hi-Res tracks (30-80 MB FLAC), prefer a ~3-4 MB Standard stream
         // for 10x faster analysis (playback remains lossless). Automatically falls back on any mismatch/error.
         if (!capture && s.wantBeatBands) {
@@ -932,6 +995,12 @@ class SongVocalCurveService @Inject constructor(
                     throw e
                 } catch (e: Exception) {
                     if (!current()) throw e
+                    // If we yielded because live playback seeked or is starved, never escalate
+                    // to downloading the full lossless/Hi-Res stream!
+                    if (e is PlaybackYieldException) throw e
+                    if (!s.interactiveStage && !player.hasBackgroundAnalysisHeadroom(seekCooldownMs = 4_000L)) {
+                        throw PlaybackYieldException()
+                    }
                     Log.i(TAG, "lowbr-fallback=${e.javaClass.simpleName}:${e.message?.take(48)}")
                     null
                 }
@@ -978,6 +1047,20 @@ class SongVocalCurveService @Inject constructor(
                 delay(300L)
             }
             if (powerConstrained() || player.currentSong.value?.stableKey == nextSong.stableKey) return@collectLatest
+            if (!nextSong.isLocal && !player.hasBackgroundAnalysisHeadroom(seekCooldownMs = 6_000L)) {
+                val headroomDeadline = SystemClock.elapsedRealtime() + 15_000L
+                while (!player.hasBackgroundAnalysisHeadroom(seekCooldownMs = 6_000L) &&
+                    SystemClock.elapsedRealtime() < headroomDeadline &&
+                    player.currentSong.value?.stableKey != nextSong.stableKey
+                ) {
+                    delay(300L)
+                }
+                if (!player.hasBackgroundAnalysisHeadroom(seekCooldownMs = 6_000L) ||
+                    player.currentSong.value?.stableKey == nextSong.stableKey
+                ) {
+                    return@collectLatest
+                }
+            }
             val call = AtomicReference<Call?>()
             try {
                 withContext(nextPrewarmDispatcher) {
@@ -988,6 +1071,8 @@ class SongVocalCurveService @Inject constructor(
                         var nextPowerCheckMs = SystemClock.elapsedRealtime() + 2_000L
                         var cachedUnmetered = if (nextSong.isLocal) true else unmetered()
                         var nextNetworkCheckMs = SystemClock.elapsedRealtime() + 500L
+                        var cachedHeadroomOk = nextSong.isLocal || player.hasBackgroundAnalysisHeadroom(seekCooldownMs = 4_000L)
+                        var nextHeadroomCheckMs = SystemClock.elapsedRealtime() + 400L
                         fun powerOkThrottled(): Boolean {
                             val now = SystemClock.elapsedRealtime()
                             if (now >= nextPowerCheckMs) {
@@ -1005,8 +1090,18 @@ class SongVocalCurveService @Inject constructor(
                             }
                             return cachedUnmetered
                         }
+                        fun headroomOkThrottled(): Boolean {
+                            if (nextSong.isLocal) return true
+                            val now = SystemClock.elapsedRealtime()
+                            if (now >= nextHeadroomCheckMs) {
+                                cachedHeadroomOk = player.hasBackgroundAnalysisHeadroom(seekCooldownMs = 4_000L)
+                                nextHeadroomCheckMs = now + 400L
+                            }
+                            return cachedHeadroomOk
+                        }
                         fun stillValid(): Boolean = owner.isActive &&
                             powerOkThrottled() &&
+                            headroomOkThrottled() &&
                             !player.qualitySwitching.value &&
                             player.recentAccountRevision.value == revision &&
                             player.currentSong.value?.stableKey != nextSong.stableKey &&
@@ -1202,8 +1297,11 @@ class SongVocalCurveService @Inject constructor(
             Log.i(TAG, "native-bands=prewarm bytes=${wire.size}")
             return VocalCurveExchange.Reply(ByteArrayInputStream(wire), wire.size.toLong())
         }
-        val activeFlight = synchronized(stageFlightLock) { activeStageFlight?.takeIf { it.matches(src) } }
-        val initialFlight = activeFlight ?: if (stageRequested || lastStageEnabled) {
+        val interactiveNeeded = stageRequested || lastStageEnabled
+        val activeFlight = synchronized(stageFlightLock) {
+            activeStageFlight?.takeIf { it.matches(src) && (!interactiveNeeded || it.interactive) }
+        }
+        val initialFlight = activeFlight ?: if (interactiveNeeded) {
             ensureInteractiveStageFlight(src)
         } else {
             return null
@@ -1215,6 +1313,11 @@ class SongVocalCurveService @Inject constructor(
             var attempts = 0
             while (open() && current() && valid(src)) {
                 while (live.latch.count != 0L && open() && current() && valid(src)) {
+                    latest?.takeIf { it.matches(src) }?.wireBeatBands?.let { readyWire ->
+                        val waited = SystemClock.elapsedRealtime() - waitStart
+                        Log.i(TAG, "native-bands=hit-latest waitMs=$waited bytes=${readyWire.size}")
+                        return@PendingBeatInput readyWire
+                    }
                     val rem = waitDeadline - System.nanoTime()
                     if (rem <= 0L) break
                     live.latch.await(minOf(rem, 20_000_000L), TimeUnit.NANOSECONDS)
@@ -1497,6 +1600,8 @@ class SongVocalCurveService @Inject constructor(
         if (media.status != 200) { media.input.close(); error("Incomplete analysis") }
         return media.input to media.bytes
     }
+
+    private class PlaybackYieldException : java.io.IOException("Yielded to live playback seek")
 
     private companion object {
         const val TAG = "SongVocalCurve"

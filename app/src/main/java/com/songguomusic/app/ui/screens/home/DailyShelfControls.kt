@@ -248,8 +248,14 @@ internal fun DailyPaperCaption(
                     val sample = MutableLyricPlaybackClockSample()
                     while (isActive) withFrameNanos { frame ->
                         if (viewModel.samplePaperClock(currentKey, sample)) {
-                            exact.doubleValue = clock.sample(frame, sample.positionMs,
-                                sample.isActuallyPlaying, sample.playbackSpeed)
+                            exact.doubleValue = clock.sample(
+                                frameNanos = frame,
+                                rawPositionMs = sample.positionMs,
+                                isPlaying = sample.isActuallyPlaying,
+                                playbackSpeed = sample.playbackSpeed,
+                                isBuffering = sample.isBuffering,
+                                seekRevision = sample.seekRevision,
+                            )
                         }
                     }
                 } else {

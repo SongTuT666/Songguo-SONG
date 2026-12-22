@@ -144,15 +144,26 @@ internal fun PlayerAuxiliarySheets(
     sleepTimerState: SleepTimerState,
     showTimerSheet: Boolean,
     showCommentsSheet: Boolean,
+    showSourceSwitchSheet: Boolean = false,
     addTarget: Song?,
     glassColor: Color,
     viewModel: NowPlayingViewModel,
     onDismissTimer: () -> Unit,
     onDismissComments: () -> Unit,
+    onDismissSourceSwitch: () -> Unit = {},
     onDismissAddTarget: () -> Unit,
     commentsViewModelKeyPrefix: String? = null,
     rasterizeRepliesBackdrop: Boolean = false,
 ) {
+    if (showSourceSwitchSheet && song != null) {
+        CrossSourceSwitcherSheet(
+            song = song,
+            glassColor = glassColor,
+            viewModel = viewModel,
+            onDismiss = onDismissSourceSwitch,
+        )
+    }
+
     if (showTimerSheet) {
         SleepTimerSheet(
             timerState = sleepTimerState,

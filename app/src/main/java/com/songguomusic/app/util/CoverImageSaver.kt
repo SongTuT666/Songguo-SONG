@@ -42,6 +42,7 @@ internal enum class CoverSaveCategory(
     PLAYLIST("歌单封面", "歌单"),
     ALBUM("专辑封面", "专辑"),
     SONG("歌曲封面", "歌曲"),
+    LYRIC_CARD("歌词卡片", "歌词卡片"),
 }
 
 /** True when [Song] carries a real remote artwork URL or a valid local MediaStore album ID. */
@@ -114,6 +115,52 @@ internal suspend fun saveCoverImageToAppFolder(
             }
         } finally {
             if (owned && !bitmap.isRecycled) bitmap.recycle()
+        }
+        Result.success(CoverSaveResult(displayFolder = relativeFolder, fileName = fileName))
+    } catch (cancelled: CancellationException) {
+        throw cancelled
+    } catch (error: Throwable) {
+        Result.failure(error)
+    }
+}
+
+/**
+ * Persists an already-rendered [bitmap] (e.g. a multi-style lyrics poster) directly into
+ * `Pictures/松果SONG/<category.folderName>` without requiring legacy storage permissions.
+ */
+internal suspend fun saveBitmapToAppPictures(
+    context: Context,
+    bitmap: Bitmap,
+    title: String,
+    category: CoverSaveCategory = CoverSaveCategory.LYRIC_CARD,
+    format: Bitmap.CompressFormat = Bitmap.CompressFormat.PNG,
+): Result<CoverSaveResult> = withContext(Dispatchers.IO) {
+    try {
+        val appContext = context.applicationContext
+        val safeTitle = sanitizeCoverFileName(title, category.displayLabel)
+        val stamp = SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date())
+        val isPng = format == Bitmap.CompressFormat.PNG
+        val ext = if (isPng) "png" else "jpg"
+        val mime = if (isPng) "image/png" else "image/jpeg"
+        val fileName = "${safeTitle}_${stamp}.$ext"
+        val relativeFolder = "松果SONG/${category.folderName}"
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            saveViaMediaStore(
+                context = appContext,
+                bitmap = bitmap,
+                fileName = fileName,
+                relativePath = "${Environment.DIRECTORY_PICTURES}/$relativeFolder",
+                mimeType = mime,
+                format = format,
+            )
+        } else {
+            saveToAppExternalDir(
+                context = appContext,
+                bitmap = bitmap,
+                fileName = fileName,
+                relativeFolder = relativeFolder,
+                format = format,
+            )
         }
         Result.success(CoverSaveResult(displayFolder = relativeFolder, fileName = fileName))
     } catch (cancelled: CancellationException) {
@@ -207,11 +254,13 @@ private fun saveViaMediaStore(
     bitmap: Bitmap,
     fileName: String,
     relativePath: String,
+    mimeType: String = "image/jpeg",
+    format: Bitmap.CompressFormat = Bitmap.CompressFormat.JPEG,
 ) {
     val resolver = context.contentResolver
     val values = ContentValues().apply {
         put(MediaStore.Images.Media.DISPLAY_NAME, fileName)
-        put(MediaStore.Images.Media.MIME_TYPE, "image/jpeg")
+        put(MediaStore.Images.Media.MIME_TYPE, mimeType)
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
             put(MediaStore.Images.Media.RELATIVE_PATH, relativePath)
             put(MediaStore.Images.Media.IS_PENDING, 1)
@@ -221,7 +270,7 @@ private fun saveViaMediaStore(
         ?: throw IOException("无法创建封面文件")
     try {
         resolver.openOutputStream(itemUri)?.use { stream ->
-            if (!bitmap.compress(Bitmap.CompressFormat.JPEG, 96, stream)) {
+            if (!bitmap.compress(format, 96, stream)) {
                 throw IOException("封面编码失败")
             }
             stream.flush()
@@ -241,6 +290,7 @@ private fun saveToAppExternalDir(
     bitmap: Bitmap,
     fileName: String,
     relativeFolder: String,
+    format: Bitmap.CompressFormat = Bitmap.CompressFormat.JPEG,
 ) {
     val base = context.getExternalFilesDir(Environment.DIRECTORY_PICTURES)
         ?: File(context.filesDir, "Pictures")
@@ -248,7 +298,7 @@ private fun saveToAppExternalDir(
     val targetFile = File(targetDir, fileName)
     try {
         FileOutputStream(targetFile).use { stream ->
-            if (!bitmap.compress(Bitmap.CompressFormat.JPEG, 96, stream)) {
+            if (!bitmap.compress(format, 96, stream)) {
                 throw IOException("封面编码失败")
             }
             stream.flush()
