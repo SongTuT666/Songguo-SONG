@@ -7,6 +7,7 @@ import android.os.Build
 import android.os.Bundle
 import android.util.Log
 import com.songguomusic.app.R
+import com.songguomusic.app.util.AppIconManager
 
 /**
  * Pure JVM-testable flag resolver for Flyme status-bar lyrics:
@@ -159,7 +160,9 @@ internal object FlymeLyricBridge {
         runCatching {
             val extras = n.extras ?: Bundle().also { n.extras = it }
             if (show) {
-                extras.putInt("ticker_icon", R.drawable.ic_live_lyric_capsule)
+                val tickerIcon = appContext?.let { AppIconManager.selectedIcon(it).notificationSmallIconRes }
+                    ?: R.drawable.ic_notif_squirrel
+                extras.putInt("ticker_icon", tickerIcon)
                 extras.putBoolean("ticker_icon_switch", false)
             } else {
                 extras.remove("ticker_icon")

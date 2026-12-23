@@ -46,6 +46,7 @@ internal data class LyricsCachePayload(
     val wordTimingProbeVersion: Int = 0,
     val neteaseLrcSourceRevision: Int = 0,
     val romanizationLrc: String? = null,
+    val bodianLyricFormatRevision: Int = 0,
 ) {
     fun platformPayload(): PlatformLyricsPayload? = originalLrc?.let {
         PlatformLyricsPayload(it, translationLrc, wordTimedLyrics,
@@ -75,6 +76,8 @@ internal data class LyricsCachePayload(
 
     fun needsNeteaseLrcSourceRefresh(): Boolean = neteaseLrcSourceRevision < NeteaseLrcSourceRevision
 
+    fun needsBodianLyricFormatRefresh(): Boolean = bodianLyricFormatRevision < BodianLyricFormatRevision
+
     fun retainMissingWordTimings(previous: LyricsCachePayload?): LyricsCachePayload {
         if (pluginLyrics != null || previous == null || hasNativeWordTimings() || !previous.hasNativeWordTimings()) return this
         return copy(wordTimedLyrics = previous.wordTimedLyrics, wordTimingFormat = previous.wordTimingFormat)
@@ -91,6 +94,7 @@ internal data class LyricsCachePayload(
             wordTimingProbeVersion = PlatformWordTimingProbeVersion,
             neteaseLrcSourceRevision = if (source == MusicSource.NETEASE) NeteaseLrcSourceRevision else 0,
             romanizationLrc = value.romanizationLrc,
+            bodianLyricFormatRevision = if (source == MusicSource.BODIAN) BodianLyricFormatRevision else 0,
         )
 
         fun plugin(value: JsonObject) = LyricsCachePayload(pluginLyrics = lyricOnlyPluginPayload(value))
@@ -99,6 +103,7 @@ internal data class LyricsCachePayload(
 
 private const val PlatformWordTimingProbeVersion = 1
 private const val NeteaseLrcSourceRevision = 1
+private const val BodianLyricFormatRevision = 1
 
 /** Explicit projection excludes plugin transport URLs, headers, credentials and unrelated metadata. */
 internal fun lyricOnlyPluginPayload(value: JsonObject): JsonObject {

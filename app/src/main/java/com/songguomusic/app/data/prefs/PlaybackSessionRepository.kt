@@ -6,8 +6,11 @@ import androidx.datastore.preferences.core.Preferences
 import androidx.datastore.preferences.core.edit
 import androidx.datastore.preferences.preferencesDataStore
 import dagger.hilt.android.qualifiers.ApplicationContext
-import com.songguomusic.app.data.model.Song
 import com.songguomusic.app.data.model.MusicSource
+import com.songguomusic.app.data.model.QqSongIdentifiers
+import com.songguomusic.app.data.model.Song
+import com.songguomusic.app.data.model.platformRowKey
+import com.songguomusic.app.data.model.qqSongIdentifiers
 import com.songguomusic.app.data.model.withoutResolvedPlaybackQuality
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.collect
@@ -32,6 +35,131 @@ internal val Context.sessionDataStore: DataStore<Preferences> by preferencesData
         androidx.datastore.preferences.core.emptyPreferences()
     },
 )
+
+/** 单个歌单上次播放曲目的轻量定位记录（恢复时从该曲开头播放）。 */
+@Serializable
+data class PlaylistResumePoint(
+    val playlistKey: String,
+    val songRowKey: String,
+    val songStableKey: String,
+    val songTitle: String,
+    val songArtist: String = "",
+    val songIndex: Int = 0,
+    val updatedAt: Long = 0L,
+    val qqSongId: String? = null,
+    val qqSongMid: String? = null,
+)
+
+internal const val MAX_PLAYLIST_RESUME_POINTS = 200
+
+private val NON_PLAYLIST_RESUME_EXACT_KEYS = setOf(
+    "NETEASE:FM",
+    "NETEASE:HEARTBEAT",
+    "QQ:GUESS_LIKE",
+    "KUGOU:GUESS_LIKE",
+)
+
+private val NON_PLAYLIST_RESUME_PREFIXES = listOf(
+    "KUGOU:BRUSH:",
+    "QQ:BRUSH:",
+    "BODIAN:MODE:",
+    "collect:",
+)
+
+internal fun isTrackablePlaylistResumeKey(playlistKey: String?): Boolean {
+    if (playlistKey.isNullOrBlank()) return false
+    if (playlistKey in NON_PLAYLIST_RESUME_EXACT_KEYS) return false
+    if (NON_PLAYLIST_RESUME_PREFIXES.any(playlistKey::startsWith)) return false
+    return ':' in playlistKey
+}
+
+internal fun songMatchesPlaylistResumeScope(song: Song, playlistKey: String): Boolean {
+    val prefix = playlistKey.substringBefore(':')
+    return when (prefix) {
+        "LOCAL" -> song.source == MusicSource.LOCAL
+        "NETEASE" -> song.source == MusicSource.NETEASE
+        "QQ" -> song.source == MusicSource.QQ
+        "KUGOU" -> song.source == MusicSource.KUGOU
+        "QISHUI" -> song.source == MusicSource.QISHUI
+        "BODIAN" -> song.source == MusicSource.BODIAN
+        "PLUGIN", "plugin" -> song.source == MusicSource.PLUGIN
+        else -> true
+    }
+}
+
+internal fun playlistResumePointFrom(
+    playlistKey: String,
+    song: Song,
+    index: Int,
+    updatedAt: Long = System.currentTimeMillis(),
+): PlaylistResumePoint {
+    val qqIds = if (song.source == MusicSource.QQ) song.qqSongIdentifiers() else null
+    return PlaylistResumePoint(
+        playlistKey = playlistKey,
+        songRowKey = song.platformRowKey(),
+        songStableKey = song.stableKey,
+        songTitle = song.title,
+        songArtist = song.displayArtist,
+        songIndex = index.coerceAtLeast(0),
+        updatedAt = updatedAt,
+        qqSongId = qqIds?.id,
+        qqSongMid = qqIds?.mid,
+    )
+}
+
+internal fun updatePlaylistResumePoints(
+    previous: List<PlaylistResumePoint>,
+    incoming: PlaylistResumePoint,
+    maxEntries: Int = MAX_PLAYLIST_RESUME_POINTS,
+): List<PlaylistResumePoint> =
+    (listOf(incoming) + previous.filterNot { it.playlistKey == incoming.playlistKey })
+        .take(maxEntries.coerceAtLeast(1))
+
+internal fun mergePlaylistResumePoints(
+    explicit: List<PlaylistResumePoint>,
+    recentSessions: List<RecentSession>,
+): Map<String, PlaylistResumePoint> {
+    val result = LinkedHashMap<String, PlaylistResumePoint>(explicit.size + recentSessions.size)
+    explicit.forEach { point ->
+        if (point.playlistKey.isNotBlank() && point.playlistKey !in result) {
+            result[point.playlistKey] = point
+        }
+    }
+    recentSessions.forEach { session ->
+        val key = session.playlistKey
+        if (key != null && key !in result && isTrackablePlaylistResumeKey(key)) {
+            val song = session.songs.getOrNull(session.index)
+            if (song != null && songMatchesPlaylistResumeScope(song, key)) {
+                result[key] = playlistResumePointFrom(
+                    playlistKey = key,
+                    song = song,
+                    index = session.index,
+                    updatedAt = session.playedAt,
+                )
+            }
+        }
+    }
+    return result
+}
+
+internal fun Song.matchesPlaylistResumePoint(point: PlaylistResumePoint): Boolean {
+    if (source == MusicSource.QQ) {
+        if (point.qqSongId != null || point.qqSongMid != null) {
+            return qqSongIdentifiers().matches(QqSongIdentifiers(point.qqSongId, point.qqSongMid))
+        }
+        return point.songRowKey.isNotBlank() && platformRowKey() == point.songRowKey
+    }
+    return (point.songRowKey.isNotBlank() && platformRowKey() == point.songRowKey) ||
+        (point.songStableKey.isNotBlank() && stableKey == point.songStableKey)
+}
+
+internal fun resolvePlaylistResumeRow(songs: List<Song>, point: PlaylistResumePoint?): Int {
+    if (point == null || songs.isEmpty()) return -1
+    if (songs.getOrNull(point.songIndex)?.matchesPlaylistResumePoint(point) == true) {
+        return point.songIndex
+    }
+    return songs.indexOfFirst { it.matchesPlaylistResumePoint(point) }
+}
 
 /** 一条最近播放的歌单/队列记录 */
 @Serializable
@@ -176,6 +304,7 @@ class PlaybackSessionRepository internal constructor(
 
     private val sessionDecoder = PlaybackSessionDecoder(json)
     private val recentDecoder = RecentSessionDecoder(json)
+    private val playlistResumeDecoder = PlaylistResumeDecoder(json)
     private val recentRowJsonCache = LinkedHashMap<RecentSession, Pair<String, Int>>(64, 0.75f, true)
 
     private data class ProgressPersistCache(
@@ -213,6 +342,24 @@ class PlaybackSessionRepository internal constructor(
         .map(::decodeRecent)
         .flowOn(Dispatchers.Default)
 
+    /** 每个歌单最近一次播放到的曲目定位记录（优先取独立记录，缺省回退最近播放快照）。 */
+    val playlistResumePoints: Flow<Map<String, PlaylistResumePoint>> = store.data
+        .map { prefs ->
+            prefs[PlaybackSessionKeys.PLAYLIST_RESUME_POINTS].orEmpty() to
+                prefs[PlaybackSessionKeys.RECENT].orEmpty()
+        }
+        .distinctUntilChanged()
+        .map { (resumeRaw, recentRaw) ->
+            mergePlaylistResumePoints(
+                explicit = playlistResumeDecoder.decode(resumeRaw),
+                recentSessions = decodeRecent(recentRaw),
+            )
+        }
+        .flowOn(Dispatchers.Default)
+
+    fun observePlaylistResumePoint(playlistKey: String): Flow<PlaylistResumePoint?> =
+        playlistResumePoints.map { it[playlistKey] }.distinctUntilChanged()
+
     suspend fun saveQueue(
         songs: List<Song>, index: Int, source: String, positionMs: Long = 0L, playlistKey: String? = null,
         orderedHistoryDay: Boolean = false, accountOwner: String? = null, replayEpochDay: Long? = null,
@@ -248,6 +395,23 @@ class PlaybackSessionRepository internal constructor(
             if (recentSession != null) {
                 val list = updateRecentSessions(decodeRecent(prefs[PlaybackSessionKeys.RECENT].orEmpty()), recentSession)
                 prefs[PlaybackSessionKeys.RECENT] = encodeRecentArchive(list, json, rowCache = recentRowJsonCache)
+            }
+            val resumeSong = snapshots.getOrNull(index)
+            if (playlistKey != null && resumeSong != null &&
+                isTrackablePlaylistResumeKey(playlistKey) &&
+                songMatchesPlaylistResumeScope(resumeSong, playlistKey)
+            ) {
+                val updatedPoints = updatePlaylistResumePoints(
+                    previous = playlistResumeDecoder.decode(prefs[PlaybackSessionKeys.PLAYLIST_RESUME_POINTS].orEmpty()),
+                    incoming = playlistResumePointFrom(
+                        playlistKey = playlistKey,
+                        song = resumeSong,
+                        index = index,
+                        updatedAt = System.currentTimeMillis(),
+                    ),
+                )
+                prefs[PlaybackSessionKeys.PLAYLIST_RESUME_POINTS] =
+                    json.encodeToString(ListSerializer(PlaylistResumePoint.serializer()), updatedPoints)
             }
         }.also { committed ->
             val committedRevision = committed[PlaybackSessionKeys.REVISION]
@@ -519,6 +683,26 @@ internal class RecentSessionDecoder(private val json: Json) {
             decoded = runCatching {
                 json.decodeFromString(ListSerializer(RecentSession.serializer()), raw)
             }.getOrDefault(emptyList())
+            previousRaw = raw
+        }
+        return decoded
+    }
+}
+
+internal class PlaylistResumeDecoder(private val json: Json) {
+    private var previousRaw: String? = null
+    private var decoded: List<PlaylistResumePoint> = emptyList()
+
+    @Synchronized
+    fun decode(raw: String): List<PlaylistResumePoint> {
+        if (previousRaw != raw) {
+            decoded = if (raw.isBlank()) {
+                emptyList()
+            } else {
+                runCatching {
+                    json.decodeFromString(ListSerializer(PlaylistResumePoint.serializer()), raw)
+                }.getOrDefault(emptyList())
+            }
             previousRaw = raw
         }
         return decoded

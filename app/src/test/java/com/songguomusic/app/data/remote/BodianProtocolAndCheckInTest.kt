@@ -1,9 +1,12 @@
 package com.songguomusic.app.data.remote
 
+import com.songguomusic.app.data.model.LyricTimingSource
 import com.songguomusic.app.data.model.LyricWordTimingFormat
 import com.songguomusic.app.data.model.MusicSource
 import com.songguomusic.app.data.model.PlaybackQuality
 import com.songguomusic.app.data.prefs.DisplayRefreshRatePreference
+import com.songguomusic.app.data.repository.LyricsCachePayload
+import com.songguomusic.app.lyrics.LrcParser
 import com.songguomusic.app.lyrics.WordTimedLyricsParser
 import com.songguomusic.app.ui.screens.playlist.canDeletePlatformPlaylist
 import com.songguomusic.app.ui.screens.playlist.canEditPlatformPlaylist
@@ -354,6 +357,104 @@ class BodianProtocolAndCheckInTest {
         assertEquals(192L, lines.single().words[0].durationMs)
         assertEquals(16_766L + 192L, lines.single().words[1].timeMs)
         assertEquals(290L, lines.single().words[1].durationMs)
+    }
+
+    @Test
+    fun decodeBodianLyricsPayloadSplitsWordTimedBilingualAndAlignsShiftedTranslations() {
+        // Real Kuwo/Bodian [ml:1.0] structure (See You Again): leading blank <0,0>, disclaimer <0,0>,
+        // and each line's translation carries the *next* line's timestamp with all-<0,0> word tags.
+        val raw = """
+            [ml:1.0]
+            [kuwo:102]
+            [ver:v1.0]
+            [ti:See You Again]
+            [offset:0]
+            [00:00.000]<0,0> <0,0> <0,0> 
+            [00:00.000]<1998,-1998>See <3996,0>You <5994,1998>Again
+            [00:13.330]<0,0>以<0,0>下<0,0>歌<0,0>词<0,0>翻<0,0>译<0,0>由<0,0>微<0,0>信<0,0>翻<0,0>译<0,0>提<0,0>供
+            [00:13.330]<1440,-1440>It's <3408,-528>been <5472,1344>a <10464,480>long <17856,5952>day
+            [00:19.794]<0,0>没<0,0>有<0,0>你<0,0>的<0,0>日<0,0>子<0,0>真<0,0>漫<0,0>长
+            [00:19.794]<1296,-1296>And <3024,-432>I'll <5040,1008>tell <7248,2832>you
+            [00:25.730]<0,0>我<0,0>会<0,0>把<0,0>一<0,0>切<0,0>告<0,0>诉<0,0>你
+            [00:25.730]
+        """.trimIndent()
+        val encoded = Base64.getEncoder().encodeToString(raw.toByteArray(Charsets.UTF_8))
+        val body = """{"code":200,"data":{"content":"$encoded"}}"""
+        val decoded = decodeBodianLyricsPayload(body, json)
+        assertNotNull(decoded)
+        val result = decoded!!
+        assertFalse(result.plainLrc.contains("微信翻译"))
+        assertFalse(result.plainLrc.contains("没有你的日子"))
+        assertNotNull(result.translationLrc)
+        assertFalse(result.translationLrc!!.contains("微信翻译"))
+        assertTrue(result.translationLrc!!.contains("[00:13.330]没有你的日子真漫长"))
+        assertTrue(result.translationLrc!!.contains("[00:19.794]我会把一切告诉你"))
+
+        // End-to-end parse with LrcParser + WordTimedLyricsParser.attach
+        val baseDoc = LrcParser.parse(result.plainLrc, result.translationLrc)
+        assertNotNull(baseDoc)
+        val wordLines = WordTimedLyricsParser.parse(result.wordTimedKrc!!, LyricWordTimingFormat.KRC)
+        assertEquals("KRC should contain only original lines, never <0,0> translation rows", 3, wordLines.size)
+        val fullDoc = WordTimedLyricsParser.attach(baseDoc!!, wordLines)
+        assertEquals(3, fullDoc.lines.size)
+
+        assertEquals("See You Again", fullDoc.lines[0].text)
+        assertNull(fullDoc.lines[0].translation)
+
+        assertEquals(13_330L, fullDoc.lines[1].timeMs)
+        assertEquals("It's been a long day", fullDoc.lines[1].text)
+        assertEquals("没有你的日子真漫长", fullDoc.lines[1].translation)
+        assertEquals(LyricTimingSource.NATIVE_WORD, fullDoc.lines[1].timingSource)
+        assertTrue(fullDoc.lines[1].words.size >= 5)
+
+        assertEquals(19_794L, fullDoc.lines[2].timeMs)
+        assertEquals("And I'll tell you", fullDoc.lines[2].text)
+        assertEquals("我会把一切告诉你", fullDoc.lines[2].translation)
+        assertEquals(LyricTimingSource.NATIVE_WORD, fullDoc.lines[2].timingSource)
+    }
+
+    @Test
+    fun decodeBodianLyricsPayloadSplitsJapaneseBilingualAndPlainLrcMl10() {
+        // Plain LRC [ml:1.0] (lrcx=0, no <a,b> word tags) with 文曲大模型 banner and credit blanks.
+        val plainMl = """
+            [ml:1.0]
+            [ti:海のまにまに]
+            [offset:0]
+            [00:00.00]海のまにまに - YOASOBI
+            [00:05.34]以下歌词翻译由文曲大模型提供
+            [00:05.34]词：Ayase
+            [00:12.60]   
+            [00:12.60]夜の合間を縫うように
+            [00:17.39]电车奔跑在夜间穿针引线
+            [00:17.39]君の姿
+            [00:20.10]安睡的模样
+            [00:20.10]
+        """.trimIndent()
+        val encoded = Base64.getEncoder().encodeToString(plainMl.toByteArray(Charsets.UTF_8))
+        val body = """{"code":200,"data":{"content":"$encoded"}}"""
+        val decoded = decodeBodianLyricsPayload(body, json)
+        assertNotNull(decoded)
+        assertNull(decoded!!.wordTimedKrc)
+        val doc = LrcParser.parse(decoded.plainLrc, decoded.translationLrc)
+        assertNotNull(doc)
+        assertEquals(4, doc!!.lines.size)
+        assertNull(doc.lines[0].translation)
+        assertNull(doc.lines[1].translation)
+        assertEquals("夜の合間を縫うように", doc.lines[2].text)
+        assertEquals("电车奔跑在夜间穿针引线", doc.lines[2].translation)
+        assertEquals("君の姿", doc.lines[3].text)
+        assertEquals("安睡的模样", doc.lines[3].translation)
+    }
+
+    @Test
+    fun bodianLyricsCacheRevisionTriggersRefreshForPreFixCachedEntries() {
+        val legacy = LyricsCachePayload(originalLrc = "[00:13.33]Hello")
+        assertTrue(legacy.needsBodianLyricFormatRefresh())
+        val upgraded = LyricsCachePayload.platform(
+            PlatformLyricsPayload(originalLrc = "[00:13.33]Hello", translationLrc = "[00:13.33]你好"),
+            source = MusicSource.BODIAN,
+        )
+        assertFalse(upgraded.needsBodianLyricFormatRefresh())
     }
 
     @Test

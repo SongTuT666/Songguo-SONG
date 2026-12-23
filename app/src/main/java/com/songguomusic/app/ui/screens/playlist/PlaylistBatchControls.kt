@@ -200,7 +200,8 @@ internal fun PlaylistBatchBar(
                 verticalAlignment = Alignment.CenterVertically) {
                 PlaylistPlayAllControl(countLabel, canPlay && !active && nearClosed && !lifting,
                     playback?.onPlay ?: onPlayAll, playing = playback?.playing == true,
-                    resumable = playback?.ownsQueue == true)
+                    resumable = playback?.ownsQueue == true,
+                    resumeTrackTitle = playback?.resumeTarget?.song?.title)
             }
             ProvideSongChromePlaybackMaterial(source = source, dark = dark, reducedMotion = !motion.spatialMotionEnabled) {
                 PlaylistBatchGlass(frame, Modifier.matchParentSize())
@@ -222,7 +223,8 @@ internal fun PlaylistBatchBar(
                     if (restingLeadingAction != null) {
                         restingLeadingAction(ready)
                     } else {
-                        PlaylistBatchIcon(Icons.Filled.MyLocation, "定位到当前歌曲", "playlist_locate_current",
+                        PlaylistBatchIcon(Icons.Filled.MyLocation,
+                            playback?.locateDescription ?: "定位到当前歌曲", "playlist_locate_current",
                             enabled = ready, onClick = { locate?.invoke() })
                     }
                 }
@@ -338,8 +340,20 @@ internal fun RowScope.PlaylistPlayAllControl(
     buttonTag: String = "playlist_play_all",
     playing: Boolean = false,
     resumable: Boolean = false,
+    resumeTrackTitle: String? = null,
 ) {
-    val label = if (playing) "正在播放" else if (resumable) "继续播放" else "播放全部"
+    val hasHistoryResume = !playing && !resumable && !resumeTrackTitle.isNullOrBlank()
+    val label = when {
+        playing -> "正在播放"
+        resumable -> "继续播放"
+        hasHistoryResume -> "继续上次播放"
+        else -> "播放全部"
+    }
+    val subtitle = if (hasHistoryResume) {
+        if (countLabel.isNotBlank()) "$countLabel · $resumeTrackTitle" else resumeTrackTitle
+    } else {
+        countLabel
+    }
     val playInteraction = remember { androidx.compose.foundation.interaction.MutableInteractionSource() }
     Box(
         Modifier.size(PageHeaderMetrics.TouchSize)
@@ -380,7 +394,10 @@ internal fun RowScope.PlaylistPlayAllControl(
     }
     Column(
         Modifier.weight(1f).heightIn(min = PageHeaderMetrics.TouchSize)
-            .padding(start = PageHeaderMetrics.ButtonContentGap - PageHeaderMetrics.ButtonSurfaceInset)
+            .padding(
+                start = PageHeaderMetrics.ButtonContentGap - PageHeaderMetrics.ButtonSurfaceInset,
+                end = 8.dp,
+            )
             .clickable(
                 interactionSource = playInteraction,
                 indication = null,
@@ -394,7 +411,13 @@ internal fun RowScope.PlaylistPlayAllControl(
             lineHeight = PageHeaderMetrics.ButtonLabelLineHeight,
             fontWeight = PageHeaderMetrics.TitleWeight,
         ))
-        Text(countLabel, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+        Text(
+            subtitle,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+            style = MaterialTheme.typography.bodySmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+        )
     }
 }
 

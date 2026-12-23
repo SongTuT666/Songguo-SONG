@@ -1269,7 +1269,6 @@ private fun LyricsFlow(
                     subtitleMode = subtitleMode,
                     hasTranslation = score.hasTranslation,
                     hasRomanization = document.hasRomanization,
-                    realStreamInfo = realStreamInfo,
                     paletteColors = paletteColors,
                     glassColor = glassColor,
                     onCompleted = {

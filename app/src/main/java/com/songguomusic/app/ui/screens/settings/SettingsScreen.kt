@@ -391,7 +391,11 @@ class SettingsViewModel @Inject constructor(
     internal suspend fun clearFusionCache(): Long? = playerController.clearFusionCache()
 
     fun setFusionCacheLimitMb(limitMb: Int) {
-        viewModelScope.launch { settingsRepository.setFusionCacheLimitMb(limitMb) }
+        viewModelScope.launch {
+            settingsRepository.setFusionCacheLimitMb(limitMb)
+            kotlinx.coroutines.delay(350L)
+            refreshStorageUsage()
+        }
     }
 
     val autoAdaptQualityByNetwork: StateFlow<Boolean> = settingsRepository.autoAdaptQualityByNetwork
@@ -792,6 +796,12 @@ internal fun SettingsScreen(
                 SettingsCategory.APPEARANCE -> {
                     when (pageSub) {
                         null -> {
+                            settingsSection(selectedCategory, "app-icon", 12.dp) {
+                                AppIconSettingsSection(
+                                    palette = palette,
+                                    enabled = detailInteractive,
+                                )
+                            }
                             settingsSection(selectedCategory, "daily-shelf-style", 12.dp) {
                                 val cdShelf by viewModel.dailyCdShelfEnabled.collectAsStateWithLifecycle()
                                 PlaybackChoiceSetting(
@@ -935,23 +945,6 @@ internal fun SettingsScreen(
                             } else if (currentTransition == AudioTransitionMode.SMART) {
                                 settingsSection(selectedCategory, "ai-stems", 12.dp) {
                                     StemSettings(palette, detailInteractive)
-                                }
-                                settingsSection(selectedCategory, "fusion-cache-limit", 12.dp) {
-                                    val limitMb by viewModel.fusionCacheLimitMb.collectAsStateWithLifecycle()
-                                    PlaybackChoiceSetting(
-                                        title = "混音缓存上限",
-                                        tag = "settings_fusion_cache_limit",
-                                        value = limitMb,
-                                        options = FUSION_CACHE_LIMITS_MB,
-                                        label = { if (it == 0) "关闭" else "$it MB" },
-                                        optionId = Int::toString,
-                                        enabled = detailInteractive,
-                                        menuWidthDp = 136.dp,
-                                        onSelect = viewModel::setFusionCacheLimitMb,
-                                    )
-                                }
-                                settingsSection(selectedCategory, "fusion-cache-clear", 12.dp) {
-                                    ClearMixCacheRow(detailInteractive, viewModel::clearFusionCache)
                                 }
                             }
                             SettingsSubgroupHeader("解码与音质")
@@ -1200,6 +1193,7 @@ internal fun SettingsScreen(
                             val listenCacheOn by viewModel.listenAndCacheEnabled.collectAsStateWithLifecycle()
                             val wifiOnly by viewModel.audioCacheWifiOnly.collectAsStateWithLifecycle()
                             val cacheLimitMb by viewModel.audioCacheLimitMb.collectAsStateWithLifecycle()
+                            val fusionLimitMb by viewModel.fusionCacheLimitMb.collectAsStateWithLifecycle()
                             val usage by viewModel.storageUsageBreakdown.collectAsStateWithLifecycle()
                             settingsSection(selectedCategory, "audio-cache-enabled", 12.dp) {
                                 PlaybackSettingSwitch(
@@ -1238,10 +1232,26 @@ internal fun SettingsScreen(
                                     onSelect = viewModel::setAudioCacheLimitMb,
                                 )
                             }
+                            SettingsSubgroupHeader("智能混音缓存")
+                            settingsSection(selectedCategory, "fusion-cache-limit", 12.dp) {
+                                PlaybackChoiceSetting(
+                                    title = "混音缓存上限",
+                                    tag = "settings_fusion_cache_limit",
+                                    value = fusionLimitMb,
+                                    options = FUSION_CACHE_LIMITS_MB,
+                                    label = { if (it == 0) "关闭" else "$it MB" },
+                                    optionId = Int::toString,
+                                    description = "缓存智能混音分轨与过渡结果以便快速复用；超出上限自动清理旧缓存",
+                                    enabled = detailInteractive,
+                                    menuWidthDp = 136.dp,
+                                    onSelect = viewModel::setFusionCacheLimitMb,
+                                )
+                            }
                             SettingsSubgroupHeader("离线曲库与存储管理")
                             settingsSection(selectedCategory, "audio-cache-storage", 0.dp) {
                                 OfflineCacheStorageCard(
                                     usage = usage,
+                                    fusionCacheLimitMb = fusionLimitMb,
                                     palette = palette,
                                     enabled = detailInteractive,
                                     onRefreshUsage = viewModel::refreshStorageUsage,

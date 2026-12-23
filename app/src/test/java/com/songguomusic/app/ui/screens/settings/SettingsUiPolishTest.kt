@@ -23,6 +23,7 @@ import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Rule
 import org.junit.Test
@@ -196,7 +197,21 @@ class SettingsUiPolishTest {
         // Child subpages map cleanly to their parent categories.
         assertEquals(SettingsCategory.PLAYBACK, SettingsSubpage.PLAYBACK_AUDIO.parent)
         assertEquals(SettingsCategory.PLAYBACK, SettingsSubpage.PLAYBACK_BEHAVIOR.parent)
+        assertEquals(SettingsCategory.PLAYBACK, SettingsSubpage.PLAYBACK_CACHE.parent)
+        assertTrue(SettingsSubpage.PLAYBACK_CACHE.description.contains("混音缓存"))
+        assertEquals("0 B · 已关闭", formatFusionCacheStorageDetail(0L, 0))
+        assertEquals("12.5 MB · 上限 128 MB", formatFusionCacheStorageDetail((12.5 * 1024 * 1024).toLong(), 128))
         assertEquals(SettingsCategory.APPEARANCE, SettingsSubpage.APPEARANCE_VISUAL.parent)
+        assertNull(
+            "Home background & font color entry row should omit the leading icon to align with sibling appearance rows",
+            SettingsSubpage.APPEARANCE_VISUAL.glyph,
+        )
+        assertTrue(
+            "All other settings subpages should keep their leading icons",
+            SettingsSubpage.entries
+                .filter { it != SettingsSubpage.APPEARANCE_VISUAL }
+                .all { it.glyph != null },
+        )
         assertEquals(SettingsCategory.SYSTEM_LIVE, SettingsSubpage.SYSTEM_DESKTOP_WIDGETS.parent)
         assertEquals(SettingsCategory.SYSTEM_LIVE, SettingsSubpage.SYSTEM_FLUID_CLOUD.parent)
         assertEquals(SettingsCategory.UPDATES, SettingsSubpage.UPDATES_STATEMENT.parent)
@@ -316,6 +331,129 @@ class SettingsUiPolishTest {
                 hasPendingPlayback = false,
                 sessionMetadataReady = true,
                 hasRestorableQueue = false,
+            ),
+        )
+    }
+
+    @Test
+    fun appIconPlannerEnablesTargetBeforeDisablingPreviousAlias() {
+        val entries = com.songguomusic.app.util.AppLauncherIcon.entries
+        assertEquals(listOf("白昼松鼠", "暗夜松鼠", "白昼琉璃", "暗夜琉璃"), entries.map { it.title })
+        val defaultStates = entries.associateWith {
+            android.content.pm.PackageManager.COMPONENT_ENABLED_STATE_DEFAULT
+        }
+        assertEquals(
+            com.songguomusic.app.util.AppLauncherIcon.SQUIRREL,
+            com.songguomusic.app.util.resolveActiveAppLauncherIcon(defaultStates),
+        )
+        assertEquals(
+            SettingsCategory.APPEARANCE,
+            SettingsCategory.forSection("app-icon"),
+        )
+        // Re-selecting active default needs zero PackageManager writes.
+        assertTrue(
+            com.songguomusic.app.util.planAppIconComponentUpdates(
+                com.songguomusic.app.util.AppLauncherIcon.SQUIRREL,
+                defaultStates,
+            ).isEmpty(),
+        )
+        // Switching to inverted dark squirrel enables target FIRST, then disables default alias.
+        val toDarkSquirrel = com.songguomusic.app.util.planAppIconComponentUpdates(
+            com.songguomusic.app.util.AppLauncherIcon.SQUIRREL_DARK,
+            defaultStates,
+        )
+        assertEquals(2, toDarkSquirrel.size)
+        assertEquals(
+            com.songguomusic.app.util.AppLauncherIcon.SQUIRREL_DARK to
+                android.content.pm.PackageManager.COMPONENT_ENABLED_STATE_ENABLED,
+            toDarkSquirrel[0],
+        )
+        assertEquals(
+            com.songguomusic.app.util.AppLauncherIcon.SQUIRREL to
+                android.content.pm.PackageManager.COMPONENT_ENABLED_STATE_DISABLED,
+            toDarkSquirrel[1],
+        )
+        // Switching from 白昼琉璃 to 暗夜琉璃 enables target first, disables previous second.
+        val glassStates = defaultStates + mapOf(
+            com.songguomusic.app.util.AppLauncherIcon.PINECONE_GLASS to
+                android.content.pm.PackageManager.COMPONENT_ENABLED_STATE_ENABLED,
+            com.songguomusic.app.util.AppLauncherIcon.SQUIRREL to
+                android.content.pm.PackageManager.COMPONENT_ENABLED_STATE_DISABLED,
+        )
+        assertEquals(
+            com.songguomusic.app.util.AppLauncherIcon.PINECONE_GLASS,
+            com.songguomusic.app.util.resolveActiveAppLauncherIcon(glassStates),
+        )
+        val toDark = com.songguomusic.app.util.planAppIconComponentUpdates(
+            com.songguomusic.app.util.AppLauncherIcon.PINECONE_DARK,
+            glassStates,
+        )
+        assertEquals(2, toDark.size)
+        assertEquals(
+            com.songguomusic.app.util.AppLauncherIcon.PINECONE_DARK to
+                android.content.pm.PackageManager.COMPONENT_ENABLED_STATE_ENABLED,
+            toDark[0],
+        )
+        assertEquals(
+            com.songguomusic.app.util.AppLauncherIcon.PINECONE_GLASS to
+                android.content.pm.PackageManager.COMPONENT_ENABLED_STATE_DISABLED,
+            toDark[1],
+        )
+    }
+
+    @Test
+    fun appIconNotificationResolutionMatchesColorOsAndStandardAndroid() {
+        for (icon in com.songguomusic.app.util.AppLauncherIcon.entries) {
+            assertEquals(
+                icon.mipmapRes,
+                com.songguomusic.app.util.resolveNotificationSmallIconRes(icon, isColorOs = true),
+            )
+            assertEquals(
+                icon.notificationSmallIconRes,
+                com.songguomusic.app.util.resolveNotificationSmallIconRes(icon, isColorOs = false),
+            )
+        }
+        assertEquals(
+            com.songguomusic.app.R.drawable.ic_notif_squirrel,
+            com.songguomusic.app.util.AppLauncherIcon.SQUIRREL.notificationSmallIconRes,
+        )
+        assertEquals(
+            com.songguomusic.app.R.drawable.ic_notif_squirrel,
+            com.songguomusic.app.util.AppLauncherIcon.SQUIRREL_DARK.notificationSmallIconRes,
+        )
+        assertEquals(
+            com.songguomusic.app.R.drawable.ic_notif_pinecone,
+            com.songguomusic.app.util.AppLauncherIcon.PINECONE_GLASS.notificationSmallIconRes,
+        )
+        assertEquals(
+            com.songguomusic.app.R.drawable.ic_notif_pinecone,
+            com.songguomusic.app.util.AppLauncherIcon.PINECONE_DARK.notificationSmallIconRes,
+        )
+
+        // Two-phase auto-restart planner: Phase 1 enables target only; Phase 2 disables old aliases.
+        val defaultStates = com.songguomusic.app.util.AppLauncherIcon.entries.associateWith {
+            android.content.pm.PackageManager.COMPONENT_ENABLED_STATE_DEFAULT
+        }
+        assertEquals(
+            com.songguomusic.app.util.AppLauncherIcon.PINECONE_DARK to
+                android.content.pm.PackageManager.COMPONENT_ENABLED_STATE_ENABLED,
+            com.songguomusic.app.util.planAppIconEnableTarget(
+                com.songguomusic.app.util.AppLauncherIcon.PINECONE_DARK,
+                defaultStates,
+            ),
+        )
+        val bothEnabled = defaultStates + mapOf(
+            com.songguomusic.app.util.AppLauncherIcon.PINECONE_DARK to
+                android.content.pm.PackageManager.COMPONENT_ENABLED_STATE_ENABLED,
+        )
+        assertEquals(
+            listOf(
+                com.songguomusic.app.util.AppLauncherIcon.SQUIRREL to
+                    android.content.pm.PackageManager.COMPONENT_ENABLED_STATE_DISABLED,
+            ),
+            com.songguomusic.app.util.planAppIconDisableOthers(
+                com.songguomusic.app.util.AppLauncherIcon.PINECONE_DARK,
+                bothEnabled,
             ),
         )
     }

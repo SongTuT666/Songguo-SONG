@@ -2135,12 +2135,36 @@ private fun smoothStep(value: Float): Float {
     return safe * safe * (3f - 2f * safe)
 }
 
+/**
+ * Keep the previous track's diffused bitmap visible while the next non-null cover decodes so
+ * switching songs never flashes to a flat solid color before crossfading to the new artwork.
+ */
+internal fun <T> resolveRetainedDiffusionValue(
+    hasTarget: Boolean,
+    cached: T?,
+    previous: T?,
+    loadFailed: Boolean,
+): T? = when {
+    !hasTarget -> null
+    cached != null -> cached
+    loadFailed -> null
+    else -> previous
+}
+
 /** Bounded software diffusion for glass, including pre-Android-12 devices. */
 @Composable
 internal fun rememberArtworkDiffusion(uri: Uri?): Bitmap? {
     val context = LocalContext.current
     val cached = remember(uri) { peekCachedArtworkDiffusion(uri) }
-    var diffuse by remember(uri) { mutableStateOf<Bitmap?>(cached) }
+    var diffuse by remember { mutableStateOf<Bitmap?>(cached) }
+    var failedUri by remember(uri) { mutableStateOf<Uri?>(null) }
+    SideEffect {
+        if (uri == null) {
+            if (diffuse != null) diffuse = null
+        } else if (cached != null && diffuse !== cached) {
+            diffuse = cached
+        }
+    }
     if (cached != null) return cached
     if (uri == null) return null
     val request = remember(context, uri) {
@@ -2151,27 +2175,41 @@ internal fun rememberArtworkDiffusion(uri: Uri?): Bitmap? {
     LaunchedEffect(uri, state) {
         val hit = peekCachedArtworkDiffusion(uri)
         if (hit != null) {
+            failedUri = null
             diffuse = hit
             return@LaunchedEffect
         }
-        if (state is AsyncImagePainter.State.Success) {
-            diffuse = withContext(Dispatchers.Default) {
-                val drawable = state.result.image.asDrawable(context.resources)
-                val sharedBitmap = (drawable as? android.graphics.drawable.BitmapDrawable)?.bitmap
-                    ?.takeIf { !it.isRecycled && it.config != Bitmap.Config.HARDWARE }
-                val ownedBitmap = if (sharedBitmap == null) drawable.toBitmap() else null
-                try {
-                    createBlurredArtworkBitmap(sharedBitmap ?: ownedBitmap!!, 48, 3, 3).also { out ->
-                        out.prepareToDraw()
-                        uri.toString().let { artworkDiffusionCache.put(artworkDisplayIdentity(it), out) }
+        when (state) {
+            is AsyncImagePainter.State.Success -> {
+                failedUri = null
+                diffuse = withContext(Dispatchers.Default) {
+                    val drawable = state.result.image.asDrawable(context.resources)
+                    val sharedBitmap = (drawable as? android.graphics.drawable.BitmapDrawable)?.bitmap
+                        ?.takeIf { !it.isRecycled && it.config != Bitmap.Config.HARDWARE }
+                    val ownedBitmap = if (sharedBitmap == null) drawable.toBitmap() else null
+                    try {
+                        createBlurredArtworkBitmap(sharedBitmap ?: ownedBitmap!!, 48, 3, 3).also { out ->
+                            out.prepareToDraw()
+                            uri.toString().let { artworkDiffusionCache.put(artworkDisplayIdentity(it), out) }
+                        }
+                    } finally {
+                        ownedBitmap?.recycle()
                     }
-                } finally {
-                    ownedBitmap?.recycle()
                 }
             }
+            is AsyncImagePainter.State.Error -> {
+                failedUri = uri
+                diffuse = null
+            }
+            else -> Unit
         }
     }
-    return diffuse
+    return resolveRetainedDiffusionValue(
+        hasTarget = true,
+        cached = null,
+        previous = diffuse?.takeUnless { it.isRecycled },
+        loadFailed = failedUri == uri,
+    )
 }
 
 internal fun Modifier.artworkDiffusion(opacity: Float = .90f): Modifier = composed {

@@ -60,6 +60,7 @@ import com.songguomusic.app.data.prefs.SettingsRepository
 import com.songguomusic.app.data.remote.CrossSourceLyricsEnricher
 import com.songguomusic.app.data.repository.LyricsRepository
 import com.songguomusic.app.lyrics.SmoothLyricClock
+import com.songguomusic.app.util.AppIconManager
 import com.songguomusic.app.util.loadArtworkStageTint
 import dagger.hilt.android.qualifiers.ApplicationContext
 import java.util.concurrent.atomic.AtomicBoolean
@@ -1094,6 +1095,12 @@ class DesktopLyricsOverlayManager @Inject constructor(
         }
     }
 
+    internal fun refreshLockNotificationForIconChange() {
+        if (currentConfig.enabled && currentConfig.locked) {
+            postLockNotification()
+        }
+    }
+
     @SuppressLint("MissingPermission")
     private fun postLockNotification() {
         runCatching {
@@ -1130,8 +1137,14 @@ class DesktopLyricsOverlayManager @Inject constructor(
                 Intent(context, FluidLiveUpdateActionReceiver::class.java).setAction(FLUID_ACTION_DESKTOP_LYRICS_CLOSE),
                 PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
             )
-            val notification = NotificationCompat.Builder(context, DESKTOP_LYRICS_LOCK_CHANNEL_ID)
-                .setSmallIcon(R.drawable.ic_live_lyric_capsule)
+            val activeIcon = AppIconManager.selectedIcon(context)
+            val rawNotification = NotificationCompat.Builder(context, DESKTOP_LYRICS_LOCK_CHANNEL_ID)
+                .setSmallIcon(AppIconManager.notificationSmallIconRes(context))
+                .apply {
+                    AppIconManager.cachedNotificationBadgeBitmap(context, activeIcon, sizePx = 144)?.let {
+                        setLargeIcon(it)
+                    }
+                }
                 .setContentTitle("桌面歌词已锁定")
                 .setContentText("点击此处即可解锁拖动或调整样式")
                 .setOngoing(true)
@@ -1142,6 +1155,7 @@ class DesktopLyricsOverlayManager @Inject constructor(
                 .addAction(0, "解锁", unlockIntent)
                 .addAction(0, "关闭", closeIntent)
                 .build()
+            val notification = AppIconManager.decorateNotificationForOem(context, rawNotification, activeIcon)
             nm.notify(FLUID_LIVE_UPDATE_NOTIFICATION_DESKTOP_LYRICS_LOCK, notification)
         }.onFailure { err ->
             Log.w(DESKTOP_LYRICS_TAG, "postLockNotification failed: ${err.javaClass.simpleName}")

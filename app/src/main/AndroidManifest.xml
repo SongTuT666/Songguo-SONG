@@ -49,14 +49,72 @@
             android:launchMode="singleTask"
             android:icon="@mipmap/song_launcher_squirrel_v2"
             android:roundIcon="@mipmap/song_launcher_squirrel_v2_round"
-            android:theme="@style/Theme.SongguoMusic">
-            <intent-filter
-                android:icon="@mipmap/song_launcher_squirrel_v2"
-                android:roundIcon="@mipmap/song_launcher_squirrel_v2_round">
+            android:theme="@style/Theme.SongguoMusic" />
+
+        <activity
+            android:name=".IconRestartActivity"
+            android:exported="false"
+            android:excludeFromRecents="true"
+            android:launchMode="singleInstance"
+            android:noHistory="true"
+            android:taskAffinity="com.songguomusic.app.icon_restart"
+            android:theme="@style/Theme.SongguoMusic" />
+
+        <activity-alias
+            android:name=".LauncherSquirrelAlias"
+            android:enabled="true"
+            android:exported="true"
+            android:icon="@mipmap/song_launcher_squirrel_v2"
+            android:roundIcon="@mipmap/song_launcher_squirrel_v2_round"
+            android:label="@string/app_name"
+            android:targetActivity=".MainActivity">
+            <intent-filter>
                 <action android:name="android.intent.action.MAIN" />
                 <category android:name="android.intent.category.LAUNCHER" />
             </intent-filter>
-        </activity>
+        </activity-alias>
+
+        <activity-alias
+            android:name=".LauncherSquirrelDarkAlias"
+            android:enabled="false"
+            android:exported="true"
+            android:icon="@mipmap/song_launcher_squirrel_dark"
+            android:roundIcon="@mipmap/song_launcher_squirrel_dark_round"
+            android:label="@string/app_name"
+            android:targetActivity=".MainActivity">
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+        </activity-alias>
+
+        <activity-alias
+            android:name=".LauncherPineconeGlassAlias"
+            android:enabled="false"
+            android:exported="true"
+            android:icon="@mipmap/song_launcher_pinecone_glass"
+            android:roundIcon="@mipmap/song_launcher_pinecone_glass_round"
+            android:label="@string/app_name"
+            android:targetActivity=".MainActivity">
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+        </activity-alias>
+
+        <activity-alias
+            android:name=".LauncherPineconeDarkAlias"
+            android:enabled="false"
+            android:exported="true"
+            android:icon="@mipmap/song_launcher_pinecone_dark"
+            android:roundIcon="@mipmap/song_launcher_pinecone_dark_round"
+            android:label="@string/app_name"
+            android:targetActivity=".MainActivity">
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+        </activity-alias>
 
         <activity
             android:name=".ui.screens.plugins.PluginSignInActivity"

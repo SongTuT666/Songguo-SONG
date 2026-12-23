@@ -48,6 +48,7 @@ import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.withTimeoutOrNull
 import com.songguomusic.app.data.model.MusicSource
+import com.songguomusic.app.util.AppIconManager
 import com.songguomusic.app.widget.ACTION_WIDGET_CYCLE_PLAY_MODE
 import com.songguomusic.app.widget.ACTION_WIDGET_NEXT
 import com.songguomusic.app.widget.ACTION_WIDGET_PLAY_HEARTBEAT
@@ -149,16 +150,7 @@ class PlaybackService : MediaSessionService() {
             .setCallback(SessionCallback())
             .setBitmapLoader(CacheBitmapLoader(SongMediaBitmapLoader(applicationContext, serviceScope)))
             .setMediaButtonPreferences(sessionControlButtons())
-            .setSessionActivity(
-                PendingIntent.getActivity(
-                    this,
-                    0,
-                    Intent(this, MainActivity::class.java).addFlags(
-                        Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP,
-                    ),
-                    PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
-                )
-            )
+            .setSessionActivity(AppIconManager.createLaunchPendingIntent(this, requestCode = 0))
             .build()
         mediaSession = session
         playerController.onPrimaryPlayerSwapped = {
@@ -175,6 +167,23 @@ class PlaybackService : MediaSessionService() {
         // App playback starts this service directly, without a MediaController connection.
         // Register explicitly so Media3 observes the player and owns the media notification.
         addSession(session)
+        serviceScope.launch {
+            AppIconManager.observeIconChangeTicks(applicationContext).drop(1).collect {
+                runCatching {
+                    mediaSession?.setSessionActivity(
+                        AppIconManager.createLaunchPendingIntent(this@PlaybackService, requestCode = 0),
+                    )
+                }
+                artworkNotificationHandler.post {
+                    if (mediaSession != null) {
+                        safeTriggerNotificationUpdate()
+                    }
+                    fluidLiveUpdates.refreshForAppIconChange()
+                    desktopLyricsOverlay.refreshLockNotificationForIconChange()
+                    widgetUpdater.refreshAllInstalledWidgets()
+                }
+            }
+        }
         serviceScope.launch {
             combine(
                 playerController.onlineTransitionPending,
@@ -537,17 +546,11 @@ class PlaybackService : MediaSessionService() {
                 NotificationManager.IMPORTANCE_LOW,
             )
         )
-        val contentIntent = PendingIntent.getActivity(
-            this,
-            0,
-            Intent(this, MainActivity::class.java).addFlags(
-                Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP,
-            ),
-            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
-        )
+        val activeIcon = AppIconManager.selectedIcon(this)
+        val contentIntent = AppIconManager.createLaunchPendingIntent(this, requestCode = 0)
         val song = playerController.currentSong.value
-        return NotificationCompat.Builder(this, DefaultMediaNotificationProvider.DEFAULT_CHANNEL_ID)
-            .setSmallIcon(R.drawable.ic_launcher_foreground)
+        val notification = NotificationCompat.Builder(this, DefaultMediaNotificationProvider.DEFAULT_CHANNEL_ID)
+            .setSmallIcon(AppIconManager.notificationSmallIconRes(this))
             .setContentTitle(song?.title ?: getString(R.string.app_name))
             .setContentText(song?.displayArtist)
             .setContentIntent(contentIntent)
@@ -558,6 +561,7 @@ class PlaybackService : MediaSessionService() {
             .setSilent(true)
             .setOngoing(true)
             .build()
+        return AppIconManager.decorateNotificationForOem(this, notification, activeIcon)
     }
 
     private fun sessionControlButtons(): List<CommandButton> = buildList {
@@ -771,11 +775,20 @@ internal class ArtworkNotificationProvider(
         actionFactory: MediaNotification.ActionFactory,
         onNotificationChangedCallback: MediaNotification.Provider.Callback,
     ): MediaNotification {
+        val activeIcon = AppIconManager.selectedIcon(appContext)
+        (delegate as? DefaultMediaNotificationProvider)?.setSmallIcon(
+            AppIconManager.notificationSmallIconRes(appContext),
+        )
         val result = delegate.createNotification(mediaSession, mediaButtonPreferences, actionFactory) { _ ->
             onArtworkReady(mediaSession)
         }
-        FlymeLyricBridge.attach(appContext, result.notificationId, result.notification)
-        return result
+        val decorated = AppIconManager.decorateNotificationForOem(appContext, result.notification, activeIcon)
+        FlymeLyricBridge.attach(appContext, result.notificationId, decorated)
+        return if (decorated === result.notification) {
+            result
+        } else {
+            MediaNotification(result.notificationId, decorated)
+        }
     }
 }
 

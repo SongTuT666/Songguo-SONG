@@ -1047,7 +1047,16 @@ internal val LocalPlaybackPageBackgroundEnabled = staticCompositionLocalOf { fal
 @Composable
 internal fun Modifier.pageSceneBackground(customBackground: PreparedCustomPageBackground?): Modifier =
     if (customBackground != null) background(Color.Black)
-    else background(MaterialTheme.colorScheme.background).coverAmbientPageBackground(LocalCoverAmbient.current)
+    else {
+        val hue = LocalCoverAmbientTarget.current ?: LocalCoverAmbient.current
+        val diffuse = LocalArtworkDiffusion.current
+        if (hue != null) {
+            background(MaterialTheme.colorScheme.background)
+                .rememberCrossfadingCoverAmbientBackground(hue = hue, diffuse = diffuse)
+        } else {
+            background(MaterialTheme.colorScheme.background)
+        }
+    }
 
 /**
  * Inline cards read the isolated background sibling. Body/popup captures additionally replay that

@@ -37,6 +37,7 @@ import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.songguomusic.app.data.prefs.DEFAULT_FUSION_CACHE_LIMIT_MB
 import com.songguomusic.app.player.OfflineAudioCacheIndex
 import com.songguomusic.app.player.StorageUsageBreakdown
 import com.songguomusic.app.ui.components.AppNoticeCenter
@@ -46,12 +47,19 @@ import com.songguomusic.app.ui.theme.SongText as Text
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 
+internal fun formatFusionCacheStorageDetail(bytes: Long, limitMb: Int): String {
+    val used = OfflineAudioCacheIndex.formatByteSize(bytes)
+    val budget = if (limitMb <= 0) "已关闭" else "上限 $limitMb MB"
+    return "$used · $budget"
+}
+
 /**
- * Storage breakdown & offline cached tracks card inside Settings -> 播放与搜索 -> 边听边存与离线缓存.
+ * Unified storage breakdown & offline cached tracks card inside Settings -> 播放与搜索 -> 边听边存与缓存管理.
  */
 @Composable
 internal fun OfflineCacheStorageCard(
     usage: StorageUsageBreakdown,
+    fusionCacheLimitMb: Int = DEFAULT_FUSION_CACHE_LIMIT_MB,
     palette: ListeningCardPalette,
     enabled: Boolean,
     onRefreshUsage: suspend () -> StorageUsageBreakdown,
@@ -180,11 +188,12 @@ internal fun OfflineCacheStorageCard(
         )
         StorageClearRow(
             title = "智能混音缓存",
-            detail = OfflineAudioCacheIndex.formatByteSize(usage.fusionCacheBytes),
+            detail = formatFusionCacheStorageDetail(usage.fusionCacheBytes, fusionCacheLimitMb),
             bytes = usage.fusionCacheBytes,
             enabled = enabled && !clearingFusion,
             ink = ink,
             muted = muted,
+            rowTag = "settings_fusion_cache_clear",
             onClear = {
                 if (clearingFusion) return@StorageClearRow
                 clearingFusion = true
@@ -194,6 +203,8 @@ internal fun OfflineCacheStorageCard(
                         onRefreshUsage()
                         if (freed != null) {
                             AppNoticeCenter.post("已清理智能混音缓存（释放 ${OfflineAudioCacheIndex.formatByteSize(freed)}）")
+                        } else {
+                            AppNoticeCenter.post("清理智能混音缓存未完成，请重试", failure = true)
                         }
                     } finally {
                         clearingFusion = false
@@ -258,6 +269,7 @@ private fun StorageClearRow(
     enabled: Boolean,
     ink: Color,
     muted: Color,
+    rowTag: String? = null,
     onClear: () -> Unit,
 ) {
     var confirming by remember { mutableStateOf(false) }
@@ -268,7 +280,9 @@ private fun StorageClearRow(
         }
     }
     Row(
-        modifier = Modifier.fillMaxWidth(),
+        modifier = Modifier
+            .fillMaxWidth()
+            .then(if (rowTag != null) Modifier.testTag(rowTag) else Modifier),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.SpaceBetween,
     ) {

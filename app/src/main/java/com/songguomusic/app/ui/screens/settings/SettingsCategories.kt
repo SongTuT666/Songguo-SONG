@@ -54,8 +54,8 @@ internal enum class SettingsCategory(
     ),
     APPEARANCE(
         title = "外观与动效",
-        description = "背景配色、帧率与 AI 舞台",
-        sectionKeys = setOf("daily-shelf-style", "home-background", "font-color", "refresh-rate", "animation-speed", "ai-stage"),
+        description = "应用图标、背景配色、帧率与 AI 舞台",
+        sectionKeys = setOf("app-icon", "daily-shelf-style", "home-background", "font-color", "refresh-rate", "animation-speed", "ai-stage"),
     ),
     SYSTEM_LIVE(
         title = "桌面与实况",
@@ -99,7 +99,7 @@ internal enum class SettingsSubpage(
     val parent: SettingsCategory,
     val title: String,
     val description: String,
-    val glyph: SoftLiquidGlyph,
+    val glyph: SoftLiquidGlyph?,
 ) {
     PLAYBACK_AUDIO(
         parent = SettingsCategory.PLAYBACK,
@@ -115,15 +115,15 @@ internal enum class SettingsSubpage(
     ),
     PLAYBACK_CACHE(
         parent = SettingsCategory.PLAYBACK,
-        title = "边听边存与离线缓存",
-        description = "整曲离线缓存、缓存上限、已缓存歌曲与存储清理",
+        title = "边听边存与缓存管理",
+        description = "离线音频、智能混音缓存上限、已缓存歌曲与存储清理",
         glyph = SoftLiquidGlyph.LIBRARY,
     ),
     APPEARANCE_VISUAL(
         parent = SettingsCategory.APPEARANCE,
         title = "主页背景与字体配色",
         description = "自定义壁纸裁剪模糊与全局字体取色",
-        glyph = SoftLiquidGlyph.WALLPAPER,
+        glyph = null,
     ),
     SYSTEM_DESKTOP_WIDGETS(
         parent = SettingsCategory.SYSTEM_LIVE,
@@ -227,13 +227,15 @@ internal fun SettingsSubpageEntryRow(
             .padding(horizontal = 18.dp, vertical = 13.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
-        SoftLiquidIcon(
-            tint = MaterialTheme.colorScheme.onSurface,
-            glyph = subpage.glyph,
-            contentDescription = null,
-            modifier = Modifier.size(24.dp),
-        )
-        Spacer(Modifier.width(13.dp))
+        subpage.glyph?.let { glyph ->
+            SoftLiquidIcon(
+                tint = MaterialTheme.colorScheme.onSurface,
+                glyph = glyph,
+                contentDescription = null,
+                modifier = Modifier.size(24.dp),
+            )
+            Spacer(Modifier.width(13.dp))
+        }
         Column(
             modifier = Modifier.weight(1f),
             verticalArrangement = Arrangement.spacedBy(3.dp),

@@ -139,6 +139,7 @@ internal class DailyCdSceneRetainer private constructor(private val activity: Co
 
     private fun trimForMemoryPressure() {
         discardOnRelease = true
+        DailyPhotoCoverMemoryCache.clear()
         clearParked()
     }
 

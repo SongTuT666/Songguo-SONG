@@ -461,4 +461,81 @@ class DailyRecommendationShelfTest {
         assertEquals("art:16", dailyPaperEvictionKey(cachedLive, protected, songKeys, currentPosition = 6f, maxEntries = 16))
         assertNull(dailyPaperEvictionKey(protected, protected, songKeys, currentPosition = 6f, maxEntries = 16))
     }
+
+    @Test fun nativePhotoGlHitTestMatchesFrontmostCardAndInlayPlayKey() {
+        val back = DailyPhotoHitInstance(
+            key = "back",
+            seal = 0f,
+            playCenterX = 200f,
+            playCenterY = 200f,
+            playHitRadius = 40f,
+            corners = floatArrayOf(100f, 100f, 300f, 100f, 300f, 400f, 100f, 400f),
+        )
+        val front = DailyPhotoHitInstance(
+            key = "front",
+            seal = 1f,
+            playCenterX = 360f,
+            playCenterY = 380f,
+            playHitRadius = 44f,
+            corners = floatArrayOf(200f, 120f, 420f, 120f, 420f, 440f, 200f, 440f),
+        )
+        val instances = listOf(back, front)
+        assertEquals("@inlay:front", pickDailyPhotoHitInstance(instances, 365f, 382f))
+        assertEquals("front", pickDailyPhotoHitInstance(instances, 250f, 250f))
+        assertEquals("back", pickDailyPhotoHitInstance(instances, 140f, 250f))
+        assertNull(pickDailyPhotoHitInstance(instances, 20f, 20f))
+    }
+
+    @Test fun lyricsPosterMainFontScalesDownGracefullyWithLineCount() {
+        val short = listOf(LyricLine(0, "一二三四五"))
+        val medium = List(4) { LyricLine(it * 1000L, "这是一句中等长度的中文歌词示例") }
+        val long = List(8) { LyricLine(it * 1000L, "这是一句相对较长的歌词内容用来验证多行自适应字号") }
+        val s = com.songguomusic.app.lyrics.resolvePosterMainFontPx(short)
+        val m = com.songguomusic.app.lyrics.resolvePosterMainFontPx(medium)
+        val l = com.songguomusic.app.lyrics.resolvePosterMainFontPx(long)
+        assertTrue("short ($s) > medium ($m) > long ($l)", s > m && m > l)
+    }
+
+    @Test fun lyricsPosterStylesCoverThreeGalleryTemplatesWithPhotoPaperFirst() {
+        val styles = com.songguomusic.app.lyrics.LyricPosterStyle.entries
+        assertEquals(3, styles.size)
+        assertEquals(3, styles.map { it.id }.toSet().size)
+        assertEquals(
+            listOf("相纸歌片", "黑胶唱片", "极简画报"),
+            styles.map { it.label },
+        )
+        assertEquals(
+            com.songguomusic.app.lyrics.LyricPosterStyle.PHOTO_PAPER,
+            com.songguomusic.app.lyrics.LyricPosterRenderOptions(
+                song = null,
+                lines = emptyList(),
+            ).style,
+        )
+    }
+
+    @Test fun lyricsPosterMeshColorClampsExtremesWhilePreservingHue() {
+        val clampedWhite = com.songguomusic.app.lyrics.tunePosterMeshColorRgb(
+            r = 255, g = 255, b = 255, minLuma = 0.24f, maxLuma = 0.44f,
+        )
+        val wR = (clampedWhite ushr 16) and 0xFF
+        val wG = (clampedWhite ushr 8) and 0xFF
+        val wB = clampedWhite and 0xFF
+        assertTrue("white should be toned down below 0.46 luma: ($wR,$wG,$wB)", wR in 105..120 && wG in 105..120 && wB in 105..120)
+
+        val clampedBlack = com.songguomusic.app.lyrics.tunePosterMeshColorRgb(
+            r = 0, g = 0, b = 0, minLuma = 0.24f, maxLuma = 0.44f,
+        )
+        val bR = (clampedBlack ushr 16) and 0xFF
+        val bG = (clampedBlack ushr 8) and 0xFF
+        val bB = clampedBlack and 0xFF
+        assertTrue("black should be lifted near 0.24 luma: ($bR,$bG,$bB)", bR in 55..68 && bG in 55..68 && bB in 55..68)
+
+        val vividBlue = com.songguomusic.app.lyrics.tunePosterMeshColorRgb(
+            r = 40, g = 120, b = 220, minLuma = 0.24f, maxLuma = 0.44f,
+        )
+        val vR = (vividBlue ushr 16) and 0xFF
+        val vG = (vividBlue ushr 8) and 0xFF
+        val vB = vividBlue and 0xFF
+        assertTrue("blue hue dominance preserved: ($vR,$vG,$vB)", vB > vG && vG > vR && vB - vR >= 100)
+    }
 }

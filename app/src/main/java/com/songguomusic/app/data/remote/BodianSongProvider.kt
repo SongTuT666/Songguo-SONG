@@ -276,6 +276,7 @@ class BodianLyricsProvider @Inject internal constructor(
         }
         PlatformLyricsPayload(
             originalLrc = decoded.plainLrc,
+            translationLrc = decoded.translationLrc,
             wordTimedLyrics = wordTimed,
             wordTimingFormat = LyricWordTimingFormat.KRC.takeIf { wordTimed != null },
         )

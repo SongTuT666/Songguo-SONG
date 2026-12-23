@@ -1,6 +1,7 @@
 package com.songguomusic.app
 
 import android.Manifest
+import android.app.ActivityManager
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.content.res.Configuration
@@ -14,6 +15,7 @@ import androidx.core.view.doOnPreDraw
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.ui.Modifier
@@ -24,7 +26,12 @@ import com.songguomusic.app.data.prefs.FontColorPreference
 import com.songguomusic.app.data.prefs.SettingsRepository
 import com.songguomusic.app.player.PlayerController
 import com.songguomusic.app.ui.AppRoot
+import com.songguomusic.app.ui.components.AppNoticeCenter
 import com.songguomusic.app.ui.theme.MineradioTheme
+import com.songguomusic.app.util.AppIconManager
+import com.songguomusic.app.util.AppLauncherIcon
+import com.songguomusic.app.util.EXTRA_ICON_SWITCH_RESTART
+import com.songguomusic.app.util.EXTRA_ICON_SWITCH_TARGET_ID
 import com.songguomusic.app.widget.SongWidgetUpdater
 import com.songguomusic.app.widget.WidgetLaunchRouter
 import dagger.Lazy
@@ -54,14 +61,17 @@ class MainActivity : ComponentActivity() {
         androidx.activity.ActivityFlags.isOnBackPressedLifecycleOrderMaintained = false
         enableEdgeToEdge()
         super.onCreate(savedInstanceState)
-        autoPlayTriggeredForActivity = savedInstanceState != null
+        val iconSwitchRestart = intent?.getBooleanExtra(EXTRA_ICON_SWITCH_RESTART, false) == true
+        val iconSwitchTargetId = intent?.getStringExtra(EXTRA_ICON_SWITCH_TARGET_ID)
+        autoPlayTriggeredForActivity = savedInstanceState != null || iconSwitchRestart
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
             // Edge-to-edge 底部由 Compose 自己绘制，禁止系统补一层导航栏对比色矩形。
             window.isNavigationBarContrastEnforced = false
         }
-        if (savedInstanceState == null) {
+        if (savedInstanceState == null && !iconSwitchRestart) {
             requestNotificationPermissionIfNeeded()
         }
+        scheduleFinalizeIconSwitchIfNeeded(iconSwitchTargetId, showNotice = iconSwitchRestart)
         widgetLaunchRouter.dispatchFromIntent(intent)
         setContent {
             // Keep business startup concurrent; the existing AppRoot first-draw gate waits for
@@ -72,6 +82,11 @@ class MainActivity : ComponentActivity() {
                 .collectAsStateWithLifecycle(initialValue = null)
             val displayRefreshRate: DisplayRefreshRatePreference by settingsRepository.displayRefreshRatePreference
                 .collectAsStateWithLifecycle(initialValue = DisplayRefreshRatePreference.FOLLOW_DISPLAY)
+            val activeAppIcon by AppIconManager.observeSelectedIcon(applicationContext)
+                .collectAsStateWithLifecycle()
+            LaunchedEffect(activeAppIcon) {
+                applyTaskDescriptionIcon(activeAppIcon)
+            }
             SideEffect {
                 DisplayRefreshRateRuntime.update(displayRefreshRate)
             }
@@ -95,7 +110,27 @@ class MainActivity : ComponentActivity() {
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
         setIntent(intent)
+        val iconSwitchRestart = intent.getBooleanExtra(EXTRA_ICON_SWITCH_RESTART, false)
+        val iconSwitchTargetId = intent.getStringExtra(EXTRA_ICON_SWITCH_TARGET_ID)
+        scheduleFinalizeIconSwitchIfNeeded(iconSwitchTargetId, showNotice = iconSwitchRestart)
         widgetLaunchRouter.dispatchFromIntent(intent)
+    }
+
+    private fun scheduleFinalizeIconSwitchIfNeeded(targetId: String?, showNotice: Boolean) {
+        window.decorView.postDelayed(
+            {
+                if (isFinishing || isDestroyed) return@postDelayed
+                val finalized = AppIconManager.finalizePendingAliasSwitch(this, targetId)
+                val active = finalized ?: AppLauncherIcon.fromId(targetId)
+                if (active != null) {
+                    applyTaskDescriptionIcon(active)
+                    if (showNotice) {
+                        AppNoticeCenter.post("已切换为「${active.title}」")
+                    }
+                }
+            },
+            320L,
+        )
     }
 
     override fun onConfigurationChanged(newConfig: Configuration) {
@@ -134,7 +169,36 @@ class MainActivity : ComponentActivity() {
     override fun onStop() {
         returnedFromStop = true
         mainActivityStartState.setStarted(false)
+        if (!isChangingConfigurations) {
+            AppIconManager.commitPendingIcon(this)
+        }
         super.onStop()
+    }
+
+    private fun applyTaskDescriptionIcon(icon: AppLauncherIcon) {
+        runCatching {
+            val label = getString(R.string.app_name)
+            val description = when {
+                Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU -> {
+                    ActivityManager.TaskDescription.Builder()
+                        .setLabel(label)
+                        .setIcon(icon.mipmapRes)
+                        .build()
+                }
+                Build.VERSION.SDK_INT >= Build.VERSION_CODES.P -> {
+                    @Suppress("DEPRECATION")
+                    ActivityManager.TaskDescription(label, icon.mipmapRes)
+                }
+                else -> {
+                    @Suppress("DEPRECATION")
+                    ActivityManager.TaskDescription(
+                        label,
+                        AppIconManager.cachedNotificationBadgeBitmap(this, icon, sizePx = 192),
+                    )
+                }
+            }
+            setTaskDescription(description)
+        }
     }
 
     private fun requestNotificationPermissionIfNeeded() {

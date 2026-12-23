@@ -88,6 +88,7 @@ import com.songguomusic.app.player.history.historyReplayTrackMatches
 import com.songguomusic.app.player.history.planHistorySingleReplay
 import com.songguomusic.app.player.history.restoredHistoryReplayDay
 import com.songguomusic.app.data.prefs.PlaybackSessionRepository
+import com.songguomusic.app.data.prefs.PlaylistResumePoint
 import com.songguomusic.app.data.prefs.RecentSession
 import com.songguomusic.app.data.prefs.recentQueueSourceKey
 import com.songguomusic.app.data.prefs.recentSourceKey
@@ -548,6 +549,9 @@ class PlayerController @Inject constructor(
     val queueSource: StateFlow<String> = _queueSource.asStateFlow()
     internal val _queuePlaylistKey = MutableStateFlow<String?>(null)
     val queuePlaylistKey: StateFlow<String?> = _queuePlaylistKey.asStateFlow()
+    internal val playlistResumePoints: StateFlow<Map<String, PlaylistResumePoint>> =
+        playbackSessionRepository.playlistResumePoints
+            .stateIn(scope, SharingStarted.Eagerly, emptyMap())
     internal val _historyReplayDay = MutableStateFlow<LocalDate?>(null)
     internal val historyReplayDay: StateFlow<LocalDate?> = _historyReplayDay.asStateFlow()
     internal var queuePlaylistArtworkUrl: String? = null

@@ -115,6 +115,7 @@ class LyricsRepository @Inject constructor(
         if (!isFreshLyricsAge(cached.storedAtMs, System.currentTimeMillis())) return null
         if (includeWordTimings && song.source in nativeWordTimingSources && cached.payload.needsWordTimingUpgrade()) return null
         if (song.source == MusicSource.NETEASE && cached.payload.needsNeteaseLrcSourceRefresh()) return null
+        if (song.source == MusicSource.BODIAN && cached.payload.needsBodianLyricFormatRefresh()) return null
         val platformPayload = cached.payload.platformPayload()?.restoreLegacyWordTiming(song.source) ?: return null
         val parsedKey = ParsedLyricsKey(
             sourceKey = scopedKey,
@@ -157,6 +158,7 @@ class LyricsRepository @Inject constructor(
                 scopedKey, cacheKey, owner, forceRefresh,
                 upgradeLegacyWordCache = includeWordTimings && song.source in nativeWordTimingSources,
                 refreshNeteaseLrcSource = song.source == MusicSource.NETEASE,
+                refreshBodianLyricFormat = song.source == MusicSource.BODIAN,
                 recordReadFailure = recordReadFailure,
                 isCurrent = isCurrent,
             ) {
@@ -201,6 +203,7 @@ class LyricsRepository @Inject constructor(
         forceRefresh: Boolean,
         upgradeLegacyWordCache: Boolean,
         refreshNeteaseLrcSource: Boolean,
+        refreshBodianLyricFormat: Boolean,
         recordReadFailure: Boolean,
         isCurrent: suspend () -> Boolean,
         loader: suspend () -> LyricsCachePayload?,
@@ -211,6 +214,7 @@ class LyricsRepository @Inject constructor(
             if (hot != null && isFreshLyricsAge(hot.storedAtMs, System.currentTimeMillis()) &&
                 !(upgradeLegacyWordCache && hot.payload.needsWordTimingUpgrade()) &&
                 !(refreshNeteaseLrcSource && hot.payload.needsNeteaseLrcSourceRefresh()) &&
+                !(refreshBodianLyricFormat && hot.payload.needsBodianLyricFormatRefresh()) &&
                 isCurrent()
             ) {
                 return hot.payload
@@ -227,9 +231,11 @@ class LyricsRepository @Inject constructor(
             if (!isCurrent()) return@withLock null
             val failureKey = key ?: requestKey
             if (forceRefresh) failedReads.clear(failureKey)
+            val staleBodianFormat = refreshBodianLyricFormat && cached?.payload?.needsBodianLyricFormatRefresh() == true
             if (!forceRefresh && cached != null && isFreshLyricsAge(cached.storedAtMs, System.currentTimeMillis()) &&
                 !(upgradeLegacyWordCache && cached.payload.needsWordTimingUpgrade()) &&
-                !(refreshNeteaseLrcSource && cached.payload.needsNeteaseLrcSourceRefresh())) {
+                !(refreshNeteaseLrcSource && cached.payload.needsNeteaseLrcSourceRefresh()) &&
+                !staleBodianFormat) {
                 return@withLock cached.payload
             }
             if (failedReads.isBlocked(failureKey, owner)) return@withLock cached
@@ -242,7 +248,7 @@ class LyricsRepository @Inject constructor(
                 }
                 .getOrNull()
                 ?.takeIf(LyricsCachePayload::isSuccessful)
-                ?.retainMissingWordTimings(cached?.payload)
+                ?.let { fresh -> if (staleBodianFormat) fresh else fresh.retainMissingWordTimings(cached?.payload) }
             // Failed/empty reads share a short in-memory retry receipt, never a persistent payload.
             currentCoroutineContext().ensureActive()
             if (!isCurrent()) return@withLock null

@@ -10,6 +10,7 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
@@ -21,6 +22,8 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.painter.Painter
+import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.semantics.contentDescription
@@ -33,6 +36,7 @@ import com.songguomusic.app.data.model.actualAudioSource
 import com.songguomusic.app.data.model.actualAudioSourceLabel
 import com.songguomusic.app.data.model.isUsingAlternateAudioSource
 import com.songguomusic.app.data.model.Song
+import com.songguomusic.app.util.AppIconManager
 import com.songguomusic.app.util.artworkDisplayIdentity
 
 private fun builtinSource(selection: String?): MusicSource? {
@@ -134,8 +138,37 @@ internal fun MusicSourceAccountMark(
         val avatarSize = if (fillsDock) Modifier.fillMaxSize().padding(3.dp)
             else Modifier.align(Alignment.TopStart).size(39.dp)
         if (local) {
-            Image(painterResource(R.drawable.song_local_account_avatar), contentDescription = null,
-                modifier = avatarSize.clip(CircleShape).testTag("${testTagPrefix}_avatar"))
+            val context = LocalContext.current
+            val activeIcon by remember(context) { AppIconManager.observeSelectedIcon(context) }.collectAsState()
+            val avatarModifier = avatarSize.clip(CircleShape).testTag("${testTagPrefix}_avatar")
+            val explicitAvatarRes = activeIcon.localAvatarRes
+            if (explicitAvatarRes != null) {
+                Image(
+                    painter = painterResource(explicitAvatarRes),
+                    contentDescription = null,
+                    contentScale = ContentScale.Crop,
+                    modifier = avatarModifier,
+                )
+            } else {
+                val adaptiveBitmap = remember(activeIcon) {
+                    AppIconManager.cachedAdaptivePreview(context, activeIcon.mipmapRes, sizePx = 192)
+                }
+                if (adaptiveBitmap != null) {
+                    Image(
+                        bitmap = adaptiveBitmap,
+                        contentDescription = null,
+                        contentScale = ContentScale.Crop,
+                        modifier = avatarModifier,
+                    )
+                } else {
+                    Image(
+                        painter = painterResource(R.drawable.song_local_account_avatar),
+                        contentDescription = null,
+                        contentScale = ContentScale.Crop,
+                        modifier = avatarModifier,
+                    )
+                }
+            }
         } else if (avatar != null && avatarIdentity != null) key(selection, avatarIdentity) {
             ArtworkImage(
                 uri = avatar,

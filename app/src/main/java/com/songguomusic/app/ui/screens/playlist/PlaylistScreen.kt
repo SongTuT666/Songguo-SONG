@@ -78,7 +78,14 @@ fun PlaylistScreen(
     val searchKeyboard = LocalSoftwareKeyboardController.current
     val visibleSongs = remember(songs, searchQuery) { playlistVisibleSongs(songs, searchQuery) }
     val listState = rememberPlaylistSearchListState(searchQuery, searchActive)
-    val controls = rememberPlaylistPlaybackControls(viewModel.playback, songs, listState, searchActive) { viewModel.playAll() }
+    val controls = rememberPlaylistPlaybackControls(
+        binding = viewModel.playback,
+        songs = songs,
+        list = listState,
+        searchActive = searchActive,
+        onResume = { rowIndex, _ -> viewModel.playAt(songs, rowIndex) },
+        onPlayAll = { viewModel.playAll() },
+    )
     var heroCoverUri by remember(viewModel.playlistId) { mutableStateOf<Uri?>(null) }
 
     PlaylistDetailScaffold(

@@ -1242,7 +1242,8 @@ private fun AppRootContent(
                                     (!chromeScrollMotion.isHeld && chromeScrollMotion.verticalProgress in 0.001f..0.999f) ||
                                     (queueSurfacePresent && (showQueue != queueSurfacePresent || queueSourceReturnPending))
                             },
-                        containerColor = coverAmbientBase(coverAmbientHue(miniBarColor)),
+                        containerColor = LocalCoverAmbient.current?.let(::coverAmbientBase)
+                            ?: coverAmbientBase(coverAmbientHue(miniBarColor)),
                         contentWindowInsets = WindowInsets(0.dp),
                         bottomBar = {},
                     ) { padding ->

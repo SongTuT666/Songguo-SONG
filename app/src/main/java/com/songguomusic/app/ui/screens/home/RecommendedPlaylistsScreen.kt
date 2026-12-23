@@ -931,6 +931,12 @@ fun RecommendedPlaylistsScreen(
             songs = loadedSongs,
             list = listState,
             searchActive = false,
+            onResume = { rowIndex, _ ->
+                val current = active
+                if (current != null && rowIndex in loadedSongs.indices) {
+                    viewModel.playSong(current, loadedSongs, rowIndex, onStarted = {})
+                }
+            },
             onPlayAll = playAllAction,
             itemIndexOffset = 2,
         )

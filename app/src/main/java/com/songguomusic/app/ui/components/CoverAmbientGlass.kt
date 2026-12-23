@@ -3,6 +3,8 @@ package com.songguomusic.app.ui.components
 import com.songguomusic.app.diagnostics.RenderPipelineDiagnostics
 
 import androidx.compose.animation.animateColorAsState
+import androidx.compose.animation.core.CubicBezierEasing
+import androidx.compose.animation.core.tween
 import androidx.compose.runtime.*
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.composed
@@ -22,6 +24,7 @@ import androidx.compose.ui.graphics.layer.GraphicsLayer
 import androidx.compose.ui.graphics.layer.drawLayer
 import androidx.compose.foundation.layout.Box
 import androidx.compose.ui.layout.LayoutCoordinates
+import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.unit.Density
 import androidx.compose.ui.unit.IntSize
@@ -35,7 +38,33 @@ import com.songguomusic.app.ui.glass.GlassRenderRole
 
 /** Cover-themed browsing destinations opt in; the immersive renderer keeps its own material. */
 internal val LocalCoverAmbient = compositionLocalOf<Color?> { null }
+/** Settled target cover hue (un-animated) so full-screen crossfade layers bake once per track. */
+internal val LocalCoverAmbientTarget = compositionLocalOf<Color?> { null }
 internal val LocalArtworkDiffusion = compositionLocalOf<android.graphics.Bitmap?> { null }
+
+internal const val COVER_AMBIENT_CROSSFADE_MILLIS = 620
+internal val CoverAmbientCrossfadeEasing = CubicBezierEasing(0.25f, 0.0f, 0.20f, 1.0f)
+
+internal enum class AmbientInterruptResolution {
+    KEEP_PREVIOUS,
+    BLEND_IN_FLIGHT,
+    USE_CURRENT,
+}
+
+/**
+ * When a new ambient target arrives while an earlier crossfade is still in flight (for example,
+ * when cover diffusion and palette tint arrive a few milliseconds apart or during rapid skips),
+ * preserve the exact currently-visible visual state instead of snapping forward to the unshown
+ * intermediate target.
+ */
+internal fun resolveInterruptedAmbientOutgoing(
+    hasPrevious: Boolean,
+    progress: Float,
+): AmbientInterruptResolution = when {
+    !hasPrevious || !progress.isFinite() || progress >= 0.995f -> AmbientInterruptResolution.USE_CURRENT
+    progress <= 0.005f -> AmbientInterruptResolution.KEEP_PREVIOUS
+    else -> AmbientInterruptResolution.BLEND_IN_FLIGHT
+}
 internal val LocalCoverBackdrop = compositionLocalOf<CoverBackdrop?> { null }
 /** Only independent Popup windows may sample this handle; inline descendants must not. */
 internal val LocalPopupCoverBackdrop = compositionLocalOf<CoverBackdrop?> { null }
@@ -172,12 +201,26 @@ internal fun glassChromaticTintAmount(tint: Color, amount: Float): Float {
 
 @Composable
 internal fun ProvideCoverAmbient(color: Color, enabled: Boolean, artworkUri: android.net.Uri? = null, content: @Composable () -> Unit) {
-    val hue by animateColorAsState(coverAmbientHue(color), LocalSongMotion.current.color(), label = "coverAmbientHue")
+    val targetHue = coverAmbientHue(color)
+    val motion = LocalSongMotion.current
+    val hue by animateColorAsState(
+        targetValue = targetHue,
+        animationSpec = if (motion.animationsEnabled) {
+            tween(
+                durationMillis = motion.durationMillis(COVER_AMBIENT_CROSSFADE_MILLIS),
+                easing = CoverAmbientCrossfadeEasing,
+            )
+        } else {
+            motion.direct()
+        },
+        label = "coverAmbientHue",
+    )
     val playbackAccent = rememberPlaybackArtworkAccent(artworkUri)
     val diffuse = rememberArtworkDiffusion(artworkUri)
     val layer = rememberGraphicsLayer()
     val backdrop = remember(layer) { CoverBackdrop(layer) }
     CompositionLocalProvider(LocalCoverAmbient provides if (enabled) hue else null,
+        LocalCoverAmbientTarget provides if (enabled) targetHue else null,
         LocalCoverBackdrop provides if (enabled) backdrop else null,
         LocalPopupCoverBackdrop provides null,
         LocalArtworkDiffusion provides if (enabled) diffuse else null,
@@ -266,7 +309,14 @@ internal fun CoverBackdropPanel(modifier: Modifier = Modifier, fallbackColor: Co
 
 internal fun Modifier.coverAmbientBackground(): Modifier = composed {
     if (LocalPlaybackPageBackgroundEnabled.current) Modifier
-    else Modifier.coverAmbientPageBackground(LocalCoverAmbient.current)
+    else {
+        val targetHue = LocalCoverAmbientTarget.current ?: LocalCoverAmbient.current
+        if (targetHue == null) Modifier
+        else Modifier.rememberCrossfadingCoverAmbientBackground(
+            hue = targetHue,
+            diffuse = LocalArtworkDiffusion.current,
+        )
+    }
 }
 
 /**
@@ -287,16 +337,23 @@ private object AmbientPageBackgroundCache {
     private var lastBakeUptimeMs = 0L
 
     @Synchronized
-    fun getOrCreate(hue: Color, diffuse: android.graphics.Bitmap?, aspectWidth: Float, aspectHeight: Float): ImageBitmap? {
+    fun getOrCreate(
+        hue: Color,
+        diffuse: android.graphics.Bitmap?,
+        aspectWidth: Float,
+        aspectHeight: Float,
+        exactHue: Boolean = false,
+    ): ImageBitmap? {
         if (!aspectWidth.isFinite() || !aspectHeight.isFinite() || aspectWidth <= 0f || aspectHeight <= 0f) return null
         val targetW = 160
         val targetH = ((targetW.toFloat() * aspectHeight / aspectWidth).roundToInt()).coerceIn(128, 400)
         val liveDiffuse = diffuse?.takeUnless { it.isRecycled }
         val nowMs = android.os.SystemClock.uptimeMillis()
         val rawArgb = hue.toArgb()
-        // During rapid song-change color animation (< 90ms between frames), quantize hue to 8-step
+        // During rapid legacy per-frame color animation (< 90ms between frames), quantize hue to 8-step
         // RGB buckets so animateColorAsState doesn't CPU-rasterize 60 full bitmaps on the Main thread.
-        val effectiveArgb = if (nowMs - lastBakeUptimeMs < 90L) {
+        // Crossfade targets bake once per track and always keep exact full-precision hue.
+        val effectiveArgb = if (!exactHue && nowMs - lastBakeUptimeMs < 90L) {
             (rawArgb and 0xFF000000.toInt()) or
                 (((rawArgb ushr 16) and 0xF8) shl 16) or
                 (((rawArgb ushr 8) and 0xF8) shl 8) or
@@ -379,10 +436,16 @@ private object AmbientPageBackgroundCache {
 }
 
 /** The archive's cover wash and diffusion, also used by the isolated shared page producer. */
-internal fun Modifier.coverAmbientPageBackground(hue: Color?): Modifier {
+internal fun Modifier.coverAmbientPageBackground(
+    hue: Color?,
+    crossfade: Boolean = false,
+): Modifier {
     if (hue == null) return this
     return composed {
         val diffuse = LocalArtworkDiffusion.current
+        if (crossfade) {
+            return@composed Modifier.rememberCrossfadingCoverAmbientBackground(hue, diffuse)
+        }
         drawWithCache {
             val baked = AmbientPageBackgroundCache.getOrCreate(hue, diffuse, size.width, size.height)
             val dstSize = IntSize(ceil(size.width).toInt().coerceAtLeast(1), ceil(size.height).toInt().coerceAtLeast(1))
@@ -405,20 +468,56 @@ internal fun Modifier.coverAmbientPageBackground(hue: Color?): Modifier {
     }
 }
 
+private fun blendAmbientImageBitmaps(
+    previous: ImageBitmap,
+    current: ImageBitmap,
+    fraction: Float,
+): ImageBitmap {
+    val dstW = current.width.coerceAtLeast(1)
+    val dstH = current.height.coerceAtLeast(1)
+    val bitmap = android.graphics.Bitmap.createBitmap(dstW, dstH, android.graphics.Bitmap.Config.ARGB_8888)
+    val canvas = android.graphics.Canvas(bitmap)
+    val dstRect = android.graphics.Rect(0, 0, dstW, dstH)
+    val paint = android.graphics.Paint(
+        android.graphics.Paint.ANTI_ALIAS_FLAG or
+            android.graphics.Paint.FILTER_BITMAP_FLAG or
+            android.graphics.Paint.DITHER_FLAG,
+    )
+    val prevBmp = previous.asAndroidBitmap()
+    if (!prevBmp.isRecycled) {
+        canvas.drawBitmap(prevBmp, null, dstRect, paint)
+    }
+    val currBmp = current.asAndroidBitmap()
+    if (!currBmp.isRecycled) {
+        paint.alpha = (fraction.coerceIn(0f, 1f) * 255f).roundToInt().coerceIn(0, 255)
+        canvas.drawBitmap(currBmp, null, dstRect, paint)
+    }
+    return bitmap.asImageBitmap()
+}
+
+private data class AmbientCrossfadeFrame(
+    val previous: ImageBitmap?,
+    val current: ImageBitmap,
+    val signature: Triple<Int, Int, Int>,
+)
+
 /**
- * Smooth dual-layer crossfade version of [coverAmbientPageBackground] for cover-switching pages
- * (e.g., RecommendedPlaylistsScreen): bakes each target cover atmosphere once and crossfades
- * optically in the draw phase without 1-frame bitmap snaps or per-frame bitmap allocations.
+ * Composable smooth dual-layer crossfade background for track/cover-switching pages (Home,
+ * Lyrics, RecommendedPlaylistsScreen, Widget Studio): bakes each target cover atmosphere once at
+ * full color precision, preserves the exact currently-visible visual state across staggered
+ * palette/artwork arrival or rapid skips, and crossfades smoothly in the draw phase without
+ * nested `Modifier.composed` wrappers.
  */
-internal fun Modifier.crossfadingCoverAmbientPageBackground(
+@Composable
+internal fun Modifier.rememberCrossfadingCoverAmbientBackground(
     hue: Color,
     diffuse: android.graphics.Bitmap?,
-): Modifier = composed {
+    durationMillis: Int = COVER_AMBIENT_CROSSFADE_MILLIS,
+): Modifier {
     val motion = LocalSongMotion.current
+    val rootBodyActivity = LocalRootBodyActivityTracker.current
     var viewportSize by remember { mutableStateOf(Size.Zero) }
-    var previousImage by remember { mutableStateOf<ImageBitmap?>(null) }
-    var currentImage by remember { mutableStateOf<ImageBitmap?>(null) }
-    var activeSignature by remember { mutableStateOf<Triple<Int, Int, Int>?>(null) }
+    var frame by remember { mutableStateOf<AmbientCrossfadeFrame?>(null) }
     val crossfade = remember { androidx.compose.animation.core.Animatable(1f) }
     val liveDiffuse = diffuse?.takeUnless { it.isRecycled }
     val targetSignature = remember(hue, liveDiffuse) {
@@ -429,56 +528,109 @@ internal fun Modifier.crossfadingCoverAmbientPageBackground(
         )
     }
 
-    LaunchedEffect(targetSignature, viewportSize, motion.animationsEnabled) {
-        if (viewportSize.width <= 0f || viewportSize.height <= 0f) return@LaunchedEffect
-        if (activeSignature == targetSignature && currentImage != null) return@LaunchedEffect
-        val baked = AmbientPageBackgroundCache.getOrCreate(hue, liveDiffuse, viewportSize.width, viewportSize.height)
-            ?: return@LaunchedEffect
-        activeSignature = targetSignature
-        val old = currentImage
-        if (old == null || !motion.animationsEnabled) {
-            previousImage = null
-            currentImage = baked
-            crossfade.snapTo(1f)
-        } else {
-            previousImage = old
-            currentImage = baked
-            crossfade.snapTo(0f)
-            crossfade.animateTo(1f, motion.optical(durationMillis = 500))
-            if (currentImage === baked) previousImage = null
-        }
+    DisposableEffect(rootBodyActivity) {
+        val unregister = rootBodyActivity?.registerBusySource { frame?.previous != null }
+        onDispose { unregister?.invoke() }
     }
 
-    this.drawWithCache {
-        val w = size.width
-        val h = size.height
-        if (w > 0f && h > 0f && (viewportSize.width != w || viewportSize.height != h)) {
-            viewportSize = Size(w, h)
-        }
-        val dstSize = IntSize(ceil(w).toInt().coerceAtLeast(1), ceil(h).toInt().coerceAtLeast(1))
-        val fallbackHue = coverAmbientHue(hue)
-        val fallbackBrush = Brush.linearGradient(
-            listOf(coverAmbientBase(fallbackHue), coverAmbientCenter(fallbackHue), coverAmbientBase(fallbackHue)),
-            start = Offset.Zero,
-            end = Offset(w * .7f, h),
-        )
-        onDrawBehind {
-            val prev = previousImage
-            val curr = currentImage
-            val p = crossfade.value.coerceIn(0f, 1f)
-            if (curr != null) {
-                if (prev != null && p < 0.999f) {
-                    drawImage(image = prev, dstSize = dstSize, filterQuality = FilterQuality.Medium)
-                    drawImage(image = curr, dstSize = dstSize, alpha = p, filterQuality = FilterQuality.Medium)
-                } else {
-                    drawImage(image = curr, dstSize = dstSize, filterQuality = FilterQuality.Medium)
-                }
-            } else {
-                drawRect(fallbackBrush)
+    LaunchedEffect(targetSignature, viewportSize, motion.animationsEnabled, durationMillis) {
+        if (viewportSize.width <= 0f || viewportSize.height <= 0f) return@LaunchedEffect
+        val existing = frame
+        if (existing != null && existing.signature == targetSignature) return@LaunchedEffect
+        val baked = AmbientPageBackgroundCache.getOrCreate(
+            hue = hue,
+            diffuse = liveDiffuse,
+            aspectWidth = viewportSize.width,
+            aspectHeight = viewportSize.height,
+            exactHue = true,
+        ) ?: return@LaunchedEffect
+        if (existing == null || !motion.animationsEnabled) {
+            frame = AmbientCrossfadeFrame(previous = null, current = baked, signature = targetSignature)
+            crossfade.snapTo(1f)
+        } else {
+            val prevInFlight = existing.previous
+            val liveProgress = crossfade.value
+            val outgoing = when (resolveInterruptedAmbientOutgoing(prevInFlight != null, liveProgress)) {
+                AmbientInterruptResolution.KEEP_PREVIOUS -> prevInFlight!!
+                AmbientInterruptResolution.BLEND_IN_FLIGHT -> blendAmbientImageBitmaps(
+                    previous = prevInFlight!!,
+                    current = existing.current,
+                    fraction = liveProgress,
+                )
+                AmbientInterruptResolution.USE_CURRENT -> existing.current
+            }
+            // Hold `outgoing` as the sole visible image while snapping progress to 0f so no frame
+            // can ever observe `(curr = baked, p = 1f)` before the crossfade begins.
+            frame = AmbientCrossfadeFrame(previous = outgoing, current = outgoing, signature = existing.signature)
+            crossfade.snapTo(0f)
+            frame = AmbientCrossfadeFrame(previous = outgoing, current = baked, signature = targetSignature)
+            crossfade.animateTo(
+                targetValue = 1f,
+                animationSpec = tween(
+                    durationMillis = motion.durationMillis(durationMillis),
+                    easing = CoverAmbientCrossfadeEasing,
+                ),
+            )
+            if (frame?.current === baked) {
+                frame = AmbientCrossfadeFrame(previous = null, current = baked, signature = targetSignature)
             }
         }
     }
+
+    return this
+        .onSizeChanged { measured ->
+            if (measured.width > 0 && measured.height > 0) {
+                val next = Size(measured.width.toFloat(), measured.height.toFloat())
+                if (viewportSize != next) viewportSize = next
+            }
+        }
+        .drawWithCache {
+            val w = size.width
+            val h = size.height
+            val dstSize = IntSize(ceil(w).toInt().coerceAtLeast(1), ceil(h).toInt().coerceAtLeast(1))
+            val initialBaked = if (frame == null && w > 0f && h > 0f) {
+                AmbientPageBackgroundCache.getOrCreate(
+                    hue = hue,
+                    diffuse = liveDiffuse,
+                    aspectWidth = w,
+                    aspectHeight = h,
+                    exactHue = true,
+                )
+            } else null
+            val fallbackHue = coverAmbientHue(hue)
+            val fallbackBrush = Brush.linearGradient(
+                listOf(coverAmbientBase(fallbackHue), coverAmbientCenter(fallbackHue), coverAmbientBase(fallbackHue)),
+                start = Offset.Zero,
+                end = Offset(w * .7f, h),
+            )
+            onDrawBehind {
+                val active = frame
+                val prev = active?.previous
+                val curr = active?.current ?: initialBaked
+                val p = crossfade.value.coerceIn(0f, 1f)
+                if (curr != null) {
+                    if (prev != null && p < 0.999f) {
+                        drawImage(image = prev, dstSize = dstSize, filterQuality = FilterQuality.Medium)
+                        if (p > 0.001f) {
+                            drawImage(image = curr, dstSize = dstSize, alpha = p, filterQuality = FilterQuality.Medium)
+                        }
+                    } else {
+                        drawImage(image = curr, dstSize = dstSize, filterQuality = FilterQuality.Medium)
+                    }
+                } else {
+                    drawRect(fallbackBrush)
+                }
+            }
+        }
 }
+
+/** Compatibility alias for call sites expecting [crossfadingCoverAmbientPageBackground]. */
+@Composable
+internal fun Modifier.crossfadingCoverAmbientPageBackground(
+    hue: Color,
+    diffuse: android.graphics.Bitmap?,
+    durationMillis: Int = COVER_AMBIENT_CROSSFADE_MILLIS,
+): Modifier = rememberCrossfadingCoverAmbientBackground(hue, diffuse, durationMillis)
 
 /**
  * Clear neutral film with opposing specular rims and an inset lens highlight. The cover hue lives

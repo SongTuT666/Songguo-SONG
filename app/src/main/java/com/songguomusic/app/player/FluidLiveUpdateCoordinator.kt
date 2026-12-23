@@ -562,6 +562,20 @@ class FluidLiveUpdateCoordinator @Inject constructor(
         }
     }
 
+    internal fun refreshForAppIconChange() {
+        runCatching {
+            if (!FluidLiveUpdatePublisher.isPlatformSupported()) return
+            if (sleepTimerFeatureEnabled && lastSleepTimerState.isActive) {
+                refreshSleepTimerCapsule(lastSleepTimerState)
+            }
+            if (experimentalLyricFeatureEnabled && lastExpLyricText.isNotEmpty()) {
+                postExperimentalLyricCard(lastExpLyricText, lastExpLyricSubtitle, cachedExpCoverBitmap)
+            }
+        }.onFailure { err ->
+            Log.w(COORDINATOR_TAG, "refreshForAppIconChange failed: ${err.javaClass.simpleName}")
+        }
+    }
+
     internal fun clearExperimentalLyric() {
         expCoverLoadJob?.cancel()
         expCoverLoadJob = null

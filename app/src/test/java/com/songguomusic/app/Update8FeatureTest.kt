@@ -403,8 +403,8 @@ class Update8FeatureTest {
         assertFalse(shouldShowPostUpdateReleaseNotes(true, code, code + 1, code, notes))
         val blocks = parseReleaseNotesBlocks(notes)
         val headings = blocks.filterIsInstance<ReleaseNotesBlock.Heading>().map { it.text }
-        assertTrue(headings.any { "实验性功能" in it })
         assertTrue(headings.any { "新功能" in it })
+        assertTrue(headings.any { "体验优化" in it })
         assertTrue(headings.any { "问题修复" in it })
     }
 }

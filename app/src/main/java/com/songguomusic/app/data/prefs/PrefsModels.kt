@@ -198,6 +198,7 @@ internal object PlaybackSessionKeys {
     val ACCOUNT_OWNER = stringPreferencesKey("session_recent_account_owner_v1")
     val STARTUP_SONG = stringPreferencesKey("session_startup_song_v1")
     val REVISION = stringPreferencesKey("session_queue_revision_v1")
+    val PLAYLIST_RESUME_POINTS = stringPreferencesKey("playlist_resume_points_v1")
 }
 
 internal object PlaybackProgressKeys {

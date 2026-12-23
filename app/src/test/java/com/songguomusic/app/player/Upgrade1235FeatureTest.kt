@@ -17,8 +17,8 @@ import com.songguomusic.app.data.model.platformRowKey
 import com.songguomusic.app.data.model.withAlternateAudioFrom
 import com.songguomusic.app.data.remote.CrossSourcePlaybackResolver
 import com.songguomusic.app.data.remote.withoutAccountPlaybackResolution
+import com.songguomusic.app.lyrics.LyricPosterStyle
 import com.songguomusic.app.lyrics.formatLyricsForClipboard
-import com.songguomusic.app.lyrics.resolveSignalChainBadgeLines
 import com.songguomusic.app.ui.screens.settings.SettingsCategory
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
@@ -331,21 +331,9 @@ class Upgrade1235FeatureTest {
         assertTrue(formatted.contains("ka ke ta ma ru ga"))
         assertTrue(formatted.contains("残缺的圆"))
         assertTrue(formatted.contains("《月、欠け》"))
-
-        val stream = RealAudioStreamInfo(
-            songKey = song.stableKey,
-            codecLabel = "FLAC",
-            inputSampleRateHz = 96_000,
-            inputBitDepth = 24,
-            inputBitrateBps = 3_012_000,
-            outputEncoding = C.ENCODING_PCM_FLOAT,
-            outputSampleRateHz = 96_000,
-            bluetoothCodec = BluetoothCodecTelemetry("LDAC", 96_000, 24, "990kbps"),
+        assertEquals(
+            listOf(LyricPosterStyle.PHOTO_PAPER, LyricPosterStyle.VINYL_SPEC, LyricPosterStyle.MINIMAL_EDITORIAL),
+            LyricPosterStyle.entries,
         )
-        val (sigIn, sigOut) = resolveSignalChainBadgeLines(song, stream)
-        assertTrue(sigIn!!.contains("FLAC"))
-        assertTrue(sigIn.contains("96kHz"))
-        assertTrue(sigOut!!.contains("Float32"))
-        assertTrue(sigOut.contains("LDAC"))
     }
 }

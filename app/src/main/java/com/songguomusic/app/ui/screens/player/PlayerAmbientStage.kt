@@ -1,6 +1,5 @@
 package com.songguomusic.app.ui.screens.player
 
-import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.Transition
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.awaitEachGesture
@@ -15,16 +14,12 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.CompositionLocalProvider
-import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.State
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
-import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
-import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.drawWithContent
@@ -41,15 +36,11 @@ import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.unit.dp
 import com.songguomusic.app.data.model.Song
-import com.songguomusic.app.ui.components.CustomPageBackgroundImage
 import com.songguomusic.app.ui.components.ImmersiveArtworkBackground
-import com.songguomusic.app.ui.components.LocalArtworkDiffusion
-import com.songguomusic.app.ui.components.LocalCustomPageBackground
 import com.songguomusic.app.ui.components.onboardingAnchor
 import com.songguomusic.app.ui.components.pageSceneBackground
 import com.songguomusic.app.ui.components.CoverBackdrop
 import com.songguomusic.app.ui.glass.UiLayerSpec
-import com.songguomusic.app.ui.motion.LocalSongMotion
 import com.songguomusic.app.ui.motion.PlayerCoverPresentation
 import kotlin.math.abs
 
@@ -118,42 +109,16 @@ internal class LyricsFooterGeometry {
     var footerBottomPx by mutableFloatStateOf(Float.NaN)
 }
 
-/** Draw only the prior diffuse layer over an opaque new background, avoiding a brightness dip. */
+/**
+ * Player lyrics and in-player queue always render the track's own diffused artwork backdrop,
+ * never inheriting a custom Home wallpaper image.
+ */
+internal fun playerLyricsAllowsCustomHomeBackground(): Boolean = false
+
+/** Smooth crossfading track-cover ambient layer shared by player lyrics and in-player queue. */
 @Composable
 internal fun PlayerTrackAmbient() {
-    val next by rememberUpdatedState(LocalArtworkDiffusion.current)
-    val motion = LocalSongMotion.current
-    var current by remember { mutableStateOf(next) }
-    var outgoing by remember { mutableStateOf<android.graphics.Bitmap?>(null) }
-    val fade = remember { Animatable(0f) }
-    // The queue and lyrics share one opaque ambient scene. Finish a visible
-    // pair before taking the latest prepared bitmap during a rapid skip.
-    LaunchedEffect(motion) {
-        if (outgoing != null) {
-            fade.animateTo(0f, motion.optical(390))
-            outgoing = null
-        }
-        snapshotFlow { next }.collect { incoming ->
-            if (incoming !== current) {
-                val previous = current.takeIf { motion.animationsEnabled && incoming != null }
-                fade.snapTo(1f)
-                outgoing = previous
-                current = incoming
-                if (previous != null) {
-                    fade.animateTo(0f, motion.optical(390))
-                    outgoing = null
-                }
-            }
-        }
-    }
-    CompositionLocalProvider(LocalArtworkDiffusion provides current) {
-        Box(Modifier.fillMaxSize().pageSceneBackground(null))
-    }
-    outgoing?.let { old ->
-        CompositionLocalProvider(LocalArtworkDiffusion provides old) {
-            Box(Modifier.fillMaxSize().graphicsLayer { alpha = fade.value }.pageSceneBackground(null))
-        }
-    }
+    Box(Modifier.fillMaxSize().pageSceneBackground(null))
 }
 
 @Composable
@@ -196,15 +161,8 @@ internal fun BoxScope.PlayerBackdropLayer(
             .then(artworkCapture),
     ) {
         if (upperStageTransition.currentState.usesHomeBackground || upperStage.usesHomeBackground) {
-            val customBackground = LocalCustomPageBackground.current
             Box(Modifier.matchParentSize().testTag("player_lyrics_home_background")) {
-                if (customBackground == null) {
-                    PlayerTrackAmbient()
-                } else {
-                    Box(Modifier.matchParentSize().pageSceneBackground(customBackground)) {
-                        customBackground.let { CustomPageBackgroundImage(it) }
-                    }
-                }
+                PlayerTrackAmbient()
             }
         }
         // Fade the complete artwork scene over the shared page background, keeping both

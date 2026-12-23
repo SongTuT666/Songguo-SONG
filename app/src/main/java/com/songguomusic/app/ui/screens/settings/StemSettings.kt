@@ -56,7 +56,6 @@ import com.songguomusic.app.ui.screens.home.ListeningCardPalette
 import com.songguomusic.app.ui.theme.SongText as Text
 import com.songguomusic.app.update.UpdateLiquidGlassButtonBackdrop
 import kotlinx.coroutines.delay
-import kotlinx.coroutines.launch
 
 @Composable
 internal fun StemSettings(palette: ListeningCardPalette, enabled: Boolean) {
@@ -173,85 +172,6 @@ private fun MixDiagnosticsDetails(enabled: Boolean) {
             ) {
                 Icon(Icons.Filled.ContentCopy, null, Modifier.size(17.dp))
                 Text(feedback ?: "复制诊断", style = MaterialTheme.typography.labelMedium)
-            }
-        }
-    }
-}
-
-@Composable
-internal fun ClearMixCacheRow(enabled: Boolean, clear: suspend () -> Long?) {
-    val scope = rememberCoroutineScope()
-    val motion = LocalSongMotion.current
-    val context = LocalContext.current
-    val accessibility = LocalAccessibilityManager.current
-    var confirm by remember(enabled) { mutableStateOf(false) }
-    var clearing by remember { mutableStateOf(false) }
-    var result by remember { mutableStateOf<String?>(null) }
-    BackHandler(confirm) { confirm = false }
-    LaunchedEffect(confirm, result) {
-        if (confirm || result != null) {
-            val millis = if (confirm) 6_000L else 2_500L
-            delay(accessibility?.calculateRecommendedTimeoutMillis(millis, true, true, true) ?: millis)
-            confirm = false
-            result = null
-        }
-    }
-    val controls = when {
-        clearing -> StemControls(StemAction.CHECKING)
-        confirm -> StemControls(StemAction.CANCEL, StemAction.CONFIRM)
-        else -> StemControls(StemAction.REMOVE)
-    }
-    val title = when {
-        clearing -> "正在清除混音缓存"
-        confirm -> "清除混音缓存？"
-        else -> result ?: "清除混音缓存"
-    }
-    Row(
-        Modifier.fillMaxWidth().settingsDetailSurface(RoundedCornerShape(22.dp))
-            .testTag("settings_fusion_cache_clear")
-            .heightIn(min = 52.dp).padding(start = 18.dp, end = 14.dp, top = 2.dp, bottom = 2.dp),
-        verticalAlignment = Alignment.CenterVertically,
-    ) {
-        AnimatedContent(
-            targetState = title,
-            modifier = Modifier.weight(1f).padding(end = 6.dp),
-            contentAlignment = Alignment.CenterStart,
-            transitionSpec = {
-                (fadeIn(motion.optical(135, delayMillis = 65)) + slideInVertically(motion.spatialSpring(.72f, 540f)) { it / 3 })
-                    .togetherWith(fadeOut(motion.optical(85)) + slideOutVertically(motion.optical(110)) { -it / 3 })
-            },
-            label = "mixCachePrompt",
-        ) {
-            Text(it, style = MaterialTheme.typography.bodyLarge, fontWeight = FontWeight.Medium)
-        }
-        StemActions(controls, -1, enabled && !clearing, cache = true) { action ->
-            if (!enabled || clearing) return@StemActions
-            when (action) {
-                StemAction.REMOVE -> { result = null; confirm = true }
-                StemAction.CANCEL -> confirm = false
-                StemAction.CONFIRM -> if (confirm) {
-                    confirm = false
-                    clearing = true
-                    scope.launch {
-                        try {
-                            val bytes = try {
-                                clear()
-                            } catch (cancelled: kotlinx.coroutines.CancellationException) {
-                                throw cancelled
-                            } catch (_: Exception) {
-                                null
-                            }
-                            result = when (bytes) {
-                                null -> "清除未完成，请重试"
-                                0L -> "混音缓存已清空"
-                                else -> "已清除 " + android.text.format.Formatter.formatShortFileSize(context, bytes)
-                            }
-                        } finally {
-                            clearing = false
-                        }
-                    }
-                }
-                else -> Unit
             }
         }
     }
@@ -460,8 +380,7 @@ private fun StemActions(
     controls: StemControls,
     percent: Int,
     enabled: Boolean,
-    cache: Boolean = false,
-    tagPrefix: String = if (cache) "settings_fusion_cache_" else "settings_ai_",
+    tagPrefix: String = "settings_ai_",
     onClick: (StemAction) -> Unit,
 ) {
     val motion = LocalSongMotion.current
@@ -481,10 +400,10 @@ private fun StemActions(
                     val previous = remember { mutableStateOf(slot) }
                     if (slot != null) SideEffect { previous.value = slot }
                     val action = slot ?: previous.value ?: return@AnimatedVisibility
-                    StemButton(action, percent, enabled && slot != null, cache, tagPrefix, onClick)
+                    StemButton(action, percent, enabled && slot != null, tagPrefix, onClick)
                 }
             }
-            StemButton(controls.primary, percent, enabled, cache, tagPrefix, onClick)
+            StemButton(controls.primary, percent, enabled, tagPrefix, onClick)
         }
     }
 }
@@ -511,17 +430,11 @@ private fun StemButton(
     action: StemAction,
     percent: Int,
     enabled: Boolean,
-    cache: Boolean,
     tagPrefix: String,
     onClick: (StemAction) -> Unit,
 ) {
     val prefix = tagPrefix
-    val description = if (!cache) action.description else when (action) {
-        StemAction.REMOVE -> "清除混音缓存"
-        StemAction.CONFIRM -> "确认清除混音缓存"
-        StemAction.CANCEL -> "取消清除混音缓存"
-        else -> "正在清除混音缓存"
-    }
+    val description = action.description
     val motion = LocalSongMotion.current
     val interaction = remember { MutableInteractionSource() }
     val pressed by interaction.collectIsPressedAsState()

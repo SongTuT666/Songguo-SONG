@@ -953,6 +953,7 @@ internal fun RemotePlaylistDetailScaffold(
     isSongBusy: (Int, Song) -> Boolean,
     canStartPlayback: () -> Boolean,
     onPlaySong: (Int, Song) -> Unit,
+    onResumeSong: (Int, Song) -> Unit = onPlaySong,
     onPlayNextSong: (Song) -> Unit,
     onToggleFavoriteSong: (Song) -> Unit,
     onAddSongToPlaylist: (Song) -> Unit,
@@ -960,7 +961,14 @@ internal fun RemotePlaylistDetailScaffold(
     onReadMissingQqPrice: (suspend (Song) -> Unit)? = null,
 ) {
     val listState = rememberPlaylistSearchListState(searchQuery, searchActive)
-    val controls = rememberPlaylistPlaybackControls(playback, songs, listState, searchActive, onPlayAll = onPlayAll)
+    val controls = rememberPlaylistPlaybackControls(
+        binding = playback,
+        songs = songs,
+        list = listState,
+        searchActive = searchActive,
+        onResume = onResumeSong,
+        onPlayAll = onPlayAll,
+    )
     val searchFocusManager = LocalFocusManager.current
     val searchKeyboard = LocalSoftwareKeyboardController.current
     val prewarmContext = LocalContext.current.applicationContext
@@ -1004,7 +1012,7 @@ internal fun RemotePlaylistDetailScaffold(
             palette = palette,
         )
         val mergedOverflowActions = buildList {
-            if (controls.ownsQueue) add(PlaylistOverflowAction(
+            if (controls.ownsQueue || controls.resumeTarget != null) add(PlaylistOverflowAction(
                 label = "播放全部", enabled = canPlay, executeImmediately = true, onClick = onPlayAll,
             ))
             val firstDestructive = overflowActions.indexOfFirst { it.destructive }

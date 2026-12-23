@@ -21,8 +21,8 @@ import androidx.annotation.ColorInt
 import androidx.annotation.DrawableRes
 import androidx.annotation.RequiresApi
 import androidx.core.content.ContextCompat
-import com.songguomusic.app.MainActivity
 import com.songguomusic.app.R
+import com.songguomusic.app.util.AppIconManager
 import java.util.concurrent.ConcurrentHashMap
 import kotlinx.coroutines.CancellationException
 
@@ -590,14 +590,7 @@ internal object FluidLiveUpdatePublisher {
     }
 
     fun defaultAppContentIntent(context: Context, requestCode: Int): PendingIntent =
-        PendingIntent.getActivity(
-            context,
-            requestCode,
-            Intent(context, MainActivity::class.java).addFlags(
-                Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP,
-            ),
-            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
-        )
+        AppIconManager.createLaunchPendingIntent(context, requestCode)
 
     private fun defaultAppContentIntentOrNull(context: Context, requestCode: Int): PendingIntent? =
         runCatching { defaultAppContentIntent(context, requestCode) }.getOrNull()
@@ -659,10 +652,22 @@ internal object FluidLiveUpdatePublisher {
             )
         }
 
+        val activeIcon = AppIconManager.selectedIcon(context)
+        val isColorOs = SystemIslandCapabilities.isColorOsDevice()
         val extras = Bundle().apply {
             if (ongoing) putBoolean(REQUEST_PROMOTED_ONGOING_EXTRA, true)
+            AppIconManager.applyOemNotificationExtras(context, this, activeIcon)
         }
-        val smallIcon = Icon.createWithResource(context, smallIconRes)
+        val smallIcon = Icon.createWithResource(
+            context,
+            if (isColorOs) activeIcon.mipmapRes else smallIconRes,
+        )
+        val actionIcon = Icon.createWithResource(context, smallIconRes)
+        val effectiveLargeIcon = if (isSafeNotificationBitmap(largeIcon)) {
+            largeIcon
+        } else {
+            AppIconManager.cachedNotificationBadgeBitmap(context, activeIcon, sizePx = 144)
+        }
 
         val builder = Notification.Builder(context, FLUID_LIVE_UPDATE_CHANNEL_ID)
             .setSmallIcon(smallIcon)
@@ -679,8 +684,8 @@ internal object FluidLiveUpdatePublisher {
             builder.setContentIntent(contentIntent)
         }
 
-        if (isSafeNotificationBitmap(largeIcon)) {
-            builder.setLargeIcon(largeIcon)
+        if (isSafeNotificationBitmap(effectiveLargeIcon)) {
+            builder.setLargeIcon(effectiveLargeIcon)
         }
         if (ongoing) {
             builder.setRequestPromotedOngoing(true)
@@ -698,7 +703,7 @@ internal object FluidLiveUpdatePublisher {
         }
         actions.take(3).forEach { act ->
             builder.addAction(
-                Notification.Action.Builder(smallIcon, act.label, act.pendingIntent).build(),
+                Notification.Action.Builder(actionIcon, act.label, act.pendingIntent).build(),
             )
         }
         return builder.build()
@@ -717,10 +722,22 @@ internal object FluidLiveUpdatePublisher {
         contentIntent: PendingIntent?,
         actions: List<FluidLiveActionSpec>,
     ): Notification {
+        val activeIcon = AppIconManager.selectedIcon(context)
+        val isColorOs = SystemIslandCapabilities.isColorOsDevice()
         val extras = Bundle().apply {
             if (ongoing) putBoolean(REQUEST_PROMOTED_ONGOING_EXTRA, true)
+            AppIconManager.applyOemNotificationExtras(context, this, activeIcon)
         }
-        val smallIcon = Icon.createWithResource(context, smallIconRes)
+        val smallIcon = Icon.createWithResource(
+            context,
+            if (isColorOs) activeIcon.mipmapRes else smallIconRes,
+        )
+        val actionIcon = Icon.createWithResource(context, smallIconRes)
+        val effectiveLargeIcon = if (isSafeNotificationBitmap(largeIcon)) {
+            largeIcon
+        } else {
+            AppIconManager.cachedNotificationBadgeBitmap(context, activeIcon, sizePx = 144)
+        }
         val builder = Notification.Builder(context, FLUID_LIVE_UPDATE_CHANNEL_ID)
             .setSmallIcon(smallIcon)
             .setContentTitle(title)
@@ -736,8 +753,8 @@ internal object FluidLiveUpdatePublisher {
             builder.setContentIntent(contentIntent)
         }
 
-        if (isSafeNotificationBitmap(largeIcon)) {
-            builder.setLargeIcon(largeIcon)
+        if (isSafeNotificationBitmap(effectiveLargeIcon)) {
+            builder.setLargeIcon(effectiveLargeIcon)
         }
         if (ongoing) {
             builder.setRequestPromotedOngoing(true)
@@ -747,7 +764,7 @@ internal object FluidLiveUpdatePublisher {
         }
         actions.take(2).forEach { act ->
             builder.addAction(
-                Notification.Action.Builder(smallIcon, act.label, act.pendingIntent).build(),
+                Notification.Action.Builder(actionIcon, act.label, act.pendingIntent).build(),
             )
         }
         return builder.build()
@@ -774,7 +791,21 @@ internal object FluidLiveUpdatePublisher {
     ): Notification {
         val totalLength = segments.filter { it.length > 0 }.sumOf { it.length }.coerceAtLeast(100)
         val clampedProgress = progress.coerceIn(0, totalLength)
-        val smallIcon = Icon.createWithResource(context, smallIconRes)
+        val activeIcon = AppIconManager.selectedIcon(context)
+        val isColorOs = SystemIslandCapabilities.isColorOsDevice()
+        val extras = Bundle().apply {
+            AppIconManager.applyOemNotificationExtras(context, this, activeIcon)
+        }
+        val smallIcon = Icon.createWithResource(
+            context,
+            if (isColorOs) activeIcon.mipmapRes else smallIconRes,
+        )
+        val actionIcon = Icon.createWithResource(context, smallIconRes)
+        val effectiveLargeIcon = if (isSafeNotificationBitmap(largeIcon)) {
+            largeIcon
+        } else {
+            AppIconManager.cachedNotificationBadgeBitmap(context, activeIcon, sizePx = 144)
+        }
         val builder = Notification.Builder(context, FLUID_LIVE_UPDATE_CHANNEL_ID)
             .setSmallIcon(smallIcon)
             .setContentTitle(title)
@@ -785,11 +816,12 @@ internal object FluidLiveUpdatePublisher {
             .setOngoing(ongoing)
             .setAutoCancel(!ongoing)
             .setProgress(totalLength, clampedProgress, false)
+            .addExtras(extras)
         if (contentIntent != null) {
             builder.setContentIntent(contentIntent)
         }
-        if (isSafeNotificationBitmap(largeIcon)) {
-            builder.setLargeIcon(largeIcon)
+        if (isSafeNotificationBitmap(effectiveLargeIcon)) {
+            builder.setLargeIcon(effectiveLargeIcon)
         }
         if (countdownEndEpochMs != null && countdownEndEpochMs > 0L) {
             builder.setWhen(countdownEndEpochMs)
@@ -801,7 +833,7 @@ internal object FluidLiveUpdatePublisher {
         }
         actions.take(3).forEach { act ->
             builder.addAction(
-                Notification.Action.Builder(smallIcon, act.label, act.pendingIntent).build(),
+                Notification.Action.Builder(actionIcon, act.label, act.pendingIntent).build(),
             )
         }
         return builder.build()
@@ -818,7 +850,21 @@ internal object FluidLiveUpdatePublisher {
         contentIntent: PendingIntent?,
         actions: List<FluidLiveActionSpec>,
     ): Notification {
-        val smallIcon = Icon.createWithResource(context, smallIconRes)
+        val activeIcon = AppIconManager.selectedIcon(context)
+        val isColorOs = SystemIslandCapabilities.isColorOsDevice()
+        val extras = Bundle().apply {
+            AppIconManager.applyOemNotificationExtras(context, this, activeIcon)
+        }
+        val smallIcon = Icon.createWithResource(
+            context,
+            if (isColorOs) activeIcon.mipmapRes else smallIconRes,
+        )
+        val actionIcon = Icon.createWithResource(context, smallIconRes)
+        val effectiveLargeIcon = if (isSafeNotificationBitmap(largeIcon)) {
+            largeIcon
+        } else {
+            AppIconManager.cachedNotificationBadgeBitmap(context, activeIcon, sizePx = 144)
+        }
         val builder = Notification.Builder(context, FLUID_LIVE_UPDATE_CHANNEL_ID)
             .setSmallIcon(smallIcon)
             .setContentTitle(title)
@@ -829,15 +875,16 @@ internal object FluidLiveUpdatePublisher {
             .setOngoing(ongoing)
             .setAutoCancel(!ongoing)
             .setShowWhen(false)
+            .addExtras(extras)
         if (contentIntent != null) {
             builder.setContentIntent(contentIntent)
         }
-        if (isSafeNotificationBitmap(largeIcon)) {
-            builder.setLargeIcon(largeIcon)
+        if (isSafeNotificationBitmap(effectiveLargeIcon)) {
+            builder.setLargeIcon(effectiveLargeIcon)
         }
         actions.take(2).forEach { act ->
             builder.addAction(
-                Notification.Action.Builder(smallIcon, act.label, act.pendingIntent).build(),
+                Notification.Action.Builder(actionIcon, act.label, act.pendingIntent).build(),
             )
         }
         return builder.build()

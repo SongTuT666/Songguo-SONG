@@ -1302,6 +1302,12 @@ fun PlatformPlaylistScreen(
                 viewModel.play(originalIndex, expectedSong = song, onStarted = onOpenPlayer)
             }
         },
+        onResumeSong = { originalIndex, song ->
+            val currentAccount = viewModel.pageAccount.value
+            if (account == null || currentAccount == null || currentAccount.sameOwner(account)) {
+                viewModel.play(originalIndex, expectedSong = song, onStarted = {})
+            }
+        },
         onPlayNextSong = { song -> if (viewModel.pageAccount.value === account) viewModel.playNext(song) },
         onToggleFavoriteSong = { song -> viewModel.toggleFavorite(song, account, isSongFavoriteState.value(song)) },
         onAddSongToPlaylist = { song -> openPicker(listOf(song), batch = false) },

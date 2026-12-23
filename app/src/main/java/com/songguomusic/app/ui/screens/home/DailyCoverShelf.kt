@@ -47,6 +47,7 @@ import com.songguomusic.app.ui.miniPlayerBottomPaddingTargetDp
 import com.songguomusic.app.ui.components.chrome.ProvideSongChromePlaybackMaterial
 import com.songguomusic.app.ui.motion.LocalSongMotion
 import com.songguomusic.app.ui.motion.LocalSongPlayerListScope
+import com.songguomusic.app.ui.motion.motionFrameRate
 import com.songguomusic.app.ui.motion.rememberPlayerLaunchWithoutSongOrigin
 import com.songguomusic.app.util.artworkMemoryMatchIdentity
 import com.songguomusic.app.util.loadArtworkStageTint
@@ -81,18 +82,21 @@ internal fun DailyCoverShelfAtmosphereLayer(
     Box(modifier.drawWithCache {
         val glowCenter = androidx.compose.ui.geometry.Offset(size.width * .5f, size.height * .32f)
         val glowRadius = maxOf(size.width, size.height) * .72f
-        var cachedTint = Color.Unspecified
+        var cachedTintBucket = -1
         var cachedGlow: Brush? = null
         onDrawBehind {
             val currentTint = tint()
             drawRect(currentTint)
-            val glow = cachedGlow?.takeIf { cachedTint == currentTint }
+            val bucket = (((currentTint.red * 48f).toInt() and 0x3F) shl 12) or
+                (((currentTint.green * 48f).toInt() and 0x3F) shl 6) or
+                ((currentTint.blue * 48f).toInt() and 0x3F)
+            val glow = cachedGlow?.takeIf { cachedTintBucket == bucket }
                 ?: Brush.radialGradient(
                     colors = listOf(lerp(currentTint, Color.White, .18f).copy(alpha = .45f), Color.Transparent),
                     center = glowCenter,
                     radius = glowRadius,
                 ).also {
-                    cachedTint = currentTint
+                    cachedTintBucket = bucket
                     cachedGlow = it
                 }
             drawRect(glow)
@@ -589,9 +593,13 @@ internal fun DailyCoverShelf(
         motion.spatialSpring(stiffness = 160f, visibilityThreshold = .001f), label = "dailyPhotoPlay",
     )
     val openings = mapOf(song.stableKey to opening)
+    val shelfMotionActive = inputMoving ||
+        abs(rackCompact - if (viewing) 1f else 0f) > .001f ||
+        abs(opening - if (openedSongKey == song.stableKey && viewing) 1f else 0f) > .001f ||
+        chromeEntrance.value < 0.999f
     val hintBottomClearance = WindowInsets.navigationBars.asPaddingValues().calculateBottomPadding() +
         miniPlayerChromeGeometry(true, 0f).heightDp.dp + miniPlayerBottomPaddingTargetDp().dp + 6.dp
-    BoxWithConstraints(modifier.fillMaxSize()) {
+    BoxWithConstraints(modifier.fillMaxSize().motionFrameRate { shelfMotionActive }) {
         // Keep the GL viewport fixed during the lift. Only the caption and ruler move.
         val available = (maxHeight - hintBottomClearance - DailyShelfListHintHeight).coerceAtLeast(0.dp)
         val captionBand = minOf(130.dp, (available * .29f).coerceAtLeast(76.dp))
@@ -616,20 +624,8 @@ internal fun DailyCoverShelf(
                 progressBarRangeInfo = ProgressBarRangeInfo(opening, 0f..1f)
             }) {
                 BoxWithConstraints(Modifier.weight(1f).fillMaxWidth()
-                    .graphicsLayer {
-                        compositingStrategy = CompositingStrategy.Offscreen
-                        clip = true
-                    }
-                    .drawWithCache {
-                        val fadeBrush = Brush.verticalGradient(colorStops = arrayOf(
-                            0f to Color.Transparent, .025f to Color.White,
-                            .965f to Color.White, 1f to Color.Transparent,
-                        ))
-                        onDrawWithContent {
-                            drawContent()
-                            drawRect(fadeBrush, blendMode = BlendMode.DstIn)
-                        }
-                    }.onboardingAnchor("daily_cd_shelf").testTag("daily_cover_shelf")) {
+                    .clipToBounds()
+                    .onboardingAnchor("daily_cd_shelf").testTag("daily_cover_shelf")) {
                     val density = LocalDensity.current
                     val cardSize = minOf(maxWidth * .76f, maxHeight * .72f, 326.dp)
                     val spacing = androidx.compose.ui.unit.lerp(maxWidth * (164f / 390f),

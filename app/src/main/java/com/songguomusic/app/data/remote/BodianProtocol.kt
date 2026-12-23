@@ -677,45 +677,56 @@ internal fun parseBodianDailySongsPayload(data: JsonObject): List<Song> {
 }
 
 private val BODIAN_KUWO_TAG = Regex("""\[kuwo:([0-7]+)(?:][^\]]*)?]""")
+private val BODIAN_ML_TAG = Regex("""^\[ml:[^\]]*]$""", RegexOption.IGNORE_CASE)
+private val BODIAN_VER_TAG = Regex("""^\[ver:[^\]]*]$""", RegexOption.IGNORE_CASE)
 private val BODIAN_WORD_TAG = Regex("""<(-?\d+),(-?\d+)>""")
 private val BODIAN_LRC_LINE = Regex("""^\[(\d{1,3}):(\d{2})(?:\.(\d{1,3}))?](.*)$""")
+private val BODIAN_TRANSLATION_DISCLAIMER = Regex("""^(?:以下)?歌词翻译由.{1,28}提供[。.]?$""")
 
 internal data class BodianDecodedLyrics(
     val plainLrc: String,
+    val translationLrc: String? = null,
     val wordTimedKrc: String? = null,
 )
 
-internal fun decodeBodianLyricsPayload(rawBody: String, json: Json): BodianDecodedLyrics? {
-    val decoded = decodeBodianLyricResponse(rawBody, json) ?: return null
-    val plain = decoded
-        .replace(BODIAN_WORD_TAG, "")
-        .replace(BODIAN_KUWO_TAG, "")
-        .trim()
-        .takeIf(String::isNotBlank) ?: return null
-    val krc = if (BODIAN_WORD_TAG.containsMatchIn(decoded)) {
-        convertBodianLrcxToKrc(decoded)
-    } else null
-    return BodianDecodedLyrics(plainLrc = plain, wordTimedKrc = krc)
-}
+private data class BodianTimedLine(
+    val timeTag: String,
+    val startMs: Long,
+    val rawBody: String,
+    val plainText: String,
+    val hasWordTags: Boolean,
+    val allZeroWordTags: Boolean,
+)
 
-internal fun convertBodianLrcxToKrc(content: String): String? {
-    val tagMatch = BODIAN_KUWO_TAG.find(content)
-    val factors = tagMatch?.groupValues?.get(1)?.toIntOrNull(8) ?: 11
-    val startFactor = factors / 10
-    val durationFactor = factors % 10
-    if (startFactor <= 0 || durationFactor <= 0) return null
+private data class BodianSplitLyrics(
+    val headerLines: List<String>,
+    val originalRows: List<BodianTimedLine>,
+    val translations: List<Pair<String, String>>,
+    val trailingEndMs: Long?,
+)
 
-    data class TimedRow(val startMs: Long, val krcBody: String, val maxEndOffsetMs: Long)
-    val rows = mutableListOf<TimedRow>()
-    var offsetHeader: String? = null
-    for (rawLine in content.lineSequence()) {
+private fun isUsableBodianTranslationText(text: String): Boolean =
+    text.isNotBlank() && text != "//" && !BODIAN_TRANSLATION_DISCLAIMER.matches(text)
+
+private fun splitBodianLyrics(decoded: String): BodianSplitLyrics {
+    val headerLines = mutableListOf<String>()
+    val timedLines = mutableListOf<BodianTimedLine>()
+    var hasMlTag = false
+
+    for (rawLine in decoded.lineSequence()) {
         val trimmed = rawLine.trim()
-        if (trimmed.isEmpty() || BODIAN_KUWO_TAG.matches(trimmed)) continue
-        if (trimmed.startsWith("[offset:", ignoreCase = true) && trimmed.endsWith("]")) {
-            offsetHeader = trimmed
+        if (trimmed.isEmpty() || BODIAN_KUWO_TAG.matches(trimmed) || BODIAN_VER_TAG.matches(trimmed)) continue
+        if (BODIAN_ML_TAG.matches(trimmed)) {
+            hasMlTag = true
             continue
         }
-        val lineMatch = BODIAN_LRC_LINE.matchEntire(trimmed) ?: continue
+        val lineMatch = BODIAN_LRC_LINE.matchEntire(trimmed)
+        if (lineMatch == null) {
+            if (trimmed.startsWith("[") && trimmed.endsWith("]")) {
+                headerLines += trimmed.replace(BODIAN_KUWO_TAG, "")
+            }
+            continue
+        }
         val minutes = lineMatch.groupValues[1].toLongOrNull() ?: continue
         val seconds = lineMatch.groupValues[2].toLongOrNull() ?: continue
         val fracRaw = lineMatch.groupValues[3]
@@ -725,11 +736,169 @@ internal fun convertBodianLrcxToKrc(content: String): String? {
             2 -> (fracRaw.toLongOrNull() ?: 0L) * 10L
             else -> fracRaw.take(3).toLongOrNull() ?: 0L
         }
-        val lineStartMs = minutes * 60_000L + seconds * 1_000L + millis
-        val body = lineMatch.groupValues[4]
-        if (!BODIAN_WORD_TAG.containsMatchIn(body)) continue
+        val startMs = minutes * 60_000L + seconds * 1_000L + millis
+        val closeIdx = trimmed.indexOf(']')
+        val timeTag = trimmed.substring(0, closeIdx + 1)
+        val rawBody = lineMatch.groupValues[4]
+        val wordMatches = BODIAN_WORD_TAG.findAll(rawBody).toList()
+        val hasWordTags = wordMatches.isNotEmpty()
+        val allZeroWordTags = hasWordTags && wordMatches.all {
+            it.groupValues[1] == "0" && it.groupValues[2] == "0"
+        }
+        val plainText = rawBody.replace(BODIAN_WORD_TAG, "").trim()
+        timedLines += BodianTimedLine(
+            timeTag = timeTag,
+            startMs = startMs,
+            rawBody = rawBody,
+            plainText = plainText,
+            hasWordTags = hasWordTags,
+            allZeroWordTags = allZeroWordTags,
+        )
+    }
+
+    val realWordTimedCount = timedLines.count { it.hasWordTags && !it.allZeroWordTags }
+    val zeroTagCount = timedLines.count { it.allZeroWordTags }
+    val isWordTimedBilingual = realWordTimedCount > 0 && zeroTagCount > 0 && (hasMlTag || zeroTagCount >= 3)
+    val isPlainLrcBilingual = !isWordTimedBilingual && hasMlTag && realWordTimedCount == 0
+
+    val originalRows = mutableListOf<BodianTimedLine>()
+    val translations = mutableListOf<Pair<String, String>>()
+    var trailingEndMs: Long? = null
+
+    when {
+        isWordTimedBilingual -> {
+            // Kuwo/Bodian [ml:1.0] word-timed format places each line's translation right after
+            // the original line with `<0,0>` tags and the *next* line's timestamp.
+            var lastOriginal: BodianTimedLine? = null
+            var lastOriginalTranslated = false
+            for (row in timedLines) {
+                when {
+                    row.allZeroWordTags -> {
+                        val target = lastOriginal
+                        if (target != null && !lastOriginalTranslated && isUsableBodianTranslationText(row.plainText)) {
+                            translations += target.timeTag to row.plainText
+                            lastOriginalTranslated = true
+                        }
+                    }
+                    row.plainText.isBlank() -> {
+                        if (lastOriginal != null && row.startMs > lastOriginal.startMs) {
+                            trailingEndMs = row.startMs
+                        }
+                    }
+                    else -> {
+                        originalRows += row
+                        lastOriginal = row
+                        lastOriginalTranslated = false
+                        trailingEndMs = null
+                    }
+                }
+            }
+        }
+        isPlainLrcBilingual -> {
+            // Plain LRC [ml:1.0] (lrcx=0) uses the same shifted pairing: each same-timestamp pair
+            // is (translation of previous original, next original or trailing empty end cue).
+            var lastOriginal: BodianTimedLine? = null
+            var i = 0
+            while (i < timedLines.size) {
+                val row = timedLines[i]
+                val next = timedLines.getOrNull(i + 1)
+                if (next != null && next.startMs == row.startMs) {
+                    val target = lastOriginal
+                    if (target != null && isUsableBodianTranslationText(row.plainText)) {
+                        translations += target.timeTag to row.plainText
+                    }
+                    if (next.plainText.isNotBlank()) {
+                        originalRows += next
+                        lastOriginal = next
+                        trailingEndMs = null
+                    } else {
+                        if (lastOriginal != null && next.startMs > lastOriginal.startMs) {
+                            trailingEndMs = next.startMs
+                        }
+                        lastOriginal = null
+                    }
+                    i += 2
+                } else {
+                    if (row.plainText.isNotBlank()) {
+                        originalRows += row
+                        lastOriginal = row
+                        trailingEndMs = null
+                    } else if (lastOriginal != null && row.startMs > lastOriginal.startMs) {
+                        trailingEndMs = row.startMs
+                    }
+                    i += 1
+                }
+            }
+        }
+        else -> {
+            for (row in timedLines) {
+                if (row.plainText.isNotBlank()) {
+                    originalRows += row
+                    trailingEndMs = null
+                } else if (originalRows.isNotEmpty() && row.startMs > originalRows.last().startMs) {
+                    trailingEndMs = row.startMs
+                }
+            }
+        }
+    }
+
+    return BodianSplitLyrics(
+        headerLines = headerLines,
+        originalRows = originalRows,
+        translations = translations,
+        trailingEndMs = trailingEndMs,
+    )
+}
+
+internal fun decodeBodianLyricsPayload(rawBody: String, json: Json): BodianDecodedLyrics? {
+    val decoded = decodeBodianLyricResponse(rawBody, json) ?: return null
+    val split = splitBodianLyrics(decoded)
+    val plain = if (split.originalRows.isNotEmpty()) {
+        buildString {
+            split.headerLines.forEach { append(it).append('\n') }
+            split.originalRows.forEach { append(it.timeTag).append(it.plainText).append('\n') }
+        }.trim()
+    } else {
+        decoded
+            .replace(BODIAN_WORD_TAG, "")
+            .replace(BODIAN_KUWO_TAG, "")
+            .trim()
+    }.takeIf(String::isNotBlank) ?: return null
+
+    val translationLrc = split.translations
+        .takeIf { it.isNotEmpty() }
+        ?.joinToString("\n") { (timeTag, text) -> "$timeTag$text" }
+
+    val krc = if (split.originalRows.any { it.hasWordTags && !it.allZeroWordTags }) {
+        convertBodianLrcxToKrc(decoded, split)
+    } else null
+
+    return BodianDecodedLyrics(
+        plainLrc = plain,
+        translationLrc = translationLrc,
+        wordTimedKrc = krc,
+    )
+}
+
+internal fun convertBodianLrcxToKrc(content: String): String? =
+    convertBodianLrcxToKrc(content, splitBodianLyrics(content))
+
+private fun convertBodianLrcxToKrc(content: String, split: BodianSplitLyrics): String? {
+    val tagMatch = BODIAN_KUWO_TAG.find(content)
+    val factors = tagMatch?.groupValues?.get(1)?.toIntOrNull(8) ?: 11
+    val startFactor = factors / 10
+    val durationFactor = factors % 10
+    if (startFactor <= 0 || durationFactor <= 0) return null
+
+    data class TimedRow(val startMs: Long, val krcBody: String, val maxEndOffsetMs: Long)
+    val rows = mutableListOf<TimedRow>()
+    val offsetHeader = split.headerLines.lastOrNull {
+        it.startsWith("[offset:", ignoreCase = true) && it.endsWith("]")
+    }
+    for (row in split.originalRows) {
+        if (!row.hasWordTags || row.allZeroWordTags) continue
         var maxEnd = 0L
-        val krcBody = BODIAN_WORD_TAG.replace(body) { match ->
+        val krcBody = BODIAN_WORD_TAG.replace(row.rawBody) { match ->
             val a = match.groupValues[1].toLongOrNull() ?: 0L
             val b = match.groupValues[2].toLongOrNull() ?: 0L
             val start = kotlin.math.abs((a + b) / (2L * startFactor))
@@ -737,13 +906,13 @@ internal fun convertBodianLrcxToKrc(content: String): String? {
             if (start + duration > maxEnd) maxEnd = start + duration
             "<$start,$duration,0>"
         }
-        rows += TimedRow(lineStartMs, krcBody, maxEnd)
+        rows += TimedRow(row.startMs, krcBody, maxEnd)
     }
     if (rows.isEmpty()) return null
     val out = StringBuilder()
     offsetHeader?.let { out.append(it).append('\n') }
     rows.forEachIndexed { index, row ->
-        val nextStart = rows.getOrNull(index + 1)?.startMs
+        val nextStart = rows.getOrNull(index + 1)?.startMs ?: split.trailingEndMs
         val fallbackDuration = if (nextStart != null && nextStart > row.startMs) nextStart - row.startMs else 5_000L
         val lineDuration = maxOf(row.maxEndOffsetMs, 1L).takeIf { row.maxEndOffsetMs > 0L } ?: fallbackDuration
         out.append('[').append(row.startMs).append(',').append(lineDuration).append(']').append(row.krcBody).append('\n')

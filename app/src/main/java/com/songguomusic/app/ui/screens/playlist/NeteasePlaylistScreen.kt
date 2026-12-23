@@ -811,6 +811,7 @@ fun NeteasePlaylistScreen(
         },
         canStartPlayback = { viewModel.resolvingId.value == null && !viewModel.batchBusy.value },
         onPlaySong = { index, song -> viewModel.play(index, song, onStarted = onOpenPlayer) },
+        onResumeSong = { index, song -> viewModel.play(index, song, onStarted = {}) },
         onPlayNextSong = viewModel::playNext,
         onToggleFavoriteSong = { song -> viewModel.toggleFavorite(song, owner) },
         onAddSongToPlaylist = { song -> openPicker(listOf(song), batch = false) },

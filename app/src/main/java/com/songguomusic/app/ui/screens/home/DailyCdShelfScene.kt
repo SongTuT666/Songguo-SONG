@@ -291,19 +291,15 @@ internal fun DailyCdShelfScene(
 ) {
     val context = LocalContext.current
     val motion = LocalSongMotion.current
-    val retainedHost = LocalRetainedDailyCdScene.current
     var attempt by remember(rendererOwnerKey) { mutableIntStateOf(0) }
-    val lease = remember(context, rendererOwnerKey, attempt) {
-        DailyCdSceneRetainer.acquire(context, rendererOwnerKey)
-    }
+    val sessionKey = remember(rendererOwnerKey, attempt) { Any() }
     val density = LocalDensity.current
     val cardPx = with(density) { cardSize.toPx() }
     val contact = resolveDailyShelfContactColor(touchIntensity, touchColor)
     val contactIntensity = contact.intensity
     val contactTint = contact.tint
     val selected = clampDailyCoverShelfPosition(position, songs.size).roundToInt()
-    val catalog = lease.catalog
-    var viewport by remember(lease) { mutableStateOf(IntSize(lease.view.width, lease.view.height)) }
+    var viewport by remember(sessionKey) { mutableStateOf(IntSize.Zero) }
     val rackWidth = viewport.width.toFloat().coerceAtLeast(0f)
     val compact = rackCompact.coerceIn(0f, 1f)
     val geometry = DailyPhotoGeometry(rackWidth, viewport.height.toFloat(), position, songs.size, rackCompact, cardPx)
@@ -313,14 +309,14 @@ internal fun DailyCdShelfScene(
     val indices = dailyCoverShelfVisibleIndices(position, songs.size, radius = 2)
     fun metadataAt(index: Int): Song = badgeSongs.getOrNull(index)
         ?.takeIf { it.stableKey == songs[index].stableKey } ?: songs[index]
-    var sceneView by remember(lease) { mutableStateOf<DailyCdSceneView?>(null) }
-    var presented by remember(lease) { mutableStateOf(false) }
-    var failure by remember(lease) { mutableStateOf<String?>(null) }
+    var photoView by remember(sessionKey) { mutableStateOf<DailyPhotoGlView?>(null) }
+    var presented by remember(sessionKey) { mutableStateOf(false) }
+    var failure by remember(sessionKey) { mutableStateOf<String?>(null) }
     val skipSpatialEntrance = !motion.animationsEnabled || !motion.spatialMotionEnabled ||
         compact > 0.01f || extractions.values.any { it > 0.01f }
-    val entranceAlpha = remember(lease) { Animatable(if (!motion.animationsEnabled) 1f else 0f) }
-    val entranceProgress = remember(lease) { Animatable(if (skipSpatialEntrance) 1f else 0f) }
-    LaunchedEffect(lease, presented, failure, motion.animationsEnabled, motion.spatialMotionEnabled) {
+    val entranceAlpha = remember(sessionKey) { Animatable(if (!motion.animationsEnabled) 1f else 0f) }
+    val entranceProgress = remember(sessionKey) { Animatable(if (skipSpatialEntrance) 1f else 0f) }
+    LaunchedEffect(sessionKey, presented, failure, motion.animationsEnabled, motion.spatialMotionEnabled) {
         val ready = presented || failure != null
         if (!ready) return@LaunchedEffect
         onFirstPaper()
@@ -347,7 +343,7 @@ internal fun DailyCdShelfScene(
             }
         }
     }
-    LaunchedEffect(lease, interruptEntrance) {
+    LaunchedEffect(sessionKey, interruptEntrance) {
         if (interruptEntrance && (presented || failure != null)) {
             launch { if (entranceAlpha.value < 0.999f) entranceAlpha.animateTo(1f, motion.response(80)) }
             launch { if (entranceProgress.value < 0.999f) entranceProgress.animateTo(1f, motion.response(110)) }
@@ -372,7 +368,7 @@ internal fun DailyCdShelfScene(
     }
     val focusPose = poses.getValue(selected)
     val latestPose by rememberUpdatedState(focusPose)
-    var pressingKey by remember(lease) { mutableStateOf(false) }
+    var pressingKey by remember(sessionKey) { mutableStateOf(false) }
     val keyPressure by animateFloatAsState(if (pressingKey) 1f else 0f,
         motion.spatialSpring(dampingRatio = .77f, stiffness = 780f, visibilityThreshold = .005f),
         label = "dailyPhotoKeyPressure")
@@ -384,11 +380,23 @@ internal fun DailyCdShelfScene(
         else -> "播放这首"
     }
     val lifecycle = LocalLifecycleOwner.current.lifecycle
-    val active = rememberDailyCdLifecycleActive(lifecycle, lease, sceneView)
+    var active by remember(lifecycle) { mutableStateOf(lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED)) }
+    DisposableEffect(lifecycle, photoView) {
+        val observer = LifecycleEventObserver { _, _ ->
+            active = lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED)
+            photoView?.setActive(active)
+        }
+        lifecycle.addObserver(observer)
+        photoView?.setActive(active)
+        onDispose {
+            lifecycle.removeObserver(observer)
+            photoView?.setActive(false)
+        }
+    }
     val tapScope = rememberCoroutineScope()
-    val taps = remember(lease, density) { DailyPaperTaps(tapScope, with(density) { 46.dp.toPx() }) }
+    val taps = remember(sessionKey, density) { DailyPaperTaps(tapScope, with(density) { 46.dp.toPx() }) }
     val haptic = LocalHapticFeedback.current
-    var heart by remember(lease, focusedKey) { mutableStateOf<PaperHeartTouch?>(null) }
+    var heart by remember(sessionKey, focusedKey) { mutableStateOf<PaperHeartTouch?>(null) }
     LaunchedEffect(dragging, active) {
         if (dragging || !active) heart = null
     }
@@ -417,70 +425,58 @@ internal fun DailyCdShelfScene(
             })
         }
     }
-    val currentView by rememberUpdatedState(sceneView)
+    val currentView by rememberUpdatedState(photoView)
     val currentPresented by rememberUpdatedState(presented)
-    val currentLease by rememberUpdatedState(lease)
-    val scene = JSONObject().apply {
-        put("catalog", catalog)
-        put("width", viewport.width)
-        put("height", viewport.height)
-        put("position", position)
-        put("selectedIndex", selected)
-        put("selectedKey", songs[selected].stableKey)
-        put("textureWidthPx", cardPx)
-        put("showcase", compact)
-        put("rackMode", when {
-            compact <= .001f -> "tall"
-            compact >= .999f -> "compact"
-            else -> "transition"
-        })
-        // Share the original artwork queue and retained GL surface, without CD spine requests.
-        put("displayShelf", true)
-        put("photoCards", true)
-        put("settled", settled && entranceProgress.value >= .999f)
-        put("motion", motion.animationsEnabled && motion.spatialMotionEnabled)
-        put("rail", rackBottom)
-        put("paperLift", rackCompact)
-        put("keyPressure", keyPressure)
-        put("unit", density.density)
-        put("accent", JSONArray().put(contactTint.red).put(contactTint.green).put(contactTint.blue))
-        put("touch", contactIntensity)
-        put("items", JSONArray().apply {
-            for (index in indices) {
-                val item = songs[index]
-                val pose = poses.getValue(index)
-                val extraction = (extractions[item.stableKey] ?: 0f).coerceIn(0f, 1f)
-                put(JSONObject().apply {
-                    put("index", index)
-                    put("key", item.stableKey)
-                    put("name", item.title)
-                    put("artist", item.displayArtist)
-                    val metadata = metadataAt(index)
-                    put("sourceMark", DailyPhotoSourceMark.forSong(metadata).path)
-                    put("vip", metadata.requiresVipBadge())
-                    val finish = finishes.getValue(index)
-                    put("favorite", finish.liked)
-                    put("favoriteAmount", finish.amount)
-                    if (finish.amount > 0f) put("foilTilt", finish.tilt)
-                    put("locked", metadata.dailyUnavailableReason() != null)
-                    put("seconds", item.durationMs.coerceAtLeast(0L) / 1000L)
-                    put("x", pose.x)
-                    put("y", pose.y)
-                    put("width", pose.width)
-                    put("yaw", pose.yaw)
-                    put("pitch", pose.pitch)
-                    put("roll", pose.roll)
-                    put("depth", pose.depth)
-                    put("light", pose.light)
-                    put("focus", pose.focus)
-                    put("extraction", extraction)
-                    put("opening", dailyCdRackItemOpening(openings[item.stableKey] ?: 0f, extraction))
-                    put("playing", item.stableKey == playingSongKey)
-                    put("connecting", item.stableKey == playbackRequestKey)
-                })
-            }
-        })
-    }
+    val scene = DailyPhotoSceneFrame(
+        revision = 0L,
+        ownerKey = rendererOwnerKey,
+        position = position,
+        selectedIndex = selected,
+        selectedKey = focusedKey,
+        paperLift = rackCompact,
+        keyPressure = keyPressure,
+        touchIntensity = contactIntensity,
+        accentR = contactTint.red,
+        accentG = contactTint.green,
+        accentB = contactTint.blue,
+        unit = density.density,
+        settled = settled && entranceProgress.value >= .999f,
+        motion = motion.animationsEnabled && motion.spatialMotionEnabled,
+        viewportWidth = viewport.width,
+        viewportHeight = viewport.height,
+        items = indices.map { index ->
+            val item = songs[index]
+            val pose = poses.getValue(index)
+            val metadata = metadataAt(index)
+            val finish = finishes.getValue(index)
+            DailyPhotoCardInput(
+                index = index,
+                key = item.stableKey,
+                title = item.title,
+                artist = item.displayArtist,
+                durationSec = item.durationMs.coerceAtLeast(0L) / 1000L,
+                sourceMark = DailyPhotoSourceMark.forSong(metadata),
+                vip = metadata.requiresVipBadge(),
+                locked = metadata.dailyUnavailableReason() != null,
+                favorite = finish.liked,
+                favoriteAmount = finish.amount,
+                foilTilt = if (finish.amount > 0f) finish.tilt else 0f,
+                playing = item.stableKey == playingSongKey,
+                connecting = item.stableKey == playbackRequestKey,
+                x = pose.x,
+                y = pose.y,
+                width = pose.width,
+                yaw = pose.yaw,
+                pitch = pose.pitch,
+                roll = pose.roll,
+                depth = pose.depth,
+                light = pose.light,
+                focus = pose.focus,
+                coverUri = item.albumArtUri,
+                fallbackSeed = item.albumId,
+            )
+        },
+    )
     // Only the focus can be lifted. Fractional motion never changes artwork priority.
     val covers = remember(songs, artworkFocusIndex) {
         songs.mapIndexed { index, song ->
@@ -503,18 +499,34 @@ internal fun DailyCdShelfScene(
             }
         }) {
         if (failure == null) {
-            DailyCdWebGlProjection(
-                retainedHost = retainedHost,
-                lease = lease,
-                scene = scene,
-                covers = covers,
-                active = active,
-                alphaProvider = { entranceAlpha.value },
-                onViewChange = { sceneView = it },
-                onReleaseView = { view -> if (sceneView === view) sceneView = null },
-                onPresented = { if (lease.isCurrent) presented = true },
-                onError = { stage -> if (lease.isCurrent) failure = stage },
-            )
+            key(sessionKey) {
+                AndroidView(
+                    factory = { ctx ->
+                        DailyPhotoGlView(ctx, rendererOwnerKey).also { view ->
+                            view.onPresented = { presented = true }
+                            view.onError = { stage -> failure = stage }
+                            view.setActive(active)
+                            view.submit(scene, covers)
+                            photoView = view
+                        }
+                    },
+                    modifier = Modifier.fillMaxSize()
+                        .graphicsLayer {
+                            alpha = entranceAlpha.value.coerceIn(0f, 1f)
+                        }
+                        .clearAndSetSemantics { },
+                    update = { view ->
+                        view.onPresented = { presented = true }
+                        view.onError = { stage -> failure = stage }
+                        view.setActive(active)
+                        view.submit(scene, covers)
+                    },
+                    onRelease = { view ->
+                        if (photoView === view) photoView = null
+                        view.release()
+                    },
+                )
+            }
             // The native gesture surface covers AndroidView, keeping drag ownership stable.
             Box(Modifier.fillMaxSize().pointerInput(taps) {
                 detectTapGestures(onPress = { point ->
@@ -527,11 +539,10 @@ internal fun DailyCdShelfScene(
                         if (!tryAwaitRelease()) taps.clear()
                     } finally { if (inlay) pressingKey = false }
                 }) { point ->
-                    val owner = currentLease
-                    if (currentPresented && owner.isCurrent) currentView?.pick(point.x, point.y) { key ->
-                        if (owner.isCurrent) {
-                            if (key == null) taps.clear() else currentSelect(key, point)
-                        }
+                    val view = currentView
+                    if (currentPresented && view != null) {
+                        val key = view.pick(point.x, point.y)
+                        if (key == null) taps.clear() else currentSelect(key, point)
                     }
                 }
             })
